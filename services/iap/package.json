@@ -1,0 +1,12 @@
+{
+  "name": "@easier/iap",
+  "version": "0.0.1",
+  "private": true,
+  "scripts": {
+    "dev": "go run ./cmd/easier-iap",
+    "build": "go build -o bin/easier-iap ./cmd/easier-iap",
+    "typecheck": "go vet ./...",
+    "test": "go test ./...",
+    "clean": "rm -rf bin"
+  }
+}

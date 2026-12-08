@@ -1,0 +1,24 @@
+{
+  "name": "@easier/control-plane",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "bun --watch src/index.ts",
+    "build": "tsc --noEmit",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test",
+    "clean": "rm -rf dist"
+  },
+  "dependencies": {
+    "@easier/aws-reconciler": "workspace:*",
+    "@easier/db": "workspace:*",
+    "@easier/schema": "workspace:*",
+    "@easier/varlock-bridge": "workspace:*",
+    "effect": "^3.14.0"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.2.0",
+    "typescript": "^5.8.2"
+  }
+}

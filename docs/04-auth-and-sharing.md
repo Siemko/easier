@@ -1,0 +1,147 @@
+# 04 — Auth & Google-Doc-Style Sharing
+
+Authentication and authorization are the #1 reason Small Software never leaves `localhost`. Implementing OAuth, session rotation, CSRF protection, and role checks for a 10-person tool is wasted work—and frequently done insecurely when written quickly by a user or AI agent.
+
+Easier eliminates app-level auth boilerplate by putting an **Identity-Aware Proxy (IAP)** in front of every app and providing a **Google-Doc sharing model**.
+
+---
+
+## 1. The Sharing Model
+
+Every App has an Access Control List (ACL) with the exact mental model of Google Docs.
+
+### 1.1 Visibility Modes
+1. **Restricted (Default on every new app):** Only explicitly added people and groups can open the app. On initial deploy, that is solely the creator.
+2. **Organization ("Anyone at Acme Corp"):** Any authenticated user belonging to the Organization (verified via corporate SSO / domain) can access the app as a `user` (or `editor` if configured).
+3. **Public ("Anyone with the link"):** Unauthenticated visitors can open the app. *Disabled by default in Enterprise/BYOC environments unless explicitly allowed by Environment policy.*
+
+### 1.2 Roles
+| Role | Open & Use App | View Logs / Status | Deploy Releases / Edit Env | Manage Sharing | Attach Sensitive Connectors / Delete |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| **User** | Yes | No | No | No | No |
+| **Editor** | Yes | Yes | Yes | Yes (up to `editor`) | No |
+| **Owner** | Yes | Yes | Yes | Yes (full) | Yes |
+
+*Organization Admins* implicitly hold emergency governance privileges (inspect metadata, view audit logs, revoke public links, pause/quarantine apps, transfer ownership if an employee leaves).
+
+### 1.3 Principals
+Access can be granted to:
+- **Individual users** by email (`alice@acme.com`) — supports invite-before-signup.
+- **Groups / Teams** synced from Google Workspace, Okta, or Microsoft Entra ID via **SCIM 2.0** (`group:design`, `group:eng-platform`). When someone leaves a team or the company, access is revoked automatically without touching the app.
+- **Service Tokens** (optional scoped bearer tokens for automated scripts/CI hitting an app API).
+
+---
+
+## 2. Origin Isolation & Cookie Security (Critical)
+
+Serving multiple user-authored apps under the same origin (e.g., `easier.app/app-a` and `easier.app/app-b`) is a fatal security flaw: arbitrary JS in App A could steal cookies, read `localStorage`, or hijack sessions for App B.
+
+Easier enforces **strict per-app origin isolation**:
+1. **Unique Subdomain per App:** Every app is served exclusively on its own origin:
+   - Hosted: `https://<slug>-<shortid>.<env>.easierapps.dev`
+   - BYOC: `https://<slug>.apps.acme.com`
+2. **Public Suffix List (PSL) Separation:** The Hosted app domain (`easierapps.dev`) is registered on the Mozilla Public Suffix List (separate from the Control Plane domain `easier.dev`), preventing any app from setting wildcard cookies on sibling apps or on the Auth Broker.
+3. **Host-Only App Session Cookies:** The Identity-Aware Proxy issues an `HttpOnly; Secure; SameSite=Lax` session cookie bound strictly to that single app's hostname (no `Domain=` attribute) and signed with a per-app derived HMAC/Ed25519 key.
+4. **No Cross-App Credential Leakage:** Even if an attacker achieves full XSS inside App A, they cannot read the user's SSO session on the Auth Broker or pivot to App B.
+
+---
+
+## 3. Request & Authentication Flow
+
+```text
+Browser                    App IAP (Edge/Proxy)               Easier Auth Broker (auth.easier.dev)
+  |                                |                                          |
+  |-- GET https://kpi.apps.acme.com/ -------->|                               |
+  |                                |-- Check host-only session cookie         |
+  |                                |   (missing or expired)                   |
+  |<-- 302 Redirect to Auth Broker + state + app_id --------------------------|
+  |                                                                           |
+  |-- Follow redirect to Auth Broker ---------------------------------------->|
+  |                                           |-- Check SSO session (Okta/Google/Magic Link)
+  |                                           |-- Evaluate ACL: Does user have access to app_id?
+  |                                           |   - If NO: render "Request Access" page (1-click
+  |                                           |     email/Slack ping to App Owner, just like Google Docs!)
+  |                                           |   - If YES: issue short-lived single-use auth code (30s TTL)
+  |<-- 302 Redirect to https://kpi.apps.acme.com/__easier/callback?code=... --|
+  |                                |
+  |-- GET /__easier/callback ----->|
+  |                                |-- Exchange code with Auth Broker (backchannel)
+  |                                |-- Set host-only HttpOnly cookie (app-scoped, e.g., 1h sliding / 12h max)
+  |<-- 302 Redirect to / ----------|
+  |                                |
+  |-- GET / (with cookie) -------->|
+  |                                |-- Verify cookie + cached ACL epoch (fast local check, <1ms)
+  |                                |-- Strip client X-Easier-* headers
+  |                                |-- Inject signed X-Easier-User-* headers + X-Easier-Assertion JWT
+  |                                |-- Forward to App Runtime (waking it if asleep)
+```
+
+### Fast Revocation ("Kill Access Now")
+When an owner removes a user from an app, or SCIM offboards an employee:
+- The Control Plane increments the app's `acl_epoch` (and/or adds the user ID to a pushed revocation bloom/set synced to all Data Plane IAPs within seconds).
+- The IAP checks the cached ACL epoch on every request; stale sessions are immediately rejected without waiting for cookie expiry.
+
+### "Request Access" Flow
+Just like Google Docs: when an authenticated colleague opens a private app link they don't have access to, they see a clean screen: *"You need access to `q3-sprint-board`. [Request access]"*. Clicking it notifies the app Owner (email / Slack / Dashboard) with 1-click **Approve as User** or **Approve as Editor**.
+
+---
+
+## 4. Identity Injection (Zero-Code User Awareness)
+
+Apps never need to implement login UI or OAuth callbacks. The IAP strips any incoming client-supplied `X-Easier-*` headers and injects trusted headers on every authenticated request:
+
+```http
+X-Easier-User-Id: usr_01J9X8K2M4
+X-Easier-User-Email: alice@acme.com
+X-Easier-User-Name: Alice Chen
+X-Easier-User-Role: editor
+X-Easier-User-Groups: eng-platform,all-hands
+X-Easier-Org-Id: org_acme
+X-Easier-Assertion: <Ed25519-signed short-lived JWT with aud=app_id, exp=+60s>
+```
+
+- **Simple apps** just read `req.headers["x-easier-user-email"]` (safe because the app is only reachable through the IAP inside a private network / signed origin).
+- **Defense-in-depth apps** (or apps using the optional `@easier/sdk` / `easier-py` package) verify `X-Easier-Assertion` against the Environment's public JWKS endpoint (`/.well-known/easier-jwks.json`).
+
+Example in 4 lines of Python (FastAPI):
+```python
+@app.get("/api/me")
+def whoami(request: Request):
+    return {
+        "email": request.headers["x-easier-user-email"],
+        "role": request.headers["x-easier-user-role"],
+    }
+```
+
+---
+
+## 5. Handling Non-Human Traffic: Webhooks, Cron, & API Tokens
+
+A real-world subtlety of Small Software: an app's **UI** should be private behind corporate SSO, while external services (GitHub, Stripe, Linear, Slack) need to `POST` webhooks to it—and scheduled cron jobs need to invoke it.
+
+Easier handles this declaratively in `easier.toml`:
+
+```toml
+# Only these specific paths bypass human SSO login
+[[webhooks]]
+path = "/webhooks/github"
+methods = ["POST"]
+# Optional platform-verified signature check BEFORE waking the app!
+verify = { type = "hmac-sha256", header = "X-Hub-Signature-256", secret_env = "GITHUB_WEBHOOK_SECRET", prefix = "sha256=" }
+
+[[webhooks]]
+path = "/webhooks/slack"
+methods = ["POST"]
+verify = { type = "slack-signing", secret_env = "SLACK_SIGNING_SECRET" }
+
+[[crons]]
+name = "daily-digest"
+schedule = "cron(0 9 ? * MON-FRI *)"
+timezone = "America/New_York"
+path = "/__cron/daily-digest"
+```
+
+**Security Win:** Because the IAP verifies HMAC/Slack signatures *at the proxy layer* before forwarding:
+1. Unauthenticated internet scanners cannot wake sleeping containers or DoS the app.
+2. Cron routes (`/__cron/*`) only accept requests carrying an internal `X-Easier-Cron-Token` signed by EventBridge Scheduler + the Control Plane—never reachable from the public internet.
+3. All other paths (`/*`) remain strictly locked behind Google-Doc auth.

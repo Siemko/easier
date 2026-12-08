@@ -1,0 +1,27 @@
+# Dependencies & builds
+node_modules/
+dist/
+bin/
+.turbo/
+.vinxi/
+.output/
+
+# Secrets (NEVER commit plaintext env files; commit .env.schema only)
+.env
+.env.local
+.env.*.local
+
+# OS & editor
+.DS_Store
+*.log
+*.tmp
+
+# Go
+*.test
+coverage.out
+
+# Terraform / Alchemy local state
+.terraform/
+*.tfstate
+*.tfstate.*
+.alchemy/
