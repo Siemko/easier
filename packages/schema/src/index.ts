@@ -94,14 +94,47 @@ export const EasierManifest = Schema.Struct({
 });
 export type EasierManifest = typeof EasierManifest.Type;
 
+export const AclGrant = Schema.Struct({
+  principal_type: Schema.Literal("user", "invite_email", "group"),
+  principal_id: Schema.String,
+  role: AppRole,
+});
+export type AclGrant = typeof AclGrant.Type;
+
+export const IapRouteRecord = Schema.Struct({
+  app_id: Schema.String,
+  slug: Schema.String,
+  hostname: Schema.String,
+  runtime_tier: RuntimeTier,
+  active_release_id: Schema.String,
+  db_engine: DatabaseEngine,
+  spa_fallback: Schema.Boolean,
+  state: AppState,
+  owner_email: Schema.String,
+});
+export type IapRouteRecord = typeof IapRouteRecord.Type;
+
+export const IapAclRecord = Schema.Struct({
+  app_id: Schema.String,
+  visibility: Visibility,
+  org_domain: Schema.optional(Schema.String),
+  acl_epoch: Schema.Number,
+  grants: Schema.Array(AclGrant),
+});
+export type IapAclRecord = typeof IapAclRecord.Type;
+
+export const IapSnapshot = Schema.Struct({
+  env_id: Schema.String,
+  routes: Schema.Array(IapRouteRecord),
+  acls: Schema.Array(IapAclRecord),
+  revoked_users: Schema.Record({ key: Schema.String, value: Schema.Number }),
+});
+export type IapSnapshot = typeof IapSnapshot.Type;
+
 export const IapSyncEvent = Schema.Union(
   Schema.Struct({
     type: Schema.Literal("route.upsert"),
-    app_id: Schema.String,
-    hostname: Schema.String,
-    runtime_tier: RuntimeTier,
-    active_release_id: Schema.String,
-    db_engine: DatabaseEngine,
+    route: IapRouteRecord,
   }),
   Schema.Struct({
     type: Schema.Literal("route.delete"),
@@ -109,9 +142,7 @@ export const IapSyncEvent = Schema.Union(
   }),
   Schema.Struct({
     type: Schema.Literal("acl.upsert"),
-    app_id: Schema.String,
-    visibility: Visibility,
-    acl_epoch: Schema.Number,
+    acl: IapAclRecord,
   }),
   Schema.Struct({
     type: Schema.Literal("app.state"),
@@ -142,7 +173,9 @@ export const ApprovalRequest = Schema.Struct({
   id: Schema.String,
   workspace_id: Schema.String,
   app_id: Schema.String,
+  app_slug: Schema.optional(Schema.String),
   requested_by: Schema.String,
+  requested_by_email: Schema.optional(Schema.String),
   actor_type: Schema.Literal("human", "agent"),
   action_kind: ApprovalActionKind,
   status: ApprovalStatus,

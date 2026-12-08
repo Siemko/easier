@@ -1,12 +1,15 @@
 import { describe, expect, test } from "bun:test";
-import { INITIAL_APPS, formatAppUrl } from "./apps.ts";
+import { SAMPLE_PROTOTYPE_HTML, formatAppUrl } from "./apps.ts";
 
 describe("@easier/web", () => {
-  test("formats app URLs cleanly with HTTPS", () => {
-    const first = INITIAL_APPS[0];
-    expect(first).toBeDefined();
-    if (first) {
-      expect(formatAppUrl(first)).toBe("https://pr-tracker.apps.acme.com");
-    }
+  test("formats app URLs cleanly", () => {
+    expect(formatAppUrl({ hostname: "sprint.localhost", url: "" })).toBe("http://sprint.localhost:8080");
+    expect(formatAppUrl({ hostname: "sprint.localhost", url: "http://sprint.localhost:8080" })).toBe(
+      "http://sprint.localhost:8080",
+    );
+  });
+
+  test("sample prototype queries IAP whoami endpoint", () => {
+    expect(SAMPLE_PROTOTYPE_HTML).toContain("/__easier/whoami");
   });
 });

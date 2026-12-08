@@ -1,0 +1,238 @@
+package state
+
+import (
+	"encoding/json"
+	"strings"
+	"sync"
+	"sync/atomic"
+)
+
+type ACLGrant struct {
+	PrincipalType string `json:"principal_type"`
+	PrincipalID   string `json:"principal_id"`
+	Role          string `json:"role"`
+}
+
+type RouteRecord struct {
+	AppID           string `json:"app_id"`
+	Slug            string `json:"slug"`
+	Hostname        string `json:"hostname"`
+	RuntimeTier     string `json:"runtime_tier"`
+	ActiveReleaseID string `json:"active_release_id"`
+	DBEngine        string `json:"db_engine"`
+	SPAFallback     bool   `json:"spa_fallback"`
+	State           string `json:"state"`
+	OwnerEmail      string `json:"owner_email"`
+}
+
+type ACLRecord struct {
+	AppID      string     `json:"app_id"`
+	Visibility string     `json:"visibility"`
+	OrgDomain  string     `json:"org_domain"`
+	ACLEpoch   int64      `json:"acl_epoch"`
+	Grants     []ACLGrant `json:"grants"`
+}
+
+type Snapshot struct {
+	EnvID        string           `json:"env_id"`
+	Routes       []RouteRecord    `json:"routes"`
+	ACLs         []ACLRecord      `json:"acls"`
+	RevokedUsers map[string]int64 `json:"revoked_users"`
+}
+
+type EnvState struct {
+	RoutesByHost map[string]RouteRecord
+	RoutesByID   map[string]RouteRecord
+	ACLsByApp    map[string]ACLRecord
+	RevokedUsers map[string]int64
+}
+
+func newEmptyEnvState() *EnvState {
+	return &EnvState{
+		RoutesByHost: make(map[string]RouteRecord),
+		RoutesByID:   make(map[string]RouteRecord),
+		ACLsByApp:    make(map[string]ACLRecord),
+		RevokedUsers: make(map[string]int64),
+	}
+}
+
+func (s *EnvState) clone() *EnvState {
+	c := newEmptyEnvState()
+	for k, v := range s.RoutesByHost {
+		c.RoutesByHost[k] = v
+	}
+	for k, v := range s.RoutesByID {
+		c.RoutesByID[k] = v
+	}
+	for k, v := range s.ACLsByApp {
+		grants := make([]ACLGrant, len(v.Grants))
+		copy(grants, v.Grants)
+		v.Grants = grants
+		c.ACLsByApp[k] = v
+	}
+	for k, v := range s.RevokedUsers {
+		c.RevokedUsers[k] = v
+	}
+	return c
+}
+
+type Store struct {
+	mu  sync.Mutex
+	ptr atomic.Pointer[EnvState]
+}
+
+func NewStore() *Store {
+	s := &Store{}
+	s.ptr.Store(newEmptyEnvState())
+	return s
+}
+
+func (s *Store) Load() *EnvState {
+	return s.ptr.Load()
+}
+
+func (s *Store) ApplySnapshot(snap Snapshot) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	next := newEmptyEnvState()
+	for _, r := range snap.Routes {
+		host := strings.ToLower(r.Hostname)
+		next.RoutesByHost[host] = r
+		next.RoutesByID[r.AppID] = r
+	}
+	for _, a := range snap.ACLs {
+		next.ACLsByApp[a.AppID] = a
+	}
+	for uid, ver := range snap.RevokedUsers {
+		next.RevokedUsers[uid] = ver
+	}
+	s.ptr.Store(next)
+}
+
+func (s *Store) ApplyEvent(eventType string, raw json.RawMessage) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	next := s.ptr.Load().clone()
+
+	switch eventType {
+	case "snapshot":
+		var snap Snapshot
+		if err := json.Unmarshal(raw, &snap); err != nil {
+			return err
+		}
+		s.mu.Unlock()
+		s.ApplySnapshot(snap)
+		s.mu.Lock()
+		return nil
+
+	case "route.upsert":
+		var payload struct {
+			Route RouteRecord `json:"route"`
+		}
+		if err := json.Unmarshal(raw, &payload); err != nil {
+			return err
+		}
+		if prev, ok := next.RoutesByID[payload.Route.AppID]; ok {
+			delete(next.RoutesByHost, strings.ToLower(prev.Hostname))
+		}
+		next.RoutesByHost[strings.ToLower(payload.Route.Hostname)] = payload.Route
+		next.RoutesByID[payload.Route.AppID] = payload.Route
+
+	case "route.delete":
+		var payload struct {
+			AppID string `json:"app_id"`
+		}
+		if err := json.Unmarshal(raw, &payload); err != nil {
+			return err
+		}
+		if prev, ok := next.RoutesByID[payload.AppID]; ok {
+			delete(next.RoutesByHost, strings.ToLower(prev.Hostname))
+			delete(next.RoutesByID, payload.AppID)
+			delete(next.ACLsByApp, payload.AppID)
+		}
+
+	case "acl.upsert":
+		var payload struct {
+			ACL ACLRecord `json:"acl"`
+		}
+		if err := json.Unmarshal(raw, &payload); err != nil {
+			return err
+		}
+		next.ACLsByApp[payload.ACL.AppID] = payload.ACL
+
+	case "app.state":
+		var payload struct {
+			AppID string `json:"app_id"`
+			State string `json:"state"`
+		}
+		if err := json.Unmarshal(raw, &payload); err != nil {
+			return err
+		}
+		if r, ok := next.RoutesByID[payload.AppID]; ok {
+			r.State = payload.State
+			next.RoutesByID[payload.AppID] = r
+			next.RoutesByHost[strings.ToLower(r.Hostname)] = r
+		}
+
+	case "user.revoked":
+		var payload struct {
+			UserID        string `json:"user_id"`
+			MinSessionVer int64  `json:"min_session_ver"`
+		}
+		if err := json.Unmarshal(raw, &payload); err != nil {
+			return err
+		}
+		next.RevokedUsers[payload.UserID] = payload.MinSessionVer
+	}
+
+	s.ptr.Store(next)
+	return nil
+}
+
+func (s *Store) RouteForHost(host string) (RouteRecord, bool) {
+	h := strings.ToLower(stripPort(host))
+	r, ok := s.ptr.Load().RoutesByHost[h]
+	return r, ok
+}
+
+func (s *Store) ACLForApp(appID string) (ACLRecord, bool) {
+	a, ok := s.ptr.Load().ACLsByApp[appID]
+	return a, ok
+}
+
+func (s *Store) IsUserRevoked(userID string, sessionVer int64) bool {
+	minVer, ok := s.ptr.Load().RevokedUsers[userID]
+	return ok && sessionVer < minVer
+}
+
+func (s *Store) EvaluateRole(appID, userID, email, orgDomain string) string {
+	acl, ok := s.ACLForApp(appID)
+	if !ok {
+		return ""
+	}
+	lowerEmail := strings.ToLower(email)
+	for _, g := range acl.Grants {
+		if g.PrincipalType == "user" && g.PrincipalID == userID {
+			return g.Role
+		}
+		if g.PrincipalType == "invite_email" && strings.ToLower(g.PrincipalID) == lowerEmail {
+			return g.Role
+		}
+	}
+	if acl.Visibility == "org" && acl.OrgDomain != "" && strings.EqualFold(acl.OrgDomain, orgDomain) {
+		return "user"
+	}
+	if acl.Visibility == "public" {
+		return "user"
+	}
+	return ""
+}
+
+func stripPort(hostport string) string {
+	if idx := strings.LastIndex(hostport, ":"); idx != -1 && !strings.Contains(hostport[idx:], "]") {
+		return hostport[:idx]
+	}
+	return hostport
+}

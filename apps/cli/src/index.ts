@@ -1,46 +1,286 @@
 #!/usr/bin/env bun
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, join, relative, resolve } from "node:path";
 import { scanTextForSecrets } from "@easier/varlock-bridge";
 
-export const CLI_VERSION = "0.0.1";
+export const CLI_VERSION = "0.1.0-dev";
+
+export interface CliConfig {
+  readonly apiUrl: string;
+  readonly configDir: string;
+  readonly fetchImpl?: typeof fetch;
+}
+
+interface SavedCredentials {
+  readonly apiUrl: string;
+  readonly token: string;
+  readonly email: string;
+}
+
+const IGNORED_NAMES = new Set([".git", "node_modules", ".turbo", ".easier-dev", ".DS_Store"]);
+
+export function defaultCliConfig(): CliConfig {
+  return {
+    apiUrl: (process.env["EASIER_API_URL"] ?? "http://localhost:4000").replace(/\/$/, ""),
+    configDir: process.env["EASIER_CONFIG_DIR"] ?? join(homedir(), ".config", "easier"),
+  };
+}
+
+function credPath(cfg: CliConfig): string {
+  return join(cfg.configDir, "credentials.json");
+}
+
+function loadCreds(cfg: CliConfig): SavedCredentials | null {
+  const path = credPath(cfg);
+  if (!existsSync(path)) return null;
+  try {
+    return JSON.parse(readFileSync(path, "utf8")) as SavedCredentials;
+  } catch {
+    return null;
+  }
+}
+
+function saveCreds(cfg: CliConfig, creds: SavedCredentials): void {
+  mkdirSync(cfg.configDir, { recursive: true });
+  writeFileSync(credPath(cfg), JSON.stringify(creds, null, 2), { mode: 0o600 });
+}
+
+export function collectStaticFiles(rootDir: string): Record<string, string> {
+  const files: Record<string, string> = {};
+  const absRoot = resolve(rootDir);
+  const stat = statSync(absRoot);
+
+  if (stat.isFile()) {
+    files["index.html"] = readFileSync(absRoot, "utf8");
+    return files;
+  }
+
+  const walk = (dir: string) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (IGNORED_NAMES.has(entry.name)) continue;
+      if (entry.name === ".env" || entry.name.startsWith(".env.local") || entry.name.endsWith(".local")) {
+        continue;
+      }
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (entry.isFile()) {
+        const rel = relative(absRoot, full).replaceAll("\\", "/");
+        files[rel] = readFileSync(full, "utf8");
+      }
+    }
+  };
+  walk(absRoot);
+  return files;
+}
 
 export function formatHelp(): string {
   return [
     `easier v${CLI_VERSION} — Deploy and share Small Software on AWS like a Google Doc`,
     "",
     "Commands:",
-    "  easier login                Authenticate via SSO / Magic Link",
-    "  easier deploy               Scan with Varlock, build, and deploy current directory (Private by default)",
-    "  easier share <principal>    Share app with email, group:<slug>, or --org",
-    "  easier env set KEY=VAL      Zero-knowledge secret write to Environment AWS Secrets Manager",
-    "  easier logs [--follow]      Stream redacted runtime & HTTP logs",
-    "  easier rollback             Roll back to previous release",
-    "  easier version              Print CLI version",
+    "  easier login --email <email> [--name <name>]       Sign in to Control Plane",
+    "  easier deploy [dir|file] [--name <slug>]           Varlock scan + deploy static app (Private by default)",
+    "  easier apps                                        List your apps and shared apps",
+    "  easier share <app> <email> [--role user|editor]    Share app with a colleague",
+    "  easier share <app> --org|--public|--private        Change general access level",
+    "  easier unshare <app> <email>                       Revoke a colleague's access immediately",
+    "  easier quarantine <app> | resume <app>             Instant Kill Switch pause/resume",
+    "  easier version                                     Print CLI version",
   ].join("\n");
 }
 
-export function runCli(args: readonly string[]): { readonly exitCode: number; readonly output: string } {
-  const [cmd] = args;
+function flagValue(args: readonly string[], flag: string): string | undefined {
+  const idx = args.indexOf(flag);
+  if (idx >= 0 && idx + 1 < args.length) return args[idx + 1];
+  return undefined;
+}
+
+export async function runCli(
+  args: readonly string[],
+  cfg: CliConfig = defaultCliConfig(),
+): Promise<{ readonly exitCode: number; readonly output: string }> {
+  const doFetch = cfg.fetchImpl ?? fetch;
+  const [cmd, ...rest] = args;
+
   if (!cmd || cmd === "--help" || cmd === "-h" || cmd === "help") {
     return { exitCode: 0, output: formatHelp() };
   }
   if (cmd === "version" || cmd === "--version" || cmd === "-v") {
     return { exitCode: 0, output: `easier v${CLI_VERSION}` };
   }
+
   if (cmd === "scan-sample") {
-    const findings = scanTextForSecrets(args[1] ?? "");
+    const findings = scanTextForSecrets(rest[0] ?? "");
+    return { exitCode: findings.length > 0 ? 3 : 0, output: JSON.stringify({ findings }) };
+  }
+
+  if (cmd === "login") {
+    const email = flagValue(rest, "--email") ?? rest[0];
+    const displayName = flagValue(rest, "--name");
+    if (!email || !email.includes("@")) {
+      return { exitCode: 1, output: "Usage: easier login --email alice@acme.com [--name 'Alice']" };
+    }
+    const res = await doFetch(`${cfg.apiUrl}/v1/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email, display_name: displayName }),
+    });
+    if (!res.ok) {
+      return { exitCode: 1, output: `Login failed (${res.status}): ${await res.text()}` };
+    }
+    const data = (await res.json()) as { token: string; user: { email: string; display_name: string } };
+    saveCreds(cfg, { apiUrl: cfg.apiUrl, token: data.token, email: data.user.email });
+    return { exitCode: 0, output: `Signed in as ${data.user.email} (${data.user.display_name})` };
+  }
+
+  const creds = loadCreds(cfg);
+  if (!creds) {
+    return { exitCode: 1, output: "Not signed in. Run: easier login --email alice@acme.com" };
+  }
+  const authHeaders = {
+    Authorization: `Bearer ${creds.token}`,
+    "Content-Type": "application/json",
+  };
+
+  if (cmd === "apps") {
+    const res = await doFetch(`${cfg.apiUrl}/v1/apps`, { headers: authHeaders });
+    if (!res.ok) return { exitCode: 1, output: `Failed to list apps (${res.status})` };
+    const data = (await res.json()) as {
+      apps: Array<{ slug: string; url: string; visibility: string; state: string; role: string }>;
+    };
+    if (data.apps.length === 0) {
+      return { exitCode: 0, output: "No apps yet. Run `easier deploy` in any folder with an index.html." };
+    }
+    const lines = data.apps.map(
+      (a) => `${a.slug.padEnd(24)} ${a.url.padEnd(36)} ${a.visibility.padEnd(11)} ${a.state.padEnd(12)} (${a.role})`,
+    );
+    return { exitCode: 0, output: lines.join("\n") };
+  }
+
+  if (cmd === "deploy") {
+    const nameFlag = flagValue(rest, "--name");
+    const targetArg = rest.find((a, i) => !a.startsWith("--") && rest[i - 1] !== "--name") ?? ".";
+    const absTarget = resolve(targetArg);
+    if (!existsSync(absTarget)) {
+      return { exitCode: 1, output: `Path not found: ${absTarget}` };
+    }
+
+    const files = collectStaticFiles(absTarget);
+    if (Object.keys(files).length === 0) {
+      return { exitCode: 1, output: `No deployable files found in ${absTarget}` };
+    }
+
+    // Local Varlock secret leak scan before upload (RFC-003 §3)
+    const leakLines: string[] = [];
+    for (const [rel, content] of Object.entries(files)) {
+      for (const f of scanTextForSecrets(content)) {
+        leakLines.push(`  - ${rel}:${f.line} (${f.pattern})`);
+      }
+    }
+    if (leakLines.length > 0) {
+      return {
+        exitCode: 3,
+        output: `Blocked by Varlock scan — hardcoded secrets detected:\n${leakLines.join("\n")}\nMove secrets out of source code before deploying.`,
+      };
+    }
+
+    const appName = nameFlag ?? basename(absTarget).replace(/\.[^.]+$/, "");
+    const createRes = await doFetch(`${cfg.apiUrl}/v1/apps`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ name: appName }),
+    });
+    if (!createRes.ok) {
+      return { exitCode: 1, output: `Failed to register app (${createRes.status}): ${await createRes.text()}` };
+    }
+    const { app } = (await createRes.json()) as { app: { id: string; slug: string; url: string; visibility: string } };
+
+    const depRes = await doFetch(`${cfg.apiUrl}/v1/apps/${app.id}/deploy-static`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ files }),
+    });
+    if (!depRes.ok) {
+      return { exitCode: depRes.status === 422 ? 3 : 1, output: `Deploy failed (${depRes.status}): ${await depRes.text()}` };
+    }
+    const depData = (await depRes.json()) as {
+      app: { slug: string; url: string; visibility: string };
+      release: { id: string; seq_num: number; file_count: number };
+    };
+
     return {
-      exitCode: findings.length > 0 ? 3 : 0,
-      output: JSON.stringify({ findings }),
+      exitCode: 0,
+      output: [
+        `Deployed ${depData.app.slug} (release #${depData.release.seq_num}, ${depData.release.file_count} files)`,
+        `Live (${depData.app.visibility}): ${depData.app.url}`,
+        `Share it: easier share ${depData.app.slug} colleague@acme.com   or   easier share ${depData.app.slug} --org`,
+      ].join("\n"),
     };
   }
+
+  if (cmd === "share") {
+    const appSlug = rest[0];
+    if (!appSlug) return { exitCode: 1, output: "Usage: easier share <app> <email>|--org|--public|--private" };
+
+    const body: Record<string, unknown> = {};
+    if (rest.includes("--org")) body["visibility"] = "org";
+    else if (rest.includes("--public")) body["visibility"] = "public";
+    else if (rest.includes("--private") || rest.includes("--restricted")) body["visibility"] = "restricted";
+    else {
+      const email = rest[1];
+      const role = (flagValue(rest, "--role") ?? "user") as "user" | "editor";
+      if (!email || !email.includes("@")) {
+        return { exitCode: 1, output: "Provide an email or one of --org / --public / --private" };
+      }
+      body["grant"] = { email, role };
+    }
+
+    const res = await doFetch(`${cfg.apiUrl}/v1/apps/${encodeURIComponent(appSlug)}/shares`, {
+      method: "PUT",
+      headers: authHeaders,
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) return { exitCode: 1, output: `Share failed (${res.status}): ${await res.text()}` };
+    const updated = (await res.json()) as { visibility: string; acl_epoch: number; grants: Array<{ principal_id: string; role: string }> };
+    return {
+      exitCode: 0,
+      output: `Updated sharing for ${appSlug} (visibility=${updated.visibility}, acl_epoch=${updated.acl_epoch}, grants=${updated.grants.length})`,
+    };
+  }
+
+  if (cmd === "unshare") {
+    const [appSlug, email] = rest;
+    if (!appSlug || !email) return { exitCode: 1, output: "Usage: easier unshare <app> <email>" };
+    const res = await doFetch(`${cfg.apiUrl}/v1/apps/${encodeURIComponent(appSlug)}/shares`, {
+      method: "PUT",
+      headers: authHeaders,
+      body: JSON.stringify({ remove_email: email }),
+    });
+    if (!res.ok) return { exitCode: 1, output: `Unshare failed (${res.status}): ${await res.text()}` };
+    return { exitCode: 0, output: `Revoked ${email} from ${appSlug} (propagated to IAP immediately)` };
+  }
+
+  if (cmd === "quarantine" || cmd === "resume") {
+    const appSlug = rest[0];
+    if (!appSlug) return { exitCode: 1, output: `Usage: easier ${cmd} <app>` };
+    const res = await doFetch(`${cfg.apiUrl}/v1/apps/${encodeURIComponent(appSlug)}/${cmd}`, {
+      method: "POST",
+      headers: authHeaders,
+    });
+    if (!res.ok) return { exitCode: 1, output: `${cmd} failed (${res.status}): ${await res.text()}` };
+    return { exitCode: 0, output: `App ${appSlug} is now ${cmd === "quarantine" ? "quarantined" : "active"}` };
+  }
+
   return {
     exitCode: 1,
-    output: `Command '${cmd}' is not implemented in v0.0.1 scaffold yet.\n\n${formatHelp()}`,
+    output: `Unknown command '${cmd}'.\n\n${formatHelp()}`,
   };
 }
 
 if (import.meta.main) {
-  const res = runCli(process.argv.slice(2));
+  const res = await runCli(process.argv.slice(2));
   console.log(res.output);
   process.exit(res.exitCode);
 }

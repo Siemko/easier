@@ -1,21 +1,58 @@
 package main
 
 import (
+	"context"
 	"log"
 	"net/http"
 	"os"
+	"path/filepath"
 
+	iapcrypto "github.com/Siemko/easier/services/iap/internal/crypto"
 	"github.com/Siemko/easier/services/iap/internal/proxy"
+	"github.com/Siemko/easier/services/iap/internal/state"
+	iapsync "github.com/Siemko/easier/services/iap/internal/sync"
 )
 
-func main() {
-	port := os.Getenv("IAP_PORT")
-	if port == "" {
-		port = "8080"
+func envOr(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
 	}
+	return fallback
+}
+
+func main() {
+	port := envOr("IAP_PORT", "8080")
+	cpURL := envOr("CONTROL_PLANE_URL", "http://localhost:4000")
+	envID := envOr("EASIER_ENV_ID", "local")
+	masterSecret := envOr("EASIER_IAP_MASTER_SECRET", "dev-local-master-secret-change-in-prod")
+	secureCookies := os.Getenv("EASIER_SECURE_COOKIES") == "true"
+
+	storageDir := os.Getenv("EASIER_STORAGE_DIR")
+	if storageDir == "" {
+		cwd, _ := os.Getwd()
+		storageDir = filepath.Join(cwd, "..", "..", ".easier-dev", "storage")
+	}
+
+	st := state.NewStore()
+	kr, err := iapcrypto.NewKeyring(masterSecret)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go iapsync.RunLoop(ctx, cpURL, envID, st)
+
+	srv := proxy.NewServer(proxy.Config{
+		EnvID:           envID,
+		ControlPlaneURL: cpURL,
+		StorageDir:      storageDir,
+		SecureCookies:   secureCookies,
+	}, st, kr)
+
 	addr := ":" + port
-	log.Printf("easier-iap listening on %s", addr)
-	if err := http.ListenAndServe(addr, proxy.NewHandler()); err != nil {
+	log.Printf("easier-iap listening on http://localhost%s (control-plane=%s, storage=%s)", addr, cpURL, storageDir)
+	if err := http.ListenAndServe(addr, srv); err != nil {
 		log.Fatal(err)
 	}
 }

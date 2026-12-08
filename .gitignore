@@ -25,3 +25,4 @@ coverage.out
 *.tfstate
 *.tfstate.*
 .alchemy/
+.easier-dev/
