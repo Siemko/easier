@@ -29,6 +29,17 @@ Parameters:
     Default: auto
     AllowedValues: ["auto", "container"]
     Description: "Mode A (auto: static/Lambda/Fargate) or Mode B (container: all dynamic apps on Fargate)."
+  IapImageUri:
+    Type: String
+    Default: ""
+    Description: Optional ECR image URI for easier-iap (when set, deploys ALB + ARM64 ECS Fargate IAP service).
+  ControlPlaneUrl:
+    Type: String
+    Default: "none"
+    Description: Control Plane base URL for outbound IAP SSE sync (or 'none' during initial bring-up).
+
+Conditions:
+  DeployIapService: !Not [!Equals [!Ref IapImageUri, ""]]
 
 Resources:
   # 1. Environment KMS Customer Managed Key
@@ -332,6 +343,175 @@ Resources:
       LogGroupName: !Sub "/easier/${EnvId}/iap"
       RetentionInDays: 14
 
+  # 6b. Optional ALB + ARM64 ECS Fargate Service for easier-iap (enabled when IapImageUri is provided)
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: DeployIapService
+    Properties:
+      GroupDescription: !Sub "Easier IAP Public ALB SG (${EnvId})"
+      VpcId: !Ref EnvVpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+
+  IapIngressFromAlb:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: DeployIapService
+    Properties:
+      GroupId: !Ref IapSecurityGroup
+      IpProtocol: tcp
+      FromPort: 8080
+      ToPort: 8080
+      SourceSecurityGroupId: !Ref AlbSecurityGroup
+
+  IapAlb:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Condition: DeployIapService
+    Properties:
+      Name: !Sub "easier-${EnvId}-alb"
+      Scheme: internet-facing
+      Type: application
+      Subnets:
+        - !Ref PublicSubnetA
+        - !Ref PublicSubnetB
+      SecurityGroups:
+        - !Ref AlbSecurityGroup
+
+  IapTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Condition: DeployIapService
+    Properties:
+      Name: !Sub "easier-${EnvId}-iap-tg"
+      VpcId: !Ref EnvVpc
+      Protocol: HTTP
+      Port: 8080
+      TargetType: ip
+      HealthCheckPath: /healthz
+      HealthCheckIntervalSeconds: 15
+      HealthyThresholdCount: 2
+
+  IapHttpListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Condition: DeployIapService
+    Properties:
+      LoadBalancerArn: !Ref IapAlb
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref IapTargetGroup
+
+  IapExecutionRole:
+    Type: AWS::IAM::Role
+    Condition: DeployIapService
+    Properties:
+      RoleName: !Sub "EasierIapExecRole-${EnvId}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+
+  IapTaskRole:
+    Type: AWS::IAM::Role
+    Condition: DeployIapService
+    Properties:
+      RoleName: !Sub "EasierIapTaskRole-${EnvId}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: EasierIapS3Read
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:ListBucket
+                Resource:
+                  - !GetAtt DataBucket.Arn
+                  - !Sub "${DataBucket.Arn}/*"
+              - Effect: Allow
+                Action:
+                  - kms:Decrypt
+                Resource: !GetAtt EnvKmsKey.Arn
+
+  IapTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Condition: DeployIapService
+    Properties:
+      Family: !Sub "easier-${EnvId}-iap"
+      NetworkMode: awsvpc
+      RequiresCompatibilities:
+        - FARGATE
+      Cpu: "256"
+      Memory: "512"
+      RuntimePlatform:
+        CpuArchitecture: ARM64
+        OperatingSystemFamily: LINUX
+      ExecutionRoleArn: !GetAtt IapExecutionRole.Arn
+      TaskRoleArn: !GetAtt IapTaskRole.Arn
+      ContainerDefinitions:
+        - Name: easier-iap
+          Image: !Ref IapImageUri
+          Essential: true
+          PortMappings:
+            - ContainerPort: 8080
+              Protocol: tcp
+          Environment:
+            - Name: IAP_PORT
+              Value: "8080"
+            - Name: EASIER_ENV_ID
+              Value: !Ref EnvId
+            - Name: EASIER_S3_BUCKET
+              Value: !Ref DataBucket
+            - Name: CONTROL_PLANE_URL
+              Value: !Ref ControlPlaneUrl
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref IapLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: iap
+
+  IapService:
+    Type: AWS::ECS::Service
+    Condition: DeployIapService
+    DependsOn: IapHttpListener
+    Properties:
+      ServiceName: !Sub "easier-${EnvId}-iap"
+      Cluster: !Ref EnvEcsCluster
+      TaskDefinition: !Ref IapTaskDefinition
+      DesiredCount: 1
+      LaunchType: FARGATE
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED
+          Subnets:
+            - !Ref PublicSubnetA
+            - !Ref PublicSubnetB
+          SecurityGroups:
+            - !Ref IapSecurityGroup
+      LoadBalancers:
+        - ContainerName: easier-iap
+          ContainerPort: 8080
+          TargetGroupArn: !Ref IapTargetGroup
+
   # 7. Per-App ABAC IAM Permissions Boundary (RFC-001 §2.2)
   AppPermissionsBoundary:
     Type: AWS::IAM::ManagedPolicy
@@ -498,3 +678,6 @@ Outputs:
     Value: !Ref EnvEcsCluster
   VpcId:
     Value: !Ref EnvVpc
+  IapAlbDnsName:
+    Condition: DeployIapService
+    Value: !GetAtt IapAlb.DNSName

@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	iapcrypto "github.com/Siemko/easier/services/iap/internal/crypto"
 	iapruntime "github.com/Siemko/easier/services/iap/internal/runtime"
 	"github.com/Siemko/easier/services/iap/internal/state"
@@ -27,6 +28,8 @@ type Config struct {
 	EnvID           string
 	ControlPlaneURL string
 	StorageDir      string
+	S3Bucket        string
+	S3Client        *s3.Client
 	CronSecret      string
 	SecureCookies   bool
 	HTTPClient      *http.Client
@@ -586,12 +589,19 @@ func (s *Server) serveStaticRelease(w http.ResponseWriter, r *http.Request, rout
 		return
 	}
 
-	releaseRoot := filepath.Join(s.cfg.StorageDir, "apps", route.AppID, "static", route.ActiveReleaseID)
 	reqPath := filepath.Clean("/" + r.URL.Path)
 	rel := strings.TrimPrefix(reqPath, "/")
 	if rel == "" {
 		rel = "index.html"
 	}
+
+	// AWS Production Mode: stream static release directly from private S3 bucket
+	if s.cfg.S3Bucket != "" && s.cfg.S3Client != nil {
+		s.serveStaticFromS3(w, r, route, rel)
+		return
+	}
+
+	releaseRoot := filepath.Join(s.cfg.StorageDir, "apps", route.AppID, "static", route.ActiveReleaseID)
 
 	candidate := filepath.Join(releaseRoot, rel)
 	if !strings.HasPrefix(candidate, filepath.Clean(releaseRoot)+string(os.PathSeparator)) && candidate != filepath.Clean(releaseRoot) {
@@ -625,4 +635,39 @@ func (s *Server) serveStaticRelease(w http.ResponseWriter, r *http.Request, rout
 	}
 
 	http.ServeFile(w, r, candidate)
+}
+
+func (s *Server) serveStaticFromS3(w http.ResponseWriter, r *http.Request, route state.RouteRecord, rel string) {
+	prefix := fmt.Sprintf("apps/%s/static/%s/", route.AppID, route.ActiveReleaseID)
+	key := prefix + rel
+	out, err := s.cfg.S3Client.GetObject(r.Context(), &s3.GetObjectInput{
+		Bucket: &s.cfg.S3Bucket,
+		Key:    &key,
+	})
+	if err != nil && route.SPAFallback && rel != "index.html" {
+		fallbackKey := prefix + "index.html"
+		out, err = s.cfg.S3Client.GetObject(r.Context(), &s3.GetObjectInput{
+			Bucket: &s.cfg.S3Bucket,
+			Key:    &fallbackKey,
+		})
+		if err == nil {
+			rel = "index.html"
+		}
+	}
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer out.Body.Close()
+
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+	if out.ContentType != nil && *out.ContentType != "" {
+		w.Header().Set("Content-Type", *out.ContentType)
+	} else if ct := mime.TypeByExtension(filepath.Ext(rel)); ct != "" {
+		w.Header().Set("Content-Type", ct)
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.Copy(w, out.Body)
 }

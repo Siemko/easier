@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 
+	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	iapcrypto "github.com/Siemko/easier/services/iap/internal/crypto"
 	"github.com/Siemko/easier/services/iap/internal/proxy"
 	"github.com/Siemko/easier/services/iap/internal/state"
@@ -34,6 +36,17 @@ func main() {
 		storageDir = filepath.Join(cwd, "..", "..", ".easier-dev", "storage")
 	}
 
+	s3Bucket := os.Getenv("EASIER_S3_BUCKET")
+	var s3Client *s3.Client
+	if s3Bucket != "" {
+		awsCfg, err := awsconfig.LoadDefaultConfig(context.Background())
+		if err != nil {
+			log.Fatalf("failed loading AWS config for S3 bucket %s: %v", s3Bucket, err)
+		}
+		s3Client = s3.NewFromConfig(awsCfg)
+		log.Printf("easier-iap S3 static backend enabled (bucket=%s)", s3Bucket)
+	}
+
 	st := state.NewStore()
 	kr, err := iapcrypto.NewKeyring(masterSecret)
 	if err != nil {
@@ -42,12 +55,16 @@ func main() {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go iapsync.RunLoop(ctx, cpURL, envID, st)
+	if cpURL != "" && cpURL != "none" {
+		go iapsync.RunLoop(ctx, cpURL, envID, st)
+	}
 
 	srv := proxy.NewServer(proxy.Config{
 		EnvID:           envID,
 		ControlPlaneURL: cpURL,
 		StorageDir:      storageDir,
+		S3Bucket:        s3Bucket,
+		S3Client:        s3Client,
 		CronSecret:      cronSecret,
 		SecureCookies:   secureCookies,
 	}, st, kr)
