@@ -131,4 +131,71 @@ describe("@easier/control-plane", () => {
       cleanup();
     }
   });
+
+  test("hardened magic link: SHA-256 hashed, Safe-Links GET does not consume, single-use POST, rate-limited", async () => {
+    const { store, handle, cleanup } = makeTestHarness();
+    try {
+      // 1. Request magic link
+      const reqRes = await handle(
+        new Request("http://localhost:4000/v1/auth/magic-link/request", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ email: "alice@acme.com" }),
+        }),
+      );
+      expect(reqRes.status).toBe(200);
+      const { dev_preview_url } = (await reqRes.json()) as { dev_preview_url: string };
+      const rawToken = new URL(dev_preview_url).searchParams.get("token")!;
+      expect(rawToken.length).toBeGreaterThan(20);
+
+      // 2. Raw token must NEVER be stored in SQLite (only SHA-256 hash)
+      const rawRow = store.db.query("SELECT * FROM magic_links WHERE token_hash = ?").get(rawToken);
+      expect(rawRow).toBeNull();
+
+      // 3. GET /auth/magic (Safe-Links scanner prefetch) does NOT consume the token
+      const get1 = await handle(new Request(dev_preview_url));
+      expect(get1.status).toBe(200);
+      const get2 = await handle(new Request(dev_preview_url));
+      expect(get2.status).toBe(200);
+
+      // 4. POST /auth/magic/verify consumes once and redirects with session cookie
+      const form1 = new FormData();
+      form1.set("token", rawToken);
+      const verify1 = await handle(
+        new Request("http://localhost:4000/auth/magic/verify", { method: "POST", body: form1 }),
+      );
+      expect(verify1.status).toBe(302);
+      expect(verify1.headers.get("set-cookie")).toContain("easier_cp_sess=");
+
+      // 5. Replay attempt with same token is rejected with 401
+      const form2 = new FormData();
+      form2.set("token", rawToken);
+      const verify2 = await handle(
+        new Request("http://localhost:4000/auth/magic/verify", { method: "POST", body: form2 }),
+      );
+      expect(verify2.status).toBe(401);
+
+      // 6. Rate limiting kicks in after 5 requests in 10 minutes
+      for (let i = 0; i < 4; i++) {
+        const r = await handle(
+          new Request("http://localhost:4000/v1/auth/magic-link/request", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ email: "alice@acme.com" }),
+          }),
+        );
+        expect(r.status).toBe(200);
+      }
+      const rateLimited = await handle(
+        new Request("http://localhost:4000/v1/auth/magic-link/request", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ email: "alice@acme.com" }),
+        }),
+      );
+      expect(rateLimited.status).toBe(429);
+    } finally {
+      cleanup();
+    }
+  });
 });

@@ -161,6 +161,16 @@ export class ControlPlaneStore {
         expires_at INTEGER NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS magic_links (
+        token_hash TEXT PRIMARY KEY,
+        email TEXT NOT NULL,
+        app_id TEXT NOT NULL DEFAULT '',
+        return_to TEXT NOT NULL DEFAULT '/',
+        expires_at INTEGER NOT NULL,
+        used_at INTEGER,
+        created_at INTEGER NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS apps (
         id TEXT PRIMARY KEY,
         short_id TEXT NOT NULL UNIQUE,
@@ -407,6 +417,85 @@ export class ControlPlaneStore {
       return null;
     }
     return this.getUserById(row.user_id);
+  }
+
+  private hashToken(rawToken: string): string {
+    return createHash("sha256").update(rawToken).digest("hex");
+  }
+
+  createMagicLink(
+    emailRaw: string,
+    options?: { readonly appId?: string; readonly returnTo?: string },
+  ): { readonly rawToken: string; readonly expiresAt: number } | { readonly rateLimited: true } {
+    const email = emailRaw.trim().toLowerCase();
+    const now = Date.now();
+    const windowStart = now - 10 * 60 * 1000;
+    const recent = this.db
+      .query("SELECT COUNT(*) AS cnt FROM magic_links WHERE email = ? AND created_at > ?")
+      .get(email, windowStart) as { cnt: number };
+    if ((recent?.cnt ?? 0) >= 5) {
+      return { rateLimited: true };
+    }
+
+    const rawToken = randomBytes(32).toString("base64url");
+    const tokenHash = this.hashToken(rawToken);
+    const expiresAt = now + 10 * 60 * 1000;
+
+    this.db
+      .query(
+        `INSERT INTO magic_links (token_hash, email, app_id, return_to, expires_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(tokenHash, email, options?.appId ?? "", options?.returnTo ?? "/", expiresAt, now);
+
+    return { rawToken, expiresAt };
+  }
+
+  peekMagicLink(rawToken: string): {
+    readonly email: string;
+    readonly app_id: string;
+    readonly return_to: string;
+  } | null {
+    const tokenHash = this.hashToken(rawToken);
+    const row = this.db
+      .query("SELECT email, app_id, return_to, expires_at, used_at FROM magic_links WHERE token_hash = ?")
+      .get(tokenHash) as {
+      email: string;
+      app_id: string;
+      return_to: string;
+      expires_at: number;
+      used_at: number | null;
+    } | null;
+    if (!row || row.used_at !== null || row.expires_at < Date.now()) {
+      return null;
+    }
+    return { email: row.email, app_id: row.app_id, return_to: row.return_to };
+  }
+
+  consumeMagicLink(rawToken: string): {
+    readonly email: string;
+    readonly app_id: string;
+    readonly return_to: string;
+  } | null {
+    const tokenHash = this.hashToken(rawToken);
+    const now = Date.now();
+    const row = this.db
+      .query("SELECT email, app_id, return_to, expires_at, used_at FROM magic_links WHERE token_hash = ?")
+      .get(tokenHash) as {
+      email: string;
+      app_id: string;
+      return_to: string;
+      expires_at: number;
+      used_at: number | null;
+    } | null;
+    if (!row || row.used_at !== null || row.expires_at < now) {
+      return null;
+    }
+    const res = this.db
+      .query("UPDATE magic_links SET used_at = ? WHERE token_hash = ? AND used_at IS NULL")
+      .run(now, tokenHash);
+    if (res.changes !== 1) return null;
+    return { email: row.email, app_id: row.app_id, return_to: row.return_to };
   }
 
   private mapAppRow(row: Record<string, unknown>): AppRecord {

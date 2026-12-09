@@ -1,0 +1,50 @@
+export interface MagicLinkEmail {
+  readonly to: string;
+  readonly magicUrl: string;
+  readonly appSlug?: string;
+}
+
+export interface MailSendResult {
+  readonly provider: "resend" | "console";
+  readonly devPreviewUrl?: string;
+}
+
+export async function sendMagicLinkEmail(msg: MagicLinkEmail): Promise<MailSendResult> {
+  const resendKey = process.env["RESEND_API_KEY"];
+  const fromEmail = process.env["EASIER_FROM_EMAIL"] ?? "Easier Auth <auth@easier.dev>";
+
+  if (resendKey) {
+    const subject = msg.appSlug ? `Sign in to ${msg.appSlug} on Easier` : "Sign in to Easier";
+    const html = `
+      <div style="font-family:system-ui,sans-serif;max-width:480px;margin:0 auto;padding:24px;">
+        <h2 style="margin:0 0 12px;">Sign in to ${msg.appSlug ?? "Easier"}</h2>
+        <p style="color:#4b5563;line-height:1.5;">Click the button below to finish signing in. This link expires in 10 minutes and can only be used once.</p>
+        <p style="margin:24px 0;">
+          <a href="${msg.magicUrl}" style="display:inline-block;background:#3b82f6;color:#fff;text-decoration:none;padding:12px 20px;border-radius:8px;font-weight:600;">
+            Sign in now
+          </a>
+        </p>
+        <p style="color:#9ca3af;font-size:12px;">If you didn't request this email, you can safely ignore it.</p>
+      </div>
+    `;
+    const res = await fetch("https://api.resend.com/emails", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${resendKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ from: fromEmail, to: [msg.to], subject, html }),
+    });
+    if (!res.ok) {
+      throw new Error(`Resend API error (${res.status}): ${await res.text()}`);
+    }
+    return { provider: "resend" };
+  }
+
+  // Local dev fallback: log clickable magic link to Control Plane stdout
+  console.log(`\n[easier-auth] Magic Link for ${msg.to}${msg.appSlug ? ` (${msg.appSlug})` : ""}:\n  ${msg.magicUrl}\n`);
+  return {
+    provider: "console",
+    devPreviewUrl: process.env["EASIER_DEV_MODE"] === "false" ? undefined : msg.magicUrl,
+  };
+}

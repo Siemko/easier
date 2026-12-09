@@ -17,9 +17,19 @@ function initials(email: string): string {
 }
 
 export function App() {
+  const urlParams = new URLSearchParams(window.location.search);
+  const callbackToken = urlParams.get("token");
+  if (callbackToken) {
+    localStorage.setItem("easier_dev_token", callbackToken);
+    urlParams.delete("token");
+    const clean = urlParams.toString();
+    window.history.replaceState({}, "", `${window.location.pathname}${clean ? `?${clean}` : ""}`);
+  }
+
   const [token, setToken] = createSignal<string>(localStorage.getItem("easier_dev_token") ?? "");
   const [user, setUser] = createSignal<UserSummary | null>(null);
   const [loginEmail, setLoginEmail] = createSignal("alice@acme.com");
+  const [magicLinkPreview, setMagicLinkPreview] = createSignal<string>("");
   const [apps, setApps] = createSignal<readonly AppSummary[]>([]);
   const [approvals, setApprovals] = createSignal<readonly ApprovalSummary[]>([]);
   const [statusMsg, setStatusMsg] = createSignal<string>("");
@@ -99,6 +109,29 @@ export function App() {
     if (!q) return base;
     return base.filter((a) => a.slug.toLowerCase().includes(q) || a.hostname.toLowerCase().includes(q));
   });
+
+  const requestMagicLink = async (email: string) => {
+    setErrorMsg("");
+    setMagicLinkPreview("");
+    try {
+      const res = await fetch(`${CONTROL_PLANE_URL}/v1/auth/magic-link/request`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email }),
+      });
+      const data = (await res.json()) as { message?: string; error?: string; dev_preview_url?: string };
+      if (!res.ok) {
+        setErrorMsg(data.message ?? data.error ?? "Failed to send magic link.");
+        return;
+      }
+      setStatusMsg(data.message ?? `Magic link sent to ${email}`);
+      if (data.dev_preview_url) {
+        setMagicLinkPreview(data.dev_preview_url);
+      }
+    } catch {
+      setErrorMsg(`Control Plane not reachable at ${CONTROL_PLANE_URL}`);
+    }
+  };
 
   const signIn = async (email: string) => {
     setErrorMsg("");
@@ -298,7 +331,19 @@ export function App() {
             <Show when={errorMsg()}>
               <div class="banner banner-err">{errorMsg()}</div>
             </Show>
-            <div style={{ display: "flex", gap: "0.5rem", "margin-bottom": "1rem" }}>
+            <Show when={statusMsg()}>
+              <div class="banner banner-ok">
+                <div>{statusMsg()}</div>
+                <Show when={magicLinkPreview()}>
+                  <div style={{ "margin-top": "0.5rem" }}>
+                    <a href={magicLinkPreview()} style={{ "font-weight": 600, color: "#6ee7b7" }}>
+                      Open Magic Link (Local Dev) →
+                    </a>
+                  </div>
+                </Show>
+              </div>
+            </Show>
+            <div style={{ display: "flex", gap: "0.5rem", "margin-bottom": "0.85rem" }}>
               <input
                 class="input"
                 style={{ flex: 1 }}
@@ -306,9 +351,12 @@ export function App() {
                 onInput={(e) => setLoginEmail(e.currentTarget.value)}
                 placeholder="alice@acme.com"
               />
-              <button class="btn btn-primary" onClick={() => void signIn(loginEmail())}>
-                Sign in
+              <button class="btn btn-primary" onClick={() => void requestMagicLink(loginEmail())}>
+                Send Magic Link
               </button>
+            </div>
+            <div style={{ "font-size": "0.76rem", color: "var(--text-dim)", "margin-bottom": "0.65rem" }}>
+              Or quick local dev sign-in:
             </div>
             <div style={{ display: "flex", gap: "0.5rem" }}>
               <button class="btn btn-ghost" style={{ flex: 1 }} onClick={() => void signIn("alice@acme.com")}>

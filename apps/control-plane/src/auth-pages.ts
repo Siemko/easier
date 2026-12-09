@@ -109,3 +109,38 @@ export function renderRequestAccessPage(params: {
 </body>
 </html>`;
 }
+
+export function renderMagicConfirmPage(params: {
+  readonly email: string;
+  readonly token: string;
+  readonly appSlug?: string;
+}): string {
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Confirm sign-in · Easier</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; background: #090b10; color: #f3f4f6; display: grid; place-items: center; min-height: 100vh; margin: 0; }
+    .card { background: #111520; border: 1px solid #232b3e; border-radius: 14px; padding: 2rem; width: min(410px, 90vw); box-shadow: 0 20px 50px rgba(0,0,0,0.45); text-align: center; }
+    h1 { margin: 0 0 0.5rem; font-size: 1.35rem; }
+    p { color: #94a3b8; font-size: 0.92rem; line-height: 1.5; }
+    button { width: 100%; padding: 0.75rem; border-radius: 8px; border: 0; background: #3b82f6; color: #fff; font-weight: 600; font-size: 0.96rem; cursor: pointer; margin-top: 0.75rem; }
+    button:hover { background: #2563eb; }
+    .note { margin-top: 1rem; font-size: 0.78rem; color: #64748b; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Confirm sign-in</h1>
+    <p>Continue as <strong>${escapeHtml(params.email)}</strong>${params.appSlug ? ` to open <code>${escapeHtml(params.appSlug)}</code>` : " into Easier"}.</p>
+    <form method="POST" action="/auth/magic/verify">
+      <input type="hidden" name="token" value="${escapeHtml(params.token)}" />
+      <button type="submit">Complete Sign-In</button>
+    </form>
+    <div class="note">Single-use magic link · Protected against automated email link scanners.</div>
+  </div>
+</body>
+</html>`;
+}

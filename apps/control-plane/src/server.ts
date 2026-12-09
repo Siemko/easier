@@ -6,7 +6,8 @@ import { join, relative } from "node:path";
 import { CONTROL_PLANE_TABLES } from "@easier/db";
 import type { AppRole, Visibility } from "@easier/schema";
 import { parseEnvSchema, scanTextForSecrets } from "@easier/varlock-bridge";
-import { renderLoginPage, renderRequestAccessPage } from "./auth-pages.ts";
+import { renderLoginPage, renderMagicConfirmPage, renderRequestAccessPage } from "./auth-pages.ts";
+import { sendMagicLinkEmail } from "./mailer.ts";
 import type { IapSseHub } from "./sse.ts";
 import type { ControlPlaneStore, UserRecord } from "./store.ts";
 
@@ -288,6 +289,94 @@ export function createControlPlaneHandler(
         headers: {
           Location: redirect,
           "Set-Cookie": "easier_cp_sess=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax",
+        },
+      });
+    }
+
+    // 4b. Hardened Email Magic Link Auth (SHA-256 hashed, 10m TTL, rate-limited, Safe-Links-proof!)
+    if (req.method === "POST" && path === "/v1/auth/magic-link/request") {
+      const body = (await req.json().catch(() => null)) as {
+        email?: string;
+        app_id?: string;
+        return_to?: string;
+      } | null;
+      const email = body?.email?.trim().toLowerCase() ?? "";
+      if (!email || !email.includes("@")) {
+        return withCors(jsonResponse({ error: "valid_email_required" }, 400), reqOrigin);
+      }
+
+      const created = store.createMagicLink(email, { appId: body?.app_id, returnTo: body?.return_to });
+      if ("rateLimited" in created) {
+        return withCors(
+          jsonResponse({ error: "rate_limited", message: "Too many sign-in links requested. Try again in a few minutes." }, 429),
+          reqOrigin,
+        );
+      }
+
+      const origin = `${url.protocol}//${url.host}`;
+      const magicUrl = `${origin}/auth/magic?token=${encodeURIComponent(created.rawToken)}`;
+      const app = body?.app_id ? store.getAppById(body.app_id) : null;
+      const sent = await sendMagicLinkEmail({ to: email, magicUrl, appSlug: app?.slug });
+
+      return withCors(
+        jsonResponse({
+          ok: true,
+          provider: sent.provider,
+          message: `Magic sign-in link sent to ${email} (expires in 10 minutes).`,
+          dev_preview_url: sent.devPreviewUrl,
+        }),
+        reqOrigin,
+      );
+    }
+
+    // GET /auth/magic?token=... — Safe-Links-proof! Peeks only, NEVER consumes on GET.
+    if (req.method === "GET" && path === "/auth/magic") {
+      const rawToken = url.searchParams.get("token") ?? "";
+      const peeked = rawToken ? store.peekMagicLink(rawToken) : null;
+      if (!peeked) {
+        return htmlResponse("<h1>Link expired or already used</h1><p>Please request a new magic sign-in link.</p>", 401);
+      }
+      const app = peeked.app_id ? store.getAppById(peeked.app_id) : null;
+      return htmlResponse(renderMagicConfirmPage({ email: peeked.email, token: rawToken, appSlug: app?.slug }));
+    }
+
+    // POST /auth/magic/verify — Atomically consumes single-use token
+    if (req.method === "POST" && path === "/auth/magic/verify") {
+      const form = await req.formData();
+      const rawToken = String(form.get("token") ?? "");
+      const consumed = rawToken ? store.consumeMagicLink(rawToken) : null;
+      if (!consumed) {
+        return htmlResponse("<h1>Link expired or already used</h1><p>Please request a new magic sign-in link.</p>", 401);
+      }
+      const user = store.upsertUser(consumed.email);
+      const cpToken = store.createToken(user.id, "human");
+
+      if (consumed.app_id) {
+        const app = store.getAppById(consumed.app_id);
+        if (!app) return htmlResponse("<h1>App not found</h1>", 404);
+        const role = store.evaluateUserRole(app, user);
+        if (!role) {
+          return htmlResponse(
+            renderRequestAccessPage({
+              appSlug: app.slug,
+              appId: app.id,
+              ownerEmail: app.owner_email,
+              userEmail: user.email,
+            }),
+            403,
+            { "Set-Cookie": `easier_cp_sess=${encodeURIComponent(cpToken)}; Path=/; HttpOnly; SameSite=Lax` },
+          );
+        }
+        const code = store.createAuthCode(app.id, user.id);
+        return issueCallbackRedirect(app.hostname, code, consumed.return_to, cpToken);
+      }
+
+      const dashRedirect = `${config.webOrigin}/?token=${encodeURIComponent(cpToken)}`;
+      return new Response(null, {
+        status: 302,
+        headers: {
+          Location: dashRedirect,
+          "Set-Cookie": `easier_cp_sess=${encodeURIComponent(cpToken)}; Path=/; HttpOnly; SameSite=Lax`,
         },
       });
     }
