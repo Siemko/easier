@@ -2,6 +2,7 @@ import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 import type { Visibility } from "@easier/schema";
 import { AppDetail } from "./AppDetail.tsx";
 import { ConnectorsView } from "./ConnectorsView.tsx";
+import { LandingPage } from "./LandingPage.tsx";
 import {
   CONTROL_PLANE_URL,
   SAMPLE_FULLSTACK_SQLITE_SERVER,
@@ -319,55 +320,14 @@ export function App() {
     <Show
       when={user()}
       fallback={
-        <div class="auth-screen">
-          <div class="auth-card">
-            <div style={{ display: "flex", "justify-content": "center", "margin-bottom": "1rem" }}>
-              <div class="brand-mark" style={{ width: "44px", height: "44px", "font-size": "1.2rem" }}>E</div>
-            </div>
-            <h1 style={{ margin: "0 0 0.4rem", "font-size": "1.5rem" }}>Easier</h1>
-            <p style={{ color: "var(--text-muted)", "font-size": "0.92rem", "margin-bottom": "1.5rem" }}>
-              Deploy, secure, and share Small Software on AWS like a Google Doc.
-            </p>
-            <Show when={errorMsg()}>
-              <div class="banner banner-err">{errorMsg()}</div>
-            </Show>
-            <Show when={statusMsg()}>
-              <div class="banner banner-ok">
-                <div>{statusMsg()}</div>
-                <Show when={magicLinkPreview()}>
-                  <div style={{ "margin-top": "0.5rem" }}>
-                    <a href={magicLinkPreview()} style={{ "font-weight": 600, color: "#6ee7b7" }}>
-                      Open Magic Link (Local Dev) →
-                    </a>
-                  </div>
-                </Show>
-              </div>
-            </Show>
-            <div style={{ display: "flex", gap: "0.5rem", "margin-bottom": "0.85rem" }}>
-              <input
-                class="input"
-                style={{ flex: 1 }}
-                value={loginEmail()}
-                onInput={(e) => setLoginEmail(e.currentTarget.value)}
-                placeholder="alice@acme.com"
-              />
-              <button class="btn btn-primary" onClick={() => void requestMagicLink(loginEmail())}>
-                Send Magic Link
-              </button>
-            </div>
-            <div style={{ "font-size": "0.76rem", color: "var(--text-dim)", "margin-bottom": "0.65rem" }}>
-              Or quick local dev sign-in:
-            </div>
-            <div style={{ display: "flex", gap: "0.5rem" }}>
-              <button class="btn btn-ghost" style={{ flex: 1 }} onClick={() => void signIn("alice@acme.com")}>
-                alice@acme.com
-              </button>
-              <button class="btn btn-ghost" style={{ flex: 1 }} onClick={() => void signIn("bob@acme.com")}>
-                bob@acme.com
-              </button>
-            </div>
-          </div>
-        </div>
+        <LandingPage
+          loginEmail={loginEmail()}
+          onEmailInput={setLoginEmail}
+          onRequestMagicLink={requestMagicLink}
+          statusMsg={statusMsg()}
+          errorMsg={errorMsg()}
+          magicLinkPreview={magicLinkPreview()}
+        />
       }
     >
       {(u) => (
