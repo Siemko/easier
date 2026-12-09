@@ -1,0 +1,212 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Easier Control Plane + Aurora PostgreSQL 16 Serverless v2 (0-ACU auto-pause)
+  on ARM64 ECS Fargate behind an ALB.
+
+Parameters:
+  EnvId:
+    Type: String
+    Default: hosted-dev
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  PublicSubnets:
+    Type: List<AWS::EC2::Subnet::Id>
+  PrivateSubnets:
+    Type: List<AWS::EC2::Subnet::Id>
+  EcsClusterName:
+    Type: String
+    Default: easier-hosted-dev
+  ControlPlaneImageUri:
+    Type: String
+  DbMasterPassword:
+    Type: String
+    NoEcho: true
+    MinLength: 16
+
+Resources:
+  CpLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/easier/${EnvId}/control-plane"
+      RetentionInDays: 14
+
+  CpAlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: !Sub "Easier Control Plane ALB SG (${EnvId})"
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+
+  CpTaskSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: !Sub "Easier Control Plane Fargate Task SG (${EnvId})"
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 4000
+          ToPort: 4000
+          SourceSecurityGroupId: !Ref CpAlbSecurityGroup
+      SecurityGroupEgress:
+        - IpProtocol: "-1"
+          CidrIp: 0.0.0.0/0
+
+  DbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: !Sub "Easier Control Plane Aurora Postgres SG (${EnvId})"
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          SourceSecurityGroupId: !Ref CpTaskSecurityGroup
+
+  DbSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: !Sub "Easier Control Plane Postgres subnets (${EnvId})"
+      SubnetIds: !Ref PrivateSubnets
+
+  # Aurora PostgreSQL 16 Serverless v2 with MinCapacity = 0 ACU (scales to zero when idle!)
+  ControlPlaneDbCluster:
+    Type: AWS::RDS::DBCluster
+    Properties:
+      DBClusterIdentifier: !Sub "easier-${EnvId}-cp-pg"
+      Engine: aurora-postgresql
+      EngineVersion: "16.15"
+      DatabaseName: easier
+      MasterUsername: easier_admin
+      MasterUserPassword: !Ref DbMasterPassword
+      DBSubnetGroupName: !Ref DbSubnetGroup
+      VpcSecurityGroupIds:
+        - !Ref DbSecurityGroup
+      StorageEncrypted: true
+      ServerlessV2ScalingConfiguration:
+        MinCapacity: 0
+        MaxCapacity: 2
+        SecondsUntilAutoPause: 300
+
+  ControlPlaneDbInstance:
+    Type: AWS::RDS::DBInstance
+    Properties:
+      DBInstanceIdentifier: !Sub "easier-${EnvId}-cp-pg-1"
+      DBClusterIdentifier: !Ref ControlPlaneDbCluster
+      Engine: aurora-postgresql
+      DBInstanceClass: db.serverless
+
+  CpAlb:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub "easier-${EnvId}-cp-alb"
+      Scheme: internet-facing
+      Type: application
+      Subnets: !Ref PublicSubnets
+      SecurityGroups:
+        - !Ref CpAlbSecurityGroup
+
+  CpTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "easier-${EnvId}-cp-tg"
+      VpcId: !Ref VpcId
+      Protocol: HTTP
+      Port: 4000
+      TargetType: ip
+      HealthCheckPath: /healthz
+      HealthCheckIntervalSeconds: 15
+      HealthyThresholdCount: 2
+
+  CpHttpListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref CpAlb
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref CpTargetGroup
+
+  CpExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "EasierCpExecRole-${EnvId}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+
+  CpTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub "easier-${EnvId}-cp"
+      NetworkMode: awsvpc
+      RequiresCompatibilities:
+        - FARGATE
+      Cpu: "256"
+      Memory: "512"
+      RuntimePlatform:
+        CpuArchitecture: ARM64
+        OperatingSystemFamily: LINUX
+      ExecutionRoleArn: !GetAtt CpExecutionRole.Arn
+      ContainerDefinitions:
+        - Name: control-plane
+          Image: !Ref ControlPlaneImageUri
+          Essential: true
+          PortMappings:
+            - ContainerPort: 4000
+              Protocol: tcp
+          Environment:
+            - Name: CONTROL_PLANE_PORT
+              Value: "4000"
+            - Name: DATABASE_URL
+              Value: !Sub "postgresql://easier_admin:${DbMasterPassword}@${ControlPlaneDbCluster.Endpoint.Address}:5432/easier?sslmode=require"
+            - Name: EASIER_DEV_DIR
+              Value: "/tmp/easier-dev"
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref CpLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: cp
+
+  CpService:
+    Type: AWS::ECS::Service
+    DependsOn:
+      - CpHttpListener
+      - ControlPlaneDbInstance
+    Properties:
+      ServiceName: !Sub "easier-${EnvId}-cp"
+      Cluster: !Ref EcsClusterName
+      TaskDefinition: !Ref CpTaskDefinition
+      DesiredCount: 1
+      LaunchType: FARGATE
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED
+          Subnets: !Ref PublicSubnets
+          SecurityGroups:
+            - !Ref CpTaskSecurityGroup
+      LoadBalancers:
+        - ContainerName: control-plane
+          ContainerPort: 4000
+          TargetGroupArn: !Ref CpTargetGroup
+
+Outputs:
+  ControlPlaneAlbDnsName:
+    Value: !GetAtt CpAlb.DNSName
+  AuroraEndpoint:
+    Value: !GetAtt ControlPlaneDbCluster.Endpoint.Address
