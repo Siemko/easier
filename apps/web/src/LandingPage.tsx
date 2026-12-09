@@ -4,7 +4,7 @@ const OPENCODE_CONFIG = `{
   "mcp": {
     "easier": {
       "type": "local",
-      "command": ["bun", "apps/mcp/src/index.ts"],
+      "command": ["npx", "-y", "easier-sh-mcp"],
       "environment": {
         "EASIER_API_URL": "https://api.easier.sh",
         "EASIER_AGENT_EMAIL": "you@company.com"
@@ -16,7 +16,7 @@ const OPENCODE_CONFIG = `{
 const CLAUDE_CONFIG = `claude mcp add easier \\
   -e EASIER_API_URL=https://api.easier.sh \\
   -e EASIER_AGENT_EMAIL=you@company.com \\
-  -- bun apps/mcp/src/index.ts`;
+  -- npx -y easier-sh-mcp`;
 
 const CLI_SNIPPET = `# macOS / Linux
 curl -fsSL https://easier.sh/install.sh | sh
