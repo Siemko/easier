@@ -32,6 +32,19 @@ interface DbTableInfo {
   readonly rows: readonly Record<string, unknown>[];
 }
 
+interface WebhookItem {
+  readonly path: string;
+  readonly methods: readonly string[];
+  readonly verify?: { readonly type: string; readonly secret_env: string };
+}
+
+interface CronItem {
+  readonly name: string;
+  readonly schedule: string;
+  readonly timezone?: string;
+  readonly path: string;
+}
+
 export function AppDetail(props: {
   readonly app: AppSummary;
   readonly token: string;
@@ -39,10 +52,12 @@ export function AppDetail(props: {
   readonly onShare: () => void;
   readonly onMutated: (msg: string) => Promise<void>;
 }) {
-  const [tab, setTab] = createSignal<"releases" | "logs" | "secrets" | "db">("releases");
+  const [tab, setTab] = createSignal<"releases" | "logs" | "secrets" | "db" | "jobs">("releases");
   const [releases, setReleases] = createSignal<readonly ReleaseItem[]>([]);
   const [logs, setLogs] = createSignal<readonly LogItem[]>([]);
   const [envEntries, setEnvEntries] = createSignal<readonly EnvEntry[]>([]);
+  const [webhooks, setWebhooks] = createSignal<readonly WebhookItem[]>([]);
+  const [crons, setCrons] = createSignal<readonly CronItem[]>([]);
   const [dbInitialized, setDbInitialized] = createSignal(false);
   const [dbTables, setDbTables] = createSignal<readonly DbTableInfo[]>([]);
 
@@ -71,9 +86,13 @@ export function AppDetail(props: {
       const s = (await statusRes.json()) as {
         releases: ReleaseItem[];
         env_schema: { entries: EnvEntry[] };
+        webhooks?: WebhookItem[];
+        crons?: CronItem[];
       };
       setReleases(s.releases ?? []);
       setEnvEntries(s.env_schema?.entries ?? []);
+      setWebhooks(s.webhooks ?? []);
+      setCrons(s.crons ?? []);
     }
     if (logsRes.ok) {
       const l = (await logsRes.json()) as { logs: LogItem[] };
@@ -131,7 +150,20 @@ export function AppDetail(props: {
     URL.revokeObjectURL(url);
   };
 
-  const tabBtn = (id: "releases" | "logs" | "secrets" | "db", label: string) => (
+  const runCronNow = async (name: string) => {
+    const res = await authedFetch(`/v1/apps/${props.app.id}/crons/${encodeURIComponent(name)}/run`, {
+      method: "POST",
+    });
+    const data = (await res.json()) as { status?: number; duration_ms?: number; error?: string };
+    setLocalMsg(
+      res.ok
+        ? `Cron '${name}' ran -> HTTP ${data.status} (${data.duration_ms}ms)`
+        : `Cron '${name}' failed: ${data.error ?? res.status}`,
+    );
+    await loadWorkspace();
+  };
+
+  const tabBtn = (id: "releases" | "logs" | "secrets" | "db" | "jobs", label: string) => (
     <button
       onClick={() => setTab(id)}
       style={{
@@ -192,6 +224,7 @@ export function AppDetail(props: {
         {tabBtn("logs", `Logs (${logs().length})`)}
         {tabBtn("secrets", "Varlock Secrets & Config")}
         {tabBtn("db", `SQLite Data (${dbTables().length})`)}
+        {tabBtn("jobs", `Jobs & Webhooks (${crons().length + webhooks().length})`)}
       </div>
 
       <Show when={tab() === "releases"}>
@@ -297,6 +330,38 @@ export function AppDetail(props: {
             )}
           </For>
         </Show>
+      </Show>
+      <Show when={tab() === "jobs"}>
+        <div style={{ display: "grid", gap: "1rem" }}>
+          <div>
+            <h4 style={{ margin: "0 0 0.5rem", "font-size": "0.92rem" }}>Scheduled Crons (`[[crons]]`)</h4>
+            <For each={crons()} fallback={<p style={{ color: "#9ca3af", "font-size": "0.85rem", margin: 0 }}>No crons declared in easier.toml.</p>}>
+              {(c) => (
+                <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center", padding: "0.55rem 0.75rem", background: "#0f131d", "border-radius": "8px", "margin-bottom": "0.4rem", "font-size": "0.86rem" }}>
+                  <div>
+                    <strong>{c.name}</strong> · <code>{c.schedule}</code> → <code>{c.path}</code>
+                  </div>
+                  <button onClick={() => void runCronNow(c.name)} style={{ padding: "0.3rem 0.7rem", "border-radius": "6px", border: 0, background: "#10b981", color: "#052e16", "font-weight": 600, cursor: "pointer", "font-size": "0.8rem" }}>
+                    Run Now
+                  </button>
+                </div>
+              )}
+            </For>
+          </div>
+          <div>
+            <h4 style={{ margin: "0 0 0.5rem", "font-size": "0.92rem" }}>Proxy-Verified Webhooks (`[[webhooks]]`)</h4>
+            <For each={webhooks()} fallback={<p style={{ color: "#9ca3af", "font-size": "0.85rem", margin: 0 }}>No webhooks declared in easier.toml.</p>}>
+              {(wh) => (
+                <div style={{ padding: "0.55rem 0.75rem", background: "#0f131d", "border-radius": "8px", "margin-bottom": "0.4rem", "font-size": "0.86rem" }}>
+                  <code>{wh.methods.join(",")} {formatAppUrl(props.app)}{wh.path}</code>{" "}
+                  <span style={{ color: "#9ca3af" }}>
+                    {wh.verify ? `(${wh.verify.type} via ${wh.verify.secret_env})` : "(unverified)"}
+                  </span>
+                </div>
+              )}
+            </For>
+          </div>
+        </div>
       </Show>
     </section>
   );

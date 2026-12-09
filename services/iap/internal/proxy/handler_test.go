@@ -1,13 +1,18 @@
 package proxy
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	iapcrypto "github.com/Siemko/easier/services/iap/internal/crypto"
 	"github.com/Siemko/easier/services/iap/internal/state"
@@ -175,5 +180,98 @@ func TestEndToEndAuthShareRevokeAndQuarantine(t *testing.T) {
 	srv.ServeHTTP(qRec, qReq)
 	if qRec.Code != http.StatusUnavailableForLegalReasons {
 		t.Fatalf("expected 451 quarantined, got %d", qRec.Code)
+	}
+}
+
+func TestWebhookHMACAndCronSignatureGates(t *testing.T) {
+	storageDir := t.TempDir()
+	appDir := filepath.Join(storageDir, "apps", "app_wh")
+	relDir := filepath.Join(appDir, "static", "rel_1")
+	_ = os.MkdirAll(relDir, 0o755)
+	_ = os.WriteFile(filepath.Join(relDir, "index.html"), []byte("ok"), 0o644)
+	_ = os.WriteFile(filepath.Join(appDir, "secrets.json"), []byte(`{"GITHUB_SECRET":"whsec_test_123"}`), 0o600)
+
+	st := state.NewStore()
+	st.ApplySnapshot(state.Snapshot{
+		EnvID: "local",
+		Routes: []state.RouteRecord{
+			{
+				AppID:           "app_wh",
+				Slug:            "wh-app",
+				Hostname:        "wh-app.localhost",
+				RuntimeTier:     "static",
+				ActiveReleaseID: "rel_1",
+				SPAFallback:     true,
+				State:           "active",
+				OwnerEmail:      "alice@acme.com",
+				Webhooks: []state.WebhookRule{
+					{
+						Path:    "/webhooks/github",
+						Methods: []string{"POST"},
+						Verify: &state.WebhookVerify{
+							Type:      "hmac-sha256",
+							Header:    "X-Hub-Signature-256",
+							SecretEnv: "GITHUB_SECRET",
+							Prefix:    "sha256=",
+						},
+					},
+				},
+				Crons: []state.CronRule{
+					{Name: "daily", Schedule: "cron(0 9 * * ? *)", Path: "/__cron/daily"},
+				},
+			},
+		},
+		ACLs: []state.ACLRecord{
+			{AppID: "app_wh", Visibility: "restricted", OrgDomain: "acme.com", ACLEpoch: 1},
+		},
+	})
+
+	kr, _ := iapcrypto.NewKeyring("test-key")
+	srv := NewServer(Config{
+		EnvID:           "local",
+		ControlPlaneURL: "http://localhost:4000",
+		StorageDir:      storageDir,
+		CronSecret:      "cron-secret-xyz",
+	}, st, kr)
+
+	// 1. Invalid webhook signature rejected with 401 BEFORE app/auth
+	badWh := httptest.NewRequest(http.MethodPost, "http://wh-app.localhost:8080/webhooks/github", strings.NewReader(`{"event":"push"}`))
+	badWh.Header.Set("X-Hub-Signature-256", "sha256=deadbeef")
+	badRec := httptest.NewRecorder()
+	srv.ServeHTTP(badRec, badWh)
+	if badRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for bad webhook signature, got %d", badRec.Code)
+	}
+
+	// 2. Valid HMAC-SHA256 webhook passes without human session cookie
+	body := `{"event":"push"}`
+	mac := hmac.New(sha256.New, []byte("whsec_test_123"))
+	mac.Write([]byte(body))
+	goodWh := httptest.NewRequest(http.MethodPost, "http://wh-app.localhost:8080/webhooks/github", strings.NewReader(body))
+	goodWh.Header.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+	goodRec := httptest.NewRecorder()
+	srv.ServeHTTP(goodRec, goodWh)
+	if goodRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for valid webhook, got %d body=%q", goodRec.Code, goodRec.Body.String())
+	}
+
+	// 3. Unsigned cron request rejected with 401
+	badCron := httptest.NewRequest(http.MethodPost, "http://wh-app.localhost:8080/__cron/daily", nil)
+	badCronRec := httptest.NewRecorder()
+	srv.ServeHTTP(badCronRec, badCron)
+	if badCronRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unsigned cron, got %d", badCronRec.Code)
+	}
+
+	// 4. Signed cron request passes
+	ts := fmt.Sprintf("%d", time.Now().Unix())
+	cmac := hmac.New(sha256.New, []byte("cron-secret-xyz"))
+	cmac.Write([]byte(ts + ":app_wh:/__cron/daily"))
+	goodCron := httptest.NewRequest(http.MethodPost, "http://wh-app.localhost:8080/__cron/daily", nil)
+	goodCron.Header.Set("X-Easier-Cron-Signature", "t="+ts+",v1="+hex.EncodeToString(cmac.Sum(nil)))
+	goodCronRec := httptest.NewRecorder()
+	srv.ServeHTTP(goodCronRec, goodCron)
+	if goodCronRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for signed cron, got %d", goodCronRec.Code)
 	}
 }

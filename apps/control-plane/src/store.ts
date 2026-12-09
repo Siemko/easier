@@ -39,6 +39,7 @@ export interface AppRecord {
   readonly env_schema_json: string | null;
   readonly env_config_json: string;
   readonly env_keys_set_json: string;
+  readonly manifest_json: string;
   readonly created_at: string;
 }
 
@@ -220,6 +221,7 @@ export class ControlPlaneStore {
     this.ensureColumn("apps", "env_schema_json", "TEXT");
     this.ensureColumn("apps", "env_config_json", "TEXT NOT NULL DEFAULT '{}'");
     this.ensureColumn("apps", "env_keys_set_json", "TEXT NOT NULL DEFAULT '[]'");
+    this.ensureColumn("apps", "manifest_json", "TEXT NOT NULL DEFAULT '{}'");
     this.ensureColumn("releases", "actor_type", "TEXT NOT NULL DEFAULT 'human'");
     this.ensureColumn("approval_requests", "expires_at", "TEXT");
   }
@@ -400,6 +402,7 @@ export class ControlPlaneStore {
       env_schema_json: row["env_schema_json"] ? String(row["env_schema_json"]) : null,
       env_config_json: String(row["env_config_json"] ?? "{}"),
       env_keys_set_json: String(row["env_keys_set_json"] ?? "[]"),
+      manifest_json: String(row["manifest_json"] ?? "{}"),
       created_at: String(row["created_at"]),
     };
   }
@@ -574,6 +577,17 @@ export class ControlPlaneStore {
       this.db
         .query("UPDATE apps SET env_schema_json = ? WHERE id = ?")
         .run(JSON.stringify(options.parsedEnvSchema), app.id);
+    }
+
+    if (files["easier.toml"]) {
+      try {
+        const parsedToml = Bun.TOML.parse(files["easier.toml"]) as Record<string, unknown>;
+        this.db
+          .query("UPDATE apps SET manifest_json = ? WHERE id = ?")
+          .run(JSON.stringify(parsedToml), app.id);
+      } catch {
+        // ignore invalid toml in dev
+      }
     }
 
     this.db
@@ -965,7 +979,13 @@ export class ControlPlaneStore {
     return { approval: updatedApproval, updatedApp };
   }
 
-  buildRouteRecord(app: AppRecord): IapRouteRecord {
+  buildRouteRecord(app: AppRecord): IapRouteRecord & { readonly webhooks?: unknown[]; readonly crons?: unknown[] } {
+    let manifest: { webhooks?: unknown[]; crons?: unknown[] } = {};
+    try {
+      manifest = JSON.parse(app.manifest_json || "{}") as { webhooks?: unknown[]; crons?: unknown[] };
+    } catch {
+      manifest = {};
+    }
     return {
       app_id: app.id,
       slug: app.slug,
@@ -976,6 +996,8 @@ export class ControlPlaneStore {
       spa_fallback: app.spa_fallback,
       state: app.state,
       owner_email: app.owner_email,
+      webhooks: manifest.webhooks ?? [],
+      crons: manifest.crons ?? [],
     };
   }
 

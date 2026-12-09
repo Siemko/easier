@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import { createHmac } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { CONTROL_PLANE_TABLES } from "@easier/db";
@@ -415,15 +416,64 @@ export function createControlPlaneHandler(
       const app = store.getAppById(appKey) ?? store.getAppBySlug(appKey);
       if (!app) return withCors(jsonResponse({ error: "app_not_found" }, 404), reqOrigin);
       if (!store.evaluateUserRole(app, session.user)) return withCors(jsonResponse({ error: "forbidden" }, 403), reqOrigin);
+      const manifest = JSON.parse(app.manifest_json || "{}") as { webhooks?: unknown[]; crons?: unknown[] };
       return withCors(
         jsonResponse({
           app: { ...app, url: appUrlFor(app.hostname) },
           grants: store.getGrants(app.id),
           releases: store.listReleases(app.id),
           env_schema: store.getEnvSchemaSummary(app),
+          webhooks: manifest.webhooks ?? [],
+          crons: manifest.crons ?? [],
         }),
         reqOrigin,
       );
+    }
+
+    // Manual "Run Now" Cron trigger (routes through Go IAP with signed X-Easier-Cron-Signature!)
+    const cronRunMatch = path.match(/^\/v1\/apps\/([^/]+)\/crons\/([^/]+)\/run$/);
+    if (req.method === "POST" && cronRunMatch) {
+      const appKey = cronRunMatch[1]!;
+      const cronName = decodeURIComponent(cronRunMatch[2]!);
+      const app = store.getAppById(appKey) ?? store.getAppBySlug(appKey);
+      if (!app) return withCors(jsonResponse({ error: "app_not_found" }, 404), reqOrigin);
+      if (!store.canEdit(app, session.user)) return withCors(jsonResponse({ error: "forbidden" }, 403), reqOrigin);
+
+      const manifest = JSON.parse(app.manifest_json || "{}") as {
+        crons?: Array<{ name: string; path: string; schedule: string }>;
+      };
+      const cron = (manifest.crons ?? []).find((c) => c.name === cronName);
+      if (!cron) return withCors(jsonResponse({ error: "cron_not_found" }, 404), reqOrigin);
+
+      const cronSecret = process.env["EASIER_CRON_SECRET"] ?? "dev-local-cron-secret";
+      const ts = Math.floor(Date.now() / 1000).toString();
+      const sig = createHmac("sha256", cronSecret).update(`${ts}:${app.id}:${cron.path}`).digest("hex");
+      const started = Date.now();
+      try {
+        const res = await fetch(`${appUrlFor(app.hostname)}${cron.path}`, {
+          method: "POST",
+          headers: { "X-Easier-Cron-Signature": `t=${ts},v1=${sig}` },
+        });
+        const body = await res.text();
+        const durationMs = Date.now() - started;
+        store.recordAudit(
+          app.id,
+          session.user.email,
+          session.actorType,
+          "cron.ran",
+          `Cron '${cron.name}' executed -> HTTP ${res.status} (${durationMs}ms)`,
+          { cron: cron.name, status: res.status, duration_ms: durationMs },
+        );
+        return withCors(
+          jsonResponse({ ok: res.ok, status: res.status, duration_ms: durationMs, body: body.slice(0, 1000) }),
+          reqOrigin,
+        );
+      } catch (err) {
+        return withCors(
+          jsonResponse({ error: err instanceof Error ? err.message : "cron_invoke_failed" }, 502),
+          reqOrigin,
+        );
+      }
     }
 
     const rollbackMatch = path.match(/^\/v1\/apps\/([^/]+)\/rollback$/);

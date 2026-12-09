@@ -13,16 +13,38 @@ type ACLGrant struct {
 	Role          string `json:"role"`
 }
 
+type WebhookVerify struct {
+	Type      string `json:"type"`
+	Header    string `json:"header,omitempty"`
+	SecretEnv string `json:"secret_env"`
+	Prefix    string `json:"prefix,omitempty"`
+}
+
+type WebhookRule struct {
+	Path    string         `json:"path"`
+	Methods []string       `json:"methods"`
+	Verify  *WebhookVerify `json:"verify,omitempty"`
+}
+
+type CronRule struct {
+	Name     string `json:"name"`
+	Schedule string `json:"schedule"`
+	Timezone string `json:"timezone,omitempty"`
+	Path     string `json:"path"`
+}
+
 type RouteRecord struct {
-	AppID           string `json:"app_id"`
-	Slug            string `json:"slug"`
-	Hostname        string `json:"hostname"`
-	RuntimeTier     string `json:"runtime_tier"`
-	ActiveReleaseID string `json:"active_release_id"`
-	DBEngine        string `json:"db_engine"`
-	SPAFallback     bool   `json:"spa_fallback"`
-	State           string `json:"state"`
-	OwnerEmail      string `json:"owner_email"`
+	AppID           string        `json:"app_id"`
+	Slug            string        `json:"slug"`
+	Hostname        string        `json:"hostname"`
+	RuntimeTier     string        `json:"runtime_tier"`
+	ActiveReleaseID string        `json:"active_release_id"`
+	DBEngine        string        `json:"db_engine"`
+	SPAFallback     bool          `json:"spa_fallback"`
+	State           string        `json:"state"`
+	OwnerEmail      string        `json:"owner_email"`
+	Webhooks        []WebhookRule `json:"webhooks,omitempty"`
+	Crons           []CronRule    `json:"crons,omitempty"`
 }
 
 type ACLRecord struct {

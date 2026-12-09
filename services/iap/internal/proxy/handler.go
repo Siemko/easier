@@ -2,14 +2,19 @@ package proxy
 
 import (
 	"bytes"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"mime"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -22,6 +27,7 @@ type Config struct {
 	EnvID           string
 	ControlPlaneURL string
 	StorageDir      string
+	CronSecret      string
 	SecureCookies   bool
 	HTTPClient      *http.Client
 }
@@ -46,6 +52,9 @@ type Server struct {
 func NewServer(cfg Config, store *state.Store, keyring *iapcrypto.Keyring) *Server {
 	if cfg.EnvID == "" {
 		cfg.EnvID = "local"
+	}
+	if cfg.CronSecret == "" {
+		cfg.CronSecret = "dev-local-cron-secret"
 	}
 	if cfg.HTTPClient == nil {
 		cfg.HTTPClient = &http.Client{Timeout: 5 * time.Second}
@@ -72,6 +81,7 @@ func (s *Server) cookieName() string {
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	cronSig := r.Header.Get("X-Easier-Cron-Signature")
 	StripUntrustedEasierHeaders(r.Header)
 
 	if r.URL.Path == "/healthz" {
@@ -124,6 +134,31 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			SameSite: http.SameSiteLaxMode,
 		})
 		http.Redirect(w, r, "/", http.StatusFound)
+		return
+	}
+
+	// 1. Proxy-layer Cron Gate (RFC-002 §7)
+	if cronRule, matched := matchCron(route.Crons, r.URL.Path); matched {
+		if !s.verifyCronSignature(cronSig, route.AppID, cronRule.Path) {
+			http.Error(w, "invalid or missing cron signature", http.StatusUnauthorized)
+			return
+		}
+		r.Header.Set("X-Easier-App-Id", route.AppID)
+		r.Header.Set("X-Easier-Actor-Type", "cron")
+		r.Header.Set("X-Easier-Cron-Name", cronRule.Name)
+		s.dispatchApp(w, r, route)
+		return
+	}
+
+	// 2. Proxy-layer Webhook Gate (RFC-002 §7 — verifies HMAC/Slack BEFORE waking app compute!)
+	if whRule, matched := matchWebhook(route.Webhooks, r.Method, r.URL.Path); matched {
+		if err := s.verifyWebhook(r, route.AppID, whRule); err != nil {
+			http.Error(w, fmt.Sprintf("webhook verification failed: %v", err), http.StatusUnauthorized)
+			return
+		}
+		r.Header.Set("X-Easier-App-Id", route.AppID)
+		r.Header.Set("X-Easier-Actor-Type", "webhook")
+		s.dispatchApp(w, r, route)
 		return
 	}
 
@@ -201,12 +236,157 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.dispatchApp(w, r, route)
+}
+
+func (s *Server) dispatchApp(w http.ResponseWriter, r *http.Request, route state.RouteRecord) {
 	if route.RuntimeTier != "static" && route.ActiveReleaseID != "" {
 		s.proxyDynamicRelease(w, r, route)
 		return
 	}
-
 	s.serveStaticRelease(w, r, route)
+}
+
+func matchWebhook(rules []state.WebhookRule, method, path string) (state.WebhookRule, bool) {
+	for _, rule := range rules {
+		if rule.Path != path {
+			continue
+		}
+		for _, m := range rule.Methods {
+			if strings.EqualFold(m, method) {
+				return rule, true
+			}
+		}
+	}
+	return state.WebhookRule{}, false
+}
+
+func matchCron(rules []state.CronRule, path string) (state.CronRule, bool) {
+	for _, rule := range rules {
+		if rule.Path == path {
+			return rule, true
+		}
+	}
+	return state.CronRule{}, false
+}
+
+func (s *Server) readAppSecret(appID, key string) (string, bool) {
+	raw, err := os.ReadFile(filepath.Join(s.cfg.StorageDir, "apps", appID, "secrets.json"))
+	if err != nil {
+		return "", false
+	}
+	var m map[string]string
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return "", false
+	}
+	v, ok := m[key]
+	return v, ok && v != ""
+}
+
+func (s *Server) verifyWebhook(r *http.Request, appID string, rule state.WebhookRule) error {
+	if rule.Verify == nil {
+		return nil
+	}
+	const maxWebhookBody = 5 << 20 // 5 MB cap (RFC-002 §7)
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxWebhookBody+1))
+	if err != nil {
+		return fmt.Errorf("failed reading body")
+	}
+	if len(body) > maxWebhookBody {
+		return fmt.Errorf("body exceeds 5MB limit")
+	}
+	r.Body = io.NopCloser(bytes.NewReader(body))
+
+	secret, ok := s.readAppSecret(appID, rule.Verify.SecretEnv)
+	if !ok {
+		return fmt.Errorf("secret %s not configured", rule.Verify.SecretEnv)
+	}
+
+	switch rule.Verify.Type {
+	case "hmac-sha256":
+		sigHeader := r.Header.Get(rule.Verify.Header)
+		if sigHeader == "" {
+			return fmt.Errorf("missing %s header", rule.Verify.Header)
+		}
+		if rule.Verify.Prefix != "" {
+			if !strings.HasPrefix(sigHeader, rule.Verify.Prefix) {
+				return fmt.Errorf("invalid signature prefix")
+			}
+			sigHeader = strings.TrimPrefix(sigHeader, rule.Verify.Prefix)
+		}
+		got, err := hex.DecodeString(sigHeader)
+		if err != nil {
+			return fmt.Errorf("malformed hex signature")
+		}
+		mac := hmac.New(sha256.New, []byte(secret))
+		mac.Write(body)
+		if !hmac.Equal(got, mac.Sum(nil)) {
+			return fmt.Errorf("signature mismatch")
+		}
+		return nil
+
+	case "slack-signing":
+		tsStr := r.Header.Get("X-Slack-Request-Timestamp")
+		sigHeader := r.Header.Get("X-Slack-Signature")
+		ts, err := strconv.ParseInt(tsStr, 10, 64)
+		if err != nil || abs64(time.Now().Unix()-ts) > 300 {
+			return fmt.Errorf("invalid or stale slack timestamp")
+		}
+		if !strings.HasPrefix(sigHeader, "v0=") {
+			return fmt.Errorf("missing v0= slack signature")
+		}
+		got, err := hex.DecodeString(strings.TrimPrefix(sigHeader, "v0="))
+		if err != nil {
+			return fmt.Errorf("malformed slack signature")
+		}
+		mac := hmac.New(sha256.New, []byte(secret))
+		mac.Write([]byte("v0:" + tsStr + ":"))
+		mac.Write(body)
+		if !hmac.Equal(got, mac.Sum(nil)) {
+			return fmt.Errorf("slack signature mismatch")
+		}
+		return nil
+
+	default:
+		return fmt.Errorf("unsupported verify type %q", rule.Verify.Type)
+	}
+}
+
+func (s *Server) verifyCronSignature(raw, appID, path string) bool {
+	// Format: t=<unix>,v1=<hex(hmac-sha256(cronSecret, t + ":" + appID + ":" + path))>
+	if raw == "" {
+		return false
+	}
+	var tsStr, sigHex string
+	for _, part := range strings.Split(raw, ",") {
+		kv := strings.SplitN(strings.TrimSpace(part), "=", 2)
+		if len(kv) != 2 {
+			continue
+		}
+		if kv[0] == "t" {
+			tsStr = kv[1]
+		} else if kv[0] == "v1" {
+			sigHex = kv[1]
+		}
+	}
+	ts, err := strconv.ParseInt(tsStr, 10, 64)
+	if err != nil || abs64(time.Now().Unix()-ts) > 60 {
+		return false
+	}
+	got, err := hex.DecodeString(sigHex)
+	if err != nil {
+		return false
+	}
+	mac := hmac.New(sha256.New, []byte(s.cfg.CronSecret))
+	mac.Write([]byte(tsStr + ":" + appID + ":" + path))
+	return hmac.Equal(got, mac.Sum(nil))
+}
+
+func abs64(v int64) int64 {
+	if v < 0 {
+		return -v
+	}
+	return v
 }
 
 func (s *Server) proxyDynamicRelease(w http.ResponseWriter, r *http.Request, route state.RouteRecord) {

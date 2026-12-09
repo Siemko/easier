@@ -25,6 +25,7 @@ func main() {
 	cpURL := envOr("CONTROL_PLANE_URL", "http://localhost:4000")
 	envID := envOr("EASIER_ENV_ID", "local")
 	masterSecret := envOr("EASIER_IAP_MASTER_SECRET", "dev-local-master-secret-change-in-prod")
+	cronSecret := envOr("EASIER_CRON_SECRET", "dev-local-cron-secret")
 	secureCookies := os.Getenv("EASIER_SECURE_COOKIES") == "true"
 
 	storageDir := os.Getenv("EASIER_STORAGE_DIR")
@@ -47,6 +48,7 @@ func main() {
 		EnvID:           envID,
 		ControlPlaneURL: cpURL,
 		StorageDir:      storageDir,
+		CronSecret:      cronSecret,
 		SecureCookies:   secureCookies,
 	}, st, kr)
 
