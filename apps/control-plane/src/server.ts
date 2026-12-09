@@ -61,6 +61,60 @@ function htmlResponse(html: string, status = 200, extraHeaders?: Record<string, 
 
 const SKIP_DIRS = new Set([".git", "node_modules", "__MACOSX", ".turbo", ".easier-dev", ".venv"]);
 
+function buildStaticProjectIfNeeded(repoDir: string): {
+  readonly publishDir: string;
+  readonly built: boolean;
+  readonly error?: string;
+} {
+  const pkgPath = join(repoDir, "package.json");
+  if (!existsSync(pkgPath)) {
+    return { publishDir: repoDir, built: false };
+  }
+  let pkg: { scripts?: Record<string, string> } = {};
+  try {
+    pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as { scripts?: Record<string, string> };
+  } catch {
+    return { publishDir: repoDir, built: false };
+  }
+  if (!pkg.scripts?.["build"]) {
+    return { publishDir: repoDir, built: false };
+  }
+
+  // Zero-secret build env (RFC-003 §2: never expose Control Plane secrets to user builds!)
+  const safeEnv = {
+    PATH: process.env["PATH"] ?? "/usr/local/bin:/usr/bin:/bin",
+    HOME: repoDir,
+    NODE_ENV: "production",
+    CI: "true",
+  };
+
+  const install = Bun.spawnSync(["bun", "install"], { cwd: repoDir, env: safeEnv });
+  if (install.exitCode !== 0) {
+    return {
+      publishDir: repoDir,
+      built: false,
+      error: `bun install failed:\n${install.stderr.toString().slice(-1200)}`,
+    };
+  }
+
+  const build = Bun.spawnSync(["bun", "run", "build"], { cwd: repoDir, env: safeEnv });
+  if (build.exitCode !== 0) {
+    return {
+      publishDir: repoDir,
+      built: false,
+      error: `bun run build failed:\n${(build.stderr.toString() || build.stdout.toString()).slice(-1200)}`,
+    };
+  }
+
+  for (const candidate of ["dist", "build", "out", ".output/public", "public"]) {
+    const full = join(repoDir, candidate);
+    if (existsSync(join(full, "index.html"))) {
+      return { publishDir: full, built: true };
+    }
+  }
+  return { publishDir: repoDir, built: true };
+}
+
 function collectDirFiles(rootDir: string): Record<string, string> {
   const files: Record<string, string> = {};
   const walk = (dir: string) => {
@@ -687,11 +741,12 @@ export function createControlPlaneHandler(
 
       const tmpDir = mkdtempSync(join(tmpdir(), "easier-git-"));
       try {
+        const repoDir = join(tmpDir, "repo");
         const cloneArgs = ["git", "clone", "--depth", "1"];
         if (body?.branch?.trim()) {
           cloneArgs.push("--branch", body.branch.trim());
         }
-        cloneArgs.push(repoUrl, join(tmpDir, "repo"));
+        cloneArgs.push(repoUrl, repoDir);
         const proc = Bun.spawnSync(cloneArgs);
         if (proc.exitCode !== 0) {
           return withCors(
@@ -699,7 +754,12 @@ export function createControlPlaneHandler(
             reqOrigin,
           );
         }
-        const files = collectDirFiles(join(tmpDir, "repo"));
+
+        const buildRes = buildStaticProjectIfNeeded(repoDir);
+        if (buildRes.error) {
+          return withCors(jsonResponse({ error: "build_failed", message: buildRes.error }, 422), reqOrigin);
+        }
+        const files = collectDirFiles(buildRes.publishDir);
         if (Object.keys(files).length === 0) {
           return withCors(jsonResponse({ error: "no_deployable_files_in_repo" }, 400), reqOrigin);
         }
