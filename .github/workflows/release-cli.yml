@@ -31,8 +31,8 @@ jobs:
 
       - name: Bundle npm-ready CLI & MCP ESM artifacts
         run: |
-          bun --filter @easier/cli bundle
-          bun --filter @easier/mcp bundle
+          bun --filter easier-sh bundle
+          bun --filter easier-sh-mcp bundle
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

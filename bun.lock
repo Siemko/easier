@@ -10,18 +10,16 @@
       },
     },
     "apps/cli": {
-      "name": "@easier/cli",
-      "version": "0.0.1",
+      "name": "easier-sh",
+      "version": "0.1.0",
       "bin": {
-        "easier": "./src/index.ts",
-      },
-      "dependencies": {
-        "@easier/schema": "workspace:*",
-        "@easier/varlock-bridge": "workspace:*",
-        "effect": "^3.14.0",
+        "easier": "./dist/index.mjs",
       },
       "devDependencies": {
+        "@easier/schema": "workspace:*",
+        "@easier/varlock-bridge": "workspace:*",
         "@types/bun": "^1.2.0",
+        "effect": "^3.14.0",
         "typescript": "^5.8.2",
       },
     },
@@ -43,22 +41,20 @@
       },
     },
     "apps/mcp": {
-      "name": "@easier/mcp",
+      "name": "easier-sh-mcp",
       "version": "0.1.0",
       "bin": {
-        "easier-mcp": "./src/index.ts",
-      },
-      "dependencies": {
-        "@easier/schema": "workspace:*",
-        "@easier/varlock-bridge": "workspace:*",
-        "@modelcontextprotocol/sdk": "^1.12.0",
-        "effect": "^3.14.0",
-        "zod": "^3.24.2",
+        "easier-mcp": "./dist/index.mjs",
       },
       "devDependencies": {
         "@easier/control-plane": "workspace:*",
+        "@easier/schema": "workspace:*",
+        "@easier/varlock-bridge": "workspace:*",
+        "@modelcontextprotocol/sdk": "^1.12.0",
         "@types/bun": "^1.2.0",
+        "effect": "^3.14.0",
         "typescript": "^5.8.2",
+        "zod": "^3.24.2",
       },
     },
     "apps/web": {
@@ -228,8 +224,6 @@
 
     "@easier/aws-reconciler": ["@easier/aws-reconciler@workspace:packages/aws-reconciler"],
 
-    "@easier/cli": ["@easier/cli@workspace:apps/cli"],
-
     "@easier/control-plane": ["@easier/control-plane@workspace:apps/control-plane"],
 
     "@easier/db": ["@easier/db@workspace:packages/db"],
@@ -237,8 +231,6 @@
     "@easier/iap": ["@easier/iap@workspace:services/iap"],
 
     "@easier/infra-alchemy": ["@easier/infra-alchemy@workspace:infra/alchemy"],
-
-    "@easier/mcp": ["@easier/mcp@workspace:apps/mcp"],
 
     "@easier/runtime-shim": ["@easier/runtime-shim@workspace:services/runtime-shim"],
 
@@ -455,6 +447,10 @@
     "depd": ["depd@2.0.0", "", {}, "sha512-g7nH6P6dyDioJogAAGprGpCtVImJhpPk/roCzdb3fIh61/s/nPsfR6onyMwkCAR/OlC3yBC0lESvUoQEAssIrw=="],
 
     "dunder-proto": ["dunder-proto@1.0.1", "", { "dependencies": { "call-bind-apply-helpers": "^1.0.1", "es-errors": "^1.3.0", "gopd": "^1.2.0" } }, "sha512-KIN/nDJBQRcXw0MLVhZE9iQHmG68qAVIBg9CqmUYjmQIhgij9U5MFvrqkUL5FbtyyzZuOeOt0zdeRe4UY7ct+A=="],
+
+    "easier-sh": ["easier-sh@workspace:apps/cli"],
+
+    "easier-sh-mcp": ["easier-sh-mcp@workspace:apps/mcp"],
 
     "ee-first": ["ee-first@1.1.1", "", {}, "sha512-WMwm9LhRUo+WUaRN+vRuETqG89IgZphVSNkdFgeb6sS/E4OrDIN7t48CAewSHXc6C8lefD8KKfr5vY61brQlow=="],
 

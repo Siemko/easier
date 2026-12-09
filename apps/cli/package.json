@@ -1,25 +1,32 @@
 {
-  "name": "@easier/cli",
-  "version": "0.0.1",
-  "private": true,
+  "name": "easier-sh",
+  "version": "0.1.0",
+  "description": "Deploy, secure, and share Small Software on AWS like a Google Doc",
+  "license": "Apache-2.0",
   "type": "module",
-  "bin": {
-    "easier": "./src/index.ts"
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Siemko/easier"
   },
+  "bin": {
+    "easier": "./dist/index.mjs"
+  },
+  "files": [
+    "dist"
+  ],
   "scripts": {
     "build": "tsc --noEmit",
     "bundle": "bun build src/index.ts --target=node --outfile=dist/index.mjs",
+    "prepublishOnly": "bun run bundle",
     "typecheck": "tsc --noEmit",
     "test": "bun test",
     "clean": "rm -rf dist"
   },
-  "dependencies": {
+  "devDependencies": {
     "@easier/schema": "workspace:*",
     "@easier/varlock-bridge": "workspace:*",
-    "effect": "^3.14.0"
-  },
-  "devDependencies": {
     "@types/bun": "^1.2.0",
+    "effect": "^3.14.0",
     "typescript": "^5.8.2"
   }
 }

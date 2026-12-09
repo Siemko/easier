@@ -1,29 +1,36 @@
 {
-  "name": "@easier/mcp",
+  "name": "easier-sh-mcp",
   "version": "0.1.0",
-  "private": true,
+  "description": "MCP server for deploying and sharing Small Software on AWS via easier.sh",
+  "license": "Apache-2.0",
   "type": "module",
-  "bin": {
-    "easier-mcp": "./src/index.ts"
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Siemko/easier"
   },
+  "bin": {
+    "easier-mcp": "./dist/index.mjs"
+  },
+  "files": [
+    "dist"
+  ],
   "scripts": {
     "start": "bun src/index.ts",
     "build": "tsc --noEmit",
     "bundle": "bun build src/index.ts --target=node --outfile=dist/index.mjs",
+    "prepublishOnly": "bun run bundle",
     "typecheck": "tsc --noEmit",
     "test": "bun test",
     "clean": "rm -rf dist"
   },
-  "dependencies": {
+  "devDependencies": {
+    "@easier/control-plane": "workspace:*",
     "@easier/schema": "workspace:*",
     "@easier/varlock-bridge": "workspace:*",
     "@modelcontextprotocol/sdk": "^1.12.0",
-    "effect": "^3.14.0",
-    "zod": "^3.24.2"
-  },
-  "devDependencies": {
-    "@easier/control-plane": "workspace:*",
     "@types/bun": "^1.2.0",
-    "typescript": "^5.8.2"
+    "effect": "^3.14.0",
+    "typescript": "^5.8.2",
+    "zod": "^3.24.2"
   }
 }
