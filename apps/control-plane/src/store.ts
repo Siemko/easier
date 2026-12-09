@@ -823,6 +823,14 @@ export class ControlPlaneStore {
     return this.getAppById(appId)!;
   }
 
+  deleteApp(appId: string, actor: UserRecord): AppRecord | null {
+    const app = this.getAppById(appId);
+    if (!app) return null;
+    this.db.query("UPDATE apps SET state = 'deleted', acl_epoch = acl_epoch + 1 WHERE id = ?").run(appId);
+    this.recordAudit(appId, actor.email, "human", "app.deleted", `Deleted app ${app.slug}`);
+    return this.getAppById(appId);
+  }
+
   createAccessRequest(app: AppRecord, requester: UserRecord): ApprovalRecord {
     const existing = this.db
       .query(

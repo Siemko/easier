@@ -745,7 +745,21 @@ export function createControlPlaneHandler(
       }
     }
 
-    // 9. Admin / Owner Kill Switch (Quarantine & Resume)
+    // 9. Admin / Owner Kill Switch (Quarantine, Resume & Delete)
+    const deleteMatch = path.match(/^\/v1\/apps\/([^/]+)$/);
+    if (req.method === "DELETE" && deleteMatch) {
+      if (session.actorType === "agent") {
+        return withCors(jsonResponse({ error: "agents_cannot_delete_apps" }, 403), reqOrigin);
+      }
+      const appKey = deleteMatch[1]!;
+      const app = store.getAppById(appKey) ?? store.getAppBySlug(appKey);
+      if (!app) return withCors(jsonResponse({ error: "app_not_found" }, 404), reqOrigin);
+      if (app.owner_user_id !== session.user.id) return withCors(jsonResponse({ error: "only_owner_can_delete" }, 403), reqOrigin);
+      store.deleteApp(app.id, session.user);
+      sse.broadcast({ type: "route.delete", app_id: app.id });
+      return withCors(jsonResponse({ ok: true, deleted_app_id: app.id }), reqOrigin);
+    }
+
     const stateActionMatch = path.match(/^\/v1\/apps\/([^/]+)\/(quarantine|resume)$/);
     if (req.method === "POST" && stateActionMatch) {
       const appKey = stateActionMatch[1]!;
