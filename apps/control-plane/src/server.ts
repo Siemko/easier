@@ -4,9 +4,11 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { extname, join, normalize, relative } from "node:path";
 import { PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
+import { AwsReconciler, AwsReconcilerLive } from "@easier/aws-reconciler";
 import { CONTROL_PLANE_TABLES } from "@easier/db";
 import type { AppRole, Visibility } from "@easier/schema";
 import { parseEnvSchema, scanTextForSecrets } from "@easier/varlock-bridge";
+import { Effect } from "effect";
 import { renderLoginPage, renderMagicConfirmPage, renderRequestAccessPage } from "./auth-pages.ts";
 import { sendMagicLinkEmail } from "./mailer.ts";
 import type { IapSseHub } from "./sse.ts";
@@ -505,18 +507,59 @@ export function createControlPlaneHandler(
       return withCors(jsonResponse({ user: session.user, actor_type: session.actorType }), reqOrigin);
     }
 
-    // Environments & Connectors discovery (for CLI & MCP agents)
+    // Environments & Connectors discovery (for CLI, Web BYOC Wizard & MCP agents)
+    const buildCfnQuickLaunchUrl = (env: {
+      slug: string;
+      aws_region: string;
+      external_id: string;
+      app_domain: string;
+      default_runtime: string;
+    }) => {
+      const templateUrl = "https://raw.githubusercontent.com/Siemko/easier/main/infra/byoc/cloudformation/easier-dataplane.yaml";
+      const cpAccountId = process.env["EASIER_CP_ACCOUNT_ID"] ?? "378529104742";
+      const q = new URLSearchParams({
+        templateURL: templateUrl,
+        stackName: `easier-${env.slug}`,
+        param_EnvId: env.slug,
+        param_ControlPlaneAccountId: cpAccountId,
+        param_ExternalId: env.external_id,
+        param_AppDomain: env.app_domain,
+        param_DefaultRuntime: env.default_runtime,
+      });
+      return `https://${env.aws_region}.console.aws.amazon.com/cloudformation/home?region=${encodeURIComponent(env.aws_region)}#/stacks/quickcreate?${q.toString()}`;
+    };
+
     if (req.method === "GET" && path === "/v1/environments") {
+      const byocEnvs = (await store.listEnvironments(session.user.id)).map((e) => ({
+        id: e.id,
+        slug: e.slug,
+        ownership: e.ownership,
+        aws_account_id: e.aws_account_id,
+        aws_region: e.aws_region,
+        role_arn: e.role_arn,
+        data_bucket: e.data_bucket,
+        app_domain: e.app_domain,
+        default_runtime: e.default_runtime,
+        status: e.status,
+        last_verified_at: e.last_verified_at,
+        // Never expose external_id to agents
+        ...(session.actorType === "human"
+          ? { external_id: e.external_id, cfn_launch_url: buildCfnQuickLaunchUrl(e) }
+          : {}),
+      }));
+
       return withCors(
         jsonResponse({
           environments: [
             {
-              id: "local",
-              slug: "local-dev",
+              id: "hosted-eu",
+              slug: "easier-cloud-eu",
               ownership: "hosted",
+              aws_region: process.env["AWS_REGION"] ?? "eu-west-1",
               app_domain: store.appDomain,
               default_runtime: "auto",
               egress_preset: "lite-proxy",
+              status: "healthy",
               policy: {
                 default_visibility: "restricted",
                 allow_public_links: true,
@@ -525,10 +568,110 @@ export function createControlPlaneHandler(
               },
               connectors: [],
             },
+            ...byocEnvs,
           ],
         }),
         reqOrigin,
       );
+    }
+
+    if (req.method === "POST" && path === "/v1/environments") {
+      if (session.actorType === "agent") {
+        return withCors(jsonResponse({ error: "agents_cannot_create_environments" }, 403), reqOrigin);
+      }
+      const body = (await req.json().catch(() => null)) as {
+        slug?: string;
+        aws_region?: string;
+        app_domain?: string;
+        default_runtime?: string;
+      } | null;
+      if (!body?.slug || !body.app_domain) {
+        return withCors(jsonResponse({ error: "slug and app_domain required" }, 400), reqOrigin);
+      }
+      const created = await store.createByocEnvironment(session.user.id, {
+        slug: body.slug,
+        aws_region: body.aws_region ?? "eu-west-1",
+        app_domain: body.app_domain,
+        default_runtime: body.default_runtime ?? "auto",
+      });
+      return withCors(
+        jsonResponse(
+          {
+            environment: {
+              ...created,
+              cfn_launch_url: buildCfnQuickLaunchUrl(created),
+            },
+          },
+          201,
+        ),
+        reqOrigin,
+      );
+    }
+
+    const envVerifyMatch = path.match(/^\/v1\/environments\/([^/]+)\/verify$/);
+    if (req.method === "POST" && envVerifyMatch) {
+      if (session.actorType === "agent") {
+        return withCors(jsonResponse({ error: "agents_cannot_verify_environments" }, 403), reqOrigin);
+      }
+      const envId = envVerifyMatch[1]!;
+      const env = await store.getEnvironmentById(envId);
+      if (!env || env.owner_user_id !== session.user.id) {
+        return withCors(jsonResponse({ error: "environment_not_found" }, 404), reqOrigin);
+      }
+      const body = (await req.json().catch(() => null)) as {
+        role_arn?: string;
+        data_bucket?: string;
+        aws_account_id?: string;
+      } | null;
+      if (!body?.role_arn) {
+        return withCors(jsonResponse({ error: "role_arn required" }, 400), reqOrigin);
+      }
+      const accountMatch = body.role_arn.match(/^arn:aws:iam::(\d{12}):role\//);
+      const accountId = body.aws_account_id?.trim() || accountMatch?.[1] || "";
+
+      const verifyProgram = Effect.gen(function* () {
+        const rec = yield* AwsReconciler;
+        return yield* rec.verifyEnvironmentRole({
+          accountId,
+          region: env.aws_region,
+          roleArn: body.role_arn!.trim(),
+          externalId: env.external_id,
+        });
+      }).pipe(Effect.provide(AwsReconcilerLive));
+
+      try {
+        const res = await Effect.runPromise(verifyProgram);
+        const updated = await store.markEnvironmentVerified(env.id, {
+          role_arn: body.role_arn.trim(),
+          data_bucket: body.data_bucket?.trim() ?? "",
+          aws_account_id: accountId,
+        });
+        return withCors(
+          jsonResponse({ verified: true, assumed_role_arn: res.assumedRoleArn, environment: updated }),
+          reqOrigin,
+        );
+      } catch (err) {
+        return withCors(
+          jsonResponse(
+            {
+              verified: false,
+              error: "sts_assume_role_failed",
+              message: err instanceof Error ? err.message : String(err),
+            },
+            400,
+          ),
+          reqOrigin,
+        );
+      }
+    }
+
+    const envDeleteMatch = path.match(/^\/v1\/environments\/([^/]+)$/);
+    if (req.method === "DELETE" && envDeleteMatch) {
+      if (session.actorType === "agent") {
+        return withCors(jsonResponse({ error: "forbidden" }, 403), reqOrigin);
+      }
+      await store.deleteEnvironment(envDeleteMatch[1]!, session.user.id);
+      return withCors(jsonResponse({ ok: true }), reqOrigin);
     }
 
     if (req.method === "GET" && path === "/v1/connectors") {

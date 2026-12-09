@@ -267,6 +267,23 @@ export class ControlPlaneStore {
         votes INTEGER NOT NULL DEFAULT 1,
         created_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS environments (
+        id TEXT PRIMARY KEY,
+        owner_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        slug TEXT NOT NULL,
+        ownership TEXT NOT NULL DEFAULT 'byoc',
+        aws_account_id TEXT NOT NULL DEFAULT '',
+        aws_region TEXT NOT NULL DEFAULT 'eu-west-1',
+        role_arn TEXT NOT NULL DEFAULT '',
+        external_id TEXT NOT NULL,
+        data_bucket TEXT NOT NULL DEFAULT '',
+        app_domain TEXT NOT NULL,
+        default_runtime TEXT NOT NULL DEFAULT 'auto',
+        status TEXT NOT NULL DEFAULT 'pending_bootstrap',
+        last_verified_at TEXT,
+        created_at TEXT NOT NULL
+      );
     `);
 
     await this.ensureColumnSqlite("apps", "env_schema_json", "TEXT");
@@ -1289,6 +1306,94 @@ export class ControlPlaneStore {
       now,
     );
     return { id, requested_by_email: email, name: name.trim(), category, notes: notes.trim(), votes: 1, created_at: now };
+  }
+
+  async listEnvironments(ownerUserId: string) {
+    await this.ready;
+    return this.db.all<{
+      id: string;
+      owner_user_id: string;
+      slug: string;
+      ownership: string;
+      aws_account_id: string;
+      aws_region: string;
+      role_arn: string;
+      external_id: string;
+      data_bucket: string;
+      app_domain: string;
+      default_runtime: string;
+      status: string;
+      last_verified_at: string | null;
+      created_at: string;
+    }>("SELECT * FROM environments WHERE owner_user_id = ? ORDER BY created_at DESC", ownerUserId);
+  }
+
+  async getEnvironmentById(id: string) {
+    await this.ready;
+    return this.db.get<{
+      id: string;
+      owner_user_id: string;
+      slug: string;
+      ownership: string;
+      aws_account_id: string;
+      aws_region: string;
+      role_arn: string;
+      external_id: string;
+      data_bucket: string;
+      app_domain: string;
+      default_runtime: string;
+      status: string;
+      last_verified_at: string | null;
+      created_at: string;
+    }>("SELECT * FROM environments WHERE id = ?", id);
+  }
+
+  async createByocEnvironment(
+    ownerUserId: string,
+    input: { readonly slug: string; readonly aws_region: string; readonly app_domain: string; readonly default_runtime: string },
+  ) {
+    await this.ready;
+    const id = makeId("env");
+    const slug = slugify(input.slug);
+    const externalId = `ext_${randomBytes(24).toString("hex")}`;
+    const now = new Date().toISOString();
+    await this.db.run(
+      `INSERT INTO environments (id, owner_user_id, slug, ownership, aws_region, external_id, app_domain, default_runtime, status, created_at)
+       VALUES (?, ?, ?, 'byoc', ?, ?, ?, ?, 'pending_bootstrap', ?)`,
+      id,
+      ownerUserId,
+      slug,
+      input.aws_region,
+      externalId,
+      input.app_domain.trim(),
+      input.default_runtime === "container" ? "container" : "auto",
+      now,
+    );
+    return (await this.getEnvironmentById(id))!;
+  }
+
+  async markEnvironmentVerified(
+    id: string,
+    details: { readonly role_arn: string; readonly data_bucket: string; readonly aws_account_id: string },
+  ) {
+    await this.ready;
+    const now = new Date().toISOString();
+    await this.db.run(
+      `UPDATE environments
+       SET role_arn = ?, data_bucket = ?, aws_account_id = ?, status = 'healthy', last_verified_at = ?
+       WHERE id = ?`,
+      details.role_arn,
+      details.data_bucket,
+      details.aws_account_id,
+      now,
+      id,
+    );
+    return (await this.getEnvironmentById(id))!;
+  }
+
+  async deleteEnvironment(id: string, ownerUserId: string) {
+    await this.ready;
+    await this.db.run("DELETE FROM environments WHERE id = ? AND owner_user_id = ?", id, ownerUserId);
   }
 
   async buildIapSnapshot(envId: string): Promise<IapSnapshot & { readonly connectors: readonly ConnectorRecord[] }> {

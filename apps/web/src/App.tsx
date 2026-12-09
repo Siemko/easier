@@ -2,6 +2,7 @@ import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 import type { Visibility } from "@easier/schema";
 import { AppDetail } from "./AppDetail.tsx";
 import { ConnectorsView } from "./ConnectorsView.tsx";
+import { EnvironmentsView } from "./EnvironmentsView.tsx";
 import { LandingPage } from "./LandingPage.tsx";
 import {
   CONTROL_PLANE_URL,
@@ -36,7 +37,7 @@ export function App() {
   const [statusMsg, setStatusMsg] = createSignal<string>("");
   const [errorMsg, setErrorMsg] = createSignal<string>("");
 
-  const [section, setSection] = createSignal<"my-apps" | "shared" | "connectors" | "approvals">("my-apps");
+  const [section, setSection] = createSignal<"my-apps" | "shared" | "connectors" | "environments" | "approvals">("my-apps");
   const [search, setSearch] = createSignal("");
   const highlightedApprovalId = new URLSearchParams(window.location.search).get("approve");
 
@@ -354,6 +355,9 @@ export function App() {
                 <button class={`nav-item ${section() === "connectors" ? "active" : ""}`} onClick={() => setSection("connectors")}>
                   <span>Connectors</span>
                 </button>
+                <button class={`nav-item ${section() === "environments" ? "active" : ""}`} onClick={() => setSection("environments")}>
+                  <span>AWS / BYOC</span>
+                </button>
                 <button class={`nav-item ${section() === "approvals" ? "active" : ""}`} onClick={() => setSection("approvals")}>
                   <span>Approvals</span>
                   <Show when={approvals().length > 0}>
@@ -392,7 +396,9 @@ export function App() {
                     ? "Shared with Me"
                     : section() === "connectors"
                       ? "Managed Connectors"
-                      : "Pending Approvals"}
+                      : section() === "environments"
+                        ? "AWS Environments (BYOC)"
+                        : "Pending Approvals"}
               </h1>
               <div style={{ display: "flex", gap: "0.5rem", "align-items": "center" }}>
                 <Show when={section() === "my-apps" || section() === "shared"}>
@@ -472,6 +478,10 @@ export function App() {
 
             <Show when={section() === "connectors"}>
               <ConnectorsView token={token()} onNotify={(m) => setStatusMsg(m)} />
+            </Show>
+
+            <Show when={section() === "environments"}>
+              <EnvironmentsView token={token()} onNotify={(m) => setStatusMsg(m)} />
             </Show>
 
             <Show when={section() === "my-apps" || section() === "shared"}>
