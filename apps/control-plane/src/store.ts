@@ -251,6 +251,16 @@ export class ControlPlaneStore {
         revoked INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS integration_requests (
+        id TEXT PRIMARY KEY,
+        requested_by_email TEXT NOT NULL,
+        name TEXT NOT NULL,
+        category TEXT NOT NULL DEFAULT 'connector',
+        notes TEXT NOT NULL DEFAULT '',
+        votes INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL
+      );
     `);
 
     // Smoothly upgrade pre-existing local dev databases created in Increment 2
@@ -1208,6 +1218,39 @@ export class ControlPlaneStore {
     const cleaned = slugify(name);
     this.db.query("UPDATE connectors SET revoked = ? WHERE name = ?").run(revoked ? 1 : 0, cleaned);
     return this.listConnectors().find((c) => c.name === cleaned) ?? null;
+  }
+
+  listIntegrationRequests(): Array<{
+    readonly id: string;
+    readonly requested_by_email: string;
+    readonly name: string;
+    readonly category: string;
+    readonly notes: string;
+    readonly votes: number;
+    readonly created_at: string;
+  }> {
+    return this.db
+      .query("SELECT * FROM integration_requests ORDER BY votes DESC, created_at DESC LIMIT 50")
+      .all() as Array<{
+      id: string;
+      requested_by_email: string;
+      name: string;
+      category: string;
+      notes: string;
+      votes: number;
+      created_at: string;
+    }>;
+  }
+
+  createIntegrationRequest(email: string, name: string, category = "connector", notes = "") {
+    const id = makeId("ireq");
+    const now = new Date().toISOString();
+    this.db
+      .query(
+        "INSERT INTO integration_requests (id, requested_by_email, name, category, notes, votes, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)",
+      )
+      .run(id, email, name.trim(), category, notes.trim(), now);
+    return { id, requested_by_email: email, name: name.trim(), category, notes: notes.trim(), votes: 1, created_at: now };
   }
 
   buildIapSnapshot(envId: string): IapSnapshot & { readonly connectors: readonly ConnectorRecord[] } {

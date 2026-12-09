@@ -587,6 +587,28 @@ export function createControlPlaneHandler(
       return withCors(jsonResponse({ connector: updated }), reqOrigin);
     }
 
+    if (req.method === "GET" && path === "/v1/integration-requests") {
+      return withCors(jsonResponse({ requests: store.listIntegrationRequests() }), reqOrigin);
+    }
+
+    if (req.method === "POST" && path === "/v1/integration-requests") {
+      const body = (await req.json().catch(() => null)) as {
+        name?: string;
+        category?: string;
+        notes?: string;
+      } | null;
+      if (!body?.name?.trim()) {
+        return withCors(jsonResponse({ error: "name required" }, 400), reqOrigin);
+      }
+      const created = store.createIntegrationRequest(
+        session.user.email,
+        body.name,
+        body.category ?? "connector",
+        body.notes ?? "",
+      );
+      return withCors(jsonResponse({ request: created }, 201), reqOrigin);
+    }
+
     // 6. Apps List & Create
     if (req.method === "GET" && path === "/v1/apps") {
       const apps = store.listAppsForUser(session.user).map((a) => ({
