@@ -1,3 +1,7 @@
+import { extname, normalize } from "node:path";
+import { PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
+import { AssumeRoleCommand, STSClient } from "@aws-sdk/client-sts";
+import { fromIni } from "@aws-sdk/credential-providers";
 import { Context, Data, Effect, Layer } from "effect";
 import type { DatabaseEngine, RuntimeTier } from "@easier/schema";
 
@@ -16,6 +20,7 @@ export interface EnvironmentCredentials {
   readonly region: string;
   readonly roleArn: string;
   readonly externalId: string;
+  readonly awsProfile?: string;
 }
 
 export interface ReconcileAppInput {
@@ -28,20 +33,149 @@ export interface ReconcileAppInput {
   readonly artifactRef: string;
 }
 
+export interface UploadStaticReleaseInput {
+  readonly env: EnvironmentCredentials;
+  readonly bucketName: string;
+  readonly appId: string;
+  readonly releaseId: string;
+  readonly files: Record<string, string>;
+}
+
+export interface UploadStaticReleaseResult {
+  readonly s3Prefix: string;
+  readonly uploadedCount: number;
+}
+
 export interface AwsReconcilerService {
   readonly verifyEnvironmentRole: (
     env: EnvironmentCredentials,
-  ) => Effect.Effect<{ readonly verified: true }, StsAssumeRoleError>;
+  ) => Effect.Effect<{ readonly verified: true; readonly assumedRoleArn?: string }, StsAssumeRoleError>;
 
   readonly reconcileApp: (
     input: ReconcileAppInput,
   ) => Effect.Effect<{ readonly releaseId: string }, ReconcileError | StsAssumeRoleError>;
+
+  readonly uploadStaticRelease: (
+    input: UploadStaticReleaseInput,
+  ) => Effect.Effect<UploadStaticReleaseResult, ReconcileError | StsAssumeRoleError>;
 }
 
 export class AwsReconciler extends Context.Tag("@easier/AwsReconciler")<
   AwsReconciler,
   AwsReconcilerService
 >() {}
+
+function contentTypeFor(filePath: string): string {
+  switch (extname(filePath).toLowerCase()) {
+    case ".html":
+    case ".htm":
+      return "text/html; charset=utf-8";
+    case ".js":
+    case ".mjs":
+      return "application/javascript; charset=utf-8";
+    case ".css":
+      return "text/css; charset=utf-8";
+    case ".json":
+      return "application/json; charset=utf-8";
+    case ".svg":
+      return "image/svg+xml";
+    case ".txt":
+      return "text/plain; charset=utf-8";
+    default:
+      return "application/octet-stream";
+  }
+}
+
+function assumeRoleCredentials(env: EnvironmentCredentials, sessionName: string) {
+  return Effect.tryPromise({
+    try: async () => {
+      const sts = new STSClient({
+        region: env.region,
+        credentials: env.awsProfile ? fromIni({ profile: env.awsProfile }) : undefined,
+      });
+      const res = await sts.send(
+        new AssumeRoleCommand({
+          RoleArn: env.roleArn,
+          RoleSessionName: sessionName,
+          ExternalId: env.externalId,
+          DurationSeconds: 900,
+        }),
+      );
+      const c = res.Credentials;
+      if (!c?.AccessKeyId || !c.SecretAccessKey || !c.SessionToken) {
+        throw new Error("STS AssumeRole returned incomplete credentials");
+      }
+      return {
+        accessKeyId: c.AccessKeyId,
+        secretAccessKey: c.SecretAccessKey,
+        sessionToken: c.SessionToken,
+        assumedRoleArn: res.AssumedRoleUser?.Arn,
+      };
+    },
+    catch: (err) =>
+      new StsAssumeRoleError({
+        roleArn: env.roleArn,
+        reason: err instanceof Error ? err.message : String(err),
+      }),
+  });
+}
+
+export const AwsReconcilerLive = Layer.succeed(AwsReconciler, {
+  verifyEnvironmentRole: (env) =>
+    Effect.map(assumeRoleCredentials(env, "easier-verify-env"), (creds) => ({
+      verified: true as const,
+      assumedRoleArn: creds.assumedRoleArn,
+    })),
+
+  reconcileApp: (input) =>
+    Effect.map(assumeRoleCredentials(input.env, `easier-reconcile-${input.shortId}`), () => ({
+      releaseId: input.releaseId,
+    })),
+
+  uploadStaticRelease: (input) =>
+    Effect.gen(function* () {
+      const creds = yield* assumeRoleCredentials(input.env, `easier-static-${input.appId.slice(0, 12)}`);
+      const s3 = new S3Client({
+        region: input.env.region,
+        credentials: {
+          accessKeyId: creds.accessKeyId,
+          secretAccessKey: creds.secretAccessKey,
+          sessionToken: creds.sessionToken,
+        },
+      });
+
+      const prefix = `apps/${input.appId}/static/${input.releaseId}/`;
+      let uploadedCount = 0;
+
+      yield* Effect.tryPromise({
+        try: async () => {
+          for (const [rawRel, content] of Object.entries(input.files)) {
+            const cleaned = normalize(rawRel).replace(/^(\.\.[/\\])+/, "").replace(/^[/\\]+/, "");
+            if (!cleaned || cleaned.includes("..")) continue;
+            await s3.send(
+              new PutObjectCommand({
+                Bucket: input.bucketName,
+                Key: `${prefix}${cleaned}`,
+                Body: content,
+                ContentType: contentTypeFor(cleaned),
+              }),
+            );
+            uploadedCount++;
+          }
+        },
+        catch: (err) =>
+          new ReconcileError({
+            appId: input.appId,
+            reason: err instanceof Error ? err.message : String(err),
+          }),
+      });
+
+      return {
+        s3Prefix: `s3://${input.bucketName}/${prefix}`,
+        uploadedCount,
+      };
+    }),
+});
 
 export const AwsReconcilerStubLive = Layer.succeed(AwsReconciler, {
   verifyEnvironmentRole: (env) =>
@@ -54,4 +188,9 @@ export const AwsReconcilerStubLive = Layer.succeed(AwsReconciler, {
           }),
         ),
   reconcileApp: (input) => Effect.succeed({ releaseId: input.releaseId }),
+  uploadStaticRelease: (input) =>
+    Effect.succeed({
+      s3Prefix: `s3://${input.bucketName}/apps/${input.appId}/static/${input.releaseId}/`,
+      uploadedCount: Object.keys(input.files).length,
+    }),
 });

@@ -1,6 +1,6 @@
 {
   "name": "@easier/aws-reconciler",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "private": true,
   "type": "module",
   "exports": {
@@ -16,6 +16,9 @@
     "clean": "rm -rf dist"
   },
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.780.0",
+    "@aws-sdk/client-sts": "^3.780.0",
+    "@aws-sdk/credential-providers": "^3.780.0",
     "@easier/schema": "workspace:*",
     "effect": "^3.14.0"
   },

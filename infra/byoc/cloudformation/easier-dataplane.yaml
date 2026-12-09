@@ -423,6 +423,15 @@ Resources:
                 Resource:
                   - !GetAtt DataBucket.Arn
                   - !Sub "${DataBucket.Arn}/*"
+              - Sid: KmsForS3StaticUploads
+                Effect: Allow
+                Action:
+                  - kms:GenerateDataKey
+                  - kms:Decrypt
+                Resource: !GetAtt EnvKmsKey.Arn
+                Condition:
+                  StringEquals:
+                    "kms:ViaService": !Sub "s3.${AWS::Region}.amazonaws.com"
               - Sid: ManageEnvAppCompute
                 Effect: Allow
                 Action:
