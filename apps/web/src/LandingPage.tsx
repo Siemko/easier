@@ -40,7 +40,20 @@ export function LandingPage(props: {
   const [showAuthModal, setShowAuthModal] = createSignal(false);
   const [mcpTab, setMcpTab] = createSignal<"opencode" | "claude" | "cli">("opencode");
   const [copied, setCopied] = createSignal(false);
+  const [installOs, setInstallOs] = createSignal<"unix" | "win">("unix");
+  const [copiedInstall, setCopiedInstall] = createSignal(false);
   const [demoAccess, setDemoAccess] = createSignal<"restricted" | "org" | "public">("restricted");
+
+  const installCmd = () =>
+    installOs() === "unix"
+      ? "curl -fsSL https://easier.sh/install.sh | sh"
+      : "irm https://easier.sh/install.ps1 | iex";
+
+  const copyInstall = () => {
+    void navigator.clipboard?.writeText(installCmd());
+    setCopiedInstall(true);
+    setTimeout(() => setCopiedInstall(false), 1800);
+  };
 
   const activeSnippet = () =>
     mcpTab() === "opencode" ? OPENCODE_CONFIG : mcpTab() === "claude" ? CLAUDE_CONFIG : CLI_SNIPPET;
@@ -91,6 +104,22 @@ export function LandingPage(props: {
           <a href="#mcp" class="lp-btn-outline lp-btn-md">
             Connect MCP server
           </a>
+        </div>
+
+        {/* One-line CLI Install Bar (macOS/Linux + Windows) */}
+        <div class="lp-install-bar">
+          <div class="lp-tabs">
+            <button class={`lp-tab ${installOs() === "unix" ? "active" : ""}`} onClick={() => setInstallOs("unix")}>
+              macOS / Linux
+            </button>
+            <button class={`lp-tab ${installOs() === "win" ? "active" : ""}`} onClick={() => setInstallOs("win")}>
+              Windows
+            </button>
+          </div>
+          <code class="lp-install-cmd">{installCmd()}</code>
+          <button class="lp-copy-btn" onClick={copyInstall}>
+            {copiedInstall() ? "Copied" : "Copy"}
+          </button>
         </div>
 
         {/* Interactive Product Preview (Terminal + Google-Doc Share Control) */}
