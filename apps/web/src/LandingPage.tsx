@@ -18,8 +18,11 @@ const CLAUDE_CONFIG = `claude mcp add easier \\
   -e EASIER_AGENT_EMAIL=you@company.com \\
   -- bun apps/mcp/src/index.ts`;
 
-const CLI_SNIPPET = `# Install standalone binary
+const CLI_SNIPPET = `# macOS / Linux
 curl -fsSL https://easier.sh/install.sh | sh
+
+# Windows (PowerShell)
+irm https://easier.sh/install.ps1 | iex
 
 # Deploy & share like a Google Doc
 easier login --email you@company.com

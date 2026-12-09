@@ -27,6 +27,7 @@ jobs:
           bun build apps/cli/src/index.ts --compile --target=bun-darwin-x64 --outfile=release-assets/easier-darwin-x64
           bun build apps/cli/src/index.ts --compile --target=bun-linux-arm64 --outfile=release-assets/easier-linux-arm64
           bun build apps/cli/src/index.ts --compile --target=bun-linux-x64 --outfile=release-assets/easier-linux-x64
+          bun build apps/cli/src/index.ts --compile --target=bun-windows-x64 --outfile=release-assets/easier-windows-x64.exe
 
       - name: Bundle npm-ready CLI & MCP ESM artifacts
         run: |
