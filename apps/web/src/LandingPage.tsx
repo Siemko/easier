@@ -18,12 +18,13 @@ const CLAUDE_CONFIG = `claude mcp add easier \\
   -e EASIER_AGENT_EMAIL=you@company.com \\
   -- bun apps/mcp/src/index.ts`;
 
-const CLI_SNIPPET = `easier login --email you@company.com
-easier deploy ./sprint-board
-# -> https://sprint-board.apps.easier.sh (Private)
+const CLI_SNIPPET = `# Install standalone binary
+curl -fsSL https://easier.sh/install.sh | sh
 
-easier share sprint-board alice@company.com
-easier share sprint-board --org`;
+# Deploy & share like a Google Doc
+easier login --email you@company.com
+easier deploy ./sprint-board
+easier share sprint-board alice@company.com`;
 
 export function LandingPage(props: {
   readonly loginEmail: string;
