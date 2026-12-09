@@ -2,7 +2,8 @@ import { Database } from "bun:sqlite";
 import { createHmac } from "node:crypto";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { extname, join, normalize, relative } from "node:path";
+import { PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { CONTROL_PLANE_TABLES } from "@easier/db";
 import type { AppRole, Visibility } from "@easier/schema";
 import { parseEnvSchema, scanTextForSecrets } from "@easier/varlock-bridge";
@@ -112,8 +113,38 @@ export function createControlPlaneHandler(
     return null;
   };
 
-  const appUrlFor = (hostname: string) => `http://${hostname}:${config.iapPort}`;
+  const appUrlFor = (hostname: string) =>
+    hostname.endsWith(".localhost") ? `http://${hostname}:${config.iapPort}` : `https://${hostname}`;
   const approvalUrlFor = (approvalId: string) => `${config.webOrigin}/?approve=${encodeURIComponent(approvalId)}`;
+
+  const s3Bucket = process.env["EASIER_S3_BUCKET"] ?? "";
+  const s3Client = s3Bucket ? new S3Client({ region: process.env["AWS_REGION"] ?? "eu-west-1" }) : null;
+
+  const syncReleaseToS3 = async (appId: string, releaseId: string, files: Record<string, string>) => {
+    if (!s3Client || !s3Bucket) return;
+    const mimeFor = (p: string) => {
+      switch (extname(p).toLowerCase()) {
+        case ".html": case ".htm": return "text/html; charset=utf-8";
+        case ".js": case ".mjs": return "application/javascript; charset=utf-8";
+        case ".css": return "text/css; charset=utf-8";
+        case ".json": return "application/json; charset=utf-8";
+        case ".svg": return "image/svg+xml";
+        default: return "application/octet-stream";
+      }
+    };
+    for (const [rawRel, content] of Object.entries(files)) {
+      const cleaned = normalize(rawRel).replace(/^(\.\.[/\\])+/, "").replace(/^[/\\]+/, "");
+      if (!cleaned || cleaned.includes("..")) continue;
+      await s3Client.send(
+        new PutObjectCommand({
+          Bucket: s3Bucket,
+          Key: `apps/${appId}/static/${releaseId}/${cleaned}`,
+          Body: content,
+          ContentType: mimeFor(cleaned),
+        }),
+      );
+    }
+  };
 
   const issueCallbackRedirect = (
     appHostname: string,
@@ -572,6 +603,7 @@ export function createControlPlaneHandler(
         actorType: session.actorType,
         parsedEnvSchema,
       });
+      await syncReleaseToS3(updatedApp.id, release.id, body.files);
       sse.broadcast({ type: "route.upsert", route: store.buildRouteRecord(updatedApp) });
       sse.broadcast({ type: "acl.upsert", acl: store.buildAclRecord(updatedApp) });
 
@@ -627,6 +659,7 @@ export function createControlPlaneHandler(
           actorType: session.actorType,
           parsedEnvSchema,
         });
+        await syncReleaseToS3(updatedApp.id, release.id, files);
         sse.broadcast({ type: "route.upsert", route: store.buildRouteRecord(updatedApp) });
         sse.broadcast({ type: "acl.upsert", acl: store.buildAclRecord(updatedApp) });
         return withCors(
@@ -686,6 +719,7 @@ export function createControlPlaneHandler(
           actorType: "git",
           parsedEnvSchema,
         });
+        await syncReleaseToS3(updatedApp.id, release.id, files);
         sse.broadcast({ type: "route.upsert", route: store.buildRouteRecord(updatedApp) });
         sse.broadcast({ type: "acl.upsert", acl: store.buildAclRecord(updatedApp) });
         return withCors(

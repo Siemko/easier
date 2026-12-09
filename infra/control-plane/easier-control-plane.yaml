@@ -194,6 +194,19 @@ Resources:
                 Action:
                   - sts:AssumeRole
                 Resource: !Sub "arn:aws:iam::${AWS::AccountId}:role/EasierControlPlaneRole-${EnvId}"
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                  - s3:ListBucket
+                Resource:
+                  - !Sub "arn:aws:s3:::easier-${EnvId}-${AWS::AccountId}-data"
+                  - !Sub "arn:aws:s3:::easier-${EnvId}-${AWS::AccountId}-data/*"
+              - Effect: Allow
+                Action:
+                  - kms:GenerateDataKey
+                  - kms:Decrypt
+                Resource: "*"
 
   CpTaskDefinition:
     Type: AWS::ECS::TaskDefinition
@@ -225,6 +238,8 @@ Resources:
               Value: !Sub "postgresql://easier_admin:${DbMasterPassword}@${ControlPlaneDbCluster.Endpoint.Address}:5432/easier?sslmode=require"
             - Name: EASIER_DEV_DIR
               Value: "/tmp/easier-dev"
+            - Name: EASIER_S3_BUCKET
+              Value: !Sub "easier-${EnvId}-${AWS::AccountId}-data"
             - Name: EASIER_APP_DOMAIN
               Value: "apps.easier.sh"
             - Name: WEB_ORIGIN
