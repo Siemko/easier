@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
 
 type runningProc struct {
@@ -28,15 +30,19 @@ type runningProc struct {
 
 type Manager struct {
 	storageDir string
+	s3Bucket   string
+	s3Client   *s3.Client
 	mu         sync.Mutex
 	procs      map[string]*runningProc
 	// Per-app FIFO semaphore for single-writer SQLite serialization (RFC-002 §5.2)
 	sqliteLocks map[string]chan struct{}
 }
 
-func NewManager(storageDir string) *Manager {
+func NewManager(storageDir, s3Bucket string, s3Client *s3.Client) *Manager {
 	return &Manager{
 		storageDir:  storageDir,
+		s3Bucket:    s3Bucket,
+		s3Client:    s3Client,
 		procs:       make(map[string]*runningProc),
 		sqliteLocks: make(map[string]chan struct{}),
 	}
@@ -93,6 +99,11 @@ func (m *Manager) EnsureRunning(ctx context.Context, appID, releaseID string) (i
 	m.mu.Unlock()
 
 	releaseDir := filepath.Join(m.storageDir, "apps", appID, "releases", releaseID)
+	if _, err := os.Stat(releaseDir); os.IsNotExist(err) && m.s3Bucket != "" && m.s3Client != nil {
+		if err := m.downloadReleaseFromS3(ctx, appID, releaseID, releaseDir); err != nil {
+			return 0, fmt.Errorf("failed downloading release from S3: %w", err)
+		}
+	}
 	cmdName, cmdArgs, err := detectCommand(releaseDir)
 	if err != nil {
 		return 0, err
@@ -173,6 +184,50 @@ func (m *Manager) EnsureRunning(ctx context.Context, appID, releaseID string) (i
 		return 0, err
 	}
 	return port, nil
+}
+
+func (m *Manager) downloadReleaseFromS3(ctx context.Context, appID, releaseID, destDir string) error {
+	prefix := fmt.Sprintf("apps/%s/releases/%s/", appID, releaseID)
+	listed, err := m.s3Client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+		Bucket: &m.s3Bucket,
+		Prefix: &prefix,
+	})
+	if err != nil {
+		return err
+	}
+	if len(listed.Contents) == 0 {
+		return fmt.Errorf("no objects found at s3://%s/%s", m.s3Bucket, prefix)
+	}
+	if err := os.MkdirAll(destDir, 0o755); err != nil {
+		return err
+	}
+	for _, obj := range listed.Contents {
+		if obj.Key == nil {
+			continue
+		}
+		rel := strings.TrimPrefix(*obj.Key, prefix)
+		if rel == "" || strings.Contains(rel, "..") {
+			continue
+		}
+		out, err := m.s3Client.GetObject(ctx, &s3.GetObjectInput{
+			Bucket: &m.s3Bucket,
+			Key:    obj.Key,
+		})
+		if err != nil {
+			return err
+		}
+		data, err := io.ReadAll(out.Body)
+		_ = out.Body.Close()
+		if err != nil {
+			return err
+		}
+		targetPath := filepath.Join(destDir, rel)
+		_ = os.MkdirAll(filepath.Dir(targetPath), 0o755)
+		if err := os.WriteFile(targetPath, data, 0o644); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func detectCommand(releaseDir string) (string, []string, error) {

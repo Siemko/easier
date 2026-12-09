@@ -174,8 +174,14 @@ export function createControlPlaneHandler(
   const s3Bucket = process.env["EASIER_S3_BUCKET"] ?? "";
   const s3Client = s3Bucket ? new S3Client({ region: process.env["AWS_REGION"] ?? "eu-west-1" }) : null;
 
-  const syncReleaseToS3 = async (appId: string, releaseId: string, files: Record<string, string>) => {
+  const syncReleaseToS3 = async (
+    appId: string,
+    releaseId: string,
+    files: Record<string, string>,
+    runtimeTier: "static" | "serverless" | "container" = "static",
+  ) => {
     if (!s3Client || !s3Bucket) return;
+    const prefixDir = runtimeTier === "static" ? "static" : "releases";
     const mimeFor = (p: string) => {
       switch (extname(p).toLowerCase()) {
         case ".html": case ".htm": return "text/html; charset=utf-8";
@@ -192,7 +198,7 @@ export function createControlPlaneHandler(
       await s3Client.send(
         new PutObjectCommand({
           Bucket: s3Bucket,
-          Key: `apps/${appId}/static/${releaseId}/${cleaned}`,
+          Key: `apps/${appId}/${prefixDir}/${releaseId}/${cleaned}`,
           Body: content,
           ContentType: mimeFor(cleaned),
         }),
@@ -680,7 +686,7 @@ export function createControlPlaneHandler(
         actorType: session.actorType,
         parsedEnvSchema,
       });
-      await syncReleaseToS3(updatedApp.id, release.id, body.files);
+      await syncReleaseToS3(updatedApp.id, release.id, body.files, updatedApp.runtime_tier);
       sse.broadcast({ type: "route.upsert", route: store.buildRouteRecord(updatedApp) });
       sse.broadcast({ type: "acl.upsert", acl: await store.buildAclRecord(updatedApp) });
 
@@ -736,7 +742,7 @@ export function createControlPlaneHandler(
           actorType: session.actorType,
           parsedEnvSchema,
         });
-        await syncReleaseToS3(updatedApp.id, release.id, files);
+        await syncReleaseToS3(updatedApp.id, release.id, files, updatedApp.runtime_tier);
         sse.broadcast({ type: "route.upsert", route: store.buildRouteRecord(updatedApp) });
         sse.broadcast({ type: "acl.upsert", acl: await store.buildAclRecord(updatedApp) });
         return withCors(
@@ -802,7 +808,7 @@ export function createControlPlaneHandler(
           actorType: "git",
           parsedEnvSchema,
         });
-        await syncReleaseToS3(updatedApp.id, release.id, files);
+        await syncReleaseToS3(updatedApp.id, release.id, files, updatedApp.runtime_tier);
         sse.broadcast({ type: "route.upsert", route: store.buildRouteRecord(updatedApp) });
         sse.broadcast({ type: "acl.upsert", acl: await store.buildAclRecord(updatedApp) });
         return withCors(

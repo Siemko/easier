@@ -298,6 +298,10 @@ Resources:
           FromPort: 2049
           ToPort: 2049
           SourceSecurityGroupId: !Ref AppComputeSecurityGroup
+        - IpProtocol: tcp
+          FromPort: 2049
+          ToPort: 2049
+          SourceSecurityGroupId: !Ref IapSecurityGroup
 
   # 5. Encrypted Amazon EFS (Elastic Throughput — $0 idle, per-app POSIX Access Points)
   EnvEfsFileSystem:
@@ -486,10 +490,19 @@ Resources:
         OperatingSystemFamily: LINUX
       ExecutionRoleArn: !GetAtt IapExecutionRole.Arn
       TaskRoleArn: !GetAtt IapTaskRole.Arn
+      Volumes:
+        - Name: easier-efs
+          EFSVolumeConfiguration:
+            FilesystemId: !Ref EnvEfsFileSystem
+            TransitEncryption: ENABLED
       ContainerDefinitions:
         - Name: easier-iap
           Image: !Ref IapImageUri
           Essential: true
+          MountPoints:
+            - SourceVolume: easier-efs
+              ContainerPath: /data
+              ReadOnly: false
           PortMappings:
             - ContainerPort: 8080
               Protocol: tcp
@@ -500,6 +513,8 @@ Resources:
               Value: !Ref EnvId
             - Name: EASIER_S3_BUCKET
               Value: !Ref DataBucket
+            - Name: EASIER_STORAGE_DIR
+              Value: "/data"
             - Name: CONTROL_PLANE_URL
               Value: !Ref ControlPlaneUrl
             - Name: EASIER_SECURE_COOKIES

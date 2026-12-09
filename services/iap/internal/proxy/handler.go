@@ -66,7 +66,7 @@ func NewServer(cfg Config, store *state.Store, keyring *iapcrypto.Keyring) *Serv
 		cfg:     cfg,
 		store:   store,
 		keyring: keyring,
-		runtime: iapruntime.NewManager(cfg.StorageDir),
+		runtime: iapruntime.NewManager(cfg.StorageDir, cfg.S3Bucket, cfg.S3Client),
 	}
 }
 
