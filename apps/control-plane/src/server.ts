@@ -1,7 +1,8 @@
 import { Database } from "bun:sqlite";
 import { createHmac } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, relative } from "node:path";
 import { CONTROL_PLANE_TABLES } from "@easier/db";
 import type { AppRole, Visibility } from "@easier/schema";
 import { parseEnvSchema, scanTextForSecrets } from "@easier/varlock-bridge";
@@ -54,6 +55,42 @@ function htmlResponse(html: string, status = 200, extraHeaders?: Record<string, 
       ...extraHeaders,
     },
   });
+}
+
+const SKIP_DIRS = new Set([".git", "node_modules", "__MACOSX", ".turbo", ".easier-dev", ".venv"]);
+
+function collectDirFiles(rootDir: string): Record<string, string> {
+  const files: Record<string, string> = {};
+  const walk = (dir: string) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (SKIP_DIRS.has(entry.name) || entry.name === ".DS_Store") continue;
+      if (entry.name === ".env" || entry.name.startsWith(".env.local") || entry.name.endsWith(".local")) {
+        continue;
+      }
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (entry.isFile()) {
+        const rel = relative(rootDir, full).replaceAll("\\", "/");
+        files[rel] = readFileSync(full, "utf8");
+      }
+    }
+  };
+  walk(rootDir);
+
+  // If a zip wrapped everything inside a single top-level folder (e.g. my-app/index.html), unwrap it!
+  const keys = Object.keys(files);
+  if (keys.length > 0 && keys.every((k) => k.includes("/"))) {
+    const firstSegment = keys[0]!.split("/")[0]!;
+    if (keys.every((k) => k.startsWith(`${firstSegment}/`))) {
+      const unwrapped: Record<string, string> = {};
+      for (const [k, v] of Object.entries(files)) {
+        unwrapped[k.slice(firstSegment.length + 1)] = v;
+      }
+      return unwrapped;
+    }
+  }
+  return files;
 }
 
 export function createControlPlaneHandler(
@@ -459,6 +496,116 @@ export function createControlPlaneHandler(
         }),
         reqOrigin,
       );
+    }
+
+    // 7b. Zip Archive Deploy (POST /v1/apps/:id/deploy-zip)
+    const deployZipMatch = path.match(/^\/v1\/apps\/([^/]+)\/deploy-zip$/);
+    if (req.method === "POST" && deployZipMatch) {
+      const appKey = deployZipMatch[1]!;
+      const app = store.getAppById(appKey) ?? store.getAppBySlug(appKey);
+      if (!app) return withCors(jsonResponse({ error: "app_not_found" }, 404), reqOrigin);
+      if (!store.canEdit(app, session.user)) return withCors(jsonResponse({ error: "forbidden" }, 403), reqOrigin);
+
+      const bytes = new Uint8Array(await req.arrayBuffer());
+      if (bytes.byteLength === 0) return withCors(jsonResponse({ error: "empty_zip" }, 400), reqOrigin);
+
+      const tmpDir = mkdtempSync(join(tmpdir(), "easier-zip-"));
+      try {
+        const zipPath = join(tmpDir, "upload.zip");
+        const outDir = join(tmpDir, "extracted");
+        writeFileSync(zipPath, bytes);
+        const proc = Bun.spawnSync(["unzip", "-q", "-o", zipPath, "-d", outDir]);
+        if (proc.exitCode !== 0) {
+          return withCors(jsonResponse({ error: "invalid_zip_archive" }, 400), reqOrigin);
+        }
+        const files = collectDirFiles(outDir);
+        if (Object.keys(files).length === 0) {
+          return withCors(jsonResponse({ error: "no_deployable_files_in_zip" }, 400), reqOrigin);
+        }
+
+        const allFindings: Array<{ file: string; pattern: string; line: number }> = [];
+        for (const [filePath, content] of Object.entries(files)) {
+          for (const f of scanTextForSecrets(content)) {
+            allFindings.push({ file: filePath, pattern: f.pattern, line: f.line });
+          }
+        }
+        if (allFindings.length > 0) {
+          return withCors(jsonResponse({ error: "secret_leak_detected", findings: allFindings }, 422), reqOrigin);
+        }
+
+        const parsedEnvSchema = files[".env.schema"] ? parseEnvSchema(files[".env.schema"]!) : undefined;
+        const { app: updatedApp, release } = store.deployStaticRelease(app, session.user, files, {
+          actorType: session.actorType,
+          parsedEnvSchema,
+        });
+        sse.broadcast({ type: "route.upsert", route: store.buildRouteRecord(updatedApp) });
+        sse.broadcast({ type: "acl.upsert", acl: store.buildAclRecord(updatedApp) });
+        return withCors(
+          jsonResponse({ app: { ...updatedApp, url: appUrlFor(updatedApp.hostname) }, release }),
+          reqOrigin,
+        );
+      } finally {
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    }
+
+    // 7c. GitHub Repo Deploy (POST /v1/apps/:id/deploy-github)
+    const deployGitMatch = path.match(/^\/v1\/apps\/([^/]+)\/deploy-github$/);
+    if (req.method === "POST" && deployGitMatch) {
+      const appKey = deployGitMatch[1]!;
+      const app = store.getAppById(appKey) ?? store.getAppBySlug(appKey);
+      if (!app) return withCors(jsonResponse({ error: "app_not_found" }, 404), reqOrigin);
+      if (!store.canEdit(app, session.user)) return withCors(jsonResponse({ error: "forbidden" }, 403), reqOrigin);
+
+      const body = (await req.json().catch(() => null)) as { repo_url?: string; branch?: string } | null;
+      const repoUrl = body?.repo_url?.trim() ?? "";
+      if (!/^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(\.git)?\/?$/.test(repoUrl)) {
+        return withCors(jsonResponse({ error: "invalid_github_url", message: "Provide a valid https://github.com/owner/repo URL" }, 400), reqOrigin);
+      }
+
+      const tmpDir = mkdtempSync(join(tmpdir(), "easier-git-"));
+      try {
+        const cloneArgs = ["git", "clone", "--depth", "1"];
+        if (body?.branch?.trim()) {
+          cloneArgs.push("--branch", body.branch.trim());
+        }
+        cloneArgs.push(repoUrl, join(tmpDir, "repo"));
+        const proc = Bun.spawnSync(cloneArgs);
+        if (proc.exitCode !== 0) {
+          return withCors(
+            jsonResponse({ error: "git_clone_failed", message: proc.stderr.toString().slice(0, 400) }, 400),
+            reqOrigin,
+          );
+        }
+        const files = collectDirFiles(join(tmpDir, "repo"));
+        if (Object.keys(files).length === 0) {
+          return withCors(jsonResponse({ error: "no_deployable_files_in_repo" }, 400), reqOrigin);
+        }
+
+        const allFindings: Array<{ file: string; pattern: string; line: number }> = [];
+        for (const [filePath, content] of Object.entries(files)) {
+          for (const f of scanTextForSecrets(content)) {
+            allFindings.push({ file: filePath, pattern: f.pattern, line: f.line });
+          }
+        }
+        if (allFindings.length > 0) {
+          return withCors(jsonResponse({ error: "secret_leak_detected", findings: allFindings }, 422), reqOrigin);
+        }
+
+        const parsedEnvSchema = files[".env.schema"] ? parseEnvSchema(files[".env.schema"]!) : undefined;
+        const { app: updatedApp, release } = store.deployStaticRelease(app, session.user, files, {
+          actorType: "git",
+          parsedEnvSchema,
+        });
+        sse.broadcast({ type: "route.upsert", route: store.buildRouteRecord(updatedApp) });
+        sse.broadcast({ type: "acl.upsert", acl: store.buildAclRecord(updatedApp) });
+        return withCors(
+          jsonResponse({ app: { ...updatedApp, url: appUrlFor(updatedApp.hostname) }, release }),
+          reqOrigin,
+        );
+      } finally {
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
     }
 
     // App status, rollback, env-schema, config, logs

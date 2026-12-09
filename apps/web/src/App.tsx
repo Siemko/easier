@@ -30,6 +30,7 @@ export function App() {
   const highlightedApprovalId = new URLSearchParams(window.location.search).get("approve");
 
   const [newSlug, setNewSlug] = createSignal("team-kpi-pulse");
+  const [githubUrl, setGithubUrl] = createSignal("");
   const [isDragging, setIsDragging] = createSignal(false);
 
   const [selectedApp, setSelectedApp] = createSignal<AppSummary | null>(null);
@@ -151,13 +152,79 @@ export function App() {
 
   const handleFileList = async (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
+
+    // 1. Single .zip archive -> POST directly to /deploy-zip
+    if (fileList.length === 1 && fileList[0]!.name.toLowerCase().endsWith(".zip")) {
+      const zipFile = fileList[0]!;
+      const slug = newSlug() || zipFile.name.replace(/\.zip$/i, "");
+      setErrorMsg("");
+      setStatusMsg(`Uploading ${zipFile.name}...`);
+      const createRes = await api("/v1/apps", { method: "POST", body: JSON.stringify({ name: slug }) });
+      if (!createRes.ok) {
+        setErrorMsg(`Create app failed: ${await createRes.text()}`);
+        return;
+      }
+      const { app } = (await createRes.json()) as { app: AppSummary };
+      const buf = await zipFile.arrayBuffer();
+      const depRes = await fetch(`${CONTROL_PLANE_URL}/v1/apps/${app.id}/deploy-zip`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token()}`,
+          "Content-Type": "application/zip",
+        },
+        body: buf,
+      });
+      if (!depRes.ok) {
+        setErrorMsg(`Zip deploy failed (${depRes.status}): ${await depRes.text()}`);
+        setStatusMsg("");
+        return;
+      }
+      setStatusMsg(`Live (Private): ${formatAppUrl(app)}`);
+      setSection("my-apps");
+      await refreshAll();
+      return;
+    }
+
+    // 2. Folder upload (webkitdirectory) or multi-file drop
     const files: Record<string, string> = {};
+    const skipSegs = new Set([".git", "node_modules", ".turbo", ".easier-dev", ".venv"]);
     for (const file of Array.from(fileList)) {
-      const text = await file.text();
-      const key = fileList.length === 1 && file.name.endsWith(".html") ? "index.html" : file.name;
-      files[key] = text;
+      const relRaw = (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
+      const parts = relRaw.split("/").filter(Boolean);
+      if (parts.some((p) => skipSegs.has(p))) continue;
+      if (file.name === ".env" || file.name.startsWith(".env.local") || file.name.endsWith(".local")) continue;
+      const relPath = parts.length > 1 ? parts.slice(1).join("/") : file.name;
+      const key = fileList.length === 1 && file.name.endsWith(".html") ? "index.html" : relPath;
+      files[key] = await file.text();
     }
     await deployFiles(newSlug() || "my-prototype", files);
+  };
+
+  const deployGithubRepo = async () => {
+    const repoUrl = githubUrl().trim();
+    if (!repoUrl) return;
+    const inferredSlug = repoUrl.replace(/\/$/, "").split("/").pop()?.replace(/\.git$/, "") || "github-app";
+    const slug = newSlug() === "team-kpi-pulse" ? inferredSlug : newSlug();
+    setErrorMsg("");
+    setStatusMsg(`Cloning & deploying ${repoUrl}...`);
+    const createRes = await api("/v1/apps", { method: "POST", body: JSON.stringify({ name: slug }) });
+    if (!createRes.ok) {
+      setErrorMsg(`Create app failed: ${await createRes.text()}`);
+      return;
+    }
+    const { app } = (await createRes.json()) as { app: AppSummary };
+    const depRes = await api(`/v1/apps/${app.id}/deploy-github`, {
+      method: "POST",
+      body: JSON.stringify({ repo_url: repoUrl }),
+    });
+    if (!depRes.ok) {
+      setErrorMsg(`GitHub deploy failed (${depRes.status}): ${await depRes.text()}`);
+      setStatusMsg("");
+      return;
+    }
+    setGithubUrl("");
+    setStatusMsg(`Live from GitHub (Private): ${formatAppUrl(app)}`);
+    await refreshAll();
   };
 
   const updateVisibility = async (app: AppSummary, visibility: Visibility) => {
@@ -418,7 +485,7 @@ export function App() {
                     <div>
                       <h2 style={{ margin: "0 0 0.25rem", "font-size": "1.05rem" }}>+ New Small Software</h2>
                       <p style={{ margin: 0, color: "var(--text-muted)", "font-size": "0.85rem" }}>
-                        Drop an <code>.html</code> prototype here, or launch a 1-click sample (Private by default).
+                        Drop a <code>.zip</code> or <code>.html</code>, upload a full folder, or deploy a GitHub repo (Private by default).
                       </p>
                     </div>
                     <div style={{ display: "flex", gap: "0.5rem", "align-items": "center", "flex-wrap": "wrap" }}>
@@ -430,14 +497,18 @@ export function App() {
                         style={{ width: "155px" }}
                       />
                       <label class="btn btn-ghost">
-                        Upload HTML
-                        <input type="file" accept=".html,.htm,.css,.js" multiple style={{ display: "none" }} onChange={(e) => void handleFileList(e.currentTarget.files)} />
+                        Upload Zip / Files
+                        <input type="file" accept=".zip,.html,.htm,.css,.js,.ts,.toml" multiple style={{ display: "none" }} onChange={(e) => void handleFileList(e.currentTarget.files)} />
+                      </label>
+                      <label class="btn btn-ghost">
+                        Upload Folder
+                        <input type="file" {...({ webkitdirectory: "", directory: "" } as Record<string, string>)} style={{ display: "none" }} onChange={(e) => void handleFileList(e.currentTarget.files)} />
                       </label>
                       <button
                         class="btn btn-primary"
                         onClick={() => void deployFiles(newSlug() || "team-kpi-pulse", { "index.html": SAMPLE_PROTOTYPE_HTML })}
                       >
-                        Static Prototype
+                        Static Starter
                       </button>
                       <button
                         class="btn btn-green"
@@ -447,9 +518,21 @@ export function App() {
                           })
                         }
                       >
-                        Full-Stack SQLite
+                        SQLite Starter
                       </button>
                     </div>
+                  </div>
+                  <div style={{ display: "flex", gap: "0.5rem", "margin-top": "0.85rem", "padding-top": "0.85rem", "border-top": "1px solid var(--border)" }}>
+                    <input
+                      class="input"
+                      style={{ flex: 1 }}
+                      value={githubUrl()}
+                      onInput={(e) => setGithubUrl(e.currentTarget.value)}
+                      placeholder="https://github.com/owner/repo (public repo quick deploy)"
+                    />
+                    <button class="btn btn-ghost" onClick={() => void deployGithubRepo()}>
+                      Deploy GitHub Repo
+                    </button>
                   </div>
                 </section>
               </Show>
