@@ -1,6 +1,6 @@
 import { CONTROL_PLANE_TABLES } from "@easier/db";
 import type { AppRole, Visibility } from "@easier/schema";
-import { scanTextForSecrets } from "@easier/varlock-bridge";
+import { parseEnvSchema, scanTextForSecrets } from "@easier/varlock-bridge";
 import { renderLoginPage, renderRequestAccessPage } from "./auth-pages.ts";
 import type { IapSseHub } from "./sse.ts";
 import type { ControlPlaneStore, UserRecord } from "./store.ts";
@@ -71,6 +71,7 @@ export function createControlPlaneHandler(
   };
 
   const appUrlFor = (hostname: string) => `http://${hostname}:${config.iapPort}`;
+  const approvalUrlFor = (approvalId: string) => `${config.webOrigin}/?approve=${encodeURIComponent(approvalId)}`;
 
   const issueCallbackRedirect = (
     appHostname: string,
@@ -158,7 +159,7 @@ export function createControlPlaneHandler(
       });
     }
 
-    // 4. Auth Broker Browser Flows (GET/POST /auth/authorize, /auth/request-access, /auth/logout)
+    // 4. Auth Broker Browser Flows
     if (path === "/auth/authorize" && req.method === "GET") {
       const appId = url.searchParams.get("app") ?? "";
       const returnTo = url.searchParams.get("return_to") ?? "/";
@@ -250,7 +251,7 @@ export function createControlPlaneHandler(
       });
     }
 
-    // 5. Dev / CLI Login API
+    // 5. Dev / CLI / Agent Login API
     if (req.method === "POST" && path === "/v1/auth/login") {
       const body = (await req.json().catch(() => null)) as {
         email?: string;
@@ -264,7 +265,7 @@ export function createControlPlaneHandler(
       const token = store.createToken(user.id, body.actor_type ?? "human");
       return withCors(
         jsonResponse(
-          { token, user },
+          { token, user, actor_type: body.actor_type ?? "human" },
           200,
           { "Set-Cookie": `easier_cp_sess=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax` },
         ),
@@ -272,7 +273,7 @@ export function createControlPlaneHandler(
       );
     }
 
-    // All routes below require authenticated user
+    // Authenticated routes
     const session = resolveSessionUser(req);
     if (!session) {
       return withCors(jsonResponse({ error: "unauthorized" }, 401), reqOrigin);
@@ -280,6 +281,43 @@ export function createControlPlaneHandler(
 
     if (req.method === "GET" && path === "/v1/me") {
       return withCors(jsonResponse({ user: session.user, actor_type: session.actorType }), reqOrigin);
+    }
+
+    // Environments & Connectors discovery (for CLI & MCP agents)
+    if (req.method === "GET" && path === "/v1/environments") {
+      return withCors(
+        jsonResponse({
+          environments: [
+            {
+              id: "local",
+              slug: "local-dev",
+              ownership: "hosted",
+              app_domain: store.appDomain,
+              default_runtime: "auto",
+              egress_preset: "lite-proxy",
+              policy: {
+                default_visibility: "restricted",
+                allow_public_links: true,
+                require_human_approval_for_agent_share: true,
+                per_app_hard_limit_usd: 25,
+              },
+              connectors: [],
+            },
+          ],
+        }),
+        reqOrigin,
+      );
+    }
+
+    if (req.method === "GET" && path === "/v1/connectors") {
+      return withCors(
+        jsonResponse({
+          env_id: "local",
+          connectors: [],
+          note: "Managed Connectors (http-proxy, postgres-proxy, s3-prefix) are configured per Environment in BYOC/Enterprise (RFC-003).",
+        }),
+        reqOrigin,
+      );
     }
 
     // 6. Apps List & Create
@@ -304,12 +342,15 @@ export function createControlPlaneHandler(
       sse.broadcast({ type: "route.upsert", route: store.buildRouteRecord(app) });
       sse.broadcast({ type: "acl.upsert", acl: store.buildAclRecord(app) });
       return withCors(
-        jsonResponse({ app: { ...app, url: appUrlFor(app.hostname), grants: store.getGrants(app.id) }, created }, created ? 201 : 200),
+        jsonResponse(
+          { app: { ...app, url: appUrlFor(app.hostname), grants: store.getGrants(app.id) }, created },
+          created ? 201 : 200,
+        ),
         reqOrigin,
       );
     }
 
-    // 7. Static Fast-Path Deploy (with server-side Varlock secret scan!)
+    // 7. Static Fast-Path Deploy (with server-side Varlock secret scan + .env.schema extraction!)
     const deployMatch = path.match(/^\/v1\/apps\/([^/]+)\/deploy-static$/);
     if (req.method === "POST" && deployMatch) {
       const appKey = deployMatch[1]!;
@@ -322,7 +363,6 @@ export function createControlPlaneHandler(
         return withCors(jsonResponse({ error: "files map required" }, 400), reqOrigin);
       }
 
-      // Server-side Varlock secret scan defense-in-depth (RFC-003 §3)
       const allFindings: Array<{ file: string; pattern: string; line: number }> = [];
       for (const [filePath, content] of Object.entries(body.files)) {
         for (const f of scanTextForSecrets(content)) {
@@ -343,20 +383,115 @@ export function createControlPlaneHandler(
         );
       }
 
-      const { app: updatedApp, release } = store.deployStaticRelease(app, session.user, body.files);
+      const rawEnvSchema = body.files[".env.schema"];
+      const parsedEnvSchema = rawEnvSchema ? parseEnvSchema(rawEnvSchema) : undefined;
+
+      const { app: updatedApp, release } = store.deployStaticRelease(app, session.user, body.files, {
+        actorType: session.actorType,
+        parsedEnvSchema,
+      });
       sse.broadcast({ type: "route.upsert", route: store.buildRouteRecord(updatedApp) });
       sse.broadcast({ type: "acl.upsert", acl: store.buildAclRecord(updatedApp) });
+
+      const envSummary = store.getEnvSchemaSummary(updatedApp);
 
       return withCors(
         jsonResponse({
           app: { ...updatedApp, url: appUrlFor(updatedApp.hostname), grants: store.getGrants(updatedApp.id) },
           release,
+          missing_required_env: envSummary.missing_required,
         }),
         reqOrigin,
       );
     }
 
-    // 8. Sharing (GET & PUT /v1/apps/:id/shares)
+    // App status, rollback, env-schema, config, logs
+    const statusMatch = path.match(/^\/v1\/apps\/([^/]+)\/status$/);
+    if (req.method === "GET" && statusMatch) {
+      const appKey = statusMatch[1]!;
+      const app = store.getAppById(appKey) ?? store.getAppBySlug(appKey);
+      if (!app) return withCors(jsonResponse({ error: "app_not_found" }, 404), reqOrigin);
+      if (!store.evaluateUserRole(app, session.user)) return withCors(jsonResponse({ error: "forbidden" }, 403), reqOrigin);
+      return withCors(
+        jsonResponse({
+          app: { ...app, url: appUrlFor(app.hostname) },
+          grants: store.getGrants(app.id),
+          releases: store.listReleases(app.id),
+          env_schema: store.getEnvSchemaSummary(app),
+        }),
+        reqOrigin,
+      );
+    }
+
+    const rollbackMatch = path.match(/^\/v1\/apps\/([^/]+)\/rollback$/);
+    if (req.method === "POST" && rollbackMatch) {
+      const appKey = rollbackMatch[1]!;
+      const app = store.getAppById(appKey) ?? store.getAppBySlug(appKey);
+      if (!app) return withCors(jsonResponse({ error: "app_not_found" }, 404), reqOrigin);
+      if (!store.canEdit(app, session.user)) return withCors(jsonResponse({ error: "forbidden" }, 403), reqOrigin);
+      const body = (await req.json().catch(() => ({}))) as { release_id?: string };
+      try {
+        const { app: updatedApp, release } = store.rollbackRelease(app, session.user, session.actorType, body.release_id);
+        sse.broadcast({ type: "route.upsert", route: store.buildRouteRecord(updatedApp) });
+        return withCors(jsonResponse({ app: { ...updatedApp, url: appUrlFor(updatedApp.hostname) }, release }), reqOrigin);
+      } catch (err) {
+        return withCors(jsonResponse({ error: err instanceof Error ? err.message : "rollback_failed" }, 400), reqOrigin);
+      }
+    }
+
+    const envSchemaMatch = path.match(/^\/v1\/apps\/([^/]+)\/env-schema$/);
+    if (req.method === "GET" && envSchemaMatch) {
+      const appKey = envSchemaMatch[1]!;
+      const app = store.getAppById(appKey) ?? store.getAppBySlug(appKey);
+      if (!app) return withCors(jsonResponse({ error: "app_not_found" }, 404), reqOrigin);
+      if (!store.canEdit(app, session.user)) return withCors(jsonResponse({ error: "forbidden" }, 403), reqOrigin);
+      return withCors(jsonResponse({ app_id: app.id, slug: app.slug, ...store.getEnvSchemaSummary(app) }), reqOrigin);
+    }
+
+    const configMatch = path.match(/^\/v1\/apps\/([^/]+)\/config$/);
+    if (req.method === "PUT" && configMatch) {
+      const appKey = configMatch[1]!;
+      const app = store.getAppById(appKey) ?? store.getAppBySlug(appKey);
+      if (!app) return withCors(jsonResponse({ error: "app_not_found" }, 404), reqOrigin);
+      if (!store.canEdit(app, session.user)) return withCors(jsonResponse({ error: "forbidden" }, 403), reqOrigin);
+      const body = (await req.json().catch(() => null)) as { vars?: Record<string, string> } | null;
+      if (!body?.vars) return withCors(jsonResponse({ error: "vars map required" }, 400), reqOrigin);
+      try {
+        const result = store.setNonSensitiveConfig(app, session.user, session.actorType, body.vars);
+        return withCors(jsonResponse({ ok: true, updated_keys: result.updatedKeys }), reqOrigin);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "config_error";
+        if (msg.startsWith("SENSITIVE_KEYS_BLOCKED:")) {
+          const keys = msg.slice("SENSITIVE_KEYS_BLOCKED:".length).split(",");
+          return withCors(
+            jsonResponse(
+              {
+                error: "sensitive_keys_require_human_channel",
+                blocked_keys: keys,
+                message: `Refused to accept @sensitive variables (${keys.join(", ")}) over config API. Humans must set secrets directly via \`easier env set\` or the Dashboard.`,
+                secrets_url: `${config.webOrigin}/?app=${encodeURIComponent(app.id)}`,
+              },
+              403,
+            ),
+            reqOrigin,
+          );
+        }
+        return withCors(jsonResponse({ error: msg }, 400), reqOrigin);
+      }
+    }
+
+    const logsMatch = path.match(/^\/v1\/apps\/([^/]+)\/logs$/);
+    if (req.method === "GET" && logsMatch) {
+      const appKey = logsMatch[1]!;
+      const app = store.getAppById(appKey) ?? store.getAppBySlug(appKey);
+      if (!app) return withCors(jsonResponse({ error: "app_not_found" }, 404), reqOrigin);
+      if (!store.canEdit(app, session.user)) return withCors(jsonResponse({ error: "forbidden" }, 403), reqOrigin);
+      const limit = Number(url.searchParams.get("limit") ?? 50);
+      const logs = store.listAppLogs(app.id, limit);
+      return withCors(jsonResponse({ app_id: app.id, slug: app.slug, logs }), reqOrigin);
+    }
+
+    // 8. Sharing (GET & PUT /v1/apps/:id/shares) — with Agent Approval Escalation Gate!
     const shareMatch = path.match(/^\/v1\/apps\/([^/]+)\/shares$/);
     if (shareMatch) {
       const appKey = shareMatch[1]!;
@@ -391,15 +526,44 @@ export function createControlPlaneHandler(
 
         if (!body) return withCors(jsonResponse({ error: "invalid_json" }, 400), reqOrigin);
 
-        const updated = store.updateSharing(app.id, session.user, {
-          visibility: body.visibility,
-          upsertGrant: body.grant,
-          removeEmail: body.remove_email,
-        });
+        // RFC-004 §5: Agents cannot unilaterally widen visibility to 'org' or 'public'!
+        const isWidening =
+          body.visibility !== undefined &&
+          body.visibility !== app.visibility &&
+          (body.visibility === "org" || body.visibility === "public");
+
+        if (session.actorType === "agent" && isWidening) {
+          const approval = store.createShareWidenApproval(app, session.user, body.visibility!, body.grant);
+          return withCors(
+            jsonResponse(
+              {
+                status: "approval_required",
+                approval_id: approval.id,
+                approval_url: approvalUrlFor(approval.id),
+                expires_at: approval.expires_at,
+                message: `Human confirmation required before widening '${app.slug}' to '${body.visibility}'. Open the approval link to confirm.`,
+              },
+              202,
+            ),
+            reqOrigin,
+          );
+        }
+
+        const updated = store.updateSharing(
+          app.id,
+          session.user,
+          {
+            visibility: body.visibility,
+            upsertGrant: body.grant,
+            removeEmail: body.remove_email,
+          },
+          session.actorType,
+        );
         sse.broadcast({ type: "acl.upsert", acl: store.buildAclRecord(updated) });
 
         return withCors(
           jsonResponse({
+            status: "applied",
             app_id: updated.id,
             visibility: updated.visibility,
             acl_epoch: updated.acl_epoch,
@@ -420,14 +584,18 @@ export function createControlPlaneHandler(
       if (!store.canEdit(app, session.user)) return withCors(jsonResponse({ error: "forbidden" }, 403), reqOrigin);
 
       const nextState = action === "quarantine" ? "quarantined" : "active";
-      const updated = store.setAppState(app.id, nextState);
+      const updated = store.setAppState(app.id, nextState, session.user.email, session.actorType);
       sse.broadcast({ type: "app.state", app_id: updated.id, state: updated.state });
       return withCors(jsonResponse({ app: { ...updated, url: appUrlFor(updated.hostname) } }), reqOrigin);
     }
 
-    // 10. Pending Access Requests & Approvals
+    // 10. Pending Access Requests & Agent Escalation Approvals
     if (req.method === "GET" && path === "/v1/approvals") {
-      const approvals = store.listPendingApprovalsForOwner(session.user);
+      const approvals = store.listPendingApprovalsForOwner(session.user).map((a) => ({
+        ...a,
+        approval_url: approvalUrlFor(a.id),
+        payload: JSON.parse(a.payload_json),
+      }));
       return withCors(jsonResponse({ approvals }), reqOrigin);
     }
 

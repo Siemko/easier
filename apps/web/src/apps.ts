@@ -20,8 +20,13 @@ export interface ApprovalSummary {
   readonly app_id: string;
   readonly app_slug: string;
   readonly requested_by_email: string;
+  readonly actor_type: "human" | "agent";
   readonly action_kind: string;
   readonly status: string;
+  readonly payload?: {
+    readonly target_visibility?: Visibility;
+    readonly current_visibility?: Visibility;
+  };
 }
 
 export interface UserSummary {

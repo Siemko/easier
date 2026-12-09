@@ -1,9 +1,13 @@
 {
   "name": "@easier/mcp",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "private": true,
   "type": "module",
+  "bin": {
+    "easier-mcp": "./src/index.ts"
+  },
   "scripts": {
+    "start": "bun src/index.ts",
     "build": "tsc --noEmit",
     "typecheck": "tsc --noEmit",
     "test": "bun test",
@@ -12,9 +16,12 @@
   "dependencies": {
     "@easier/schema": "workspace:*",
     "@easier/varlock-bridge": "workspace:*",
-    "effect": "^3.14.0"
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "effect": "^3.14.0",
+    "zod": "^3.24.2"
   },
   "devDependencies": {
+    "@easier/control-plane": "workspace:*",
     "@types/bun": "^1.2.0",
     "typescript": "^5.8.2"
   }

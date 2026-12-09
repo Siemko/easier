@@ -66,7 +66,25 @@ bun install          # Install all workspace dependencies
 bun run build        # Build all 11 Turborepo packages (TS, Solid/Vite, Go IAP & runtime-shim)
 bun run typecheck    # Run tsc --noEmit and go vet ./... across the monorepo
 bun run test         # Run all Bun and Go test suites via Turborepo
-bun run dev          # Start control-plane, Go IAP, and Solid web dashboard in dev mode
+bun run dev          # Start control-plane (:4000), Go IAP (:8080), and Solid web dashboard (:3000)
+```
+
+### Connecting `easier-mcp` to OpenCode / Claude Code
+While `bun run dev` is running, register the stdio MCP server in your agent config:
+
+```json
+{
+  "mcp": {
+    "easier": {
+      "type": "local",
+      "command": ["bun", "/Users/guzik/Developer/private/easier/apps/mcp/src/index.ts"],
+      "environment": {
+        "EASIER_API_URL": "http://localhost:4000",
+        "EASIER_AGENT_EMAIL": "alice@acme.com"
+      }
+    }
+  }
+}
 ```
 
 ---

@@ -11,6 +11,7 @@ import type {
   IapSnapshot,
   Visibility,
 } from "@easier/schema";
+import type { ParsedEnvSchema } from "@easier/varlock-bridge";
 
 export interface UserRecord {
   readonly id: string;
@@ -35,6 +36,9 @@ export interface AppRecord {
   readonly state: AppState;
   readonly active_release_id: string;
   readonly acl_epoch: number;
+  readonly env_schema_json: string | null;
+  readonly env_config_json: string;
+  readonly env_keys_set_json: string;
   readonly created_at: string;
 }
 
@@ -43,6 +47,7 @@ export interface ReleaseRecord {
   readonly app_id: string;
   readonly seq_num: number;
   readonly created_by: string;
+  readonly actor_type: "human" | "agent" | "git";
   readonly source_hash: string;
   readonly file_count: number;
   readonly created_at: string;
@@ -58,6 +63,18 @@ export interface ApprovalRecord {
   readonly action_kind: "share_widen" | "connector_attach" | "access_request" | "app_delete" | "budget_raise";
   readonly payload_json: string;
   readonly status: "pending" | "approved" | "denied" | "expired";
+  readonly expires_at: string | null;
+  readonly created_at: string;
+}
+
+export interface AuditEventRecord {
+  readonly id: string;
+  readonly app_id: string;
+  readonly actor_email: string;
+  readonly actor_type: string;
+  readonly event_type: string;
+  readonly message: string;
+  readonly metadata_json: string;
   readonly created_at: string;
 }
 
@@ -95,6 +112,13 @@ export class ControlPlaneStore {
     this.storageDir = options.storageDir;
     this.appDomain = options.appDomain ?? "localhost";
     this.migrate();
+  }
+
+  private ensureColumn(table: string, col: string, ddl: string): void {
+    const cols = this.db.query(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === col)) {
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${ddl}`);
+    }
   }
 
   private migrate(): void {
@@ -138,6 +162,9 @@ export class ControlPlaneStore {
         state TEXT NOT NULL DEFAULT 'active',
         active_release_id TEXT NOT NULL DEFAULT '',
         acl_epoch INTEGER NOT NULL DEFAULT 1,
+        env_schema_json TEXT,
+        env_config_json TEXT NOT NULL DEFAULT '{}',
+        env_keys_set_json TEXT NOT NULL DEFAULT '[]',
         created_at TEXT NOT NULL
       );
 
@@ -146,6 +173,7 @@ export class ControlPlaneStore {
         app_id TEXT NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
         seq_num INTEGER NOT NULL,
         created_by TEXT NOT NULL REFERENCES users(id),
+        actor_type TEXT NOT NULL DEFAULT 'human',
         source_hash TEXT NOT NULL,
         file_count INTEGER NOT NULL,
         created_at TEXT NOT NULL
@@ -172,9 +200,59 @@ export class ControlPlaneStore {
         payload_json TEXT NOT NULL,
         status TEXT NOT NULL DEFAULT 'pending',
         decided_by TEXT,
+        expires_at TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS audit_events (
+        id TEXT PRIMARY KEY,
+        app_id TEXT NOT NULL,
+        actor_email TEXT NOT NULL,
+        actor_type TEXT NOT NULL,
+        event_type TEXT NOT NULL,
+        message TEXT NOT NULL,
+        metadata_json TEXT NOT NULL DEFAULT '{}',
         created_at TEXT NOT NULL
       );
     `);
+
+    // Smoothly upgrade pre-existing local dev databases created in Increment 2
+    this.ensureColumn("apps", "env_schema_json", "TEXT");
+    this.ensureColumn("apps", "env_config_json", "TEXT NOT NULL DEFAULT '{}'");
+    this.ensureColumn("apps", "env_keys_set_json", "TEXT NOT NULL DEFAULT '[]'");
+    this.ensureColumn("releases", "actor_type", "TEXT NOT NULL DEFAULT 'human'");
+    this.ensureColumn("approval_requests", "expires_at", "TEXT");
+  }
+
+  recordAudit(
+    appId: string,
+    actorEmail: string,
+    actorType: string,
+    eventType: string,
+    message: string,
+    metadata: Record<string, unknown> = {},
+  ): void {
+    this.db
+      .query(
+        `INSERT INTO audit_events (id, app_id, actor_email, actor_type, event_type, message, metadata_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        makeId("aud"),
+        appId,
+        actorEmail,
+        actorType,
+        eventType,
+        message,
+        JSON.stringify(metadata),
+        new Date().toISOString(),
+      );
+  }
+
+  listAppLogs(appId: string, limit = 50): readonly AuditEventRecord[] {
+    return this.db
+      .query("SELECT * FROM audit_events WHERE app_id = ? ORDER BY created_at DESC LIMIT ?")
+      .all(appId, Math.max(1, Math.min(200, limit))) as AuditEventRecord[];
   }
 
   upsertUser(emailRaw: string, displayName?: string): UserRecord {
@@ -259,6 +337,9 @@ export class ControlPlaneStore {
       state: row["state"] as AppState,
       active_release_id: String(row["active_release_id"]),
       acl_epoch: Number(row["acl_epoch"]),
+      env_schema_json: row["env_schema_json"] ? String(row["env_schema_json"]) : null,
+      env_config_json: String(row["env_config_json"] ?? "{}"),
+      env_keys_set_json: String(row["env_keys_set_json"] ?? "[]"),
       created_at: String(row["created_at"]),
     };
   }
@@ -289,6 +370,7 @@ export class ControlPlaneStore {
       )
       .run(id, owner.email, owner.id, now);
 
+    this.recordAudit(id, owner.email, "human", "app.created", `Created app ${slug} (visibility: restricted)`);
     return { app: this.getAppById(id)!, created: true };
   }
 
@@ -353,12 +435,20 @@ export class ControlPlaneStore {
     return role === "owner" || role === "editor";
   }
 
+  listReleases(appId: string): readonly ReleaseRecord[] {
+    return this.db
+      .query("SELECT * FROM releases WHERE app_id = ? ORDER BY seq_num DESC LIMIT 20")
+      .all(appId) as ReleaseRecord[];
+  }
+
   deployStaticRelease(
     app: AppRecord,
     actor: UserRecord,
     files: Record<string, string>,
+    options?: { readonly actorType?: "human" | "agent" | "git"; readonly parsedEnvSchema?: ParsedEnvSchema },
   ): { readonly app: AppRecord; readonly release: ReleaseRecord } {
     const releaseId = makeId("rel");
+    const actorType = options?.actorType ?? "human";
     const countRow = this.db
       .query("SELECT COALESCE(MAX(seq_num), 0) AS max_seq FROM releases WHERE app_id = ?")
       .get(app.id) as { max_seq: number };
@@ -389,6 +479,7 @@ export class ControlPlaneStore {
       app_id: app.id,
       seq_num: seqNum,
       created_by: actor.id,
+      actor_type: actorType,
       source_hash: hash.digest("hex"),
       file_count: written,
       created_at: now,
@@ -396,15 +487,176 @@ export class ControlPlaneStore {
 
     this.db
       .query(
-        "INSERT INTO releases (id, app_id, seq_num, created_by, source_hash, file_count, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO releases (id, app_id, seq_num, created_by, actor_type, source_hash, file_count, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
       )
-      .run(release.id, release.app_id, release.seq_num, release.created_by, release.source_hash, release.file_count, now);
+      .run(
+        release.id,
+        release.app_id,
+        release.seq_num,
+        release.created_by,
+        release.actor_type,
+        release.source_hash,
+        release.file_count,
+        now,
+      );
+
+    if (options?.parsedEnvSchema) {
+      this.db
+        .query("UPDATE apps SET env_schema_json = ? WHERE id = ?")
+        .run(JSON.stringify(options.parsedEnvSchema), app.id);
+    }
 
     this.db
-      .query("UPDATE apps SET active_release_id = ?, state = CASE WHEN state = 'creating' THEN 'active' ELSE state END WHERE id = ?")
+      .query(
+        "UPDATE apps SET active_release_id = ?, state = CASE WHEN state = 'creating' THEN 'active' ELSE state END WHERE id = ?",
+      )
       .run(releaseId, app.id);
 
+    this.recordAudit(
+      app.id,
+      actor.email,
+      actorType,
+      "app.deployed",
+      `Deployed release #${seqNum} (${written} files) via ${actorType}`,
+      { release_id: releaseId, seq_num: seqNum, file_count: written },
+    );
+
     return { app: this.getAppById(app.id)!, release };
+  }
+
+  rollbackRelease(
+    app: AppRecord,
+    actor: UserRecord,
+    actorType: "human" | "agent",
+    targetReleaseId?: string,
+  ): { readonly app: AppRecord; readonly release: ReleaseRecord } {
+    const releases = this.listReleases(app.id);
+    let target: ReleaseRecord | undefined;
+    if (targetReleaseId) {
+      target = releases.find((r) => r.id === targetReleaseId);
+    } else {
+      target = releases.find((r) => r.id !== app.active_release_id);
+    }
+    if (!target) {
+      throw new Error("No previous release available to roll back to");
+    }
+
+    this.db.query("UPDATE apps SET active_release_id = ? WHERE id = ?").run(target.id, app.id);
+    this.recordAudit(
+      app.id,
+      actor.email,
+      actorType,
+      "app.rolled_back",
+      `Rolled back to release #${target.seq_num} (${target.id})`,
+      { release_id: target.id, seq_num: target.seq_num },
+    );
+    return { app: this.getAppById(app.id)!, release: target };
+  }
+
+  getEnvSchemaSummary(app: AppRecord): {
+    readonly has_schema: boolean;
+    readonly entries: Array<{
+      readonly key: string;
+      readonly type: string;
+      readonly sensitive: boolean;
+      readonly required: boolean;
+      readonly buildArg: boolean;
+      readonly connector?: string;
+      readonly description?: string;
+      readonly is_set: boolean;
+      readonly value?: string;
+    }>;
+    readonly missing_required: readonly string[];
+  } {
+    const configMap = JSON.parse(app.env_config_json || "{}") as Record<string, string>;
+    const keysSet = new Set<string>([
+      ...(JSON.parse(app.env_keys_set_json || "[]") as string[]),
+      ...Object.keys(configMap),
+    ]);
+
+    if (!app.env_schema_json) {
+      return {
+        has_schema: false,
+        entries: Object.entries(configMap).map(([key, value]) => ({
+          key,
+          type: "string",
+          sensitive: false,
+          required: false,
+          buildArg: false,
+          is_set: true,
+          value,
+        })),
+        missing_required: [],
+      };
+    }
+
+    const parsed = JSON.parse(app.env_schema_json) as ParsedEnvSchema;
+    const entries = parsed.entries.map((entry) => {
+      const hasDefault = !entry.sensitive && entry.defaultValue !== undefined;
+      const isSet = keysSet.has(entry.key) || hasDefault || Boolean(entry.connector);
+      return {
+        key: entry.key,
+        type: entry.type,
+        sensitive: entry.sensitive,
+        required: entry.required,
+        buildArg: entry.buildArg,
+        connector: entry.connector,
+        description: entry.description,
+        is_set: isSet,
+        // NEVER expose @sensitive values!
+        value: !entry.sensitive ? (configMap[entry.key] ?? entry.defaultValue) : undefined,
+      };
+    });
+
+    const missingRequired = entries.filter((e) => e.required && !e.is_set).map((e) => e.key);
+    return { has_schema: true, entries, missing_required: missingRequired };
+  }
+
+  setNonSensitiveConfig(
+    app: AppRecord,
+    actor: UserRecord,
+    actorType: "human" | "agent",
+    vars: Record<string, string>,
+  ): { readonly updatedKeys: readonly string[] } {
+    const parsed = app.env_schema_json ? (JSON.parse(app.env_schema_json) as ParsedEnvSchema) : null;
+    const schemaByKey = new Map(parsed?.entries.map((e) => [e.key, e]) ?? []);
+
+    const blockedSensitive: string[] = [];
+    for (const key of Object.keys(vars)) {
+      const decl = schemaByKey.get(key);
+      const isSensitive = decl ? decl.sensitive : (parsed?.defaultSensitive ?? true);
+      if (isSensitive) {
+        blockedSensitive.push(key);
+      }
+    }
+
+    if (blockedSensitive.length > 0) {
+      throw new Error(`SENSITIVE_KEYS_BLOCKED:${blockedSensitive.join(",")}`);
+    }
+
+    const configMap = JSON.parse(app.env_config_json || "{}") as Record<string, string>;
+    for (const [k, v] of Object.entries(vars)) {
+      configMap[k] = v;
+    }
+    const keysSet = new Set<string>([
+      ...(JSON.parse(app.env_keys_set_json || "[]") as string[]),
+      ...Object.keys(vars),
+    ]);
+
+    this.db
+      .query("UPDATE apps SET env_config_json = ?, env_keys_set_json = ? WHERE id = ?")
+      .run(JSON.stringify(configMap), JSON.stringify([...keysSet]), app.id);
+
+    const updatedKeys = Object.keys(vars);
+    this.recordAudit(
+      app.id,
+      actor.email,
+      actorType,
+      "app.config.updated",
+      `Updated non-sensitive config keys: ${updatedKeys.join(", ")}`,
+      { keys: updatedKeys },
+    );
+    return { updatedKeys };
   }
 
   updateSharing(
@@ -415,6 +667,7 @@ export class ControlPlaneStore {
       readonly upsertGrant?: { readonly email: string; readonly role: "user" | "editor" };
       readonly removeEmail?: string;
     },
+    actorType: "human" | "agent" = "human",
   ): AppRecord {
     const app = this.getAppById(appId);
     if (!app) throw new Error("App not found");
@@ -446,11 +699,17 @@ export class ControlPlaneStore {
     }
 
     this.db.query("UPDATE apps SET acl_epoch = acl_epoch + 1 WHERE id = ?").run(appId);
+    this.recordAudit(appId, actor.email, actorType, "app.share.updated", `Updated sharing settings`, {
+      visibility: patch.visibility,
+      grant: patch.upsertGrant,
+      removed: patch.removeEmail,
+    });
     return this.getAppById(appId)!;
   }
 
-  setAppState(appId: string, state: AppState): AppRecord {
+  setAppState(appId: string, state: AppState, actorEmail = "system", actorType = "admin"): AppRecord {
     this.db.query("UPDATE apps SET state = ?, acl_epoch = acl_epoch + 1 WHERE id = ?").run(state, appId);
+    this.recordAudit(appId, actorEmail, actorType, "app.state.changed", `App state changed to ${state}`, { state });
     return this.getAppById(appId)!;
   }
 
@@ -464,6 +723,7 @@ export class ControlPlaneStore {
 
     const id = makeId("apr");
     const now = new Date().toISOString();
+    const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
     const record: ApprovalRecord = {
       id,
       app_id: app.id,
@@ -474,13 +734,14 @@ export class ControlPlaneStore {
       action_kind: "access_request",
       payload_json: JSON.stringify({ email: requester.email, requested_role: "user" }),
       status: "pending",
+      expires_at: expiresAt,
       created_at: now,
     };
 
     this.db
       .query(
-        `INSERT INTO approval_requests (id, app_id, app_slug, requested_by, requested_by_email, actor_type, action_kind, payload_json, status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
+        `INSERT INTO approval_requests (id, app_id, app_slug, requested_by, requested_by_email, actor_type, action_kind, payload_json, status, expires_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
       )
       .run(
         record.id,
@@ -491,8 +752,70 @@ export class ControlPlaneStore {
         record.actor_type,
         record.action_kind,
         record.payload_json,
+        expiresAt,
         now,
       );
+    this.recordAudit(
+      app.id,
+      requester.email,
+      "human",
+      "approval.requested",
+      `${requester.email} requested access to ${app.slug}`,
+      { approval_id: id },
+    );
+    return record;
+  }
+
+  createShareWidenApproval(
+    app: AppRecord,
+    requester: UserRecord,
+    targetVisibility: Visibility,
+    grant?: { readonly email: string; readonly role: "user" | "editor" },
+  ): ApprovalRecord {
+    const id = makeId("apr");
+    const now = new Date().toISOString();
+    const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+    const record: ApprovalRecord = {
+      id,
+      app_id: app.id,
+      app_slug: app.slug,
+      requested_by: requester.id,
+      requested_by_email: requester.email,
+      actor_type: "agent",
+      action_kind: "share_widen",
+      payload_json: JSON.stringify({
+        current_visibility: app.visibility,
+        target_visibility: targetVisibility,
+        grant,
+      }),
+      status: "pending",
+      expires_at: expiresAt,
+      created_at: now,
+    };
+
+    this.db
+      .query(
+        `INSERT INTO approval_requests (id, app_id, app_slug, requested_by, requested_by_email, actor_type, action_kind, payload_json, status, expires_at, created_at)
+         VALUES (?, ?, ?, ?, ?, 'agent', 'share_widen', ?, 'pending', ?, ?)`,
+      )
+      .run(
+        record.id,
+        record.app_id,
+        record.app_slug,
+        record.requested_by,
+        record.requested_by_email,
+        record.payload_json,
+        expiresAt,
+        now,
+      );
+    this.recordAudit(
+      app.id,
+      requester.email,
+      "agent",
+      "approval.requested",
+      `Agent requested widening ${app.slug} visibility to '${targetVisibility}' (requires human approval)`,
+      { approval_id: id, target_visibility: targetVisibility },
+    );
     return record;
   }
 
@@ -519,6 +842,11 @@ export class ControlPlaneStore {
     if (!req) throw new Error("Approval request not found");
     if (req.status !== "pending") throw new Error("Approval request already decided");
 
+    if (req.expires_at && Date.parse(req.expires_at) < Date.now()) {
+      this.db.query("UPDATE approval_requests SET status = 'expired' WHERE id = ?").run(approvalId);
+      throw new Error("Approval request has expired");
+    }
+
     const app = this.getAppById(req.app_id);
     if (!app || !this.canEdit(app, decider)) {
       throw new Error("Forbidden");
@@ -529,11 +857,36 @@ export class ControlPlaneStore {
       .run(decision, decider.id, approvalId);
 
     let updatedApp: AppRecord | null = null;
-    if (decision === "approved" && req.action_kind === "access_request") {
-      updatedApp = this.updateSharing(app.id, decider, {
-        upsertGrant: { email: req.requested_by_email, role: grantRole },
-      });
+    if (decision === "approved") {
+      if (req.action_kind === "access_request") {
+        updatedApp = this.updateSharing(
+          app.id,
+          decider,
+          { upsertGrant: { email: req.requested_by_email, role: grantRole } },
+          "human",
+        );
+      } else if (req.action_kind === "share_widen") {
+        const payload = JSON.parse(req.payload_json) as {
+          target_visibility?: Visibility;
+          grant?: { email: string; role: "user" | "editor" };
+        };
+        updatedApp = this.updateSharing(
+          app.id,
+          decider,
+          { visibility: payload.target_visibility, upsertGrant: payload.grant },
+          "human",
+        );
+      }
     }
+
+    this.recordAudit(
+      app.id,
+      decider.email,
+      "human",
+      `approval.${decision}`,
+      `Human ${decision} ${req.action_kind} (${approvalId})`,
+      { approval_id: approvalId, action_kind: req.action_kind },
+    );
 
     const updatedApproval = this.db
       .query("SELECT * FROM approval_requests WHERE id = ?")

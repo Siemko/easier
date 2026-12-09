@@ -17,6 +17,7 @@ export function App() {
   const [approvals, setApprovals] = createSignal<readonly ApprovalSummary[]>([]);
   const [statusMsg, setStatusMsg] = createSignal<string>("");
   const [errorMsg, setErrorMsg] = createSignal<string>("");
+  const highlightedApprovalId = new URLSearchParams(window.location.search).get("approve");
 
   // New App Drop / Upload state
   const [newSlug, setNewSlug] = createSignal("team-kpi-pulse");
@@ -246,19 +247,44 @@ export function App() {
             </div>
           </div>
         }>
-          {/* Pending Access Requests */}
+          {/* Pending Access Requests & Agent Escalation Approvals */}
           <Show when={approvals().length > 0}>
             <section style={{ background: "#1f1b2e", border: "1px solid #6366f1", "border-radius": "12px", padding: "1rem 1.25rem", "margin-bottom": "1.25rem" }}>
-              <h3 style={{ margin: "0 0 0.75rem", "font-size": "1rem" }}>Pending Access Requests</h3>
+              <h3 style={{ margin: "0 0 0.75rem", "font-size": "1rem" }}>Pending Approvals ({approvals().length})</h3>
               <For each={approvals()}>
                 {(apr) => (
-                  <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center", gap: "1rem", "margin-bottom": "0.5rem" }}>
+                  <div
+                    style={{
+                      display: "flex",
+                      "justify-content": "space-between",
+                      "align-items": "center",
+                      gap: "1rem",
+                      "margin-bottom": "0.5rem",
+                      padding: highlightedApprovalId === apr.id ? "0.6rem 0.75rem" : "0.25rem 0",
+                      background: highlightedApprovalId === apr.id ? "#2d2650" : "transparent",
+                      border: highlightedApprovalId === apr.id ? "1px solid #818cf8" : "none",
+                      "border-radius": "8px",
+                    }}
+                  >
                     <span>
-                      <strong>{apr.requested_by_email}</strong> requested access to <code>{apr.app_slug}</code>
+                      <Show
+                        when={apr.action_kind === "share_widen"}
+                        fallback={
+                          <>
+                            <strong>{apr.requested_by_email}</strong> requested access to <code>{apr.app_slug}</code>
+                          </>
+                        }
+                      >
+                        <>
+                          <strong>Agent</strong> (for {apr.requested_by_email}) wants to widen{" "}
+                          <code>{apr.app_slug}</code> visibility to{" "}
+                          <strong>{apr.payload?.target_visibility ?? "org"}</strong>
+                        </>
+                      </Show>
                     </span>
                     <div style={{ display: "flex", gap: "0.5rem" }}>
                       <button onClick={() => void decideApproval(apr, "approved", "user")} style={{ padding: "0.35rem 0.7rem", "border-radius": "6px", border: 0, background: "#10b981", color: "#052e16", "font-weight": 600, cursor: "pointer" }}>
-                        Approve as User
+                        {apr.action_kind === "share_widen" ? "Approve Share" : "Approve as User"}
                       </button>
                       <button onClick={() => void decideApproval(apr, "denied")} style={{ padding: "0.35rem 0.7rem", "border-radius": "6px", border: "1px solid #4b5563", background: "transparent", color: "#d1d5db", cursor: "pointer" }}>
                         Deny
