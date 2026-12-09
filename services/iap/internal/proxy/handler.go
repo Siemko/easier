@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"mime"
 	"net/http"
+	"net/http/httputil"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	iapcrypto "github.com/Siemko/easier/services/iap/internal/crypto"
+	iapruntime "github.com/Siemko/easier/services/iap/internal/runtime"
 	"github.com/Siemko/easier/services/iap/internal/state"
 )
 
@@ -38,6 +40,7 @@ type Server struct {
 	cfg     Config
 	store   *state.Store
 	keyring *iapcrypto.Keyring
+	runtime *iapruntime.Manager
 }
 
 func NewServer(cfg Config, store *state.Store, keyring *iapcrypto.Keyring) *Server {
@@ -47,7 +50,12 @@ func NewServer(cfg Config, store *state.Store, keyring *iapcrypto.Keyring) *Serv
 	if cfg.HTTPClient == nil {
 		cfg.HTTPClient = &http.Client{Timeout: 5 * time.Second}
 	}
-	return &Server{cfg: cfg, store: store, keyring: keyring}
+	return &Server{
+		cfg:     cfg,
+		store:   store,
+		keyring: keyring,
+		runtime: iapruntime.NewManager(cfg.StorageDir),
+	}
 }
 
 // NewHandler preserves a simple constructor for unit tests.
@@ -93,6 +101,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Kill Switch / Quarantine check runs BEFORE anything else (RFC-002 §3.2)
 	if route.State == "quarantined" || route.State == "budget_paused" {
+		s.runtime.Stop(route.AppID)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(http.StatusUnavailableForLegalReasons)
 		_, _ = fmt.Fprintf(w, "<h1>App Paused</h1><p><strong>%s</strong> is currently paused (%s).</p>", route.Slug, route.State)
@@ -192,7 +201,37 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if route.RuntimeTier != "static" && route.ActiveReleaseID != "" {
+		s.proxyDynamicRelease(w, r, route)
+		return
+	}
+
 	s.serveStaticRelease(w, r, route)
+}
+
+func (s *Server) proxyDynamicRelease(w http.ResponseWriter, r *http.Request, route state.RouteRecord) {
+	if route.DBEngine == "sqlite" {
+		release, err := s.runtime.AcquireSQLiteSlot(r.Context(), route.AppID)
+		if err != nil {
+			w.Header().Set("Retry-After", "2")
+			http.Error(w, "app busy (sqlite queue timeout)", http.StatusServiceUnavailable)
+			return
+		}
+		defer release()
+	}
+
+	port, err := s.runtime.EnsureRunning(r.Context(), route.AppID, route.ActiveReleaseID)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("failed to wake dynamic app %s: %v", route.Slug, err), http.StatusBadGateway)
+		return
+	}
+
+	target, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", port))
+	rp := httputil.NewSingleHostReverseProxy(target)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+	rp.ServeHTTP(w, r)
 }
 
 func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request, route state.RouteRecord) {

@@ -86,6 +86,8 @@ export function formatHelp(): string {
     "  easier share <app> <email> [--role user|editor]    Share app with a colleague",
     "  easier share <app> --org|--public|--private        Change general access level",
     "  easier unshare <app> <email>                       Revoke a colleague's access immediately",
+    "  easier logs <app>                                  Show redacted runtime & audit logs",
+    "  easier env set <app> KEY=VAL                       Write @sensitive secret to Data Plane",
     "  easier quarantine <app> | resume <app>             Instant Kill Switch pause/resume",
     "  easier version                                     Print CLI version",
   ].join("\n");
@@ -260,6 +262,43 @@ export async function runCli(
     });
     if (!res.ok) return { exitCode: 1, output: `Unshare failed (${res.status}): ${await res.text()}` };
     return { exitCode: 0, output: `Revoked ${email} from ${appSlug} (propagated to IAP immediately)` };
+  }
+
+  if (cmd === "logs") {
+    const appSlug = rest[0];
+    if (!appSlug) return { exitCode: 1, output: "Usage: easier logs <app>" };
+    const res = await doFetch(`${cfg.apiUrl}/v1/apps/${encodeURIComponent(appSlug)}/logs`, {
+      headers: authHeaders,
+    });
+    if (!res.ok) return { exitCode: 1, output: `Failed to fetch logs (${res.status}): ${await res.text()}` };
+    const data = (await res.json()) as {
+      logs: Array<{ created_at: string; event_type: string; actor_email: string; message: string }>;
+    };
+    if (data.logs.length === 0) return { exitCode: 0, output: "No logs yet." };
+    return {
+      exitCode: 0,
+      output: data.logs
+        .map((l) => `${l.created_at}  [${l.event_type}]  (${l.actor_email})  ${l.message}`)
+        .join("\n"),
+    };
+  }
+
+  if (cmd === "env" && rest[0] === "set") {
+    const appSlug = rest[1];
+    const kv = rest[2];
+    if (!appSlug || !kv || !kv.includes("=")) {
+      return { exitCode: 1, output: "Usage: easier env set <app> KEY=VALUE" };
+    }
+    const eq = kv.indexOf("=");
+    const key = kv.slice(0, eq).trim();
+    const val = kv.slice(eq + 1);
+    const res = await doFetch(`${cfg.apiUrl}/v1/apps/${encodeURIComponent(appSlug)}/secrets`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ secrets: { [key]: val } }),
+    });
+    if (!res.ok) return { exitCode: 1, output: `Failed to set secret (${res.status}): ${await res.text()}` };
+    return { exitCode: 0, output: `Stored ${key} in Data Plane secrets for ${appSlug} (runtime log redaction active)` };
   }
 
   if (cmd === "quarantine" || cmd === "resume") {

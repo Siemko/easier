@@ -9,6 +9,8 @@ export interface AppSummary {
   readonly org_domain: string;
   readonly visibility: Visibility;
   readonly state: AppState;
+  readonly runtime_tier?: "static" | "serverless" | "container";
+  readonly db_engine?: "none" | "sqlite" | "postgres";
   readonly role: AppRole;
   readonly active_release_id: string;
   readonly acl_epoch: number;
@@ -68,3 +70,89 @@ export const SAMPLE_PROTOTYPE_HTML = `<!doctype html>
   </script>
 </body>
 </html>`;
+
+export const SAMPLE_FULLSTACK_SQLITE_SERVER = `import { Database } from "bun:sqlite";
+
+const port = Number(process.env.PORT || 8080);
+const dbPath = process.env.EASIER_DB_PATH || "./app.db";
+const db = new Database(dbPath);
+db.exec(\`
+  CREATE TABLE IF NOT EXISTS notes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    author_email TEXT NOT NULL,
+    body TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+\`);
+
+console.log("Standup Board started on port", port, "with SQLite at", dbPath);
+
+Bun.serve({
+  port,
+  async fetch(req) {
+    const url = new URL(req.url);
+    const email = req.headers.get("x-easier-user-email") || "anonymous";
+    const role = req.headers.get("x-easier-user-role") || "public";
+
+    if (url.pathname === "/api/notes" && req.method === "GET") {
+      const notes = db.query("SELECT * FROM notes ORDER BY id DESC LIMIT 50").all();
+      return Response.json({ email, role, notes });
+    }
+
+    if (url.pathname === "/api/notes" && req.method === "POST") {
+      const { body } = await req.json();
+      if (typeof body === "string" && body.trim()) {
+        db.query("INSERT INTO notes (author_email, body, created_at) VALUES (?, ?, ?)").run(
+          email,
+          body.trim(),
+          new Date().toISOString(),
+        );
+        console.log("New note posted by", email);
+      }
+      return Response.json({ ok: true });
+    }
+
+    return new Response(\`<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Team Standup Notes (SQLite + IAP)</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 680px; margin: 3rem auto; padding: 0 1.25rem; background: #0f1117; color: #f3f4f6; }
+    .pill { display: inline-block; background: #064e3b; color: #a7f3d0; padding: 0.2rem 0.6rem; border-radius: 999px; font-size: 0.8rem; }
+    form { display: flex; gap: 0.5rem; margin: 1.25rem 0; }
+    input { flex: 1; padding: 0.6rem; border-radius: 8px; border: 1px solid #374151; background: #181d2a; color: #fff; }
+    button { padding: 0.6rem 1rem; border-radius: 8px; border: 0; background: #3b82f6; color: #fff; font-weight: 600; cursor: pointer; }
+    .note { background: #181d2a; border: 1px solid #2b3040; padding: 0.8rem 1rem; border-radius: 10px; margin-bottom: 0.6rem; }
+    .meta { font-size: 0.78rem; color: #9ca3af; margin-top: 0.3rem; }
+  </style>
+</head>
+<body>
+  <span class="pill">Full-Stack SQLite · Signed in as \${email} (\${role})</span>
+  <h1>Team Standup Notes</h1>
+  <form id="f">
+    <input id="body" placeholder="What are you shipping today?" required />
+    <button type="submit">Post</button>
+  </form>
+  <div id="list"></div>
+  <script>
+    async function load() {
+      const r = await fetch('/api/notes').then(x => x.json());
+      document.getElementById('list').innerHTML = r.notes.map(n =>
+        '<div class="note"><div>' + n.body.replace(/</g, '&lt;') + '</div><div class="meta">' + n.author_email + ' · ' + n.created_at + '</div></div>'
+      ).join('') || '<p style="color:#9ca3af">No notes yet. Post the first one!</p>';
+    }
+    document.getElementById('f').onsubmit = async (e) => {
+      e.preventDefault();
+      const input = document.getElementById('body');
+      await fetch('/api/notes', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ body: input.value }) });
+      input.value = '';
+      load();
+    };
+    load();
+  </script>
+</body>
+</html>\`, { headers: { "Content-Type": "text/html; charset=utf-8" } });
+  },
+});
+`;

@@ -2,6 +2,7 @@ import { createEffect, createSignal, For, Show } from "solid-js";
 import type { Visibility } from "@easier/schema";
 import {
   CONTROL_PLANE_URL,
+  SAMPLE_FULLSTACK_SQLITE_SERVER,
   SAMPLE_PROTOTYPE_HTML,
   formatAppUrl,
   type ApprovalSummary,
@@ -338,7 +339,13 @@ export function App() {
                   onClick={() => void deployFiles(newSlug() || "team-kpi-pulse", { "index.html": SAMPLE_PROTOTYPE_HTML })}
                   style={{ padding: "0.45rem 0.9rem", "border-radius": "8px", border: 0, background: "#3b82f6", color: "#fff", "font-weight": 600, cursor: "pointer" }}
                 >
-                  Deploy Sample Prototype
+                  Deploy Static Prototype
+                </button>
+                <button
+                  onClick={() => void deployFiles(newSlug() === "team-kpi-pulse" ? "standup-notes" : newSlug(), { "server.ts": SAMPLE_FULLSTACK_SQLITE_SERVER })}
+                  style={{ padding: "0.45rem 0.9rem", "border-radius": "8px", border: 0, background: "#10b981", color: "#052e16", "font-weight": 600, cursor: "pointer" }}
+                >
+                  Deploy Full-Stack SQLite App
                 </button>
               </div>
             </div>

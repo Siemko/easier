@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, normalize } from "node:path";
 import type {
   AclGrant,
@@ -250,9 +250,69 @@ export class ControlPlaneStore {
   }
 
   listAppLogs(appId: string, limit = 50): readonly AuditEventRecord[] {
-    return this.db
+    const audits = this.db
       .query("SELECT * FROM audit_events WHERE app_id = ? ORDER BY created_at DESC LIMIT ?")
       .all(appId, Math.max(1, Math.min(200, limit))) as AuditEventRecord[];
+
+    const runtimeLogPath = join(this.storageDir, "apps", appId, "logs", "runtime.log");
+    const runtimeEvents: AuditEventRecord[] = [];
+    if (existsSync(runtimeLogPath)) {
+      const lines = readFileSync(runtimeLogPath, "utf8").trim().split(/\r?\n/).filter(Boolean);
+      const tail = lines.slice(-limit);
+      for (let i = 0; i < tail.length; i++) {
+        try {
+          const parsed = JSON.parse(tail[i]!) as { ts?: string; stream?: string; message?: string };
+          runtimeEvents.push({
+            id: `rt_${i}`,
+            app_id: appId,
+            actor_email: "runtime",
+            actor_type: parsed.stream ?? "stdout",
+            event_type: `runtime.${parsed.stream ?? "stdout"}`,
+            message: parsed.message ?? "",
+            metadata_json: "{}",
+            created_at: parsed.ts ?? new Date().toISOString(),
+          });
+        } catch {
+          // ignore malformed line
+        }
+      }
+    }
+
+    return [...runtimeEvents, ...audits]
+      .sort((a, b) => b.created_at.localeCompare(a.created_at))
+      .slice(0, limit);
+  }
+
+  setDataPlaneSecrets(app: AppRecord, actor: UserRecord, secrets: Record<string, string>): readonly string[] {
+    const secretsPath = join(this.storageDir, "apps", app.id, "secrets.json");
+    mkdirSync(dirname(secretsPath), { recursive: true });
+    let existing: Record<string, string> = {};
+    if (existsSync(secretsPath)) {
+      try {
+        existing = JSON.parse(readFileSync(secretsPath, "utf8")) as Record<string, string>;
+      } catch {
+        existing = {};
+      }
+    }
+    const merged = { ...existing, ...secrets };
+    writeFileSync(secretsPath, JSON.stringify(merged, null, 2), { mode: 0o600 });
+
+    const keysSet = new Set<string>([
+      ...(JSON.parse(app.env_keys_set_json || "[]") as string[]),
+      ...Object.keys(secrets),
+    ]);
+    this.db.query("UPDATE apps SET env_keys_set_json = ? WHERE id = ?").run(JSON.stringify([...keysSet]), app.id);
+
+    const updatedKeys = Object.keys(secrets);
+    this.recordAudit(
+      app.id,
+      actor.email,
+      "human",
+      "app.secrets.updated",
+      `Updated secret keys in Data Plane storage: ${updatedKeys.join(", ")}`,
+      { keys: updatedKeys },
+    );
+    return updatedKeys;
   }
 
   upsertUser(emailRaw: string, displayName?: string): UserRecord {
@@ -454,7 +514,17 @@ export class ControlPlaneStore {
       .get(app.id) as { max_seq: number };
     const seqNum = (countRow?.max_seq ?? 0) + 1;
 
-    const releaseDir = join(this.storageDir, "apps", app.id, "static", releaseId);
+    const dynamicEntrypoints = ["server.ts", "index.ts", "server.js", "index.js", "app.py"];
+    const isDynamic = dynamicEntrypoints.some((ep) => ep in files);
+    const usesSqlite =
+      isDynamic &&
+      Object.values(files).some(
+        (c) => c.includes("EASIER_DB_PATH") || c.includes("bun:sqlite") || c.includes("sqlite3"),
+      );
+    const runtimeTier: AppRecord["runtime_tier"] = isDynamic ? "serverless" : "static";
+    const dbEngine: AppRecord["db_engine"] = usesSqlite ? "sqlite" : app.db_engine;
+
+    const releaseDir = join(this.storageDir, "apps", app.id, isDynamic ? "releases" : "static", releaseId);
     mkdirSync(releaseDir, { recursive: true });
 
     const hash = createHash("sha256");
@@ -508,17 +578,17 @@ export class ControlPlaneStore {
 
     this.db
       .query(
-        "UPDATE apps SET active_release_id = ?, state = CASE WHEN state = 'creating' THEN 'active' ELSE state END WHERE id = ?",
+        "UPDATE apps SET active_release_id = ?, runtime_tier = ?, db_engine = ?, state = CASE WHEN state = 'creating' THEN 'active' ELSE state END WHERE id = ?",
       )
-      .run(releaseId, app.id);
+      .run(releaseId, runtimeTier, dbEngine, app.id);
 
     this.recordAudit(
       app.id,
       actor.email,
       actorType,
       "app.deployed",
-      `Deployed release #${seqNum} (${written} files) via ${actorType}`,
-      { release_id: releaseId, seq_num: seqNum, file_count: written },
+      `Deployed ${runtimeTier} release #${seqNum} (${written} files${dbEngine === "sqlite" ? ", sqlite" : ""}) via ${actorType}`,
+      { release_id: releaseId, seq_num: seqNum, file_count: written, runtime_tier: runtimeTier, db_engine: dbEngine },
     );
 
     return { app: this.getAppById(app.id)!, release };

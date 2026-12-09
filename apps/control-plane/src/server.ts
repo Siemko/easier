@@ -350,8 +350,8 @@ export function createControlPlaneHandler(
       );
     }
 
-    // 7. Static Fast-Path Deploy (with server-side Varlock secret scan + .env.schema extraction!)
-    const deployMatch = path.match(/^\/v1\/apps\/([^/]+)\/deploy-static$/);
+    // 7. Static & Dynamic Deploy (auto-detects static vs serverless+sqlite, runs Varlock scan + .env.schema extraction!)
+    const deployMatch = path.match(/^\/v1\/apps\/([^/]+)\/deploy(?:-static)?$/);
     if (req.method === "POST" && deployMatch) {
       const appKey = deployMatch[1]!;
       const app = store.getAppById(appKey) ?? store.getAppBySlug(appKey);
@@ -489,6 +489,24 @@ export function createControlPlaneHandler(
       const limit = Number(url.searchParams.get("limit") ?? 50);
       const logs = store.listAppLogs(app.id, limit);
       return withCors(jsonResponse({ app_id: app.id, slug: app.slug, logs }), reqOrigin);
+    }
+
+    // Human-only Data Plane Secrets endpoint (never accepts actor_type=agent!)
+    const secretsMatch = path.match(/^\/v1\/apps\/([^/]+)\/secrets$/);
+    if (req.method === "POST" && secretsMatch) {
+      if (session.actorType === "agent") {
+        return withCors(jsonResponse({ error: "agents_cannot_write_secrets" }, 403), reqOrigin);
+      }
+      const appKey = secretsMatch[1]!;
+      const app = store.getAppById(appKey) ?? store.getAppBySlug(appKey);
+      if (!app) return withCors(jsonResponse({ error: "app_not_found" }, 404), reqOrigin);
+      if (!store.canEdit(app, session.user)) return withCors(jsonResponse({ error: "forbidden" }, 403), reqOrigin);
+      const body = (await req.json().catch(() => null)) as { secrets?: Record<string, string> } | null;
+      if (!body?.secrets || Object.keys(body.secrets).length === 0) {
+        return withCors(jsonResponse({ error: "secrets map required" }, 400), reqOrigin);
+      }
+      const updatedKeys = store.setDataPlaneSecrets(app, session.user, body.secrets);
+      return withCors(jsonResponse({ ok: true, updated_keys: updatedKeys }), reqOrigin);
     }
 
     // 8. Sharing (GET & PUT /v1/apps/:id/shares) — with Agent Approval Escalation Gate!
