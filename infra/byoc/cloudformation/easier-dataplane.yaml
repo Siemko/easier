@@ -37,9 +37,16 @@ Parameters:
     Type: String
     Default: "none"
     Description: Control Plane base URL for outbound IAP SSE sync (or 'none' during initial bring-up).
+  CertificateArn:
+    Type: String
+    Default: ""
+    Description: Optional ACM Certificate ARN for HTTPS (443) listener on the IAP ALB.
 
 Conditions:
   DeployIapService: !Not [!Equals [!Ref IapImageUri, ""]]
+  HasHttpsCert: !And
+    - !Condition DeployIapService
+    - !Not [!Equals [!Ref CertificateArn, ""]]
 
 Resources:
   # 1. Environment KMS Customer Managed Key
@@ -407,6 +414,19 @@ Resources:
         - Type: forward
           TargetGroupArn: !Ref IapTargetGroup
 
+  IapHttpsListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Condition: HasHttpsCert
+    Properties:
+      LoadBalancerArn: !Ref IapAlb
+      Port: 443
+      Protocol: HTTPS
+      Certificates:
+        - CertificateArn: !Ref CertificateArn
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref IapTargetGroup
+
   IapExecutionRole:
     Type: AWS::IAM::Role
     Condition: DeployIapService
@@ -482,6 +502,8 @@ Resources:
               Value: !Ref DataBucket
             - Name: CONTROL_PLANE_URL
               Value: !Ref ControlPlaneUrl
+            - Name: EASIER_SECURE_COOKIES
+              Value: !If [HasHttpsCert, "true", "false"]
           LogConfiguration:
             LogDriver: awslogs
             Options:
