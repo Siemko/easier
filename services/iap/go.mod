@@ -15,6 +15,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/internal/checksum v1.11.17 // indirect
 	github.com/aws/aws-sdk-go-v2/service/internal/presigned-url v1.14.16 // indirect
 	github.com/aws/aws-sdk-go-v2/service/internal/s3shared v1.20.16 // indirect
+	github.com/aws/aws-sdk-go-v2/service/lambda v1.119.0 // indirect
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.117.2 // indirect
 	github.com/aws/aws-sdk-go-v2/service/signin v1.14.4 // indirect
 	github.com/aws/aws-sdk-go-v2/service/sso v1.39.9 // indirect

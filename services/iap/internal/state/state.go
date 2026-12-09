@@ -43,6 +43,7 @@ type RouteRecord struct {
 	SPAFallback     bool          `json:"spa_fallback"`
 	State           string        `json:"state"`
 	OwnerEmail      string        `json:"owner_email"`
+	LambdaArn       string        `json:"lambda_arn,omitempty"`
 	Webhooks        []WebhookRule `json:"webhooks,omitempty"`
 	Crons           []CronRule    `json:"crons,omitempty"`
 }

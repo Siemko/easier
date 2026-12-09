@@ -30,6 +30,7 @@ type Config struct {
 	StorageDir      string
 	S3Bucket        string
 	S3Client        *s3.Client
+	LambdaClient    iapruntime.LambdaInvoker
 	CronSecret      string
 	SecureCookies   bool
 	HTTPClient      *http.Client
@@ -249,6 +250,21 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) dispatchApp(w http.ResponseWriter, r *http.Request, route state.RouteRecord) {
+	if route.LambdaArn != "" && s.cfg.LambdaClient != nil {
+		if route.DBEngine == "sqlite" {
+			release, err := s.runtime.AcquireSQLiteSlot(r.Context(), route.AppID)
+			if err != nil {
+				w.Header().Set("Retry-After", "2")
+				http.Error(w, "app busy (sqlite queue timeout)", http.StatusServiceUnavailable)
+				return
+			}
+			defer release()
+		}
+		if err := iapruntime.InvokeLambdaHTTP(r.Context(), s.cfg.LambdaClient, route.LambdaArn, w, r); err != nil {
+			http.Error(w, fmt.Sprintf("lambda invocation error: %v", err), http.StatusBadGateway)
+		}
+		return
+	}
 	if route.RuntimeTier != "static" && route.ActiveReleaseID != "" {
 		s.proxyDynamicRelease(w, r, route)
 		return

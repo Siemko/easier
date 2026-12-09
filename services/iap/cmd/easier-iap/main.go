@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	iapcrypto "github.com/Siemko/easier/services/iap/internal/crypto"
 	"github.com/Siemko/easier/services/iap/internal/proxy"
@@ -38,13 +39,15 @@ func main() {
 
 	s3Bucket := os.Getenv("EASIER_S3_BUCKET")
 	var s3Client *s3.Client
+	var lambdaClient *lambda.Client
 	if s3Bucket != "" {
 		awsCfg, err := awsconfig.LoadDefaultConfig(context.Background())
 		if err != nil {
 			log.Fatalf("failed loading AWS config for S3 bucket %s: %v", s3Bucket, err)
 		}
 		s3Client = s3.NewFromConfig(awsCfg)
-		log.Printf("easier-iap S3 static backend enabled (bucket=%s)", s3Bucket)
+		lambdaClient = lambda.NewFromConfig(awsCfg)
+		log.Printf("easier-iap AWS backends enabled (s3=%s, lambda=enabled)", s3Bucket)
 	}
 
 	st := state.NewStore()
@@ -65,6 +68,7 @@ func main() {
 		StorageDir:      storageDir,
 		S3Bucket:        s3Bucket,
 		S3Client:        s3Client,
+		LambdaClient:    lambdaClient,
 		CronSecret:      cronSecret,
 		SecureCookies:   secureCookies,
 	}, st, kr)

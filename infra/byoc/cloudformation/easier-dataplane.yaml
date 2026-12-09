@@ -474,6 +474,10 @@ Resources:
                 Action:
                   - kms:Decrypt
                 Resource: !GetAtt EnvKmsKey.Arn
+              - Effect: Allow
+                Action:
+                  - lambda:InvokeFunction
+                Resource: !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:easier-${EnvId}-app-*"
 
   IapTaskDefinition:
     Type: AWS::ECS::TaskDefinition
