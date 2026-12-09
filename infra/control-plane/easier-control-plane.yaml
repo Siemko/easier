@@ -169,6 +169,32 @@ Resources:
       ManagedPolicyArns:
         - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
 
+  CpTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "EasierCpTaskRole-${EnvId}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: EasierCpSesAndSts
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ses:SendEmail
+                  - ses:SendRawEmail
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - sts:AssumeRole
+                Resource: !Sub "arn:aws:iam::${AWS::AccountId}:role/EasierControlPlaneRole-${EnvId}"
+
   CpTaskDefinition:
     Type: AWS::ECS::TaskDefinition
     Properties:
@@ -182,6 +208,7 @@ Resources:
         CpuArchitecture: ARM64
         OperatingSystemFamily: LINUX
       ExecutionRoleArn: !GetAtt CpExecutionRole.Arn
+      TaskRoleArn: !GetAtt CpTaskRole.Arn
       ContainerDefinitions:
         - Name: control-plane
           Image: !Ref ControlPlaneImageUri
@@ -192,10 +219,20 @@ Resources:
           Environment:
             - Name: CONTROL_PLANE_PORT
               Value: "4000"
+            - Name: AWS_REGION
+              Value: !Ref AWS::Region
             - Name: DATABASE_URL
               Value: !Sub "postgresql://easier_admin:${DbMasterPassword}@${ControlPlaneDbCluster.Endpoint.Address}:5432/easier?sslmode=require"
             - Name: EASIER_DEV_DIR
               Value: "/tmp/easier-dev"
+            - Name: EASIER_APP_DOMAIN
+              Value: "apps.easier.sh"
+            - Name: WEB_ORIGIN
+              Value: "https://easier.sh"
+            - Name: EASIER_EMAIL_PROVIDER
+              Value: "ses"
+            - Name: EASIER_FROM_EMAIL
+              Value: "Easier <auth@easier.sh>"
           LogConfiguration:
             LogDriver: awslogs
             Options:

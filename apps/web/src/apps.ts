@@ -38,10 +38,13 @@ export interface UserSummary {
   readonly org_domain: string;
 }
 
-export const CONTROL_PLANE_URL = "http://localhost:4000";
+export const CONTROL_PLANE_URL =
+  (import.meta as ImportMeta & { readonly env?: Record<string, string | undefined> }).env?.["VITE_API_URL"] ||
+  "http://localhost:4000";
 
 export function formatAppUrl(app: Pick<AppSummary, "hostname" | "url">): string {
-  return app.url || `http://${app.hostname}:8080`;
+  if (app.url) return app.url;
+  return app.hostname.endsWith(".localhost") ? `http://${app.hostname}:8080` : `https://${app.hostname}`;
 }
 
 export const SAMPLE_PROTOTYPE_HTML = `<!doctype html>
