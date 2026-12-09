@@ -13,6 +13,7 @@
     "build": "turbo run build",
     "typecheck": "turbo run typecheck",
     "test": "turbo run test",
+    "infra:preflight": "bun infra/alchemy/preflight.ts",
     "clean": "turbo run clean && rm -rf .turbo"
   },
   "devDependencies": {

@@ -1,0 +1,491 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Easier Data Plane Environment Bootstrap (RFC-001 v0.1.0).
+  Provisions KMS, private S3 bucket, ECR, EFS, zero-NAT lite-proxy VPC, ECS Cluster,
+  App IAM Permissions Boundary (ABAC), and least-privilege Cross-Account Control Plane Role.
+
+Parameters:
+  EnvId:
+    Type: String
+    Default: hosted-eu
+    AllowedPattern: "^[a-z0-9-]{2,24}$"
+    Description: Short Environment identifier (lowercase alphanumeric and hyphens).
+  ControlPlaneAccountId:
+    Type: String
+    Default: "378529104742"
+    AllowedPattern: "^[0-9]{12}$"
+    Description: AWS Account ID of the Easier Control Plane allowed to assume EasierControlPlaneRole.
+  ExternalId:
+    Type: String
+    NoEcho: true
+    MinLength: 16
+    Description: Unique sts:ExternalId binding this Environment to the Control Plane.
+  AppDomain:
+    Type: String
+    Default: easierapps.dev
+    Description: Base wildcard domain for isolated app origins (e.g., easierapps.dev or apps.acme.com).
+  DefaultRuntime:
+    Type: String
+    Default: auto
+    AllowedValues: ["auto", "container"]
+    Description: "Mode A (auto: static/Lambda/Fargate) or Mode B (container: all dynamic apps on Fargate)."
+
+Resources:
+  # 1. Environment KMS Customer Managed Key
+  EnvKmsKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: !Sub "Easier Environment ${EnvId} encryption key"
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: EnableRootAccountPermissions
+            Effect: Allow
+            Principal:
+              AWS: !Sub "arn:aws:iam::${AWS::AccountId}:root"
+            Action: "kms:*"
+            Resource: "*"
+      Tags:
+        - Key: easier:managed
+          Value: "true"
+        - Key: easier:env-id
+          Value: !Ref EnvId
+
+  EnvKmsKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub "alias/easier-${EnvId}"
+      TargetKeyId: !Ref EnvKmsKey
+
+  # 2. Private S3 Data, Static Release & Staging Bucket
+  DataBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "easier-${EnvId}-${AWS::AccountId}-data"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: !GetAtt EnvKmsKey.Arn
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireStagingArchives
+            Prefix: "_staging/"
+            Status: Enabled
+            ExpirationInDays: 1
+      Tags:
+        - Key: easier:managed
+          Value: "true"
+        - Key: easier:env-id
+          Value: !Ref EnvId
+
+  # 3. Amazon ECR Repository for App Container Images (ARM64)
+  AppsEcrRepository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Sub "easier-${EnvId}/apps"
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {
+            "rules": [
+              {
+                "rulePriority": 1,
+                "description": "Keep last 200 images in shared environment repository",
+                "selection": {
+                  "tagStatus": "any",
+                  "countType": "imageCountMoreThan",
+                  "countNumber": 200
+                },
+                "action": { "type": "expire" }
+              }
+            ]
+          }
+      Tags:
+        - Key: easier:managed
+          Value: "true"
+        - Key: easier:env-id
+          Value: !Ref EnvId
+
+  # 4. Zero-NAT Lite-Proxy VPC (RFC-001 §3 Preset 1)
+  EnvVpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.42.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: !Sub "easier-${EnvId}-vpc"
+        - Key: easier:managed
+          Value: "true"
+        - Key: easier:env-id
+          Value: !Ref EnvId
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub "easier-${EnvId}-igw"
+        - Key: easier:env-id
+          Value: !Ref EnvId
+
+  VpcGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref EnvVpc
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref EnvVpc
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      CidrBlock: 10.42.1.0/24
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub "easier-${EnvId}-public-a"
+        - Key: easier:env-id
+          Value: !Ref EnvId
+
+  PublicSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref EnvVpc
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      CidrBlock: 10.42.2.0/24
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub "easier-${EnvId}-public-b"
+        - Key: easier:env-id
+          Value: !Ref EnvId
+
+  PrivateSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref EnvVpc
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      CidrBlock: 10.42.11.0/24
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub "easier-${EnvId}-private-a"
+        - Key: easier:env-id
+          Value: !Ref EnvId
+
+  PrivateSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref EnvVpc
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      CidrBlock: 10.42.12.0/24
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub "easier-${EnvId}-private-b"
+        - Key: easier:env-id
+          Value: !Ref EnvId
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref EnvVpc
+
+  PublicInternetRoute:
+    Type: AWS::EC2::Route
+    DependsOn: VpcGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnetARouteAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetA
+      RouteTableId: !Ref PublicRouteTable
+
+  PublicSubnetBRouteAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetB
+      RouteTableId: !Ref PublicRouteTable
+
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref EnvVpc
+
+  PrivateSubnetARouteAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetA
+      RouteTableId: !Ref PrivateRouteTable
+
+  PrivateSubnetBRouteAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetB
+      RouteTableId: !Ref PrivateRouteTable
+
+  # Free S3 Gateway VPC Endpoint ($0/mo) so private subnets reach S3 with zero NAT Gateway
+  S3GatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref EnvVpc
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.s3"
+      VpcEndpointType: Gateway
+      RouteTableIds:
+        - !Ref PrivateRouteTable
+        - !Ref PublicRouteTable
+
+  # Security Groups
+  IapSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: !Sub "Easier IAP and Egress Proxy SG (${EnvId})"
+      VpcId: !Ref EnvVpc
+      SecurityGroupEgress:
+        - IpProtocol: "-1"
+          CidrIp: 0.0.0.0/0
+
+  AppComputeSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: !Sub "Isolated App Compute SG (${EnvId})"
+      VpcId: !Ref EnvVpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 8080
+          ToPort: 8080
+          SourceSecurityGroupId: !Ref IapSecurityGroup
+
+  EfsSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: !Sub "EFS Mount Target SG (${EnvId})"
+      VpcId: !Ref EnvVpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 2049
+          ToPort: 2049
+          SourceSecurityGroupId: !Ref AppComputeSecurityGroup
+
+  # 5. Encrypted Amazon EFS (Elastic Throughput — $0 idle, per-app POSIX Access Points)
+  EnvEfsFileSystem:
+    Type: AWS::EFS::FileSystem
+    Properties:
+      Encrypted: true
+      KmsKeyId: !GetAtt EnvKmsKey.Arn
+      ThroughputMode: elastic
+      FileSystemTags:
+        - Key: Name
+          Value: !Sub "easier-${EnvId}-efs"
+        - Key: easier:managed
+          Value: "true"
+        - Key: easier:env-id
+          Value: !Ref EnvId
+
+  EfsMountTargetA:
+    Type: AWS::EFS::MountTarget
+    Properties:
+      FileSystemId: !Ref EnvEfsFileSystem
+      SubnetId: !Ref PrivateSubnetA
+      SecurityGroups:
+        - !Ref EfsSecurityGroup
+
+  EfsMountTargetB:
+    Type: AWS::EFS::MountTarget
+    Properties:
+      FileSystemId: !Ref EnvEfsFileSystem
+      SubnetId: !Ref PrivateSubnetB
+      SecurityGroups:
+        - !Ref EfsSecurityGroup
+
+  # 6. ECS Cluster & Log Group
+  EnvEcsCluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Sub "easier-${EnvId}"
+      CapacityProviders:
+        - FARGATE
+        - FARGATE_SPOT
+      Tags:
+        - Key: easier:managed
+          Value: "true"
+        - Key: easier:env-id
+          Value: !Ref EnvId
+
+  IapLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/easier/${EnvId}/iap"
+      RetentionInDays: 14
+
+  # 7. Per-App ABAC IAM Permissions Boundary (RFC-001 §2.2)
+  AppPermissionsBoundary:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "EasierAppPermissionsBoundary-${EnvId}"
+      Description: !Sub "Strict ABAC permissions boundary for Easier apps in ${EnvId}"
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AppScopedS3FilesAndBackups
+            Effect: Allow
+            Action:
+              - s3:GetObject
+              - s3:PutObject
+              - s3:DeleteObject
+              - s3:AbortMultipartUpload
+            Resource:
+              - !Sub "${DataBucket.Arn}/apps/${!aws:PrincipalTag/easier-app-id}/files/*"
+              - !Sub "${DataBucket.Arn}/apps/${!aws:PrincipalTag/easier-app-id}/db-backups/*"
+          - Sid: AppScopedS3List
+            Effect: Allow
+            Action:
+              - s3:ListBucket
+            Resource: !GetAtt DataBucket.Arn
+            Condition:
+              StringLike:
+                s3:prefix:
+                  - "apps/${aws:PrincipalTag/easier-app-id}/files/*"
+          - Sid: AppScopedSecretsReadOnly
+            Effect: Allow
+            Action:
+              - secretsmanager:GetSecretValue
+            Resource: !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:easier/${EnvId}/apps/${!aws:PrincipalTag/easier-app-id}/*"
+          - Sid: AppScopedKMSDecrypt
+            Effect: Allow
+            Action:
+              - kms:Decrypt
+              - kms:GenerateDataKey
+            Resource: !GetAtt EnvKmsKey.Arn
+            Condition:
+              StringEquals:
+                "kms:EncryptionContext:easier-app-id": "${aws:PrincipalTag/easier-app-id}"
+          - Sid: AppScopedLogs
+            Effect: Allow
+            Action:
+              - logs:CreateLogStream
+              - logs:PutLogEvents
+            Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/easier/${EnvId}/apps/${!aws:PrincipalTag/easier-app-id}:*"
+          - Sid: DenyLateralOrPrivilegeEscalation
+            Effect: Deny
+            Action:
+              - "iam:*"
+              - "sts:*"
+              - "organizations:*"
+              - "ec2:*"
+              - "rds:*"
+              - "ecs:*"
+              - "lambda:*"
+            Resource: "*"
+
+  # 8. Least-Privilege Cross-Account Control Plane Role (RFC-001 §2.1)
+  ControlPlaneRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "EasierControlPlaneRole-${EnvId}"
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Sub "arn:aws:iam::${ControlPlaneAccountId}:root"
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                sts:ExternalId: !Ref ExternalId
+      Policies:
+        - PolicyName: EasierControlPlaneScopedAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ManageEnvDataBucket
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:ListBucket
+                Resource:
+                  - !GetAtt DataBucket.Arn
+                  - !Sub "${DataBucket.Arn}/*"
+              - Sid: ManageEnvAppCompute
+                Effect: Allow
+                Action:
+                  - "lambda:*"
+                  - "ecs:*"
+                  - "ecr:GetAuthorizationToken"
+                  - "ecr:BatchCheckLayerAvailability"
+                  - "ecr:BatchGetImage"
+                  - "ecr:DescribeImages"
+                  - "elasticfilesystem:CreateAccessPoint"
+                  - "elasticfilesystem:DeleteAccessPoint"
+                  - "elasticfilesystem:DescribeAccessPoints"
+                  - "logs:FilterLogEvents"
+                  - "logs:DescribeLogGroups"
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    "aws:RequestedRegion": !Ref AWS::Region
+              - Sid: CreateAppRolesOnlyWithBoundary
+                Effect: Allow
+                Action:
+                  - iam:CreateRole
+                  - iam:PutRolePolicy
+                  - iam:TagRole
+                  - iam:PassRole
+                Resource: !Sub "arn:aws:iam::${AWS::AccountId}:role/easier-${EnvId}-app-*"
+                Condition:
+                  StringEquals:
+                    "iam:PermissionsBoundary": !Ref AppPermissionsBoundary
+              - Sid: DenyControlPlaneReadingAppSecrets
+                Effect: Deny
+                Action:
+                  - secretsmanager:GetSecretValue
+                  - secretsmanager:BatchGetSecretValue
+                Resource: !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:easier/${EnvId}/apps/*"
+      Tags:
+        - Key: easier:managed
+          Value: "true"
+        - Key: easier:env-id
+          Value: !Ref EnvId
+
+Outputs:
+  BootstrapVersion:
+    Value: "0.1.0"
+  EnvId:
+    Value: !Ref EnvId
+  AppDomain:
+    Value: !Ref AppDomain
+  DefaultRuntime:
+    Value: !Ref DefaultRuntime
+  RoleArn:
+    Value: !GetAtt ControlPlaneRole.Arn
+  AppPermissionsBoundaryArn:
+    Value: !Ref AppPermissionsBoundary
+  DataBucketName:
+    Value: !Ref DataBucket
+  KmsKeyArn:
+    Value: !GetAtt EnvKmsKey.Arn
+  EcrRepositoryUri:
+    Value: !GetAtt AppsEcrRepository.RepositoryUri
+  EfsFileSystemId:
+    Value: !Ref EnvEfsFileSystem
+  EcsClusterName:
+    Value: !Ref EnvEcsCluster
+  VpcId:
+    Value: !Ref EnvVpc
