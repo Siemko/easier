@@ -275,3 +275,79 @@ func TestWebhookHMACAndCronSignatureGates(t *testing.T) {
 		t.Fatalf("expected 200 for signed cron, got %d", goodCronRec.Code)
 	}
 }
+
+func TestManagedConnectorProxyAllowlistAndRevocation(t *testing.T) {
+	var seenAuth string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"path":"` + r.URL.Path + `"}`))
+	}))
+	defer upstream.Close()
+
+	storageDir := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(storageDir, "_control"), 0o755)
+	_ = os.WriteFile(filepath.Join(storageDir, "_control", "connector-secrets.json"), []byte(`{"corp-api":"real-corp-secret"}`), 0o600)
+
+	st := state.NewStore()
+	st.ApplySnapshot(state.Snapshot{
+		EnvID: "local",
+		Connectors: []state.ConnectorRecord{
+			{
+				Name:                "corp-api",
+				Kind:                "http-proxy",
+				TargetBaseURL:       upstream.URL,
+				AllowedMethods:      []string{"GET"},
+				AllowedPathPrefixes: []string{"/v1/items"},
+				AuthHeaderName:      "Authorization",
+				AuthHeaderPrefix:    "Bearer ",
+				Revoked:             false,
+			},
+		},
+	})
+
+	kr, _ := iapcrypto.NewKeyring("test-key")
+	srv := NewServer(Config{EnvID: "local", StorageDir: storageDir}, st, kr)
+
+	// 1. Allowed GET /v1/items injects real upstream secret
+	req1 := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/__easier/connectors/corp-api/v1/items", nil)
+	rec1 := httptest.NewRecorder()
+	srv.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK || seenAuth != "Bearer real-corp-secret" {
+		t.Fatalf("expected 200 with injected auth, got %d auth=%q", rec1.Code, seenAuth)
+	}
+
+	// 2. Disallowed method DELETE rejected with 403
+	req2 := httptest.NewRequest(http.MethodDelete, "http://127.0.0.1:8080/__easier/connectors/corp-api/v1/items", nil)
+	rec2 := httptest.NewRecorder()
+	srv.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for disallowed DELETE, got %d", rec2.Code)
+	}
+
+	// 3. Disallowed path /admin rejected with 403
+	req3 := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/__easier/connectors/corp-api/admin", nil)
+	rec3 := httptest.NewRecorder()
+	srv.ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for disallowed path, got %d", rec3.Code)
+	}
+
+	// 4. Instant revocation via SSE connector.upsert -> immediate 403!
+	rawCon, _ := json.Marshal(map[string]any{
+		"connector": state.ConnectorRecord{
+			Name:          "corp-api",
+			Kind:          "http-proxy",
+			TargetBaseURL: upstream.URL,
+			Revoked:       true,
+		},
+	})
+	_ = st.ApplyEvent("connector.upsert", rawCon)
+
+	req4 := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/__easier/connectors/corp-api/v1/items", nil)
+	rec4 := httptest.NewRecorder()
+	srv.ServeHTTP(rec4, req4)
+	if rec4.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 after connector revocation, got %d", rec4.Code)
+	}
+}

@@ -79,6 +79,19 @@ export interface AuditEventRecord {
   readonly created_at: string;
 }
 
+export interface ConnectorRecord {
+  readonly name: string;
+  readonly kind: "http-proxy";
+  readonly target_base_url: string;
+  readonly allowed_methods: readonly string[];
+  readonly allowed_path_prefixes: readonly string[];
+  readonly auth_header_name: string;
+  readonly auth_header_prefix: string;
+  readonly docs: string;
+  readonly revoked: boolean;
+  readonly created_at: string;
+}
+
 export interface AuthCodePayload {
   readonly code: string;
   readonly app_id: string;
@@ -213,6 +226,19 @@ export class ControlPlaneStore {
         event_type TEXT NOT NULL,
         message TEXT NOT NULL,
         metadata_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS connectors (
+        name TEXT PRIMARY KEY,
+        kind TEXT NOT NULL DEFAULT 'http-proxy',
+        target_base_url TEXT NOT NULL,
+        allowed_methods_json TEXT NOT NULL DEFAULT '["GET"]',
+        allowed_path_prefixes_json TEXT NOT NULL DEFAULT '["/"]',
+        auth_header_name TEXT NOT NULL DEFAULT 'Authorization',
+        auth_header_prefix TEXT NOT NULL DEFAULT 'Bearer ',
+        docs TEXT NOT NULL DEFAULT '',
+        revoked INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL
       );
     `);
@@ -1011,7 +1037,83 @@ export class ControlPlaneStore {
     };
   }
 
-  buildIapSnapshot(envId: string): IapSnapshot {
+  listConnectors(): readonly ConnectorRecord[] {
+    const rows = this.db.query("SELECT * FROM connectors ORDER BY name ASC").all() as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      name: String(r["name"]),
+      kind: "http-proxy" as const,
+      target_base_url: String(r["target_base_url"]),
+      allowed_methods: JSON.parse(String(r["allowed_methods_json"] ?? '["GET"]')) as string[],
+      allowed_path_prefixes: JSON.parse(String(r["allowed_path_prefixes_json"] ?? '["/"]')) as string[],
+      auth_header_name: String(r["auth_header_name"] ?? "Authorization"),
+      auth_header_prefix: String(r["auth_header_prefix"] ?? "Bearer "),
+      docs: String(r["docs"] ?? ""),
+      revoked: Boolean(r["revoked"]),
+      created_at: String(r["created_at"]),
+    }));
+  }
+
+  upsertConnector(input: {
+    readonly name: string;
+    readonly target_base_url: string;
+    readonly allowed_methods?: readonly string[];
+    readonly allowed_path_prefixes?: readonly string[];
+    readonly auth_header_name?: string;
+    readonly auth_header_prefix?: string;
+    readonly docs?: string;
+    readonly secret_value?: string;
+  }): ConnectorRecord {
+    const name = slugify(input.name);
+    const now = new Date().toISOString();
+    this.db
+      .query(
+        `INSERT INTO connectors (name, kind, target_base_url, allowed_methods_json, allowed_path_prefixes_json, auth_header_name, auth_header_prefix, docs, revoked, created_at)
+         VALUES (?, 'http-proxy', ?, ?, ?, ?, ?, ?, 0, ?)
+         ON CONFLICT (name) DO UPDATE SET
+           target_base_url = excluded.target_base_url,
+           allowed_methods_json = excluded.allowed_methods_json,
+           allowed_path_prefixes_json = excluded.allowed_path_prefixes_json,
+           auth_header_name = excluded.auth_header_name,
+           auth_header_prefix = excluded.auth_header_prefix,
+           docs = excluded.docs,
+           revoked = 0`,
+      )
+      .run(
+        name,
+        input.target_base_url,
+        JSON.stringify(input.allowed_methods ?? ["GET"]),
+        JSON.stringify(input.allowed_path_prefixes ?? ["/"]),
+        input.auth_header_name ?? "Authorization",
+        input.auth_header_prefix ?? "Bearer ",
+        input.docs ?? "",
+        now,
+      );
+
+    if (input.secret_value) {
+      const secretsPath = join(this.storageDir, "_control", "connector-secrets.json");
+      mkdirSync(dirname(secretsPath), { recursive: true });
+      let existing: Record<string, string> = {};
+      if (existsSync(secretsPath)) {
+        try {
+          existing = JSON.parse(readFileSync(secretsPath, "utf8")) as Record<string, string>;
+        } catch {
+          existing = {};
+        }
+      }
+      existing[name] = input.secret_value;
+      writeFileSync(secretsPath, JSON.stringify(existing, null, 2), { mode: 0o600 });
+    }
+
+    return this.listConnectors().find((c) => c.name === name)!;
+  }
+
+  setConnectorRevoked(name: string, revoked: boolean): ConnectorRecord | null {
+    const cleaned = slugify(name);
+    this.db.query("UPDATE connectors SET revoked = ? WHERE name = ?").run(revoked ? 1 : 0, cleaned);
+    return this.listConnectors().find((c) => c.name === cleaned) ?? null;
+  }
+
+  buildIapSnapshot(envId: string): IapSnapshot & { readonly connectors: readonly ConnectorRecord[] } {
     const allApps = this.db.query("SELECT * FROM apps WHERE state != 'deleted'").all() as Array<
       Record<string, unknown>
     >;
@@ -1036,6 +1138,7 @@ export class ControlPlaneStore {
       env_id: envId,
       routes,
       acls,
+      connectors: this.listConnectors(),
       revoked_users: revoked,
     };
   }

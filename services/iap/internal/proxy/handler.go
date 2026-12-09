@@ -101,6 +101,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Internal Managed Connector Proxy (RFC-003 §6 — zero raw credentials in app code!)
+	if strings.HasPrefix(r.URL.Path, "/__easier/connectors/") {
+		s.handleConnectorProxy(w, r)
+		return
+	}
+
 	route, ok := s.store.RouteForHost(r.Host)
 	if !ok {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -387,6 +393,96 @@ func abs64(v int64) int64 {
 		return -v
 	}
 	return v
+}
+
+func (s *Server) readConnectorSecret(name string) (string, bool) {
+	raw, err := os.ReadFile(filepath.Join(s.cfg.StorageDir, "_control", "connector-secrets.json"))
+	if err != nil {
+		return "", false
+	}
+	var m map[string]string
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return "", false
+	}
+	v, ok := m[name]
+	return v, ok && v != ""
+}
+
+func (s *Server) handleConnectorProxy(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/__easier/connectors/")
+	slashIdx := strings.Index(rest, "/")
+	var name, upstreamPath string
+	if slashIdx < 0 {
+		name = rest
+		upstreamPath = "/"
+	} else {
+		name = rest[:slashIdx]
+		upstreamPath = rest[slashIdx:]
+	}
+
+	con, ok := s.store.ConnectorByName(name)
+	if !ok {
+		http.Error(w, "connector not found", http.StatusNotFound)
+		return
+	}
+	if con.Revoked {
+		http.Error(w, "connector revoked by administrator", http.StatusForbidden)
+		return
+	}
+
+	// Enforce HTTP method allowlist
+	if len(con.AllowedMethods) > 0 {
+		allowed := false
+		for _, m := range con.AllowedMethods {
+			if strings.EqualFold(m, r.Method) {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			http.Error(w, fmt.Sprintf("method %s not allowed on connector %s", r.Method, name), http.StatusForbidden)
+			return
+		}
+	}
+
+	// Enforce path prefix allowlist
+	if len(con.AllowedPathPrefixes) > 0 {
+		allowed := false
+		for _, p := range con.AllowedPathPrefixes {
+			if strings.HasPrefix(upstreamPath, p) {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			http.Error(w, fmt.Sprintf("path %s not allowed on connector %s", upstreamPath, name), http.StatusForbidden)
+			return
+		}
+	}
+
+	target, err := url.Parse(strings.TrimRight(con.TargetBaseURL, "/"))
+	if err != nil || target.Host == "" {
+		http.Error(w, "invalid connector target", http.StatusBadGateway)
+		return
+	}
+
+	rp := &httputil.ReverseProxy{
+		Director: func(req *http.Request) {
+			req.URL.Scheme = target.Scheme
+			req.URL.Host = target.Host
+			req.URL.Path = strings.TrimRight(target.Path, "/") + upstreamPath
+			req.Host = target.Host
+			req.Header.Del("Authorization")
+			if secret, ok := s.readConnectorSecret(name); ok {
+				hdrName := con.AuthHeaderName
+				if hdrName == "" {
+					hdrName = "Authorization"
+				}
+				req.Header.Set(hdrName, con.AuthHeaderPrefix+secret)
+			}
+		},
+	}
+	rp.ServeHTTP(w, r)
 }
 
 func (s *Server) proxyDynamicRelease(w http.ResponseWriter, r *http.Request, route state.RouteRecord) {

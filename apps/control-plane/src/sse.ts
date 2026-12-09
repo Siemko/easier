@@ -58,7 +58,7 @@ export class IapSseHub {
     });
   }
 
-  broadcast(event: IapSyncEvent): void {
+  broadcast(event: IapSyncEvent | { readonly type: "connector.upsert"; readonly connector: unknown }): void {
     for (const sub of this.subscribers) {
       sub.send(event.type, event);
     }

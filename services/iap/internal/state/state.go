@@ -55,17 +55,30 @@ type ACLRecord struct {
 	Grants     []ACLGrant `json:"grants"`
 }
 
+type ConnectorRecord struct {
+	Name                string   `json:"name"`
+	Kind                string   `json:"kind"`
+	TargetBaseURL       string   `json:"target_base_url"`
+	AllowedMethods      []string `json:"allowed_methods"`
+	AllowedPathPrefixes []string `json:"allowed_path_prefixes"`
+	AuthHeaderName      string   `json:"auth_header_name"`
+	AuthHeaderPrefix    string   `json:"auth_header_prefix"`
+	Revoked             bool     `json:"revoked"`
+}
+
 type Snapshot struct {
-	EnvID        string           `json:"env_id"`
-	Routes       []RouteRecord    `json:"routes"`
-	ACLs         []ACLRecord      `json:"acls"`
-	RevokedUsers map[string]int64 `json:"revoked_users"`
+	EnvID        string            `json:"env_id"`
+	Routes       []RouteRecord     `json:"routes"`
+	ACLs         []ACLRecord       `json:"acls"`
+	Connectors   []ConnectorRecord `json:"connectors,omitempty"`
+	RevokedUsers map[string]int64  `json:"revoked_users"`
 }
 
 type EnvState struct {
 	RoutesByHost map[string]RouteRecord
 	RoutesByID   map[string]RouteRecord
 	ACLsByApp    map[string]ACLRecord
+	Connectors   map[string]ConnectorRecord
 	RevokedUsers map[string]int64
 }
 
@@ -74,6 +87,7 @@ func newEmptyEnvState() *EnvState {
 		RoutesByHost: make(map[string]RouteRecord),
 		RoutesByID:   make(map[string]RouteRecord),
 		ACLsByApp:    make(map[string]ACLRecord),
+		Connectors:   make(map[string]ConnectorRecord),
 		RevokedUsers: make(map[string]int64),
 	}
 }
@@ -91,6 +105,9 @@ func (s *EnvState) clone() *EnvState {
 		copy(grants, v.Grants)
 		v.Grants = grants
 		c.ACLsByApp[k] = v
+	}
+	for k, v := range s.Connectors {
+		c.Connectors[k] = v
 	}
 	for k, v := range s.RevokedUsers {
 		c.RevokedUsers[k] = v
@@ -125,6 +142,9 @@ func (s *Store) ApplySnapshot(snap Snapshot) {
 	}
 	for _, a := range snap.ACLs {
 		next.ACLsByApp[a.AppID] = a
+	}
+	for _, con := range snap.Connectors {
+		next.Connectors[con.Name] = con
 	}
 	for uid, ver := range snap.RevokedUsers {
 		next.RevokedUsers[uid] = ver
@@ -207,10 +227,24 @@ func (s *Store) ApplyEvent(eventType string, raw json.RawMessage) error {
 			return err
 		}
 		next.RevokedUsers[payload.UserID] = payload.MinSessionVer
+
+	case "connector.upsert":
+		var payload struct {
+			Connector ConnectorRecord `json:"connector"`
+		}
+		if err := json.Unmarshal(raw, &payload); err != nil {
+			return err
+		}
+		next.Connectors[payload.Connector.Name] = payload.Connector
 	}
 
 	s.ptr.Store(next)
 	return nil
+}
+
+func (s *Store) ConnectorByName(name string) (ConnectorRecord, bool) {
+	c, ok := s.ptr.Load().Connectors[name]
+	return c, ok
 }
 
 func (s *Store) RouteForHost(host string) (RouteRecord, bool) {

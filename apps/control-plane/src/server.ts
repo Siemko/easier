@@ -314,14 +314,66 @@ export function createControlPlaneHandler(
     }
 
     if (req.method === "GET" && path === "/v1/connectors") {
+      const connectors = store.listConnectors().map((c) => ({
+        ...c,
+        proxy_url: `http://127.0.0.1:${config.iapPort}/__easier/connectors/${c.name}`,
+      }));
+      return withCors(jsonResponse({ env_id: "local", connectors }), reqOrigin);
+    }
+
+    if (req.method === "POST" && path === "/v1/connectors") {
+      if (session.actorType === "agent") {
+        return withCors(jsonResponse({ error: "agents_cannot_create_connectors" }, 403), reqOrigin);
+      }
+      const body = (await req.json().catch(() => null)) as {
+        name?: string;
+        target_base_url?: string;
+        allowed_methods?: string[];
+        allowed_path_prefixes?: string[];
+        auth_header_name?: string;
+        auth_header_prefix?: string;
+        docs?: string;
+        secret_value?: string;
+      } | null;
+      if (!body?.name || !body.target_base_url) {
+        return withCors(jsonResponse({ error: "name and target_base_url required" }, 400), reqOrigin);
+      }
+      const connector = store.upsertConnector({
+        name: body.name,
+        target_base_url: body.target_base_url,
+        allowed_methods: body.allowed_methods,
+        allowed_path_prefixes: body.allowed_path_prefixes,
+        auth_header_name: body.auth_header_name,
+        auth_header_prefix: body.auth_header_prefix,
+        docs: body.docs,
+        secret_value: body.secret_value,
+      });
+      sse.broadcast({ type: "connector.upsert", connector });
       return withCors(
-        jsonResponse({
-          env_id: "local",
-          connectors: [],
-          note: "Managed Connectors (http-proxy, postgres-proxy, s3-prefix) are configured per Environment in BYOC/Enterprise (RFC-003).",
-        }),
+        jsonResponse(
+          {
+            connector: {
+              ...connector,
+              proxy_url: `http://127.0.0.1:${config.iapPort}/__easier/connectors/${connector.name}`,
+            },
+          },
+          201,
+        ),
         reqOrigin,
       );
+    }
+
+    const conToggleMatch = path.match(/^\/v1\/connectors\/([^/]+)\/(revoke|enable)$/);
+    if (req.method === "POST" && conToggleMatch) {
+      if (session.actorType === "agent") {
+        return withCors(jsonResponse({ error: "agents_cannot_modify_connectors" }, 403), reqOrigin);
+      }
+      const conName = decodeURIComponent(conToggleMatch[1]!);
+      const revoked = conToggleMatch[2] === "revoke";
+      const updated = store.setConnectorRevoked(conName, revoked);
+      if (!updated) return withCors(jsonResponse({ error: "connector_not_found" }, 404), reqOrigin);
+      sse.broadcast({ type: "connector.upsert", connector: updated });
+      return withCors(jsonResponse({ connector: updated }), reqOrigin);
     }
 
     // 6. Apps List & Create
