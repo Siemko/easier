@@ -1,3 +1,6 @@
+import { Database } from "bun:sqlite";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { CONTROL_PLANE_TABLES } from "@easier/db";
 import type { AppRole, Visibility } from "@easier/schema";
 import { parseEnvSchema, scanTextForSecrets } from "@easier/varlock-bridge";
@@ -489,6 +492,54 @@ export function createControlPlaneHandler(
       const limit = Number(url.searchParams.get("limit") ?? 50);
       const logs = store.listAppLogs(app.id, limit);
       return withCors(jsonResponse({ app_id: app.id, slug: app.slug, logs }), reqOrigin);
+    }
+
+    // Read-only SQLite Table Inspector & Backup Download (RFC-004 §6)
+    const dbDownloadMatch = path.match(/^\/v1\/apps\/([^/]+)\/db\/download$/);
+    if (req.method === "GET" && dbDownloadMatch) {
+      const appKey = dbDownloadMatch[1]!;
+      const app = store.getAppById(appKey) ?? store.getAppBySlug(appKey);
+      if (!app) return withCors(jsonResponse({ error: "app_not_found" }, 404), reqOrigin);
+      if (!store.canEdit(app, session.user)) return withCors(jsonResponse({ error: "forbidden" }, 403), reqOrigin);
+      const dbPath = join(store.storageDir, "apps", app.id, "data", "app.db");
+      if (!existsSync(dbPath)) return withCors(jsonResponse({ error: "db_not_initialized" }, 404), reqOrigin);
+      return withCors(
+        new Response(readFileSync(dbPath), {
+          status: 200,
+          headers: {
+            "Content-Type": "application/octet-stream",
+            "Content-Disposition": `attachment; filename="${app.slug}.sqlite"`,
+          },
+        }),
+        reqOrigin,
+      );
+    }
+
+    const dbInspectMatch = path.match(/^\/v1\/apps\/([^/]+)\/db$/);
+    if (req.method === "GET" && dbInspectMatch) {
+      const appKey = dbInspectMatch[1]!;
+      const app = store.getAppById(appKey) ?? store.getAppBySlug(appKey);
+      if (!app) return withCors(jsonResponse({ error: "app_not_found" }, 404), reqOrigin);
+      if (!store.canEdit(app, session.user)) return withCors(jsonResponse({ error: "forbidden" }, 403), reqOrigin);
+      const dbPath = join(store.storageDir, "apps", app.id, "data", "app.db");
+      if (!existsSync(dbPath)) {
+        return withCors(jsonResponse({ initialized: false, tables: [] }), reqOrigin);
+      }
+      const ro = new Database(dbPath, { readonly: true });
+      try {
+        const tableRows = ro
+          .query("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+          .all() as Array<{ name: string }>;
+        const tables = tableRows.map(({ name }) => {
+          const safe = `"${name.replaceAll('"', '""')}"`;
+          const countRow = ro.query(`SELECT COUNT(*) AS cnt FROM ${safe}`).get() as { cnt: number };
+          const rows = ro.query(`SELECT * FROM ${safe} ORDER BY rowid DESC LIMIT 25`).all();
+          return { name, row_count: countRow?.cnt ?? 0, rows };
+        });
+        return withCors(jsonResponse({ initialized: true, tables }), reqOrigin);
+      } finally {
+        ro.close();
+      }
     }
 
     // Human-only Data Plane Secrets endpoint (never accepts actor_type=agent!)

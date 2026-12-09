@@ -1,5 +1,6 @@
 import { createEffect, createSignal, For, Show } from "solid-js";
 import type { Visibility } from "@easier/schema";
+import { AppDetail } from "./AppDetail.tsx";
 import {
   CONTROL_PLANE_URL,
   SAMPLE_FULLSTACK_SQLITE_SERVER,
@@ -24,7 +25,8 @@ export function App() {
   const [newSlug, setNewSlug] = createSignal("team-kpi-pulse");
   const [isDragging, setIsDragging] = createSignal(false);
 
-  // Google-Doc Share Modal state
+  // Google-Doc Share Modal & App Detail Workspace state
+  const [selectedApp, setSelectedApp] = createSignal<AppSummary | null>(null);
   const [sharingApp, setSharingApp] = createSignal<AppSummary | null>(null);
   const [inviteEmail, setInviteEmail] = createSignal("");
   const [inviteRole, setInviteRole] = createSignal<"user" | "editor">("user");
@@ -66,6 +68,11 @@ export function App() {
       if (activeModal) {
         const refreshed = appsData.apps.find((a) => a.id === activeModal.id) ?? null;
         setSharingApp(refreshed);
+      }
+      const activeDetail = selectedApp();
+      if (activeDetail) {
+        const refreshed = appsData.apps.find((a) => a.id === activeDetail.id) ?? null;
+        setSelectedApp(refreshed);
       }
     } catch {
       setErrorMsg(`Cannot reach Control Plane at ${CONTROL_PLANE_URL}. Run \`bun run dev\`.`);
@@ -351,6 +358,22 @@ export function App() {
             </div>
           </section>
 
+          {/* App Detail Workspace (Releases, Logs, Varlock Secrets, SQLite Browser) */}
+          <Show when={selectedApp()}>
+            {(app) => (
+              <AppDetail
+                app={app()}
+                token={token()}
+                onClose={() => setSelectedApp(null)}
+                onShare={() => setSharingApp(app())}
+                onMutated={async (msg) => {
+                  setStatusMsg(msg);
+                  await refreshAll();
+                }}
+              />
+            )}
+          </Show>
+
           {/* My Apps & Shared with Me */}
           <section>
             <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center", "margin-bottom": "0.75rem" }}>
@@ -387,6 +410,9 @@ export function App() {
 
                       <div style={{ display: "flex", gap: "0.5rem" }}>
                         <Show when={app.role === "owner" || app.role === "editor"}>
+                          <button onClick={() => setSelectedApp(app)} style={{ padding: "0.45rem 0.8rem", "border-radius": "8px", border: "1px solid #374151", background: "#1f2638", color: "#fff", cursor: "pointer", "font-size": "0.84rem" }}>
+                            Manage
+                          </button>
                           <button onClick={() => setSharingApp(app)} style={{ padding: "0.45rem 0.9rem", "border-radius": "8px", border: 0, background: "#3b82f6", color: "#fff", "font-weight": 600, cursor: "pointer" }}>
                             Share
                           </button>
