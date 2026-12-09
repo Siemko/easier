@@ -1,4 +1,3 @@
-import { Database } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, normalize } from "node:path";
@@ -12,6 +11,7 @@ import type {
   Visibility,
 } from "@easier/schema";
 import type { ParsedEnvSchema } from "@easier/varlock-bridge";
+import { PostgresAdapter, SqliteAdapter, type DbAdapter } from "./db-adapter.ts";
 
 export interface UserRecord {
   readonly id: string;
@@ -92,13 +92,6 @@ export interface ConnectorRecord {
   readonly created_at: string;
 }
 
-export interface AuthCodePayload {
-  readonly code: string;
-  readonly app_id: string;
-  readonly user_id: string;
-  readonly expires_at: number;
-}
-
 export function makeId(prefix: string): string {
   return `${prefix}_${randomBytes(8).toString("hex")}`;
 }
@@ -113,37 +106,49 @@ export function slugify(input: string): string {
 }
 
 export class ControlPlaneStore {
-  readonly db: Database;
+  readonly db: DbAdapter;
   readonly storageDir: string;
   readonly appDomain: string;
+  private ready: Promise<void>;
 
-  constructor(options: { readonly dbPath: string; readonly storageDir: string; readonly appDomain?: string }) {
-    if (options.dbPath !== ":memory:") {
-      mkdirSync(dirname(options.dbPath), { recursive: true });
-    }
+  constructor(options: {
+    readonly dbPath: string;
+    readonly databaseUrl?: string;
+    readonly storageDir: string;
+    readonly appDomain?: string;
+  }) {
     mkdirSync(options.storageDir, { recursive: true });
-    this.db = new Database(options.dbPath);
     this.storageDir = options.storageDir;
     this.appDomain = options.appDomain ?? "localhost";
-    this.migrate();
+
+    if (options.databaseUrl && /^postgres(ql)?:\/\//.test(options.databaseUrl)) {
+      this.db = new PostgresAdapter(options.databaseUrl);
+    } else {
+      this.db = new SqliteAdapter(options.dbPath);
+    }
+    this.ready = this.migrate();
   }
 
-  private ensureColumn(table: string, col: string, ddl: string): void {
-    const cols = this.db.query(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+  async waitReady(): Promise<void> {
+    await this.ready;
+  }
+
+  private async ensureColumnSqlite(table: string, col: string, ddl: string): Promise<void> {
+    if (this.db.kind !== "sqlite") return;
+    const cols = await this.db.all<{ name: string }>(`PRAGMA table_info(${table})`);
     if (!cols.some((c) => c.name === col)) {
-      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${ddl}`);
+      await this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${ddl}`);
     }
   }
 
-  private migrate(): void {
-    this.db.exec(`
-      PRAGMA foreign_keys = ON;
+  private async migrate(): Promise<void> {
+    await this.db.exec(`
       CREATE TABLE IF NOT EXISTS users (
         id TEXT PRIMARY KEY,
         email TEXT NOT NULL UNIQUE,
         display_name TEXT NOT NULL,
         org_domain TEXT NOT NULL,
-        session_ver INTEGER NOT NULL DEFAULT 1,
+        session_ver BIGINT NOT NULL DEFAULT 1,
         created_at TEXT NOT NULL
       );
 
@@ -158,7 +163,7 @@ export class ControlPlaneStore {
         code TEXT PRIMARY KEY,
         app_id TEXT NOT NULL,
         user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-        expires_at INTEGER NOT NULL
+        expires_at BIGINT NOT NULL
       );
 
       CREATE TABLE IF NOT EXISTS magic_links (
@@ -166,9 +171,9 @@ export class ControlPlaneStore {
         email TEXT NOT NULL,
         app_id TEXT NOT NULL DEFAULT '',
         return_to TEXT NOT NULL DEFAULT '/',
-        expires_at INTEGER NOT NULL,
-        used_at INTEGER,
-        created_at INTEGER NOT NULL
+        expires_at BIGINT NOT NULL,
+        used_at BIGINT,
+        created_at BIGINT NOT NULL
       );
 
       CREATE TABLE IF NOT EXISTS apps (
@@ -185,10 +190,11 @@ export class ControlPlaneStore {
         org_domain TEXT NOT NULL,
         state TEXT NOT NULL DEFAULT 'active',
         active_release_id TEXT NOT NULL DEFAULT '',
-        acl_epoch INTEGER NOT NULL DEFAULT 1,
+        acl_epoch BIGINT NOT NULL DEFAULT 1,
         env_schema_json TEXT,
         env_config_json TEXT NOT NULL DEFAULT '{}',
         env_keys_set_json TEXT NOT NULL DEFAULT '[]',
+        manifest_json TEXT NOT NULL DEFAULT '{}',
         created_at TEXT NOT NULL
       );
 
@@ -263,44 +269,44 @@ export class ControlPlaneStore {
       );
     `);
 
-    // Smoothly upgrade pre-existing local dev databases created in Increment 2
-    this.ensureColumn("apps", "env_schema_json", "TEXT");
-    this.ensureColumn("apps", "env_config_json", "TEXT NOT NULL DEFAULT '{}'");
-    this.ensureColumn("apps", "env_keys_set_json", "TEXT NOT NULL DEFAULT '[]'");
-    this.ensureColumn("apps", "manifest_json", "TEXT NOT NULL DEFAULT '{}'");
-    this.ensureColumn("releases", "actor_type", "TEXT NOT NULL DEFAULT 'human'");
-    this.ensureColumn("approval_requests", "expires_at", "TEXT");
+    await this.ensureColumnSqlite("apps", "env_schema_json", "TEXT");
+    await this.ensureColumnSqlite("apps", "env_config_json", "TEXT NOT NULL DEFAULT '{}'");
+    await this.ensureColumnSqlite("apps", "env_keys_set_json", "TEXT NOT NULL DEFAULT '[]'");
+    await this.ensureColumnSqlite("apps", "manifest_json", "TEXT NOT NULL DEFAULT '{}'");
+    await this.ensureColumnSqlite("releases", "actor_type", "TEXT NOT NULL DEFAULT 'human'");
+    await this.ensureColumnSqlite("approval_requests", "expires_at", "TEXT");
   }
 
-  recordAudit(
+  async recordAudit(
     appId: string,
     actorEmail: string,
     actorType: string,
     eventType: string,
     message: string,
     metadata: Record<string, unknown> = {},
-  ): void {
-    this.db
-      .query(
-        `INSERT INTO audit_events (id, app_id, actor_email, actor_type, event_type, message, metadata_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        makeId("aud"),
-        appId,
-        actorEmail,
-        actorType,
-        eventType,
-        message,
-        JSON.stringify(metadata),
-        new Date().toISOString(),
-      );
+  ): Promise<void> {
+    await this.ready;
+    await this.db.run(
+      `INSERT INTO audit_events (id, app_id, actor_email, actor_type, event_type, message, metadata_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      makeId("aud"),
+      appId,
+      actorEmail,
+      actorType,
+      eventType,
+      message,
+      JSON.stringify(metadata),
+      new Date().toISOString(),
+    );
   }
 
-  listAppLogs(appId: string, limit = 50): readonly AuditEventRecord[] {
-    const audits = this.db
-      .query("SELECT * FROM audit_events WHERE app_id = ? ORDER BY created_at DESC LIMIT ?")
-      .all(appId, Math.max(1, Math.min(200, limit))) as AuditEventRecord[];
+  async listAppLogs(appId: string, limit = 50): Promise<readonly AuditEventRecord[]> {
+    await this.ready;
+    const audits = await this.db.all<AuditEventRecord>(
+      "SELECT * FROM audit_events WHERE app_id = ? ORDER BY created_at DESC LIMIT ?",
+      appId,
+      Math.max(1, Math.min(200, limit)),
+    );
 
     const runtimeLogPath = join(this.storageDir, "apps", appId, "logs", "runtime.log");
     const runtimeEvents: AuditEventRecord[] = [];
@@ -321,7 +327,7 @@ export class ControlPlaneStore {
             created_at: parsed.ts ?? new Date().toISOString(),
           });
         } catch {
-          // ignore malformed line
+          // ignore
         }
       }
     }
@@ -331,7 +337,8 @@ export class ControlPlaneStore {
       .slice(0, limit);
   }
 
-  setDataPlaneSecrets(app: AppRecord, actor: UserRecord, secrets: Record<string, string>): readonly string[] {
+  async setDataPlaneSecrets(app: AppRecord, actor: UserRecord, secrets: Record<string, string>): Promise<readonly string[]> {
+    await this.ready;
     const secretsPath = join(this.storageDir, "apps", app.id, "secrets.json");
     mkdirSync(dirname(secretsPath), { recursive: true });
     let existing: Record<string, string> = {};
@@ -342,17 +349,16 @@ export class ControlPlaneStore {
         existing = {};
       }
     }
-    const merged = { ...existing, ...secrets };
-    writeFileSync(secretsPath, JSON.stringify(merged, null, 2), { mode: 0o600 });
+    writeFileSync(secretsPath, JSON.stringify({ ...existing, ...secrets }, null, 2), { mode: 0o600 });
 
     const keysSet = new Set<string>([
       ...(JSON.parse(app.env_keys_set_json || "[]") as string[]),
       ...Object.keys(secrets),
     ]);
-    this.db.query("UPDATE apps SET env_keys_set_json = ? WHERE id = ?").run(JSON.stringify([...keysSet]), app.id);
+    await this.db.run("UPDATE apps SET env_keys_set_json = ? WHERE id = ?", JSON.stringify([...keysSet]), app.id);
 
     const updatedKeys = Object.keys(secrets);
-    this.recordAudit(
+    await this.recordAudit(
       app.id,
       actor.email,
       "human",
@@ -363,10 +369,19 @@ export class ControlPlaneStore {
     return updatedKeys;
   }
 
-  upsertUser(emailRaw: string, displayName?: string): UserRecord {
+  async upsertUser(emailRaw: string, displayName?: string): Promise<UserRecord> {
+    await this.ready;
     const email = emailRaw.trim().toLowerCase();
-    const existing = this.db.query("SELECT * FROM users WHERE email = ?").get(email) as UserRecord | null;
-    if (existing) return existing;
+    const existing = await this.db.get<Record<string, unknown>>("SELECT * FROM users WHERE email = ?", email);
+    if (existing) {
+      return {
+        id: String(existing["id"]),
+        email: String(existing["email"]),
+        display_name: String(existing["display_name"]),
+        org_domain: String(existing["org_domain"]),
+        session_ver: Number(existing["session_ver"]),
+      };
+    }
 
     const atIdx = email.indexOf("@");
     const orgDomain = atIdx > 0 ? email.slice(atIdx + 1) : "local";
@@ -378,52 +393,79 @@ export class ControlPlaneStore {
       org_domain: orgDomain,
       session_ver: 1,
     };
-    this.db
-      .query(
-        "INSERT INTO users (id, email, display_name, org_domain, session_ver, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-      )
-      .run(user.id, user.email, user.display_name, user.org_domain, user.session_ver, new Date().toISOString());
+    await this.db.run(
+      "INSERT INTO users (id, email, display_name, org_domain, session_ver, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+      user.id,
+      user.email,
+      user.display_name,
+      user.org_domain,
+      user.session_ver,
+      new Date().toISOString(),
+    );
     return user;
   }
 
-  getUserById(id: string): UserRecord | null {
-    return (this.db.query("SELECT * FROM users WHERE id = ?").get(id) as UserRecord | null) ?? null;
+  async getUserById(id: string): Promise<UserRecord | null> {
+    await this.ready;
+    const row = await this.db.get<Record<string, unknown>>("SELECT * FROM users WHERE id = ?", id);
+    if (!row) return null;
+    return {
+      id: String(row["id"]),
+      email: String(row["email"]),
+      display_name: String(row["display_name"]),
+      org_domain: String(row["org_domain"]),
+      session_ver: Number(row["session_ver"]),
+    };
   }
 
-  createToken(userId: string, actorType: "human" | "agent" = "human"): string {
+  async createToken(userId: string, actorType: "human" | "agent" = "human"): Promise<string> {
+    await this.ready;
     const token = `eas_${randomBytes(24).toString("hex")}`;
-    this.db
-      .query("INSERT INTO tokens (token, user_id, actor_type, created_at) VALUES (?, ?, ?, ?)")
-      .run(token, userId, actorType, new Date().toISOString());
+    await this.db.run(
+      "INSERT INTO tokens (token, user_id, actor_type, created_at) VALUES (?, ?, ?, ?)",
+      token,
+      userId,
+      actorType,
+      new Date().toISOString(),
+    );
     return token;
   }
 
-  resolveToken(token: string): { readonly user: UserRecord; readonly actorType: "human" | "agent" } | null {
-    const row = this.db
-      .query("SELECT user_id, actor_type FROM tokens WHERE token = ?")
-      .get(token) as { user_id: string; actor_type: "human" | "agent" } | null;
+  async resolveToken(token: string): Promise<{ readonly user: UserRecord; readonly actorType: "human" | "agent" } | null> {
+    await this.ready;
+    const row = await this.db.get<{ user_id: string; actor_type: "human" | "agent" }>(
+      "SELECT user_id, actor_type FROM tokens WHERE token = ?",
+      token,
+    );
     if (!row) return null;
-    const user = this.getUserById(row.user_id);
+    const user = await this.getUserById(row.user_id);
     if (!user) return null;
     return { user, actorType: row.actor_type };
   }
 
-  createAuthCode(appId: string, userId: string): string {
+  async createAuthCode(appId: string, userId: string): Promise<string> {
+    await this.ready;
     const code = `code_${randomBytes(20).toString("hex")}`;
     const expiresAt = Date.now() + 30_000;
-    this.db
-      .query("INSERT INTO auth_codes (code, app_id, user_id, expires_at) VALUES (?, ?, ?, ?)")
-      .run(code, appId, userId, expiresAt);
+    await this.db.run(
+      "INSERT INTO auth_codes (code, app_id, user_id, expires_at) VALUES (?, ?, ?, ?)",
+      code,
+      appId,
+      userId,
+      expiresAt,
+    );
     return code;
   }
 
-  consumeAuthCode(code: string, appId: string): UserRecord | null {
-    const row = this.db
-      .query("SELECT code, app_id, user_id, expires_at FROM auth_codes WHERE code = ?")
-      .get(code) as AuthCodePayload | null;
+  async consumeAuthCode(code: string, appId: string): Promise<UserRecord | null> {
+    await this.ready;
+    const row = await this.db.get<{ code: string; app_id: string; user_id: string; expires_at: number | string }>(
+      "SELECT code, app_id, user_id, expires_at FROM auth_codes WHERE code = ?",
+      code,
+    );
     if (!row) return null;
-    this.db.query("DELETE FROM auth_codes WHERE code = ?").run(code);
-    if (row.app_id !== appId || row.expires_at < Date.now()) {
+    await this.db.run("DELETE FROM auth_codes WHERE code = ?", code);
+    if (row.app_id !== appId || Number(row.expires_at) < Date.now()) {
       return null;
     }
     return this.getUserById(row.user_id);
@@ -433,17 +475,20 @@ export class ControlPlaneStore {
     return createHash("sha256").update(rawToken).digest("hex");
   }
 
-  createMagicLink(
+  async createMagicLink(
     emailRaw: string,
     options?: { readonly appId?: string; readonly returnTo?: string },
-  ): { readonly rawToken: string; readonly expiresAt: number } | { readonly rateLimited: true } {
+  ): Promise<{ readonly rawToken: string; readonly expiresAt: number } | { readonly rateLimited: true }> {
+    await this.ready;
     const email = emailRaw.trim().toLowerCase();
     const now = Date.now();
     const windowStart = now - 10 * 60 * 1000;
-    const recent = this.db
-      .query("SELECT COUNT(*) AS cnt FROM magic_links WHERE email = ? AND created_at > ?")
-      .get(email, windowStart) as { cnt: number };
-    if ((recent?.cnt ?? 0) >= 5) {
+    const recent = await this.db.get<{ cnt: number | string }>(
+      "SELECT COUNT(*) AS cnt FROM magic_links WHERE email = ? AND created_at > ?",
+      email,
+      windowStart,
+    );
+    if (Number(recent?.cnt ?? 0) >= 5) {
       return { rateLimited: true };
     }
 
@@ -451,60 +496,64 @@ export class ControlPlaneStore {
     const tokenHash = this.hashToken(rawToken);
     const expiresAt = now + 10 * 60 * 1000;
 
-    this.db
-      .query(
-        `INSERT INTO magic_links (token_hash, email, app_id, return_to, expires_at, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-      )
-      .run(tokenHash, email, options?.appId ?? "", options?.returnTo ?? "/", expiresAt, now);
+    await this.db.run(
+      `INSERT INTO magic_links (token_hash, email, app_id, return_to, expires_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      tokenHash,
+      email,
+      options?.appId ?? "",
+      options?.returnTo ?? "/",
+      expiresAt,
+      now,
+    );
 
     return { rawToken, expiresAt };
   }
 
-  peekMagicLink(rawToken: string): {
+  async peekMagicLink(rawToken: string): Promise<{
     readonly email: string;
     readonly app_id: string;
     readonly return_to: string;
-  } | null {
+  } | null> {
+    await this.ready;
     const tokenHash = this.hashToken(rawToken);
-    const row = this.db
-      .query("SELECT email, app_id, return_to, expires_at, used_at FROM magic_links WHERE token_hash = ?")
-      .get(tokenHash) as {
+    const row = await this.db.get<{
       email: string;
       app_id: string;
       return_to: string;
-      expires_at: number;
-      used_at: number | null;
-    } | null;
-    if (!row || row.used_at !== null || row.expires_at < Date.now()) {
+      expires_at: number | string;
+      used_at: number | string | null;
+    }>("SELECT email, app_id, return_to, expires_at, used_at FROM magic_links WHERE token_hash = ?", tokenHash);
+    if (!row || row.used_at !== null || Number(row.expires_at) < Date.now()) {
       return null;
     }
     return { email: row.email, app_id: row.app_id, return_to: row.return_to };
   }
 
-  consumeMagicLink(rawToken: string): {
+  async consumeMagicLink(rawToken: string): Promise<{
     readonly email: string;
     readonly app_id: string;
     readonly return_to: string;
-  } | null {
+  } | null> {
+    await this.ready;
     const tokenHash = this.hashToken(rawToken);
     const now = Date.now();
-    const row = this.db
-      .query("SELECT email, app_id, return_to, expires_at, used_at FROM magic_links WHERE token_hash = ?")
-      .get(tokenHash) as {
+    const row = await this.db.get<{
       email: string;
       app_id: string;
       return_to: string;
-      expires_at: number;
-      used_at: number | null;
-    } | null;
-    if (!row || row.used_at !== null || row.expires_at < now) {
+      expires_at: number | string;
+      used_at: number | string | null;
+    }>("SELECT email, app_id, return_to, expires_at, used_at FROM magic_links WHERE token_hash = ?", tokenHash);
+    if (!row || row.used_at !== null || Number(row.expires_at) < now) {
       return null;
     }
-    const res = this.db
-      .query("UPDATE magic_links SET used_at = ? WHERE token_hash = ? AND used_at IS NULL")
-      .run(now, tokenHash);
-    if (res.changes !== 1) return null;
+    const res = await this.db.run(
+      "UPDATE magic_links SET used_at = ? WHERE token_hash = ? AND used_at IS NULL",
+      now,
+      tokenHash,
+    );
+    if (res.changes < 1) return null;
     return { email: row.email, app_id: row.app_id, return_to: row.return_to };
   }
 
@@ -518,7 +567,7 @@ export class ControlPlaneStore {
       owner_email: String(row["owner_email"]),
       runtime_tier: row["runtime_tier"] as AppRecord["runtime_tier"],
       db_engine: row["db_engine"] as AppRecord["db_engine"],
-      spa_fallback: Boolean(row["spa_fallback"]),
+      spa_fallback: Boolean(Number(row["spa_fallback"])),
       visibility: row["visibility"] as Visibility,
       org_domain: String(row["org_domain"]),
       state: row["state"] as AppState,
@@ -532,9 +581,10 @@ export class ControlPlaneStore {
     };
   }
 
-  createOrGetApp(owner: UserRecord, slugInput: string): { readonly app: AppRecord; readonly created: boolean } {
+  async createOrGetApp(owner: UserRecord, slugInput: string): Promise<{ readonly app: AppRecord; readonly created: boolean }> {
+    await this.ready;
     const slug = slugify(slugInput);
-    const existing = this.getAppBySlug(slug);
+    const existing = await this.getAppBySlug(slug);
     if (existing) {
       return { app: existing, created: false };
     }
@@ -544,65 +594,75 @@ export class ControlPlaneStore {
     const hostname = `${slug}.${this.appDomain}`;
     const now = new Date().toISOString();
 
-    this.db
-      .query(
-        `INSERT INTO apps (id, short_id, slug, hostname, owner_user_id, owner_email, runtime_tier, db_engine, spa_fallback, visibility, org_domain, state, active_release_id, acl_epoch, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, 'static', 'none', 1, 'restricted', ?, 'active', '', 1, ?)`,
-      )
-      .run(id, shortId, slug, hostname, owner.id, owner.email, owner.org_domain, now);
+    await this.db.run(
+      `INSERT INTO apps (id, short_id, slug, hostname, owner_user_id, owner_email, runtime_tier, db_engine, spa_fallback, visibility, org_domain, state, active_release_id, acl_epoch, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'static', 'none', 1, 'restricted', ?, 'active', '', 1, ?)`,
+      id,
+      shortId,
+      slug,
+      hostname,
+      owner.id,
+      owner.email,
+      owner.org_domain,
+      now,
+    );
 
-    this.db
-      .query(
-        `INSERT INTO app_acl_grants (app_id, principal_type, principal_id, role, granted_by, created_at)
-         VALUES (?, 'invite_email', ?, 'owner', ?, ?)`,
-      )
-      .run(id, owner.email, owner.id, now);
+    await this.db.run(
+      `INSERT INTO app_acl_grants (app_id, principal_type, principal_id, role, granted_by, created_at)
+       VALUES (?, 'invite_email', ?, 'owner', ?, ?)`,
+      id,
+      owner.email,
+      owner.id,
+      now,
+    );
 
-    this.recordAudit(id, owner.email, "human", "app.created", `Created app ${slug} (visibility: restricted)`);
-    return { app: this.getAppById(id)!, created: true };
+    await this.recordAudit(id, owner.email, "human", "app.created", `Created app ${slug} (visibility: restricted)`);
+    return { app: (await this.getAppById(id))!, created: true };
   }
 
-  getAppById(id: string): AppRecord | null {
-    const row = this.db.query("SELECT * FROM apps WHERE id = ?").get(id) as Record<string, unknown> | null;
+  async getAppById(id: string): Promise<AppRecord | null> {
+    await this.ready;
+    const row = await this.db.get<Record<string, unknown>>("SELECT * FROM apps WHERE id = ?", id);
     return row ? this.mapAppRow(row) : null;
   }
 
-  getAppBySlug(slug: string): AppRecord | null {
-    const row = this.db
-      .query("SELECT * FROM apps WHERE slug = ?")
-      .get(slugify(slug)) as Record<string, unknown> | null;
+  async getAppBySlug(slug: string): Promise<AppRecord | null> {
+    await this.ready;
+    const row = await this.db.get<Record<string, unknown>>("SELECT * FROM apps WHERE slug = ?", slugify(slug));
     return row ? this.mapAppRow(row) : null;
   }
 
-  listAppsForUser(user: UserRecord): Array<AppRecord & { readonly role: AppRole; readonly grants: readonly AclGrant[] }> {
-    const allRows = this.db.query("SELECT * FROM apps WHERE state != 'deleted' ORDER BY created_at DESC").all() as Array<
-      Record<string, unknown>
-    >;
+  async listAppsForUser(user: UserRecord): Promise<Array<AppRecord & { readonly role: AppRole; readonly grants: readonly AclGrant[] }>> {
+    await this.ready;
+    const allRows = await this.db.all<Record<string, unknown>>(
+      "SELECT * FROM apps WHERE state != 'deleted' ORDER BY created_at DESC",
+    );
     const result: Array<AppRecord & { readonly role: AppRole; readonly grants: readonly AclGrant[] }> = [];
     for (const raw of allRows) {
       const app = this.mapAppRow(raw);
-      const role = this.evaluateUserRole(app, user);
+      const role = await this.evaluateUserRole(app, user);
       if (role) {
         result.push({
           ...app,
           role,
-          grants: this.getGrants(app.id),
+          grants: await this.getGrants(app.id),
         });
       }
     }
     return result;
   }
 
-  getGrants(appId: string): readonly AclGrant[] {
-    const rows = this.db
-      .query("SELECT principal_type, principal_id, role FROM app_acl_grants WHERE app_id = ? ORDER BY created_at ASC")
-      .all(appId) as Array<{ principal_type: AclGrant["principal_type"]; principal_id: string; role: AppRole }>;
-    return rows;
+  async getGrants(appId: string): Promise<readonly AclGrant[]> {
+    await this.ready;
+    return this.db.all<AclGrant>(
+      "SELECT principal_type, principal_id, role FROM app_acl_grants WHERE app_id = ? ORDER BY created_at ASC",
+      appId,
+    );
   }
 
-  evaluateUserRole(app: AppRecord, user: UserRecord): AppRole | null {
+  async evaluateUserRole(app: AppRecord, user: UserRecord): Promise<AppRole | null> {
     if (app.owner_user_id === user.id) return "owner";
-    const grants = this.getGrants(app.id);
+    const grants = await this.getGrants(app.id);
     for (const g of grants) {
       if (g.principal_type === "user" && g.principal_id === user.id) return g.role;
       if (g.principal_type === "invite_email" && g.principal_id.toLowerCase() === user.email.toLowerCase()) {
@@ -618,29 +678,33 @@ export class ControlPlaneStore {
     return null;
   }
 
-  canEdit(app: AppRecord, user: UserRecord): boolean {
-    const role = this.evaluateUserRole(app, user);
+  async canEdit(app: AppRecord, user: UserRecord): Promise<boolean> {
+    const role = await this.evaluateUserRole(app, user);
     return role === "owner" || role === "editor";
   }
 
-  listReleases(appId: string): readonly ReleaseRecord[] {
-    return this.db
-      .query("SELECT * FROM releases WHERE app_id = ? ORDER BY seq_num DESC LIMIT 20")
-      .all(appId) as ReleaseRecord[];
+  async listReleases(appId: string): Promise<readonly ReleaseRecord[]> {
+    await this.ready;
+    return this.db.all<ReleaseRecord>(
+      "SELECT * FROM releases WHERE app_id = ? ORDER BY seq_num DESC LIMIT 20",
+      appId,
+    );
   }
 
-  deployStaticRelease(
+  async deployStaticRelease(
     app: AppRecord,
     actor: UserRecord,
     files: Record<string, string>,
     options?: { readonly actorType?: "human" | "agent" | "git"; readonly parsedEnvSchema?: ParsedEnvSchema },
-  ): { readonly app: AppRecord; readonly release: ReleaseRecord } {
+  ): Promise<{ readonly app: AppRecord; readonly release: ReleaseRecord }> {
+    await this.ready;
     const releaseId = makeId("rel");
     const actorType = options?.actorType ?? "human";
-    const countRow = this.db
-      .query("SELECT COALESCE(MAX(seq_num), 0) AS max_seq FROM releases WHERE app_id = ?")
-      .get(app.id) as { max_seq: number };
-    const seqNum = (countRow?.max_seq ?? 0) + 1;
+    const countRow = await this.db.get<{ max_seq: number | string }>(
+      "SELECT COALESCE(MAX(seq_num), 0) AS max_seq FROM releases WHERE app_id = ?",
+      app.id,
+    );
+    const seqNum = Number(countRow?.max_seq ?? 0) + 1;
 
     const dynamicEntrypoints = ["server.ts", "index.ts", "server.js", "index.js", "app.py"];
     const isDynamic = dynamicEntrypoints.some((ep) => ep in files);
@@ -683,45 +747,40 @@ export class ControlPlaneStore {
       created_at: now,
     };
 
-    this.db
-      .query(
-        "INSERT INTO releases (id, app_id, seq_num, created_by, actor_type, source_hash, file_count, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-      )
-      .run(
-        release.id,
-        release.app_id,
-        release.seq_num,
-        release.created_by,
-        release.actor_type,
-        release.source_hash,
-        release.file_count,
-        now,
-      );
+    await this.db.run(
+      "INSERT INTO releases (id, app_id, seq_num, created_by, actor_type, source_hash, file_count, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      release.id,
+      release.app_id,
+      release.seq_num,
+      release.created_by,
+      release.actor_type,
+      release.source_hash,
+      release.file_count,
+      now,
+    );
 
     if (options?.parsedEnvSchema) {
-      this.db
-        .query("UPDATE apps SET env_schema_json = ? WHERE id = ?")
-        .run(JSON.stringify(options.parsedEnvSchema), app.id);
+      await this.db.run("UPDATE apps SET env_schema_json = ? WHERE id = ?", JSON.stringify(options.parsedEnvSchema), app.id);
     }
 
     if (files["easier.toml"]) {
       try {
         const parsedToml = Bun.TOML.parse(files["easier.toml"]) as Record<string, unknown>;
-        this.db
-          .query("UPDATE apps SET manifest_json = ? WHERE id = ?")
-          .run(JSON.stringify(parsedToml), app.id);
+        await this.db.run("UPDATE apps SET manifest_json = ? WHERE id = ?", JSON.stringify(parsedToml), app.id);
       } catch {
-        // ignore invalid toml in dev
+        // ignore
       }
     }
 
-    this.db
-      .query(
-        "UPDATE apps SET active_release_id = ?, runtime_tier = ?, db_engine = ?, state = CASE WHEN state = 'creating' THEN 'active' ELSE state END WHERE id = ?",
-      )
-      .run(releaseId, runtimeTier, dbEngine, app.id);
+    await this.db.run(
+      "UPDATE apps SET active_release_id = ?, runtime_tier = ?, db_engine = ?, state = CASE WHEN state = 'creating' THEN 'active' ELSE state END WHERE id = ?",
+      releaseId,
+      runtimeTier,
+      dbEngine,
+      app.id,
+    );
 
-    this.recordAudit(
+    await this.recordAudit(
       app.id,
       actor.email,
       actorType,
@@ -730,28 +789,25 @@ export class ControlPlaneStore {
       { release_id: releaseId, seq_num: seqNum, file_count: written, runtime_tier: runtimeTier, db_engine: dbEngine },
     );
 
-    return { app: this.getAppById(app.id)!, release };
+    return { app: (await this.getAppById(app.id))!, release };
   }
 
-  rollbackRelease(
+  async rollbackRelease(
     app: AppRecord,
     actor: UserRecord,
     actorType: "human" | "agent",
     targetReleaseId?: string,
-  ): { readonly app: AppRecord; readonly release: ReleaseRecord } {
-    const releases = this.listReleases(app.id);
-    let target: ReleaseRecord | undefined;
-    if (targetReleaseId) {
-      target = releases.find((r) => r.id === targetReleaseId);
-    } else {
-      target = releases.find((r) => r.id !== app.active_release_id);
-    }
+  ): Promise<{ readonly app: AppRecord; readonly release: ReleaseRecord }> {
+    const releases = await this.listReleases(app.id);
+    const target = targetReleaseId
+      ? releases.find((r) => r.id === targetReleaseId)
+      : releases.find((r) => r.id !== app.active_release_id);
     if (!target) {
       throw new Error("No previous release available to roll back to");
     }
 
-    this.db.query("UPDATE apps SET active_release_id = ? WHERE id = ?").run(target.id, app.id);
-    this.recordAudit(
+    await this.db.run("UPDATE apps SET active_release_id = ? WHERE id = ?", target.id, app.id);
+    await this.recordAudit(
       app.id,
       actor.email,
       actorType,
@@ -759,24 +815,10 @@ export class ControlPlaneStore {
       `Rolled back to release #${target.seq_num} (${target.id})`,
       { release_id: target.id, seq_num: target.seq_num },
     );
-    return { app: this.getAppById(app.id)!, release: target };
+    return { app: (await this.getAppById(app.id))!, release: target };
   }
 
-  getEnvSchemaSummary(app: AppRecord): {
-    readonly has_schema: boolean;
-    readonly entries: Array<{
-      readonly key: string;
-      readonly type: string;
-      readonly sensitive: boolean;
-      readonly required: boolean;
-      readonly buildArg: boolean;
-      readonly connector?: string;
-      readonly description?: string;
-      readonly is_set: boolean;
-      readonly value?: string;
-    }>;
-    readonly missing_required: readonly string[];
-  } {
+  getEnvSchemaSummary(app: AppRecord) {
     const configMap = JSON.parse(app.env_config_json || "{}") as Record<string, string>;
     const keysSet = new Set<string>([
       ...(JSON.parse(app.env_keys_set_json || "[]") as string[]),
@@ -795,7 +837,7 @@ export class ControlPlaneStore {
           is_set: true,
           value,
         })),
-        missing_required: [],
+        missing_required: [] as string[],
       };
     }
 
@@ -812,21 +854,24 @@ export class ControlPlaneStore {
         connector: entry.connector,
         description: entry.description,
         is_set: isSet,
-        // NEVER expose @sensitive values!
         value: !entry.sensitive ? (configMap[entry.key] ?? entry.defaultValue) : undefined,
       };
     });
 
-    const missingRequired = entries.filter((e) => e.required && !e.is_set).map((e) => e.key);
-    return { has_schema: true, entries, missing_required: missingRequired };
+    return {
+      has_schema: true,
+      entries,
+      missing_required: entries.filter((e) => e.required && !e.is_set).map((e) => e.key),
+    };
   }
 
-  setNonSensitiveConfig(
+  async setNonSensitiveConfig(
     app: AppRecord,
     actor: UserRecord,
     actorType: "human" | "agent",
     vars: Record<string, string>,
-  ): { readonly updatedKeys: readonly string[] } {
+  ): Promise<{ readonly updatedKeys: readonly string[] }> {
+    await this.ready;
     const parsed = app.env_schema_json ? (JSON.parse(app.env_schema_json) as ParsedEnvSchema) : null;
     const schemaByKey = new Map(parsed?.entries.map((e) => [e.key, e]) ?? []);
 
@@ -834,9 +879,7 @@ export class ControlPlaneStore {
     for (const key of Object.keys(vars)) {
       const decl = schemaByKey.get(key);
       const isSensitive = decl ? decl.sensitive : (parsed?.defaultSensitive ?? true);
-      if (isSensitive) {
-        blockedSensitive.push(key);
-      }
+      if (isSensitive) blockedSensitive.push(key);
     }
 
     if (blockedSensitive.length > 0) {
@@ -844,20 +887,21 @@ export class ControlPlaneStore {
     }
 
     const configMap = JSON.parse(app.env_config_json || "{}") as Record<string, string>;
-    for (const [k, v] of Object.entries(vars)) {
-      configMap[k] = v;
-    }
+    for (const [k, v] of Object.entries(vars)) configMap[k] = v;
     const keysSet = new Set<string>([
       ...(JSON.parse(app.env_keys_set_json || "[]") as string[]),
       ...Object.keys(vars),
     ]);
 
-    this.db
-      .query("UPDATE apps SET env_config_json = ?, env_keys_set_json = ? WHERE id = ?")
-      .run(JSON.stringify(configMap), JSON.stringify([...keysSet]), app.id);
+    await this.db.run(
+      "UPDATE apps SET env_config_json = ?, env_keys_set_json = ? WHERE id = ?",
+      JSON.stringify(configMap),
+      JSON.stringify([...keysSet]),
+      app.id,
+    );
 
     const updatedKeys = Object.keys(vars);
-    this.recordAudit(
+    await this.recordAudit(
       app.id,
       actor.email,
       actorType,
@@ -868,7 +912,7 @@ export class ControlPlaneStore {
     return { updatedKeys };
   }
 
-  updateSharing(
+  async updateSharing(
     appId: string,
     actor: UserRecord,
     patch: {
@@ -877,65 +921,74 @@ export class ControlPlaneStore {
       readonly removeEmail?: string;
     },
     actorType: "human" | "agent" = "human",
-  ): AppRecord {
-    const app = this.getAppById(appId);
+  ): Promise<AppRecord> {
+    await this.ready;
+    const app = await this.getAppById(appId);
     if (!app) throw new Error("App not found");
 
     if (patch.visibility) {
-      this.db.query("UPDATE apps SET visibility = ? WHERE id = ?").run(patch.visibility, appId);
+      await this.db.run("UPDATE apps SET visibility = ? WHERE id = ?", patch.visibility, appId);
     }
 
     if (patch.upsertGrant) {
       const email = patch.upsertGrant.email.trim().toLowerCase();
       if (email && email !== app.owner_email) {
-        this.db
-          .query(
-            `INSERT INTO app_acl_grants (app_id, principal_type, principal_id, role, granted_by, created_at)
-             VALUES (?, 'invite_email', ?, ?, ?, ?)
-             ON CONFLICT (app_id, principal_type, principal_id) DO UPDATE SET role = excluded.role`,
-          )
-          .run(appId, email, patch.upsertGrant.role, actor.id, new Date().toISOString());
+        await this.db.run(
+          `INSERT INTO app_acl_grants (app_id, principal_type, principal_id, role, granted_by, created_at)
+           VALUES (?, 'invite_email', ?, ?, ?, ?)
+           ON CONFLICT (app_id, principal_type, principal_id) DO UPDATE SET role = excluded.role`,
+          appId,
+          email,
+          patch.upsertGrant.role,
+          actor.id,
+          new Date().toISOString(),
+        );
       }
     }
 
     if (patch.removeEmail) {
       const email = patch.removeEmail.trim().toLowerCase();
       if (email !== app.owner_email) {
-        this.db
-          .query("DELETE FROM app_acl_grants WHERE app_id = ? AND principal_type = 'invite_email' AND principal_id = ?")
-          .run(appId, email);
+        await this.db.run(
+          "DELETE FROM app_acl_grants WHERE app_id = ? AND principal_type = 'invite_email' AND principal_id = ?",
+          appId,
+          email,
+        );
       }
     }
 
-    this.db.query("UPDATE apps SET acl_epoch = acl_epoch + 1 WHERE id = ?").run(appId);
-    this.recordAudit(appId, actor.email, actorType, "app.share.updated", `Updated sharing settings`, {
+    await this.db.run("UPDATE apps SET acl_epoch = acl_epoch + 1 WHERE id = ?", appId);
+    await this.recordAudit(appId, actor.email, actorType, "app.share.updated", "Updated sharing settings", {
       visibility: patch.visibility,
       grant: patch.upsertGrant,
       removed: patch.removeEmail,
     });
-    return this.getAppById(appId)!;
+    return (await this.getAppById(appId))!;
   }
 
-  setAppState(appId: string, state: AppState, actorEmail = "system", actorType = "admin"): AppRecord {
-    this.db.query("UPDATE apps SET state = ?, acl_epoch = acl_epoch + 1 WHERE id = ?").run(state, appId);
-    this.recordAudit(appId, actorEmail, actorType, "app.state.changed", `App state changed to ${state}`, { state });
-    return this.getAppById(appId)!;
+  async setAppState(appId: string, state: AppState, actorEmail = "system", actorType = "admin"): Promise<AppRecord> {
+    await this.ready;
+    await this.db.run("UPDATE apps SET state = ?, acl_epoch = acl_epoch + 1 WHERE id = ?", state, appId);
+    await this.recordAudit(appId, actorEmail, actorType, "app.state.changed", `App state changed to ${state}`, { state });
+    return (await this.getAppById(appId))!;
   }
 
-  deleteApp(appId: string, actor: UserRecord): AppRecord | null {
-    const app = this.getAppById(appId);
+  async deleteApp(appId: string, actor: UserRecord): Promise<AppRecord | null> {
+    await this.ready;
+    const app = await this.getAppById(appId);
     if (!app) return null;
-    this.db.query("UPDATE apps SET state = 'deleted', acl_epoch = acl_epoch + 1 WHERE id = ?").run(appId);
-    this.recordAudit(appId, actor.email, "human", "app.deleted", `Deleted app ${app.slug}`);
+    await this.db.run("UPDATE apps SET state = 'deleted', acl_epoch = acl_epoch + 1 WHERE id = ?", appId);
+    await this.recordAudit(appId, actor.email, "human", "app.deleted", `Deleted app ${app.slug}`);
     return this.getAppById(appId);
   }
 
-  createAccessRequest(app: AppRecord, requester: UserRecord): ApprovalRecord {
-    const existing = this.db
-      .query(
-        "SELECT * FROM approval_requests WHERE app_id = ? AND requested_by = ? AND action_kind = 'access_request' AND status = 'pending'",
-      )
-      .get(app.id, requester.id) as ApprovalRecord | null;
+  async createAccessRequest(app: AppRecord, requester: UserRecord): Promise<ApprovalRecord> {
+    await this.ready;
+    const existing = await this.db.get<ApprovalRecord>(
+      "SELECT * FROM approval_requests WHERE app_id = ? AND requested_by = ? AND action_kind = 'access_request' AND status = 'pending'",
+      app.id,
+      requester.id,
+    );
     if (existing) return existing;
 
     const id = makeId("apr");
@@ -955,24 +1008,21 @@ export class ControlPlaneStore {
       created_at: now,
     };
 
-    this.db
-      .query(
-        `INSERT INTO approval_requests (id, app_id, app_slug, requested_by, requested_by_email, actor_type, action_kind, payload_json, status, expires_at, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
-      )
-      .run(
-        record.id,
-        record.app_id,
-        record.app_slug,
-        record.requested_by,
-        record.requested_by_email,
-        record.actor_type,
-        record.action_kind,
-        record.payload_json,
-        expiresAt,
-        now,
-      );
-    this.recordAudit(
+    await this.db.run(
+      `INSERT INTO approval_requests (id, app_id, app_slug, requested_by, requested_by_email, actor_type, action_kind, payload_json, status, expires_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+      record.id,
+      record.app_id,
+      record.app_slug,
+      record.requested_by,
+      record.requested_by_email,
+      record.actor_type,
+      record.action_kind,
+      record.payload_json,
+      expiresAt,
+      now,
+    );
+    await this.recordAudit(
       app.id,
       requester.email,
       "human",
@@ -983,12 +1033,13 @@ export class ControlPlaneStore {
     return record;
   }
 
-  createShareWidenApproval(
+  async createShareWidenApproval(
     app: AppRecord,
     requester: UserRecord,
     targetVisibility: Visibility,
     grant?: { readonly email: string; readonly role: "user" | "editor" },
-  ): ApprovalRecord {
+  ): Promise<ApprovalRecord> {
+    await this.ready;
     const id = makeId("apr");
     const now = new Date().toISOString();
     const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
@@ -1000,32 +1051,25 @@ export class ControlPlaneStore {
       requested_by_email: requester.email,
       actor_type: "agent",
       action_kind: "share_widen",
-      payload_json: JSON.stringify({
-        current_visibility: app.visibility,
-        target_visibility: targetVisibility,
-        grant,
-      }),
+      payload_json: JSON.stringify({ current_visibility: app.visibility, target_visibility: targetVisibility, grant }),
       status: "pending",
       expires_at: expiresAt,
       created_at: now,
     };
 
-    this.db
-      .query(
-        `INSERT INTO approval_requests (id, app_id, app_slug, requested_by, requested_by_email, actor_type, action_kind, payload_json, status, expires_at, created_at)
-         VALUES (?, ?, ?, ?, ?, 'agent', 'share_widen', ?, 'pending', ?, ?)`,
-      )
-      .run(
-        record.id,
-        record.app_id,
-        record.app_slug,
-        record.requested_by,
-        record.requested_by_email,
-        record.payload_json,
-        expiresAt,
-        now,
-      );
-    this.recordAudit(
+    await this.db.run(
+      `INSERT INTO approval_requests (id, app_id, app_slug, requested_by, requested_by_email, actor_type, action_kind, payload_json, status, expires_at, created_at)
+       VALUES (?, ?, ?, ?, ?, 'agent', 'share_widen', ?, 'pending', ?, ?)`,
+      record.id,
+      record.app_id,
+      record.app_slug,
+      record.requested_by,
+      record.requested_by_email,
+      record.payload_json,
+      expiresAt,
+      now,
+    );
+    await this.recordAudit(
       app.id,
       requester.email,
       "agent",
@@ -1036,47 +1080,44 @@ export class ControlPlaneStore {
     return record;
   }
 
-  listPendingApprovalsForOwner(owner: UserRecord): readonly ApprovalRecord[] {
-    return this.db
-      .query(
-        `SELECT ar.* FROM approval_requests ar
-         JOIN apps a ON a.id = ar.app_id
-         WHERE a.owner_user_id = ? AND ar.status = 'pending'
-         ORDER BY ar.created_at DESC`,
-      )
-      .all(owner.id) as ApprovalRecord[];
+  async listPendingApprovalsForOwner(owner: UserRecord): Promise<readonly ApprovalRecord[]> {
+    await this.ready;
+    return this.db.all<ApprovalRecord>(
+      `SELECT ar.* FROM approval_requests ar
+       JOIN apps a ON a.id = ar.app_id
+       WHERE a.owner_user_id = ? AND ar.status = 'pending'
+       ORDER BY ar.created_at DESC`,
+      owner.id,
+    );
   }
 
-  decideApproval(
+  async decideApproval(
     approvalId: string,
     decider: UserRecord,
     decision: "approved" | "denied",
     grantRole: "user" | "editor" = "user",
-  ): { readonly approval: ApprovalRecord; readonly updatedApp: AppRecord | null } {
-    const req = this.db
-      .query("SELECT * FROM approval_requests WHERE id = ?")
-      .get(approvalId) as ApprovalRecord | null;
+  ): Promise<{ readonly approval: ApprovalRecord; readonly updatedApp: AppRecord | null }> {
+    await this.ready;
+    const req = await this.db.get<ApprovalRecord>("SELECT * FROM approval_requests WHERE id = ?", approvalId);
     if (!req) throw new Error("Approval request not found");
     if (req.status !== "pending") throw new Error("Approval request already decided");
 
     if (req.expires_at && Date.parse(req.expires_at) < Date.now()) {
-      this.db.query("UPDATE approval_requests SET status = 'expired' WHERE id = ?").run(approvalId);
+      await this.db.run("UPDATE approval_requests SET status = 'expired' WHERE id = ?", approvalId);
       throw new Error("Approval request has expired");
     }
 
-    const app = this.getAppById(req.app_id);
-    if (!app || !this.canEdit(app, decider)) {
+    const app = await this.getAppById(req.app_id);
+    if (!app || !(await this.canEdit(app, decider))) {
       throw new Error("Forbidden");
     }
 
-    this.db
-      .query("UPDATE approval_requests SET status = ?, decided_by = ? WHERE id = ?")
-      .run(decision, decider.id, approvalId);
+    await this.db.run("UPDATE approval_requests SET status = ?, decided_by = ? WHERE id = ?", decision, decider.id, approvalId);
 
     let updatedApp: AppRecord | null = null;
     if (decision === "approved") {
       if (req.action_kind === "access_request") {
-        updatedApp = this.updateSharing(
+        updatedApp = await this.updateSharing(
           app.id,
           decider,
           { upsertGrant: { email: req.requested_by_email, role: grantRole } },
@@ -1087,7 +1128,7 @@ export class ControlPlaneStore {
           target_visibility?: Visibility;
           grant?: { email: string; role: "user" | "editor" };
         };
-        updatedApp = this.updateSharing(
+        updatedApp = await this.updateSharing(
           app.id,
           decider,
           { visibility: payload.target_visibility, upsertGrant: payload.grant },
@@ -1096,7 +1137,7 @@ export class ControlPlaneStore {
       }
     }
 
-    this.recordAudit(
+    await this.recordAudit(
       app.id,
       decider.email,
       "human",
@@ -1105,9 +1146,10 @@ export class ControlPlaneStore {
       { approval_id: approvalId, action_kind: req.action_kind },
     );
 
-    const updatedApproval = this.db
-      .query("SELECT * FROM approval_requests WHERE id = ?")
-      .get(approvalId) as ApprovalRecord;
+    const updatedApproval = (await this.db.get<ApprovalRecord>(
+      "SELECT * FROM approval_requests WHERE id = ?",
+      approvalId,
+    ))!;
 
     return { approval: updatedApproval, updatedApp };
   }
@@ -1134,18 +1176,19 @@ export class ControlPlaneStore {
     };
   }
 
-  buildAclRecord(app: AppRecord): IapAclRecord {
+  async buildAclRecord(app: AppRecord): Promise<IapAclRecord> {
     return {
       app_id: app.id,
       visibility: app.visibility,
       org_domain: app.org_domain,
       acl_epoch: app.acl_epoch,
-      grants: [...this.getGrants(app.id)],
+      grants: [...(await this.getGrants(app.id))],
     };
   }
 
-  listConnectors(): readonly ConnectorRecord[] {
-    const rows = this.db.query("SELECT * FROM connectors ORDER BY name ASC").all() as Array<Record<string, unknown>>;
+  async listConnectors(): Promise<readonly ConnectorRecord[]> {
+    await this.ready;
+    const rows = await this.db.all<Record<string, unknown>>("SELECT * FROM connectors ORDER BY name ASC");
     return rows.map((r) => ({
       name: String(r["name"]),
       kind: "http-proxy" as const,
@@ -1155,12 +1198,12 @@ export class ControlPlaneStore {
       auth_header_name: String(r["auth_header_name"] ?? "Authorization"),
       auth_header_prefix: String(r["auth_header_prefix"] ?? "Bearer "),
       docs: String(r["docs"] ?? ""),
-      revoked: Boolean(r["revoked"]),
+      revoked: Boolean(Number(r["revoked"])),
       created_at: String(r["created_at"]),
     }));
   }
 
-  upsertConnector(input: {
+  async upsertConnector(input: {
     readonly name: string;
     readonly target_base_url: string;
     readonly allowed_methods?: readonly string[];
@@ -1169,32 +1212,30 @@ export class ControlPlaneStore {
     readonly auth_header_prefix?: string;
     readonly docs?: string;
     readonly secret_value?: string;
-  }): ConnectorRecord {
+  }): Promise<ConnectorRecord> {
+    await this.ready;
     const name = slugify(input.name);
     const now = new Date().toISOString();
-    this.db
-      .query(
-        `INSERT INTO connectors (name, kind, target_base_url, allowed_methods_json, allowed_path_prefixes_json, auth_header_name, auth_header_prefix, docs, revoked, created_at)
-         VALUES (?, 'http-proxy', ?, ?, ?, ?, ?, ?, 0, ?)
-         ON CONFLICT (name) DO UPDATE SET
-           target_base_url = excluded.target_base_url,
-           allowed_methods_json = excluded.allowed_methods_json,
-           allowed_path_prefixes_json = excluded.allowed_path_prefixes_json,
-           auth_header_name = excluded.auth_header_name,
-           auth_header_prefix = excluded.auth_header_prefix,
-           docs = excluded.docs,
-           revoked = 0`,
-      )
-      .run(
-        name,
-        input.target_base_url,
-        JSON.stringify(input.allowed_methods ?? ["GET"]),
-        JSON.stringify(input.allowed_path_prefixes ?? ["/"]),
-        input.auth_header_name ?? "Authorization",
-        input.auth_header_prefix ?? "Bearer ",
-        input.docs ?? "",
-        now,
-      );
+    await this.db.run(
+      `INSERT INTO connectors (name, kind, target_base_url, allowed_methods_json, allowed_path_prefixes_json, auth_header_name, auth_header_prefix, docs, revoked, created_at)
+       VALUES (?, 'http-proxy', ?, ?, ?, ?, ?, ?, 0, ?)
+       ON CONFLICT (name) DO UPDATE SET
+         target_base_url = excluded.target_base_url,
+         allowed_methods_json = excluded.allowed_methods_json,
+         allowed_path_prefixes_json = excluded.allowed_path_prefixes_json,
+         auth_header_name = excluded.auth_header_name,
+         auth_header_prefix = excluded.auth_header_prefix,
+         docs = excluded.docs,
+         revoked = 0`,
+      name,
+      input.target_base_url,
+      JSON.stringify(input.allowed_methods ?? ["GET"]),
+      JSON.stringify(input.allowed_path_prefixes ?? ["/"]),
+      input.auth_header_name ?? "Authorization",
+      input.auth_header_prefix ?? "Bearer ",
+      input.docs ?? "",
+      now,
+    );
 
     if (input.secret_value) {
       const secretsPath = join(this.storageDir, "_control", "connector-secrets.json");
@@ -1211,27 +1252,19 @@ export class ControlPlaneStore {
       writeFileSync(secretsPath, JSON.stringify(existing, null, 2), { mode: 0o600 });
     }
 
-    return this.listConnectors().find((c) => c.name === name)!;
+    return (await this.listConnectors()).find((c) => c.name === name)!;
   }
 
-  setConnectorRevoked(name: string, revoked: boolean): ConnectorRecord | null {
+  async setConnectorRevoked(name: string, revoked: boolean): Promise<ConnectorRecord | null> {
+    await this.ready;
     const cleaned = slugify(name);
-    this.db.query("UPDATE connectors SET revoked = ? WHERE name = ?").run(revoked ? 1 : 0, cleaned);
-    return this.listConnectors().find((c) => c.name === cleaned) ?? null;
+    await this.db.run("UPDATE connectors SET revoked = ? WHERE name = ?", revoked ? 1 : 0, cleaned);
+    return (await this.listConnectors()).find((c) => c.name === cleaned) ?? null;
   }
 
-  listIntegrationRequests(): Array<{
-    readonly id: string;
-    readonly requested_by_email: string;
-    readonly name: string;
-    readonly category: string;
-    readonly notes: string;
-    readonly votes: number;
-    readonly created_at: string;
-  }> {
-    return this.db
-      .query("SELECT * FROM integration_requests ORDER BY votes DESC, created_at DESC LIMIT 50")
-      .all() as Array<{
+  async listIntegrationRequests() {
+    await this.ready;
+    return this.db.all<{
       id: string;
       requested_by_email: string;
       name: string;
@@ -1239,46 +1272,49 @@ export class ControlPlaneStore {
       notes: string;
       votes: number;
       created_at: string;
-    }>;
+    }>("SELECT * FROM integration_requests ORDER BY votes DESC, created_at DESC LIMIT 50");
   }
 
-  createIntegrationRequest(email: string, name: string, category = "connector", notes = "") {
+  async createIntegrationRequest(email: string, name: string, category = "connector", notes = "") {
+    await this.ready;
     const id = makeId("ireq");
     const now = new Date().toISOString();
-    this.db
-      .query(
-        "INSERT INTO integration_requests (id, requested_by_email, name, category, notes, votes, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)",
-      )
-      .run(id, email, name.trim(), category, notes.trim(), now);
+    await this.db.run(
+      "INSERT INTO integration_requests (id, requested_by_email, name, category, notes, votes, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)",
+      id,
+      email,
+      name.trim(),
+      category,
+      notes.trim(),
+      now,
+    );
     return { id, requested_by_email: email, name: name.trim(), category, notes: notes.trim(), votes: 1, created_at: now };
   }
 
-  buildIapSnapshot(envId: string): IapSnapshot & { readonly connectors: readonly ConnectorRecord[] } {
-    const allApps = this.db.query("SELECT * FROM apps WHERE state != 'deleted'").all() as Array<
-      Record<string, unknown>
-    >;
+  async buildIapSnapshot(envId: string): Promise<IapSnapshot & { readonly connectors: readonly ConnectorRecord[] }> {
+    await this.ready;
+    const allApps = await this.db.all<Record<string, unknown>>("SELECT * FROM apps WHERE state != 'deleted'");
     const routes: IapRouteRecord[] = [];
     const acls: IapAclRecord[] = [];
     for (const raw of allApps) {
       const app = this.mapAppRow(raw);
       routes.push(this.buildRouteRecord(app));
-      acls.push(this.buildAclRecord(app));
+      acls.push(await this.buildAclRecord(app));
     }
 
-    const users = this.db.query("SELECT id, session_ver FROM users WHERE session_ver > 1").all() as Array<{
-      id: string;
-      session_ver: number;
-    }>;
+    const users = await this.db.all<{ id: string; session_ver: number | string }>(
+      "SELECT id, session_ver FROM users WHERE session_ver > 1",
+    );
     const revoked: Record<string, number> = {};
     for (const u of users) {
-      revoked[u.id] = u.session_ver;
+      revoked[u.id] = Number(u.session_ver);
     }
 
     return {
       env_id: envId,
       routes,
       acls,
-      connectors: this.listConnectors(),
+      connectors: await this.listConnectors(),
       revoked_users: revoked,
     };
   }

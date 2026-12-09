@@ -16,9 +16,11 @@ if (import.meta.main) {
 
   const store = new ControlPlaneStore({
     dbPath: join(devDir, "control-plane.db"),
+    databaseUrl: process.env["DATABASE_URL"],
     storageDir: join(devDir, "storage"),
     appDomain,
   });
+  await store.waitReady();
   const sse = new IapSseHub();
   const handler = createControlPlaneHandler(store, sse, { iapPort, webOrigin });
 
@@ -27,5 +29,7 @@ if (import.meta.main) {
     fetch: handler,
     idleTimeout: 255,
   });
-  console.log(`easier control-plane listening on http://localhost:${port} (storage: ${store.storageDir})`);
+  console.log(
+    `easier control-plane listening on http://localhost:${port} (db=${store.db.kind}, storage=${store.storageDir})`,
+  );
 }

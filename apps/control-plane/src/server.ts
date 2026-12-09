@@ -154,7 +154,7 @@ export function createControlPlaneHandler(
   sse: IapSseHub,
   config: ControlPlaneConfig = { iapPort: 8080, webOrigin: "http://localhost:3000" },
 ): (req: Request) => Promise<Response> {
-  const resolveSessionUser = (req: Request): { readonly user: UserRecord; readonly actorType: "human" | "agent" } | null => {
+  const resolveSessionUser = async (req: Request): Promise<{ readonly user: UserRecord; readonly actorType: "human" | "agent" } | null> => {
     const authHeader = req.headers.get("authorization");
     if (authHeader?.startsWith("Bearer ")) {
       return store.resolveToken(authHeader.slice("Bearer ".length).trim());
@@ -232,6 +232,7 @@ export function createControlPlaneHandler(
           ok: true,
           service: "easier-control-plane",
           version: "0.1.0-dev",
+          db: store.db.kind,
           iap_subscribers: sse.subscriberCount(),
         }),
         reqOrigin,
@@ -255,7 +256,7 @@ export function createControlPlaneHandler(
     if (req.method === "GET" && sseMatch) {
       const envId = sseMatch[1]!;
       const snapshotOnly = url.searchParams.get("oneshot") === "1";
-      return sse.subscribe(envId, store.buildIapSnapshot(envId), !snapshotOnly);
+      return sse.subscribe(envId, await store.buildIapSnapshot(envId), !snapshotOnly);
     }
 
     // 3. Data Plane Backchannel Auth Code Exchange
@@ -264,15 +265,15 @@ export function createControlPlaneHandler(
       if (!body?.code || !body.app_id) {
         return jsonResponse({ error: "invalid_request" }, 400);
       }
-      const user = store.consumeAuthCode(body.code, body.app_id);
+      const user = await store.consumeAuthCode(body.code, body.app_id);
       if (!user) {
         return jsonResponse({ error: "invalid_or_expired_code" }, 401);
       }
-      const app = store.getAppById(body.app_id);
+      const app = await store.getAppById(body.app_id);
       if (!app) {
         return jsonResponse({ error: "app_not_found" }, 404);
       }
-      const role = store.evaluateUserRole(app, user);
+      const role = await store.evaluateUserRole(app, user);
       if (!role) {
         return jsonResponse({ error: "access_denied" }, 403);
       }
@@ -290,15 +291,15 @@ export function createControlPlaneHandler(
     if (path === "/auth/authorize" && req.method === "GET") {
       const appId = url.searchParams.get("app") ?? "";
       const returnTo = url.searchParams.get("return_to") ?? "/";
-      const app = store.getAppById(appId);
+      const app = await store.getAppById(appId);
       if (!app) {
         return htmlResponse("<h1>App not found</h1>", 404);
       }
-      const session = resolveSessionUser(req);
+      const session = await resolveSessionUser(req);
       if (!session) {
         return htmlResponse(renderLoginPage({ appSlug: app.slug, appId: app.id, returnTo }));
       }
-      const role = store.evaluateUserRole(app, session.user);
+      const role = await store.evaluateUserRole(app, session.user);
       if (!role) {
         return htmlResponse(
           renderRequestAccessPage({
@@ -310,7 +311,7 @@ export function createControlPlaneHandler(
           403,
         );
       }
-      const code = store.createAuthCode(app.id, session.user.id);
+      const code = await store.createAuthCode(app.id, session.user.id);
       return issueCallbackRedirect(app.hostname, code, returnTo);
     }
 
@@ -319,7 +320,7 @@ export function createControlPlaneHandler(
       const email = String(form.get("email") ?? "").trim().toLowerCase();
       const appId = String(form.get("app") ?? "");
       const returnTo = String(form.get("return_to") ?? "/");
-      const app = store.getAppById(appId);
+      const app = await store.getAppById(appId);
       if (!app) return htmlResponse("<h1>App not found</h1>", 404);
       if (!email || !email.includes("@")) {
         return htmlResponse(
@@ -327,9 +328,9 @@ export function createControlPlaneHandler(
           400,
         );
       }
-      const user = store.upsertUser(email);
-      const cpToken = store.createToken(user.id, "human");
-      const role = store.evaluateUserRole(app, user);
+      const user = await store.upsertUser(email);
+      const cpToken = await store.createToken(user.id, "human");
+      const role = await store.evaluateUserRole(app, user);
       if (!role) {
         return htmlResponse(
           renderRequestAccessPage({
@@ -342,19 +343,19 @@ export function createControlPlaneHandler(
           { "Set-Cookie": `easier_cp_sess=${encodeURIComponent(cpToken)}; Path=/; HttpOnly; SameSite=Lax` },
         );
       }
-      const code = store.createAuthCode(app.id, user.id);
+      const code = await store.createAuthCode(app.id, user.id);
       return issueCallbackRedirect(app.hostname, code, returnTo, cpToken);
     }
 
     if (path === "/auth/request-access" && req.method === "POST") {
-      const session = resolveSessionUser(req);
+      const session = await resolveSessionUser(req);
       const form = await req.formData();
       const appId = String(form.get("app") ?? "");
-      const app = store.getAppById(appId);
+      const app = await store.getAppById(appId);
       if (!session || !app) {
         return htmlResponse("<h1>Invalid access request</h1>", 400);
       }
-      store.createAccessRequest(app, session.user);
+      await store.createAccessRequest(app, session.user);
       return htmlResponse(
         renderRequestAccessPage({
           appSlug: app.slug,
@@ -390,7 +391,7 @@ export function createControlPlaneHandler(
         return withCors(jsonResponse({ error: "valid_email_required" }, 400), reqOrigin);
       }
 
-      const created = store.createMagicLink(email, { appId: body?.app_id, returnTo: body?.return_to });
+      const created = await store.createMagicLink(email, { appId: body?.app_id, returnTo: body?.return_to });
       if ("rateLimited" in created) {
         return withCors(
           jsonResponse({ error: "rate_limited", message: "Too many sign-in links requested. Try again in a few minutes." }, 429),
@@ -400,7 +401,7 @@ export function createControlPlaneHandler(
 
       const origin = `${url.protocol}//${url.host}`;
       const magicUrl = `${origin}/auth/magic?token=${encodeURIComponent(created.rawToken)}`;
-      const app = body?.app_id ? store.getAppById(body.app_id) : null;
+      const app = body?.app_id ? await store.getAppById(body.app_id) : null;
       const sent = await sendMagicLinkEmail({ to: email, magicUrl, appSlug: app?.slug });
 
       return withCors(
@@ -417,11 +418,11 @@ export function createControlPlaneHandler(
     // GET /auth/magic?token=... — Safe-Links-proof! Peeks only, NEVER consumes on GET.
     if (req.method === "GET" && path === "/auth/magic") {
       const rawToken = url.searchParams.get("token") ?? "";
-      const peeked = rawToken ? store.peekMagicLink(rawToken) : null;
+      const peeked = rawToken ? await store.peekMagicLink(rawToken) : null;
       if (!peeked) {
         return htmlResponse("<h1>Link expired or already used</h1><p>Please request a new magic sign-in link.</p>", 401);
       }
-      const app = peeked.app_id ? store.getAppById(peeked.app_id) : null;
+      const app = peeked.app_id ? await store.getAppById(peeked.app_id) : null;
       return htmlResponse(renderMagicConfirmPage({ email: peeked.email, token: rawToken, appSlug: app?.slug }));
     }
 
@@ -429,17 +430,17 @@ export function createControlPlaneHandler(
     if (req.method === "POST" && path === "/auth/magic/verify") {
       const form = await req.formData();
       const rawToken = String(form.get("token") ?? "");
-      const consumed = rawToken ? store.consumeMagicLink(rawToken) : null;
+      const consumed = rawToken ? await store.consumeMagicLink(rawToken) : null;
       if (!consumed) {
         return htmlResponse("<h1>Link expired or already used</h1><p>Please request a new magic sign-in link.</p>", 401);
       }
-      const user = store.upsertUser(consumed.email);
-      const cpToken = store.createToken(user.id, "human");
+      const user = await store.upsertUser(consumed.email);
+      const cpToken = await store.createToken(user.id, "human");
 
       if (consumed.app_id) {
-        const app = store.getAppById(consumed.app_id);
+        const app = await store.getAppById(consumed.app_id);
         if (!app) return htmlResponse("<h1>App not found</h1>", 404);
-        const role = store.evaluateUserRole(app, user);
+        const role = await store.evaluateUserRole(app, user);
         if (!role) {
           return htmlResponse(
             renderRequestAccessPage({
@@ -452,7 +453,7 @@ export function createControlPlaneHandler(
             { "Set-Cookie": `easier_cp_sess=${encodeURIComponent(cpToken)}; Path=/; HttpOnly; SameSite=Lax` },
           );
         }
-        const code = store.createAuthCode(app.id, user.id);
+        const code = await store.createAuthCode(app.id, user.id);
         return issueCallbackRedirect(app.hostname, code, consumed.return_to, cpToken);
       }
 
@@ -476,8 +477,8 @@ export function createControlPlaneHandler(
       if (!body?.email || !body.email.includes("@")) {
         return withCors(jsonResponse({ error: "valid email required" }, 400), reqOrigin);
       }
-      const user = store.upsertUser(body.email, body.display_name);
-      const token = store.createToken(user.id, body.actor_type ?? "human");
+      const user = await store.upsertUser(body.email, body.display_name);
+      const token = await store.createToken(user.id, body.actor_type ?? "human");
       return withCors(
         jsonResponse(
           { token, user, actor_type: body.actor_type ?? "human" },
@@ -489,7 +490,7 @@ export function createControlPlaneHandler(
     }
 
     // Authenticated routes
-    const session = resolveSessionUser(req);
+    const session = await resolveSessionUser(req);
     if (!session) {
       return withCors(jsonResponse({ error: "unauthorized" }, 401), reqOrigin);
     }
@@ -525,7 +526,7 @@ export function createControlPlaneHandler(
     }
 
     if (req.method === "GET" && path === "/v1/connectors") {
-      const connectors = store.listConnectors().map((c) => ({
+      const connectors = (await store.listConnectors()).map((c) => ({
         ...c,
         proxy_url: `http://127.0.0.1:${config.iapPort}/__easier/connectors/${c.name}`,
       }));
@@ -549,7 +550,7 @@ export function createControlPlaneHandler(
       if (!body?.name || !body.target_base_url) {
         return withCors(jsonResponse({ error: "name and target_base_url required" }, 400), reqOrigin);
       }
-      const connector = store.upsertConnector({
+      const connector = await store.upsertConnector({
         name: body.name,
         target_base_url: body.target_base_url,
         allowed_methods: body.allowed_methods,
@@ -581,14 +582,14 @@ export function createControlPlaneHandler(
       }
       const conName = decodeURIComponent(conToggleMatch[1]!);
       const revoked = conToggleMatch[2] === "revoke";
-      const updated = store.setConnectorRevoked(conName, revoked);
+      const updated = await store.setConnectorRevoked(conName, revoked);
       if (!updated) return withCors(jsonResponse({ error: "connector_not_found" }, 404), reqOrigin);
       sse.broadcast({ type: "connector.upsert", connector: updated });
       return withCors(jsonResponse({ connector: updated }), reqOrigin);
     }
 
     if (req.method === "GET" && path === "/v1/integration-requests") {
-      return withCors(jsonResponse({ requests: store.listIntegrationRequests() }), reqOrigin);
+      return withCors(jsonResponse({ requests: await store.listIntegrationRequests() }), reqOrigin);
     }
 
     if (req.method === "POST" && path === "/v1/integration-requests") {
@@ -600,7 +601,7 @@ export function createControlPlaneHandler(
       if (!body?.name?.trim()) {
         return withCors(jsonResponse({ error: "name required" }, 400), reqOrigin);
       }
-      const created = store.createIntegrationRequest(
+      const created = await store.createIntegrationRequest(
         session.user.email,
         body.name,
         body.category ?? "connector",
@@ -611,7 +612,7 @@ export function createControlPlaneHandler(
 
     // 6. Apps List & Create
     if (req.method === "GET" && path === "/v1/apps") {
-      const apps = store.listAppsForUser(session.user).map((a) => ({
+      const apps = (await store.listAppsForUser(session.user)).map((a) => ({
         ...a,
         url: appUrlFor(a.hostname),
       }));
@@ -624,15 +625,15 @@ export function createControlPlaneHandler(
       if (!slugInput) {
         return withCors(jsonResponse({ error: "name or slug required" }, 400), reqOrigin);
       }
-      const { app, created } = store.createOrGetApp(session.user, slugInput);
-      if (!created && !store.canEdit(app, session.user)) {
+      const { app, created } = await store.createOrGetApp(session.user, slugInput);
+      if (!created && !(await store.canEdit(app, session.user))) {
         return withCors(jsonResponse({ error: "app_slug_taken_or_forbidden" }, 403), reqOrigin);
       }
       sse.broadcast({ type: "route.upsert", route: store.buildRouteRecord(app) });
-      sse.broadcast({ type: "acl.upsert", acl: store.buildAclRecord(app) });
+      sse.broadcast({ type: "acl.upsert", acl: await store.buildAclRecord(app) });
       return withCors(
         jsonResponse(
-          { app: { ...app, url: appUrlFor(app.hostname), grants: store.getGrants(app.id) }, created },
+          { app: { ...app, url: appUrlFor(app.hostname), grants: await store.getGrants(app.id) }, created },
           created ? 201 : 200,
         ),
         reqOrigin,
@@ -643,9 +644,9 @@ export function createControlPlaneHandler(
     const deployMatch = path.match(/^\/v1\/apps\/([^/]+)\/deploy(?:-static)?$/);
     if (req.method === "POST" && deployMatch) {
       const appKey = deployMatch[1]!;
-      const app = store.getAppById(appKey) ?? store.getAppBySlug(appKey);
+      const app = (await store.getAppById(appKey)) ?? (await store.getAppBySlug(appKey));
       if (!app) return withCors(jsonResponse({ error: "app_not_found" }, 404), reqOrigin);
-      if (!store.canEdit(app, session.user)) return withCors(jsonResponse({ error: "forbidden" }, 403), reqOrigin);
+      if (!(await store.canEdit(app, session.user))) return withCors(jsonResponse({ error: "forbidden" }, 403), reqOrigin);
 
       const body = (await req.json().catch(() => null)) as { files?: Record<string, string> } | null;
       if (!body?.files || Object.keys(body.files).length === 0) {
@@ -675,19 +676,19 @@ export function createControlPlaneHandler(
       const rawEnvSchema = body.files[".env.schema"];
       const parsedEnvSchema = rawEnvSchema ? parseEnvSchema(rawEnvSchema) : undefined;
 
-      const { app: updatedApp, release } = store.deployStaticRelease(app, session.user, body.files, {
+      const { app: updatedApp, release } = await store.deployStaticRelease(app, session.user, body.files, {
         actorType: session.actorType,
         parsedEnvSchema,
       });
       await syncReleaseToS3(updatedApp.id, release.id, body.files);
       sse.broadcast({ type: "route.upsert", route: store.buildRouteRecord(updatedApp) });
-      sse.broadcast({ type: "acl.upsert", acl: store.buildAclRecord(updatedApp) });
+      sse.broadcast({ type: "acl.upsert", acl: await store.buildAclRecord(updatedApp) });
 
       const envSummary = store.getEnvSchemaSummary(updatedApp);
 
       return withCors(
         jsonResponse({
-          app: { ...updatedApp, url: appUrlFor(updatedApp.hostname), grants: store.getGrants(updatedApp.id) },
+          app: { ...updatedApp, url: appUrlFor(updatedApp.hostname), grants: await store.getGrants(updatedApp.id) },
           release,
           missing_required_env: envSummary.missing_required,
         }),
@@ -699,9 +700,9 @@ export function createControlPlaneHandler(
     const deployZipMatch = path.match(/^\/v1\/apps\/([^/]+)\/deploy-zip$/);
     if (req.method === "POST" && deployZipMatch) {
       const appKey = deployZipMatch[1]!;
-      const app = store.getAppById(appKey) ?? store.getAppBySlug(appKey);
+      const app = (await store.getAppById(appKey)) ?? (await store.getAppBySlug(appKey));
       if (!app) return withCors(jsonResponse({ error: "app_not_found" }, 404), reqOrigin);
-      if (!store.canEdit(app, session.user)) return withCors(jsonResponse({ error: "forbidden" }, 403), reqOrigin);
+      if (!(await store.canEdit(app, session.user))) return withCors(jsonResponse({ error: "forbidden" }, 403), reqOrigin);
 
       const bytes = new Uint8Array(await req.arrayBuffer());
       if (bytes.byteLength === 0) return withCors(jsonResponse({ error: "empty_zip" }, 400), reqOrigin);
@@ -731,13 +732,13 @@ export function createControlPlaneHandler(
         }
 
         const parsedEnvSchema = files[".env.schema"] ? parseEnvSchema(files[".env.schema"]!) : undefined;
-        const { app: updatedApp, release } = store.deployStaticRelease(app, session.user, files, {
+        const { app: updatedApp, release } = await store.deployStaticRelease(app, session.user, files, {
           actorType: session.actorType,
           parsedEnvSchema,
         });
         await syncReleaseToS3(updatedApp.id, release.id, files);
         sse.broadcast({ type: "route.upsert", route: store.buildRouteRecord(updatedApp) });
-        sse.broadcast({ type: "acl.upsert", acl: store.buildAclRecord(updatedApp) });
+        sse.broadcast({ type: "acl.upsert", acl: await store.buildAclRecord(updatedApp) });
         return withCors(
           jsonResponse({ app: { ...updatedApp, url: appUrlFor(updatedApp.hostname) }, release }),
           reqOrigin,
@@ -751,9 +752,9 @@ export function createControlPlaneHandler(
     const deployGitMatch = path.match(/^\/v1\/apps\/([^/]+)\/deploy-github$/);
     if (req.method === "POST" && deployGitMatch) {
       const appKey = deployGitMatch[1]!;
-      const app = store.getAppById(appKey) ?? store.getAppBySlug(appKey);
+      const app = (await store.getAppById(appKey)) ?? (await store.getAppBySlug(appKey));
       if (!app) return withCors(jsonResponse({ error: "app_not_found" }, 404), reqOrigin);
-      if (!store.canEdit(app, session.user)) return withCors(jsonResponse({ error: "forbidden" }, 403), reqOrigin);
+      if (!(await store.canEdit(app, session.user))) return withCors(jsonResponse({ error: "forbidden" }, 403), reqOrigin);
 
       const body = (await req.json().catch(() => null)) as { repo_url?: string; branch?: string } | null;
       const repoUrl = body?.repo_url?.trim() ?? "";
@@ -797,13 +798,13 @@ export function createControlPlaneHandler(
         }
 
         const parsedEnvSchema = files[".env.schema"] ? parseEnvSchema(files[".env.schema"]!) : undefined;
-        const { app: updatedApp, release } = store.deployStaticRelease(app, session.user, files, {
+        const { app: updatedApp, release } = await store.deployStaticRelease(app, session.user, files, {
           actorType: "git",
           parsedEnvSchema,
         });
         await syncReleaseToS3(updatedApp.id, release.id, files);
         sse.broadcast({ type: "route.upsert", route: store.buildRouteRecord(updatedApp) });
-        sse.broadcast({ type: "acl.upsert", acl: store.buildAclRecord(updatedApp) });
+        sse.broadcast({ type: "acl.upsert", acl: await store.buildAclRecord(updatedApp) });
         return withCors(
           jsonResponse({ app: { ...updatedApp, url: appUrlFor(updatedApp.hostname) }, release }),
           reqOrigin,
@@ -817,15 +818,15 @@ export function createControlPlaneHandler(
     const statusMatch = path.match(/^\/v1\/apps\/([^/]+)\/status$/);
     if (req.method === "GET" && statusMatch) {
       const appKey = statusMatch[1]!;
-      const app = store.getAppById(appKey) ?? store.getAppBySlug(appKey);
+      const app = (await store.getAppById(appKey)) ?? (await store.getAppBySlug(appKey));
       if (!app) return withCors(jsonResponse({ error: "app_not_found" }, 404), reqOrigin);
-      if (!store.evaluateUserRole(app, session.user)) return withCors(jsonResponse({ error: "forbidden" }, 403), reqOrigin);
+      if (!(await store.evaluateUserRole(app, session.user))) return withCors(jsonResponse({ error: "forbidden" }, 403), reqOrigin);
       const manifest = JSON.parse(app.manifest_json || "{}") as { webhooks?: unknown[]; crons?: unknown[] };
       return withCors(
         jsonResponse({
           app: { ...app, url: appUrlFor(app.hostname) },
-          grants: store.getGrants(app.id),
-          releases: store.listReleases(app.id),
+          grants: await store.getGrants(app.id),
+          releases: await store.listReleases(app.id),
           env_schema: store.getEnvSchemaSummary(app),
           webhooks: manifest.webhooks ?? [],
           crons: manifest.crons ?? [],
@@ -839,9 +840,9 @@ export function createControlPlaneHandler(
     if (req.method === "POST" && cronRunMatch) {
       const appKey = cronRunMatch[1]!;
       const cronName = decodeURIComponent(cronRunMatch[2]!);
-      const app = store.getAppById(appKey) ?? store.getAppBySlug(appKey);
+      const app = (await store.getAppById(appKey)) ?? (await store.getAppBySlug(appKey));
       if (!app) return withCors(jsonResponse({ error: "app_not_found" }, 404), reqOrigin);
-      if (!store.canEdit(app, session.user)) return withCors(jsonResponse({ error: "forbidden" }, 403), reqOrigin);
+      if (!(await store.canEdit(app, session.user))) return withCors(jsonResponse({ error: "forbidden" }, 403), reqOrigin);
 
       const manifest = JSON.parse(app.manifest_json || "{}") as {
         crons?: Array<{ name: string; path: string; schedule: string }>;
@@ -860,7 +861,7 @@ export function createControlPlaneHandler(
         });
         const body = await res.text();
         const durationMs = Date.now() - started;
-        store.recordAudit(
+        await store.recordAudit(
           app.id,
           session.user.email,
           session.actorType,
@@ -883,12 +884,12 @@ export function createControlPlaneHandler(
     const rollbackMatch = path.match(/^\/v1\/apps\/([^/]+)\/rollback$/);
     if (req.method === "POST" && rollbackMatch) {
       const appKey = rollbackMatch[1]!;
-      const app = store.getAppById(appKey) ?? store.getAppBySlug(appKey);
+      const app = (await store.getAppById(appKey)) ?? (await store.getAppBySlug(appKey));
       if (!app) return withCors(jsonResponse({ error: "app_not_found" }, 404), reqOrigin);
-      if (!store.canEdit(app, session.user)) return withCors(jsonResponse({ error: "forbidden" }, 403), reqOrigin);
+      if (!(await store.canEdit(app, session.user))) return withCors(jsonResponse({ error: "forbidden" }, 403), reqOrigin);
       const body = (await req.json().catch(() => ({}))) as { release_id?: string };
       try {
-        const { app: updatedApp, release } = store.rollbackRelease(app, session.user, session.actorType, body.release_id);
+        const { app: updatedApp, release } = await store.rollbackRelease(app, session.user, session.actorType, body.release_id);
         sse.broadcast({ type: "route.upsert", route: store.buildRouteRecord(updatedApp) });
         return withCors(jsonResponse({ app: { ...updatedApp, url: appUrlFor(updatedApp.hostname) }, release }), reqOrigin);
       } catch (err) {
@@ -899,22 +900,22 @@ export function createControlPlaneHandler(
     const envSchemaMatch = path.match(/^\/v1\/apps\/([^/]+)\/env-schema$/);
     if (req.method === "GET" && envSchemaMatch) {
       const appKey = envSchemaMatch[1]!;
-      const app = store.getAppById(appKey) ?? store.getAppBySlug(appKey);
+      const app = (await store.getAppById(appKey)) ?? (await store.getAppBySlug(appKey));
       if (!app) return withCors(jsonResponse({ error: "app_not_found" }, 404), reqOrigin);
-      if (!store.canEdit(app, session.user)) return withCors(jsonResponse({ error: "forbidden" }, 403), reqOrigin);
+      if (!(await store.canEdit(app, session.user))) return withCors(jsonResponse({ error: "forbidden" }, 403), reqOrigin);
       return withCors(jsonResponse({ app_id: app.id, slug: app.slug, ...store.getEnvSchemaSummary(app) }), reqOrigin);
     }
 
     const configMatch = path.match(/^\/v1\/apps\/([^/]+)\/config$/);
     if (req.method === "PUT" && configMatch) {
       const appKey = configMatch[1]!;
-      const app = store.getAppById(appKey) ?? store.getAppBySlug(appKey);
+      const app = (await store.getAppById(appKey)) ?? (await store.getAppBySlug(appKey));
       if (!app) return withCors(jsonResponse({ error: "app_not_found" }, 404), reqOrigin);
-      if (!store.canEdit(app, session.user)) return withCors(jsonResponse({ error: "forbidden" }, 403), reqOrigin);
+      if (!(await store.canEdit(app, session.user))) return withCors(jsonResponse({ error: "forbidden" }, 403), reqOrigin);
       const body = (await req.json().catch(() => null)) as { vars?: Record<string, string> } | null;
       if (!body?.vars) return withCors(jsonResponse({ error: "vars map required" }, 400), reqOrigin);
       try {
-        const result = store.setNonSensitiveConfig(app, session.user, session.actorType, body.vars);
+        const result = await store.setNonSensitiveConfig(app, session.user, session.actorType, body.vars);
         return withCors(jsonResponse({ ok: true, updated_keys: result.updatedKeys }), reqOrigin);
       } catch (err) {
         const msg = err instanceof Error ? err.message : "config_error";
@@ -940,11 +941,11 @@ export function createControlPlaneHandler(
     const logsMatch = path.match(/^\/v1\/apps\/([^/]+)\/logs$/);
     if (req.method === "GET" && logsMatch) {
       const appKey = logsMatch[1]!;
-      const app = store.getAppById(appKey) ?? store.getAppBySlug(appKey);
+      const app = (await store.getAppById(appKey)) ?? (await store.getAppBySlug(appKey));
       if (!app) return withCors(jsonResponse({ error: "app_not_found" }, 404), reqOrigin);
-      if (!store.canEdit(app, session.user)) return withCors(jsonResponse({ error: "forbidden" }, 403), reqOrigin);
+      if (!(await store.canEdit(app, session.user))) return withCors(jsonResponse({ error: "forbidden" }, 403), reqOrigin);
       const limit = Number(url.searchParams.get("limit") ?? 50);
-      const logs = store.listAppLogs(app.id, limit);
+      const logs = await store.listAppLogs(app.id, limit);
       return withCors(jsonResponse({ app_id: app.id, slug: app.slug, logs }), reqOrigin);
     }
 
@@ -952,9 +953,9 @@ export function createControlPlaneHandler(
     const dbDownloadMatch = path.match(/^\/v1\/apps\/([^/]+)\/db\/download$/);
     if (req.method === "GET" && dbDownloadMatch) {
       const appKey = dbDownloadMatch[1]!;
-      const app = store.getAppById(appKey) ?? store.getAppBySlug(appKey);
+      const app = (await store.getAppById(appKey)) ?? (await store.getAppBySlug(appKey));
       if (!app) return withCors(jsonResponse({ error: "app_not_found" }, 404), reqOrigin);
-      if (!store.canEdit(app, session.user)) return withCors(jsonResponse({ error: "forbidden" }, 403), reqOrigin);
+      if (!(await store.canEdit(app, session.user))) return withCors(jsonResponse({ error: "forbidden" }, 403), reqOrigin);
       const dbPath = join(store.storageDir, "apps", app.id, "data", "app.db");
       if (!existsSync(dbPath)) return withCors(jsonResponse({ error: "db_not_initialized" }, 404), reqOrigin);
       return withCors(
@@ -972,9 +973,9 @@ export function createControlPlaneHandler(
     const dbInspectMatch = path.match(/^\/v1\/apps\/([^/]+)\/db$/);
     if (req.method === "GET" && dbInspectMatch) {
       const appKey = dbInspectMatch[1]!;
-      const app = store.getAppById(appKey) ?? store.getAppBySlug(appKey);
+      const app = (await store.getAppById(appKey)) ?? (await store.getAppBySlug(appKey));
       if (!app) return withCors(jsonResponse({ error: "app_not_found" }, 404), reqOrigin);
-      if (!store.canEdit(app, session.user)) return withCors(jsonResponse({ error: "forbidden" }, 403), reqOrigin);
+      if (!(await store.canEdit(app, session.user))) return withCors(jsonResponse({ error: "forbidden" }, 403), reqOrigin);
       const dbPath = join(store.storageDir, "apps", app.id, "data", "app.db");
       if (!existsSync(dbPath)) {
         return withCors(jsonResponse({ initialized: false, tables: [] }), reqOrigin);
@@ -1003,14 +1004,14 @@ export function createControlPlaneHandler(
         return withCors(jsonResponse({ error: "agents_cannot_write_secrets" }, 403), reqOrigin);
       }
       const appKey = secretsMatch[1]!;
-      const app = store.getAppById(appKey) ?? store.getAppBySlug(appKey);
+      const app = (await store.getAppById(appKey)) ?? (await store.getAppBySlug(appKey));
       if (!app) return withCors(jsonResponse({ error: "app_not_found" }, 404), reqOrigin);
-      if (!store.canEdit(app, session.user)) return withCors(jsonResponse({ error: "forbidden" }, 403), reqOrigin);
+      if (!(await store.canEdit(app, session.user))) return withCors(jsonResponse({ error: "forbidden" }, 403), reqOrigin);
       const body = (await req.json().catch(() => null)) as { secrets?: Record<string, string> } | null;
       if (!body?.secrets || Object.keys(body.secrets).length === 0) {
         return withCors(jsonResponse({ error: "secrets map required" }, 400), reqOrigin);
       }
-      const updatedKeys = store.setDataPlaneSecrets(app, session.user, body.secrets);
+      const updatedKeys = await store.setDataPlaneSecrets(app, session.user, body.secrets);
       return withCors(jsonResponse({ ok: true, updated_keys: updatedKeys }), reqOrigin);
     }
 
@@ -1018,11 +1019,11 @@ export function createControlPlaneHandler(
     const shareMatch = path.match(/^\/v1\/apps\/([^/]+)\/shares$/);
     if (shareMatch) {
       const appKey = shareMatch[1]!;
-      const app = store.getAppById(appKey) ?? store.getAppBySlug(appKey);
+      const app = (await store.getAppById(appKey)) ?? (await store.getAppBySlug(appKey));
       if (!app) return withCors(jsonResponse({ error: "app_not_found" }, 404), reqOrigin);
 
       if (req.method === "GET") {
-        if (!store.evaluateUserRole(app, session.user)) {
+        if (!(await store.evaluateUserRole(app, session.user))) {
           return withCors(jsonResponse({ error: "forbidden" }, 403), reqOrigin);
         }
         return withCors(
@@ -1031,14 +1032,14 @@ export function createControlPlaneHandler(
             visibility: app.visibility,
             org_domain: app.org_domain,
             acl_epoch: app.acl_epoch,
-            grants: store.getGrants(app.id),
+            grants: await store.getGrants(app.id),
           }),
           reqOrigin,
         );
       }
 
       if (req.method === "PUT") {
-        if (!store.canEdit(app, session.user)) {
+        if (!(await store.canEdit(app, session.user))) {
           return withCors(jsonResponse({ error: "forbidden" }, 403), reqOrigin);
         }
         const body = (await req.json().catch(() => null)) as {
@@ -1056,7 +1057,7 @@ export function createControlPlaneHandler(
           (body.visibility === "org" || body.visibility === "public");
 
         if (session.actorType === "agent" && isWidening) {
-          const approval = store.createShareWidenApproval(app, session.user, body.visibility!, body.grant);
+          const approval = await store.createShareWidenApproval(app, session.user, body.visibility!, body.grant);
           return withCors(
             jsonResponse(
               {
@@ -1072,7 +1073,7 @@ export function createControlPlaneHandler(
           );
         }
 
-        const updated = store.updateSharing(
+        const updated = await store.updateSharing(
           app.id,
           session.user,
           {
@@ -1082,7 +1083,7 @@ export function createControlPlaneHandler(
           },
           session.actorType,
         );
-        sse.broadcast({ type: "acl.upsert", acl: store.buildAclRecord(updated) });
+        sse.broadcast({ type: "acl.upsert", acl: await store.buildAclRecord(updated) });
 
         return withCors(
           jsonResponse({
@@ -1090,7 +1091,7 @@ export function createControlPlaneHandler(
             app_id: updated.id,
             visibility: updated.visibility,
             acl_epoch: updated.acl_epoch,
-            grants: store.getGrants(updated.id),
+            grants: await store.getGrants(updated.id),
           }),
           reqOrigin,
         );
@@ -1104,10 +1105,10 @@ export function createControlPlaneHandler(
         return withCors(jsonResponse({ error: "agents_cannot_delete_apps" }, 403), reqOrigin);
       }
       const appKey = deleteMatch[1]!;
-      const app = store.getAppById(appKey) ?? store.getAppBySlug(appKey);
+      const app = (await store.getAppById(appKey)) ?? (await store.getAppBySlug(appKey));
       if (!app) return withCors(jsonResponse({ error: "app_not_found" }, 404), reqOrigin);
       if (app.owner_user_id !== session.user.id) return withCors(jsonResponse({ error: "only_owner_can_delete" }, 403), reqOrigin);
-      store.deleteApp(app.id, session.user);
+      await store.deleteApp(app.id, session.user);
       sse.broadcast({ type: "route.delete", app_id: app.id });
       return withCors(jsonResponse({ ok: true, deleted_app_id: app.id }), reqOrigin);
     }
@@ -1116,19 +1117,19 @@ export function createControlPlaneHandler(
     if (req.method === "POST" && stateActionMatch) {
       const appKey = stateActionMatch[1]!;
       const action = stateActionMatch[2]!;
-      const app = store.getAppById(appKey) ?? store.getAppBySlug(appKey);
+      const app = (await store.getAppById(appKey)) ?? (await store.getAppBySlug(appKey));
       if (!app) return withCors(jsonResponse({ error: "app_not_found" }, 404), reqOrigin);
-      if (!store.canEdit(app, session.user)) return withCors(jsonResponse({ error: "forbidden" }, 403), reqOrigin);
+      if (!(await store.canEdit(app, session.user))) return withCors(jsonResponse({ error: "forbidden" }, 403), reqOrigin);
 
       const nextState = action === "quarantine" ? "quarantined" : "active";
-      const updated = store.setAppState(app.id, nextState, session.user.email, session.actorType);
+      const updated = await store.setAppState(app.id, nextState, session.user.email, session.actorType);
       sse.broadcast({ type: "app.state", app_id: updated.id, state: updated.state });
       return withCors(jsonResponse({ app: { ...updated, url: appUrlFor(updated.hostname) } }), reqOrigin);
     }
 
     // 10. Pending Access Requests & Agent Escalation Approvals
     if (req.method === "GET" && path === "/v1/approvals") {
-      const approvals = store.listPendingApprovalsForOwner(session.user).map((a) => ({
+      const approvals = (await store.listPendingApprovalsForOwner(session.user)).map((a) => ({
         ...a,
         approval_url: approvalUrlFor(a.id),
         payload: JSON.parse(a.payload_json),
@@ -1150,14 +1151,14 @@ export function createControlPlaneHandler(
         return withCors(jsonResponse({ error: "decision required" }, 400), reqOrigin);
       }
       try {
-        const { approval, updatedApp } = store.decideApproval(
+        const { approval, updatedApp } = await store.decideApproval(
           approvalId,
           session.user,
           body.decision,
           body.role ?? "user",
         );
         if (updatedApp) {
-          sse.broadcast({ type: "acl.upsert", acl: store.buildAclRecord(updatedApp) });
+          sse.broadcast({ type: "acl.upsert", acl: await store.buildAclRecord(updatedApp) });
         }
         return withCors(jsonResponse({ approval }), reqOrigin);
       } catch (err) {

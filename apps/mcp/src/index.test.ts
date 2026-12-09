@@ -150,11 +150,11 @@ describe("@easier/mcp", () => {
       };
       expect(widenData.status).toBe("approval_required");
       expect(widenData.approval_url).toContain(`approve=${widenData.approval_id}`);
-      expect(store.getAppBySlug("sprint-kpi")?.visibility).toBe("restricted");
+      expect((await store.getAppBySlug("sprint-kpi"))?.visibility).toBe("restricted");
 
       // 6. Human logs in and approves the escalation -> app immediately widens to 'org'!
-      const alice = store.upsertUser("alice@acme.com");
-      const humanToken = store.createToken(alice.id, "human");
+      const alice = await store.upsertUser("alice@acme.com");
+      const humanToken = await store.createToken(alice.id, "human");
       const approveRes = await handle(
         new Request(`http://localhost:4000/v1/approvals/${widenData.approval_id}/decide`, {
           method: "POST",
@@ -163,7 +163,7 @@ describe("@easier/mcp", () => {
         }),
       );
       expect(approveRes.status).toBe(200);
-      expect(store.getAppBySlug("sprint-kpi")?.visibility).toBe("org");
+      expect((await store.getAppBySlug("sprint-kpi"))?.visibility).toBe("org");
 
       // 7. Deploy release #2, then rollback_app reverts to release #1!
       await client.callTool({

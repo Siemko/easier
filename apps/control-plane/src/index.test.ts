@@ -113,11 +113,11 @@ describe("@easier/control-plane", () => {
   test("agents cannot self-approve access requests", async () => {
     const { store, handle, cleanup } = makeTestHarness();
     try {
-      const alice = store.upsertUser("alice@acme.com");
-      const bob = store.upsertUser("bob@acme.com");
-      const { app } = store.createOrGetApp(alice, "finance-tool");
-      const apr = store.createAccessRequest(app, bob);
-      const agentToken = store.createToken(alice.id, "agent");
+      const alice = await store.upsertUser("alice@acme.com");
+      const bob = await store.upsertUser("bob@acme.com");
+      const { app } = await store.createOrGetApp(alice, "finance-tool");
+      const apr = await store.createAccessRequest(app, bob);
+      const agentToken = await store.createToken(alice.id, "agent");
 
       const res = await handle(
         new Request(`http://localhost:4000/v1/approvals/${apr.id}/decide`, {
@@ -149,7 +149,7 @@ describe("@easier/control-plane", () => {
       expect(rawToken.length).toBeGreaterThan(20);
 
       // 2. Raw token must NEVER be stored in SQLite (only SHA-256 hash)
-      const rawRow = store.db.query("SELECT * FROM magic_links WHERE token_hash = ?").get(rawToken);
+      const rawRow = await store.db.get("SELECT * FROM magic_links WHERE token_hash = ?", rawToken);
       expect(rawRow).toBeNull();
 
       // 3. GET /auth/magic (Safe-Links scanner prefetch) does NOT consume the token
