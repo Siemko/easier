@@ -87,14 +87,17 @@ export class AppConfig {
     for (const [k, v] of Object.entries(vars)) configMap[k] = String(v);
     const keysSet = new Set<string>([...parseJsonOr<string[]>(app.env_keys_set_json, []), ...Object.keys(vars)]);
 
+    const envConfigJson = JSON.stringify(configMap);
+    const envKeysSetJson = JSON.stringify([...keysSet]);
+    // Runtime document first: if it can't be written (e.g. 413) the database keeps the old config, and an explicit
+    // change never reports success the runtime won't see (deploys stay best-effort).
+    await this.writeRuntimeConfigOrThrow({ ...app, env_config_json: envConfigJson, env_keys_set_json: envKeysSetJson });
     await this.db.run(
       "UPDATE apps SET env_config_json = ?, env_keys_set_json = ? WHERE id = ?",
-      JSON.stringify(configMap),
-      JSON.stringify([...keysSet]),
+      envConfigJson,
+      envKeysSetJson,
       app.id,
     );
-    // An explicit config change must not report success if the runtime never sees it (deploys stay best-effort).
-    await this.writeRuntimeConfigOrThrow((await this.apps.getById(app.id))!);
 
     const updatedKeys = Object.keys(vars);
     await this.audit.record(

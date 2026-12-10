@@ -67,10 +67,27 @@ export class Connectors {
       throw new DomainError("forbidden_connector_owner", 403);
     }
     if (existingRow && existingRow.target_base_url !== input.target_base_url) {
-      throw new DomainError("connector_target_immutable", 409, "A connector's target URL cannot be changed; create a new connector instead.");
+      throw new DomainError(
+        "connector_target_immutable",
+        409,
+        "A connector's target URL cannot be changed; create a new connector instead.",
+      );
     }
     const envId = input.env_id ?? existingRow?.env_id ?? this.options.defaultEnvId;
     const now = new Date().toISOString();
+
+    // Credential first, so a failed write can't leave a connector the IAP knows without its credential. A new
+    // connector always sets or clears its entry, so a stale credential under a reused name never carries over.
+    const secretValue = input.secret_value;
+    if (secretValue || !existingRow) {
+      await this.options.documents.update(ControlDocs.connectorSecrets(), (current) => {
+        const next = { ...current };
+        if (secretValue) next[name] = secretValue;
+        else delete next[name];
+        return next;
+      });
+    }
+
     await this.db.run(
       `INSERT INTO connectors (name, owner_user_id, env_id, kind, target_base_url, allowed_methods_json, allowed_path_prefixes_json, auth_header_name, auth_header_prefix, docs, revoked, created_at)
        VALUES (?, ?, ?, 'http-proxy', ?, ?, ?, ?, ?, ?, 0, ?)
@@ -91,14 +108,6 @@ export class Connectors {
       input.docs ?? "",
       now,
     );
-
-    const secretValue = input.secret_value;
-    if (secretValue) {
-      await this.options.documents.update(ControlDocs.connectorSecrets(), (current) => ({
-        ...current,
-        [name]: secretValue,
-      }));
-    }
 
     return (await this.get(name))!;
   }
