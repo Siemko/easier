@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createControlPlaneHandler } from "./server.ts";
-import { SMOKE_APP_SLUG, SMOKE_EMAIL, syncSmokeAccount } from "./smoke-account.ts";
+import { parseSmokeCredential, SMOKE_APP_SLUG, SMOKE_EMAIL, syncSmokeAccount } from "./smoke-account.ts";
 import { IapSseHub } from "./sse.ts";
 import { ControlPlaneStore } from "./store/index.ts";
 
@@ -32,6 +32,18 @@ const call = (handle: (req: Request) => Promise<Response>, method: string, path:
       body: body === undefined ? undefined : JSON.stringify(body),
     }),
   );
+
+describe("parseSmokeCredential", () => {
+  test("parses the whole secret JSON and rejects anything else without echoing it", () => {
+    expect(parseSmokeCredential(undefined)).toBeUndefined();
+    expect(parseSmokeCredential(JSON.stringify({ token: TOKEN, generation: 3 }))).toEqual({
+      token: TOKEN,
+      generation: 3,
+    });
+    expect(() => parseSmokeCredential(TOKEN)).toThrow(/expected JSON/);
+    expect(() => parseSmokeCredential("{}")).toThrow(/missing token/);
+  });
+});
 
 describe("syncSmokeAccount", () => {
   test("provisions an isolated agent account with a public smoke app", async () => {

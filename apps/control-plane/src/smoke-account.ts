@@ -8,26 +8,58 @@ import type { AppRecord, ControlPlaneStore } from "./store/index.ts";
 export const SMOKE_EMAIL = "smoke@smoke.invalid";
 export const SMOKE_APP_SLUG = "easier-smoke";
 
+export interface SmokeCredential {
+  readonly token: string;
+  readonly generation: number;
+}
+
 /**
- * Reconciles the smoke account with the configured credential (`EASIER_SMOKE_TOKEN` + `EASIER_SMOKE_TOKEN_GENERATION`,
- * both from one Secrets Manager secret; bump the generation on every rotation):
+ * Parses `EASIER_SMOKE_CREDENTIAL`: the whole Secrets Manager secret (`{"token":"eas_…","generation":N}`), injected
+ * as ONE value so the token and its generation always come from the same secret version.
+ */
+export function parseSmokeCredential(raw: string | undefined): SmokeCredential | undefined {
+  if (!raw) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error('expected JSON {"token":"eas_…","generation":N}');
+  }
+  const { token, generation } = (parsed ?? {}) as { token?: unknown; generation?: unknown };
+  if (typeof token !== "string") throw new Error("missing token");
+  return { token, generation: Number(generation) };
+}
+
+/**
+ * Reconciles the smoke account with the configured credential (bump `generation` on every rotation):
  * - set: the token becomes the account's ONLY credential, as an agent (can create/deploy its own apps; can't mint
- *   tokens, write secrets, delete apps or widen sharing). The public smoke app is provisioned here, so the agent
- *   never needs approval and nobody else can claim the slug first.
- * - unset: every token of the account is revoked.
+ *   tokens, write secrets, delete or rename apps, or widen sharing). The public smoke app is provisioned here, so the
+ *   agent never needs approval and nobody else can claim the slug first.
+ * - unset: the account is disabled and every token revoked; re-enabling needs a higher generation.
  */
 export async function syncSmokeAccount(
   store: ControlPlaneStore,
   sse: IapSseHub,
-  credential: { readonly token: string; readonly generation: number } | undefined,
+  credential: SmokeCredential | undefined,
 ): Promise<{ readonly enabled: boolean; readonly appReady: boolean }> {
   if (!credential) {
-    const existing = await store.users.getByEmail(SMOKE_EMAIL);
-    if (existing) await store.sessions.revokeAllForUser(existing.id);
+    await store.sessions.disableServiceAccount(SMOKE_EMAIL);
     return { enabled: false, appReady: false };
   }
 
-  const user = await store.sessions.ensureServiceToken(SMOKE_EMAIL, credential.token, "agent", credential.generation);
+  const { user, active } = await store.sessions.ensureServiceToken(
+    SMOKE_EMAIL,
+    credential.token,
+    "agent",
+    credential.generation,
+  );
+  if (!active) {
+    console.warn(
+      "[smoke] the configured smoke token is not active: a newer generation is installed (stale configuration), or " +
+        "the account was disabled / rotated without bumping the generation",
+    );
+    return { enabled: true, appReady: false };
+  }
   let app: AppRecord;
   try {
     app = (await store.apps.createOrGet(user, SMOKE_APP_SLUG)).app;

@@ -31,13 +31,14 @@ describe("Sessions.ensureServiceToken", () => {
       store.sessions.ensureServiceToken(EMAIL, TOKEN, "agent", 1),
       store.sessions.ensureServiceToken(EMAIL, TOKEN, "agent", 1),
     ]);
-    expect(a.id).toBe(b.id);
-    expect(await tokensOf(a.id)).toEqual([TOKEN]);
+    expect(a.user.id).toBe(b.user.id);
+    expect([a.active, b.active]).toEqual([true, true]);
+    expect(await tokensOf(a.user.id)).toEqual([TOKEN]);
     expect(await store.sessions.resolveToken(TOKEN)).toMatchObject({ user: { email: EMAIL }, actorType: "agent" });
   });
 
   test("rotation (higher generation) revokes the old token and anything minted", async () => {
-    const user = await store.sessions.ensureServiceToken(EMAIL, TOKEN, "agent", 1);
+    const { user } = await store.sessions.ensureServiceToken(EMAIL, TOKEN, "agent", 1);
     const minted = await store.sessions.createToken(user.id, "human");
     await store.sessions.ensureServiceToken(EMAIL, ROTATED, "agent", 2);
     expect(await tokensOf(user.id)).toEqual([ROTATED]);
@@ -48,8 +49,36 @@ describe("Sessions.ensureServiceToken", () => {
   test("a delayed startup with stale configuration can't restore a revoked token", async () => {
     await store.sessions.ensureServiceToken(EMAIL, TOKEN, "agent", 1);
     await store.sessions.ensureServiceToken(EMAIL, ROTATED, "agent", 2);
-    await store.sessions.ensureServiceToken(EMAIL, TOKEN, "agent", 1); // old task bootstrapping late
+    const late = await store.sessions.ensureServiceToken(EMAIL, TOKEN, "agent", 1); // old task bootstrapping late
+    expect(late.active).toBe(false);
     expect(await tokensOf(await userId())).toEqual([ROTATED]);
+  });
+
+  test("disabling keeps the fence: stale configuration can't re-enable, a higher generation can", async () => {
+    await store.sessions.ensureServiceToken(EMAIL, TOKEN, "agent", 1);
+    await store.sessions.ensureServiceToken(EMAIL, ROTATED, "agent", 2);
+    await store.sessions.disableServiceAccount(EMAIL);
+    expect(await tokensOf(await userId())).toEqual([]);
+    for (const [t, g] of [
+      [TOKEN, 1],
+      [ROTATED, 2],
+    ] as const) {
+      expect((await store.sessions.ensureServiceToken(EMAIL, t, "agent", g)).active).toBe(false);
+      expect(await tokensOf(await userId())).toEqual([]);
+    }
+    const fresh = tok(7);
+    expect((await store.sessions.ensureServiceToken(EMAIL, fresh, "agent", 3)).active).toBe(true);
+    expect(await tokensOf(await userId())).toEqual([fresh]);
+  });
+
+  test("a token/generation pair straddling a rotation (old token, new generation) can't revive the old token", async () => {
+    await store.sessions.ensureServiceToken(EMAIL, TOKEN, "agent", 1);
+    await store.sessions.ensureServiceToken(EMAIL, ROTATED, "agent", 2);
+    // Same generation, different token: exactly one survives and the loser learns it isn't active.
+    const mixed = await store.sessions.ensureServiceToken(EMAIL, TOKEN, "agent", 2);
+    const tokens = await tokensOf(await userId());
+    expect(tokens).toHaveLength(1);
+    expect(mixed.active).toBe(tokens[0] === TOKEN);
   });
 
   test("concurrent startups with different generations always converge to the newest one", async () => {

@@ -178,6 +178,15 @@ export async function migrate(db: DbAdapter, options: { readonly defaultEnvId: s
     CREATE INDEX IF NOT EXISTS iap_events_created_at_idx ON iap_events (created_at);
   `);
 
+  // Service-account fencing: generation high-water mark survives token revocation (Sessions.ensureServiceToken).
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS service_accounts (
+      email TEXT PRIMARY KEY,
+      generation BIGINT NOT NULL DEFAULT 0,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      updated_at TEXT NOT NULL
+    )
+  `);
   // 1 for tokens provisioned from configuration (service accounts), see Sessions.ensureServiceToken.
   await ensureColumn(db, "tokens", "service", "INTEGER NOT NULL DEFAULT 0");
   await ensureColumn(db, "tokens", "service_generation", "BIGINT NOT NULL DEFAULT 0");

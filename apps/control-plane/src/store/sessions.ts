@@ -42,21 +42,24 @@ export class Sessions {
   }
 
   /**
-   * Reconciles a service account with its configured credential. `generation` comes from the same secret as the
-   * token and must be bumped on every rotation; it fences out stale configuration.
+   * Reconciles a service account with its configured credential. `generation` comes from the same secret version as
+   * the token and must be bumped on every rotation (and to re-enable a disabled account).
    *
-   * The account ends up with exactly one token: the configured one with the highest (generation, token). A token
-   * older than one already present is never inserted, and every call finishes by deleting all other tokens of the
-   * account (minted ones included) in one statement that reads the current maximum. Each task re-checks its own
-   * insert that way, so concurrent or delayed startups with stale configuration converge to the newest credential and
-   * can never restore a revoked one. Throws if the token is malformed or belongs to another user; never logs it.
+   * Fencing lives in `service_accounts`, which keeps the account's generation high-water mark even while it has no
+   * tokens: a credential is only installed after atomically claiming a generation above the stored one (or equal to
+   * it while the account is enabled). Every call then deletes all of the account's tokens except the configured one
+   * at the current generation (minted ones included), re-checking its own insert against the current state. Stale,
+   * delayed or concurrent startups therefore converge on the newest credential and can never restore a revoked one.
+   *
+   * Returns whether the caller's token is the active credential (false when a newer configuration superseded it).
+   * Throws if the token is malformed or belongs to another user; never logs the token.
    */
   async ensureServiceToken(
     email: string,
     token: string,
     actorType: "human" | "agent",
     generation: number,
-  ): Promise<UserRecord> {
+  ): Promise<{ readonly user: UserRecord; readonly active: boolean }> {
     if (!SERVICE_TOKEN_RE.test(token)) {
       throw new Error("service token must be 'eas_' followed by at least 40 lowercase hex characters");
     }
@@ -64,49 +67,77 @@ export class Sessions {
       throw new Error("service token generation must be a positive integer");
     }
     const user = await this.users.upsert(email);
+    const now = new Date().toISOString();
     await this.db.run(
-      `INSERT INTO tokens (token, user_id, actor_type, created_at, service, service_generation)
-       SELECT ?, ?, ?, ?, 1, ?
-       WHERE NOT EXISTS (SELECT 1 FROM tokens WHERE user_id = ? AND service = 1 AND service_generation > ?)
-       ON CONFLICT (token) DO NOTHING`,
-      token,
-      user.id,
-      actorType,
-      new Date().toISOString(),
+      `INSERT INTO service_accounts (email, generation, enabled, updated_at) VALUES (?, 0, 1, ?)
+       ON CONFLICT (email) DO NOTHING`,
+      user.email,
+      now,
+    );
+    const claimed = await this.db.run(
+      `UPDATE service_accounts SET generation = ?, enabled = 1, updated_at = ?
+       WHERE email = ? AND (generation < ? OR (generation = ? AND enabled = 1))`,
       generation,
-      user.id,
+      now,
+      user.email,
+      generation,
       generation,
     );
-    const row = await this.db.get<{
-      user_id: string;
-      actor_type: string;
-      service: unknown;
-      service_generation: unknown;
-    }>("SELECT user_id, actor_type, service, service_generation FROM tokens WHERE token = ?", token);
-    if (row && row.user_id !== user.id) {
-      throw new Error(`service token for ${user.email} is already assigned to another user`);
-    }
-    if (
-      row &&
-      (row.actor_type !== actorType || Number(row.service) !== 1 || Number(row.service_generation) !== generation)
-    ) {
+    if (claimed.changes === 1) {
       await this.db.run(
-        "UPDATE tokens SET actor_type = ?, service = 1, service_generation = ? WHERE token = ?",
+        `INSERT INTO tokens (token, user_id, actor_type, created_at, service, service_generation)
+         VALUES (?, ?, ?, ?, 1, ?) ON CONFLICT (token) DO NOTHING`,
+        token,
+        user.id,
+        actorType,
+        now,
+        generation,
+      );
+      const row = await this.db.get<{ user_id: string }>("SELECT user_id FROM tokens WHERE token = ?", token);
+      if (row && row.user_id !== user.id) {
+        throw new Error(`service token for ${user.email} is already assigned to another user`);
+      }
+      await this.db.run(
+        "UPDATE tokens SET actor_type = ?, service = 1, service_generation = ? WHERE token = ? AND user_id = ?",
         actorType,
         generation,
         token,
+        user.id,
       );
     }
-    // Keep only the newest configured credential (this one, unless a newer generation exists).
+    await this.pruneServiceTokens(user);
+    const active = await this.db.get("SELECT 1 AS ok FROM tokens WHERE token = ? AND user_id = ?", token, user.id);
+    return { user, active: Boolean(active) };
+  }
+
+  /**
+   * Revokes every token of a service account and marks it disabled, keeping its generation: re-enabling it later
+   * requires a higher generation, so stale configuration can't bring a revoked credential back.
+   */
+  async disableServiceAccount(emailRaw: string): Promise<void> {
+    const email = emailRaw.trim().toLowerCase();
+    await this.db.run(
+      `INSERT INTO service_accounts (email, generation, enabled, updated_at) VALUES (?, 0, 0, ?)
+       ON CONFLICT (email) DO UPDATE SET enabled = 0, updated_at = excluded.updated_at`,
+      email,
+      new Date().toISOString(),
+    );
+    const user = await this.users.getByEmail(email);
+    if (user) await this.pruneServiceTokens(user);
+  }
+
+  /** Deletes every token of the account except the configured one at its current generation (none if disabled). */
+  private async pruneServiceTokens(user: UserRecord): Promise<void> {
     await this.db.run(
       `DELETE FROM tokens WHERE user_id = ? AND token <> COALESCE((
-         SELECT token FROM tokens WHERE user_id = ? AND service = 1
-         ORDER BY service_generation DESC, token DESC LIMIT 1
+         SELECT t.token FROM tokens t JOIN service_accounts s ON s.email = ?
+         WHERE t.user_id = ? AND t.service = 1 AND s.enabled = 1 AND t.service_generation = s.generation
+         ORDER BY t.token DESC LIMIT 1
        ), '')`,
       user.id,
+      user.email,
       user.id,
     );
-    return user;
   }
 
   /** Revokes every token of `userId`. */

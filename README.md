@@ -112,25 +112,27 @@ spuriously (they overwrite each other's nonce). To run it locally:
 
 ```bash
 EASIER_SMOKE_TOKEN=eas_… bun run smoke
-# Against a local control plane started with the same EASIER_SMOKE_TOKEN (no IAP locally):
+# Against a local control plane (no IAP locally) started with the same token, e.g.
+#   EASIER_SMOKE_CREDENTIAL='{"token":"eas_…","generation":1}' bun run --cwd apps/control-plane dev
 EASIER_API_URL=http://localhost:4000 SMOKE_SKIP_IAP=1 EASIER_SMOKE_TOKEN=eas_… bun run smoke
 ```
 
-The token lives in AWS Secrets Manager (`easier/hosted-dev/smoke-token`, JSON `{"token":"eas_…","generation":N}`)
-and in the GitHub Actions secret `EASIER_SMOKE_TOKEN`. The control plane reconciles the account at startup
-(`apps/control-plane/src/smoke-account.ts`): when `EASIER_SMOKE_TOKEN` is set (CloudFormation parameter
-`SmokeTokenSecretArn` injects it and `EASIER_SMOKE_TOKEN_GENERATION` from the secret) the configured token with the
-highest generation becomes the account's **only** credential, as an **agent** token (it can deploy its own apps but
-can't mint tokens, write secrets, delete or rename apps, or widen sharing), and the public `easier-smoke` app is
-provisioned. The generation fences out stale configuration: a task that starts late with an older secret can't
-restore a revoked token. The `.invalid` domain can't receive mail (no magic-link sign-in) and gives the account an
-org of its own. The control plane refuses to start only if the token is malformed or belongs to another user; if
-someone else owns the `easier-smoke` slug it logs a warning and the smoke test fails instead. Without
-`EASIER_SMOKE_TOKEN` every token of the account is revoked.
+The credential lives in AWS Secrets Manager (`easier/hosted-dev/smoke-token`, JSON
+`{"token":"eas_…","generation":N}`); the GitHub Actions secret `EASIER_SMOKE_TOKEN` holds the token for the script.
+The control plane reconciles the account at startup (`apps/control-plane/src/smoke-account.ts`): CloudFormation
+parameter `SmokeTokenSecretArn` injects the whole secret as **one** value, `EASIER_SMOKE_CREDENTIAL`, so the token
+and its generation always come from the same secret version. The configured token then becomes the account's
+**only** credential, as an **agent** token (it can deploy its own apps but can't mint tokens, write secrets, delete
+or rename apps, or widen sharing), and the public `easier-smoke` app is provisioned. The generation is a fence kept
+in the `service_accounts` table: a task that starts late with an older secret can never restore a revoked token.
+The `.invalid` domain can't receive mail (no magic-link sign-in) and gives the account an org of its own. The control
+plane refuses to start only if the credential is malformed or the token belongs to another user; if someone else
+owns the `easier-smoke` slug it logs a warning and the smoke test fails instead.
 
 To rotate: generate a token (`eas_$(openssl rand -hex 24)`), update the existing secret's value with the new token
 and **generation + 1**, update the GitHub secret, then redeploy the control plane (ECS resolves secrets at every task
-start; the new task revokes the old token).
+start; the new task revokes the old token). To disable: clear `SmokeTokenSecretArn` and redeploy; every token is
+revoked and the generation is kept, so re-enabling later needs a **higher** generation.
 
 ---
 

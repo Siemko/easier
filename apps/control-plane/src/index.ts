@@ -1,7 +1,7 @@
 import { join, resolve } from "node:path";
 import { LIMITS } from "./limits.ts";
 import { createControlPlaneHandler } from "./server.ts";
-import { SMOKE_EMAIL, syncSmokeAccount } from "./smoke-account.ts";
+import { parseSmokeCredential, SMOKE_EMAIL, syncSmokeAccount } from "./smoke-account.ts";
 import { IapSseHub } from "./sse.ts";
 import { ControlPlaneStore } from "./store/index.ts";
 
@@ -28,16 +28,11 @@ if (import.meta.main) {
   const sse = new IapSseHub(store.db);
   await sse.start();
   try {
-    const smokeToken = process.env["EASIER_SMOKE_TOKEN"] || undefined;
-    const smokeGeneration = Number(process.env["EASIER_SMOKE_TOKEN_GENERATION"] ?? NaN);
-    const smoke = await syncSmokeAccount(
-      store,
-      sse,
-      smokeToken ? { token: smokeToken, generation: smokeGeneration } : undefined,
-    );
+    const credential = parseSmokeCredential(process.env["EASIER_SMOKE_CREDENTIAL"] || undefined);
+    const smoke = await syncSmokeAccount(store, sse, credential);
     if (smoke.appReady) console.log(`smoke service account ready (${SMOKE_EMAIL})`);
   } catch (err) {
-    console.error(`refusing to start: EASIER_SMOKE_TOKEN: ${(err as Error).message}`);
+    console.error(`refusing to start: EASIER_SMOKE_CREDENTIAL: ${(err as Error).message}`);
     process.exit(1);
   }
   const handler = createControlPlaneHandler(store, sse, { iapPort, webOrigin });

@@ -302,10 +302,9 @@ Resources:
               Value: "Easier <auth@easier.sh>"
           Secrets: !If
             - HasSmokeToken
-            - - Name: EASIER_SMOKE_TOKEN
-                ValueFrom: !Sub "${SmokeTokenSecretArn}:token::"
-              - Name: EASIER_SMOKE_TOKEN_GENERATION
-                ValueFrom: !Sub "${SmokeTokenSecretArn}:generation::"
+            # The whole JSON secret as ONE value: token and generation always come from the same secret version.
+            - - Name: EASIER_SMOKE_CREDENTIAL
+                ValueFrom: !Ref SmokeTokenSecretArn
             - !Ref AWS::NoValue
           LogConfiguration:
             LogDriver: awslogs
