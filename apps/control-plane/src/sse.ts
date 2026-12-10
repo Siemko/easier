@@ -134,8 +134,10 @@ export class IapSseHub {
   private lastPollOkAt = 0;
   /**
    * Envs whose events were lost to publish failures; a resync marker is written for each once the DB is back.
-   * Known limits: this set lives in memory (a task that dies while the DB is down never writes its markers), and an
-   * insert whose commit outcome was ambiguous may be retried and stored twice (a full-state replay, normally harmless).
+   * Known limits: this set lives in memory (a task that dies while the DB is down never writes its markers); a marker
+   * whose commit outcome was ambiguous may be stored twice (harmless: one extra resync); and while the DB is down each
+   * failed broadcast holds the publish queue for up to `resyncRetryWindowMs` (rare: the mutation preceding a broadcast
+   * normally fails too).
    */
   private readonly pendingResyncs = new Set<string>();
   private resyncWriteQueued = false;
