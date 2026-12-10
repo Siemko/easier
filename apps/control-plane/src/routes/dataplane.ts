@@ -1,5 +1,6 @@
 import { readJson } from "../http/body.ts";
 import type { AppContext, AppRouter } from "../http/context.ts";
+import { wakeStatus, type WakeTrigger } from "../container-wake.ts";
 import { jsonResponse } from "../http/respond.ts";
 import { REQUEST_CLASSES, type ActivityLine, type ActivityReport, type RequestClass } from "../store/index.ts";
 
@@ -56,7 +57,14 @@ function parseReport(body: unknown): ActivityReport | null {
     if (!line) return null;
     out[appId] = line;
   }
-  return { task_arn: b["task_arn"], seq: b["seq"], bye: b["bye"] === true, apps: out };
+  if (b["wake"] !== undefined && !isCount(b["wake"])) return null;
+  return {
+    task_arn: b["task_arn"],
+    seq: b["seq"],
+    bye: b["bye"] === true,
+    ...(isCount(b["wake"]) ? { wake: b["wake"] } : {}),
+    apps: out,
+  };
 }
 
 /** IAP-facing endpoints, authenticated with EASIER_DATAPLANE_TOKEN. */
@@ -107,6 +115,35 @@ export function registerDataPlaneRoutes(router: AppRouter, { store, sse, contain
       console.warn(`[dataplane] WARNING: retired IAP ${report.task_arn} (environment ${envId}) still reports`);
     }
     return outcome === "ok" ? new Response(null, { status: 204 }) : jsonResponse({ error: outcome }, 409);
+  });
+
+  // An IAP asks for a sleeping app to be woken (§6.6), after its own checks passed: a session with a role, a public
+  // app (`anonymous`, with the visitor's address key), a verified webhook or a signed cron. Works in every sleep mode
+  // (an awake app answers `running`).
+  router.post("/v1/dataplane/environments/:envId/apps/:appId/wake", "dataplane", async ({ req, params }) => {
+    const body = await readJson<{ trigger: string; anonymous: boolean; client: string; class: string }>(req);
+    const triggers: readonly WakeTrigger[] = ["request", "cron", "webhook", "status"];
+    const trigger = body?.trigger as WakeTrigger;
+    const client = typeof body?.client === "string" ? body.client.slice(0, 100) : "";
+    const requestClass = body?.class ?? "";
+    if (
+      !triggers.includes(trigger) ||
+      typeof body?.anonymous !== "boolean" ||
+      (requestClass !== "" && !REQUEST_CLASSES.includes(requestClass as RequestClass))
+    ) {
+      return jsonResponse({ error: "invalid_wake" }, 400);
+    }
+    const app = await store.apps.getById(params["appId"]!);
+    if (!containerRuntime || !app || app.env_id !== params["envId"]) {
+      return jsonResponse({ state: "refused", reason: "not_found", retry_after: 60, message: "No such app" }, 404);
+    }
+    const answer = await containerRuntime.wake(app, {
+      trigger: body.anonymous ? "anonymous" : trigger,
+      anonymous: body.anonymous,
+      client,
+      requestClass,
+    });
+    return jsonResponse(answer, wakeStatus(answer));
   });
 
   // Backchannel exchange of the one-time code an IAP received on its /__easier/callback.

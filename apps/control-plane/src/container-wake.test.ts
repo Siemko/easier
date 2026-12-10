@@ -1,0 +1,884 @@
+import { afterEach, describe, expect, test as testOn } from "bun:test";
+import { SQL } from "bun";
+import { AwsRequestError, SLEEP_ROUTE_GRACE_MS } from "./container-runtime.ts";
+import { sleepAllowlist } from "./container-sleep.ts";
+import { ANONYMOUS_WAKE_LIMITS } from "./container-wake.ts";
+import { containerWake, parseContainerWakeArgs } from "./ops/container-wake.ts";
+import type { PostgresAdapter } from "./db/adapter.ts";
+import { containerHarness, type HarnessOptions } from "./testing/fake-ecs.ts";
+
+const cleanups: Array<() => void> = [];
+afterEach(() => {
+  for (const fn of cleanups.splice(0)) fn();
+});
+
+// Also on Postgres when EASIER_TEST_DATABASE_URL is set: each test starts from an empty schema, and closes its pools.
+const pgUrl = process.env["EASIER_TEST_DATABASE_URL"];
+let databaseUrl: string | undefined;
+const pools: PostgresAdapter[] = [];
+
+async function harness(options: Partial<Omit<HarnessOptions, "cleanups">> = {}) {
+  if (databaseUrl) {
+    const admin = new SQL(databaseUrl);
+    await admin.unsafe("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+    await admin.close();
+  }
+  const h = await containerHarness({ allowlist: "*", sleep: "enabled", databaseUrl, ...options, cleanups });
+  if (databaseUrl) pools.push(h.store.db as PostgresAdapter);
+  return h;
+}
+type Harness = Awaited<ReturnType<typeof harness>>;
+
+const MINUTE = 60_000;
+const IAP = "arn:aws:ecs:eu-west-1:123456789012:task/easier-test-env/0000000000000000000000000000iap1";
+const DATAPLANE = "http://localhost:4000/v1/dataplane/environments/test-env";
+const seqs = new Map<string, number>();
+
+/** The IAP registers (its stream request) and runs, as far as ECS knows. */
+async function registerIap(h: Harness, arn = IAP) {
+  h.ecs.iapTasks.set(arn, "RUNNING");
+  const res = await h.handle(new Request(`${DATAPLANE}/stream?oneshot=1`, { headers: { "X-Easier-Iap-Task": arn } }));
+  expect(res.status).toBe(200);
+  await res.body?.cancel();
+}
+
+/** An activity report: `apps` maps app id → ms since its last request. */
+async function report(h: Harness, apps: Record<string, number>, arn = IAP) {
+  const seq = (seqs.get(arn) ?? 0) + 1;
+  seqs.set(arn, seq);
+  const lines = Object.fromEntries(
+    Object.entries(apps).map(([id, ms]) => [id, { ms_since_last_request: ms, in_flight: 0 }]),
+  );
+  const res = await h.handle(
+    new Request(`${DATAPLANE}/activity`, {
+      method: "POST",
+      body: JSON.stringify({ task_arn: arn, seq, bye: false, wake: 1, apps: lines }),
+    }),
+  );
+  expect(res.status).toBe(204);
+}
+
+/** Puts the (steady, idle) app to sleep through the evaluator: the rule holds, a newer report confirms it. */
+async function confirmSleep(h: Harness, id = h.appId) {
+  h.clock.now += 61 * MINUTE;
+  await report(h, { [id]: 61 * MINUTE });
+  await h.runtime.sleep.tick();
+  h.clock.now += 30_000;
+  await report(h, {});
+  await h.runtime.sleep.tick();
+}
+
+/** A deployed app, put to sleep and stopped (capacity released). */
+async function asleep(h: Harness) {
+  const release = await h.deployLive();
+  await registerIap(h);
+  await confirmSleep(h);
+  expect((await h.service()).state).toBe("asleep");
+  h.clock.now += SLEEP_ROUTE_GRACE_MS;
+  await h.settle();
+  await h.afterGrace();
+  return release;
+}
+
+/** The IAP's wake call. */
+async function wake(h: Harness, body: Record<string, unknown> = {}, id = h.appId) {
+  const res = await h.handle(
+    new Request(`${DATAPLANE}/apps/${id}/wake`, {
+      method: "POST",
+      body: JSON.stringify({ trigger: "request", anonymous: false, client: "", ...body }),
+    }),
+  );
+  return { status: res.status, body: (await res.json()) as Record<string, any> };
+}
+
+async function audits(h: Harness, type: string) {
+  return h.store.db.all<{ message: string; metadata_json: string }>(
+    "SELECT message, metadata_json FROM audit_events WHERE event_type = ? ORDER BY created_at",
+    type,
+  );
+}
+
+for (const engine of ["sqlite", "postgres"] as const)
+  describe.skipIf(engine === "postgres" && !pgUrl)(`sleep and wake (item 4b.2 steps 2–4), ${engine}`, () => {
+    const test = (name: string, fn: () => Promise<void>) =>
+      testOn(name, async () => {
+        databaseUrl = engine === "postgres" ? pgUrl : undefined;
+        try {
+          await fn();
+        } finally {
+          databaseUrl = undefined;
+          await Promise.all(pools.splice(0).map((p) => p.close()));
+        }
+      });
+
+    test("a confirmed idle app sleeps: route asleep + sleep op in one transaction; the stop waits 5 s; slot released", async () => {
+      const h = await harness();
+      await h.deployLive();
+      const name = await h.serviceName();
+      await registerIap(h);
+      await confirmSleep(h);
+      let row = await h.service();
+      expect([row.state, row.op_kind, row.phase, row.desired_count, row.slept_at]).toEqual([
+        "asleep",
+        "sleep",
+        "stopping",
+        0,
+        h.clock.now,
+      ]);
+      expect((await h.route()).container_state).toBe("asleep");
+      expect((await h.outbox()).at(-1)).toMatchObject({ type: "route.upsert", route: { container_state: "asleep" } });
+      expect(await audits(h, "app.slept")).toHaveLength(1);
+
+      // Not stopped before the IAPs had the route for SLEEP_ROUTE_GRACE_MS, even on an early pass (any queue change
+      // makes the next pass immediate).
+      const calls = h.ecs.calls.length;
+      await h.store.db.run("UPDATE container_services SET retry_at = 0 WHERE app_id = ?", h.appId);
+      await h.reconcile();
+      expect(h.ecs.calls.slice(calls)).toEqual([]);
+      h.clock.now += SLEEP_ROUTE_GRACE_MS;
+      await h.reconcile();
+      expect(h.ecs.calls.slice(calls)).toEqual([`UpdateService ${name} desired=0`]);
+      row = await h.settle();
+      // The slot goes at the first clean idle check (the reservation is long past its grace).
+      expect([row.phase, row.state, row.capacity_reserved]).toEqual(["idle", "asleep", 0]);
+      expect((await h.status()).runtime.sleep.decision).toBe("asleep");
+    });
+
+    test("a request wakes it: the serving revision is reused (no registration), waking → running, app.woke recorded", async () => {
+      const h = await harness();
+      await asleep(h);
+      const registered = h.ecs.calls.filter((c) => c.startsWith("Register")).length;
+      const token = (await h.route()).serving_token;
+      const answer = await wake(h);
+      expect(answer).toEqual({ status: 200, body: { state: "starting" } });
+      let row = await h.service();
+      expect([row.next_op_kind, row.capacity_reserved, row.last_request_at]).toEqual(["wake", 1, h.clock.now]);
+      // Coalesced: asked again while it starts.
+      expect((await wake(h)).body).toEqual({ state: "starting" });
+      await h.reconcile();
+      expect((await h.route()).container_state).toBe("waking");
+      row = await h.settle();
+      expect([row.state, row.phase, row.wake_trigger]).toEqual(["running", "steady", ""]);
+      expect(h.ecs.calls.filter((c) => c.startsWith("Register")).length).toBe(registered);
+      expect((await h.route()).serving_token).toBe(token);
+      const woke = await audits(h, "app.woke");
+      expect(woke).toHaveLength(1);
+      expect(JSON.parse(woke[0]!.metadata_json)).toMatchObject({ trigger: "request" });
+      // The evaluator closes the sleep (the accepted wake counts as the request).
+      await h.runtime.sleep.tick();
+      const log = await h.store.db.all<{ woke_by: string }>("SELECT woke_by FROM container_sleep_shadow");
+      expect(log).toEqual([{ woke_by: "authenticated_request" }]);
+      expect((await wake(h)).body).toEqual({ state: "running" });
+    });
+
+    test("a config change while asleep doesn't wake it; the next wake registers a fresh revision, falling back when it fails", async () => {
+      const h = await harness();
+      await asleep(h);
+      const res = await h.api("POST", `/v1/apps/${h.appId}/secrets`, { secrets: { GREETING: "hi" } });
+      expect(res.status).toBeLessThan(300);
+      await h.rounds(3);
+      expect([(await h.service()).state, (await h.service()).next_op_kind]).toEqual(["asleep", ""]);
+      // The new environment's revision crashes: the wake falls back to the last good one.
+      h.ecs.behaviourFor = (td) => (td.environment["GREETING"] === "hi" ? "crash" : undefined);
+      const registered = h.ecs.calls.filter((c) => c.startsWith("Register")).length;
+      const token = (await h.route()).serving_token;
+      await wake(h);
+      const row = await h.settle();
+      expect(h.ecs.calls.filter((c) => c.startsWith("Register")).length).toBe(registered + 1);
+      expect([row.state, row.op_kind]).toEqual(["running", "wake"]);
+      expect(row.last_error).toContain("Applying the configuration change failed");
+      expect((await h.route()).serving_token).toBe(token);
+    });
+
+    test("an infrastructure failure is retried once, then the wake ends asleep with a cooldown; editor deploys end it", async () => {
+      const h = await harness();
+      const release = await asleep(h);
+      h.ecs.behaviour.set(release, "pull-error");
+      const created = h.ecs.deploymentsCreated;
+      await wake(h);
+      let row = await h.settle();
+      expect(h.ecs.deploymentsCreated - created).toBe(2); // the wake and its one retry
+      expect([row.state, row.phase, row.wake_failures]).toEqual(["asleep", "idle", 1]);
+      expect(row.wake_failed_until - h.clock.now).toBeGreaterThan(3 * MINUTE);
+      expect(row.last_error).toContain("The app failed to wake: CannotPullContainerError");
+      expect(await audits(h, "app.wake_failed")).toHaveLength(1);
+      await h.afterGrace();
+      expect((await h.service()).capacity_reserved).toBe(0);
+
+      const refused = await wake(h);
+      expect(refused.status).toBe(503);
+      expect(refused.body.state).toBe("failed");
+      expect(refused.body.retry_after).toBeGreaterThan(0);
+
+      // The cooldown doubles: past it, the next failed wake (and its retry) refuses wakes for 10 minutes.
+      h.clock.now = row.wake_failed_until + 1;
+      await wake(h);
+      row = await h.settle();
+      expect(row.wake_failures).toBe(2);
+      expect(row.wake_failed_until - row.phase_started_at).toBeGreaterThan(9 * MINUTE);
+
+      // An editor's deploy starts it (and ends the cooldown).
+      h.ecs.behaviour.delete(release);
+      await h.deployLive();
+      row = await h.service();
+      expect([row.state, row.wake_failures, row.wake_failed_until]).toEqual(["running", 0, 0]);
+    });
+
+    test("an app failing its health checks on wake isn't retried", async () => {
+      const h = await harness();
+      const release = await asleep(h);
+      h.ecs.behaviour.set(release, "health-check-failure");
+      const created = h.ecs.deploymentsCreated;
+      await wake(h);
+      const row = await h.settle();
+      expect(h.ecs.deploymentsCreated - created).toBe(1);
+      expect([row.state, row.wake_failures]).toEqual(["asleep", 1]);
+    });
+
+    test("full caps refuse a wake with too_many_awake_apps (409), audited at most hourly", async () => {
+      const h = await harness({ perEnvironment: 1 });
+      await asleep(h);
+      const other = await h.createApp(h.api, "other-app");
+      await h.deployLive(undefined, other);
+      expect((await h.service(other)).state).toBe("running");
+      for (let i = 0; i < 2; i++) {
+        const answer = await wake(h);
+        expect(answer.status).toBe(409);
+        expect(answer.body).toMatchObject({ state: "refused", reason: "too_many_awake_apps" });
+      }
+      expect(await audits(h, "app.wake_refused")).toHaveLength(1);
+      expect((await h.service()).last_request_at).toBeLessThan(h.clock.now - MINUTE); // a refused wake isn't a request
+    });
+
+    test("anonymous wakes: per-app, per-client and environment budgets per hour, and at most 10 woken slots", async () => {
+      const h = await harness();
+      await asleep(h);
+      const window = Math.floor(h.clock.now / 3_600_000) * 3_600_000;
+      const anon = (client: string) => wake(h, { anonymous: true, client });
+      const setBudget = (key: string, count: number) =>
+        h.store.db.run(
+          `INSERT INTO wake_budget (key, window_start, count) VALUES (?, ?, ?)
+         ON CONFLICT (key) DO UPDATE SET window_start = excluded.window_start, count = excluded.count`,
+          key,
+          window,
+          count,
+        );
+      for (const [key, limit] of [
+        [`app:${h.appId}`, ANONYMOUS_WAKE_LIMITS.perApp],
+        ["client:test-env:203.0.113.9", ANONYMOUS_WAKE_LIMITS.perClient],
+        ["env:test-env", ANONYMOUS_WAKE_LIMITS.perEnvironment],
+      ] as const) {
+        await setBudget(key, limit);
+        const refused = await anon("203.0.113.9");
+        expect([key, refused.status, refused.body.reason]).toEqual([key, 429, "anonymous_limit"]);
+        expect(refused.body.retry_after).toBeLessThanOrEqual(3600);
+        await setBudget(key, 0);
+      }
+      // Ten other apps awake because anonymous visitors woke them: no eleventh.
+      for (let i = 0; i < ANONYMOUS_WAKE_LIMITS.slots; i++) {
+        const id = await h.createApp(h.api, `anon-${i}`);
+        await h.store.containerServices.ensure(id);
+        await h.store.db.run(
+          "UPDATE container_services SET capacity_reserved = 1, woken_anonymously = 1 WHERE app_id = ?",
+          id,
+        );
+      }
+      expect((await anon("198.51.100.1")).body).toMatchObject({ state: "refused", reason: "anonymous_share" });
+      await h.store.db.run(
+        "UPDATE container_services SET woken_anonymously = 0, capacity_reserved = 0 WHERE app_id != ?",
+        h.appId,
+      );
+
+      // Accepted: counted in every budget, and the app marked as anonymously woken.
+      expect((await anon("198.51.100.1")).body).toEqual({ state: "starting" });
+      const budgets = await h.store.db.all<{ key: string; count: number | string }>(
+        "SELECT key, count FROM wake_budget WHERE count > 0 ORDER BY key",
+      );
+      expect(budgets.map((b) => [b.key, Number(b.count)])).toEqual([
+        [`app:${h.appId}`, 1],
+        ["client:test-env:198.51.100.1", 1],
+        ["env:test-env", 1],
+      ]);
+      expect((await h.service()).woken_anonymously).toBe(1);
+      // An authenticated wake isn't budgeted.
+      await setBudget(`app:${h.appId}`, 99);
+      expect((await wake(h)).body).toEqual({ state: "starting" });
+    });
+
+    test("held, quarantined or other-environment apps aren't woken; malformed calls are refused", async () => {
+      const h = await harness();
+      await asleep(h);
+      expect((await wake(h, { trigger: "nonsense" })).status).toBe(400);
+      const elsewhere = await h.handle(
+        new Request(`http://localhost:4000/v1/dataplane/environments/other-env/apps/${h.appId}/wake`, {
+          method: "POST",
+          body: JSON.stringify({ trigger: "request", anonymous: false }),
+        }),
+      );
+      expect(elsewhere.status).toBe(404);
+      await h.store.containerServices.setHold(h.appId, true);
+      expect((await wake(h)).body).toMatchObject({ state: "refused", reason: "hold" });
+    });
+
+    test("the membership must match ECS before anything sleeps: unregistered IAP tasks, retired reporters, listing errors", async () => {
+      const h = await harness();
+      await h.deployLive();
+      await registerIap(h);
+      const stranger = IAP.replace("iap1", "iap2");
+      h.ecs.iapTasks.set(stranger, "RUNNING"); // runs, but never registered
+      await confirmSleep(h);
+      expect([(await h.service()).state, (await h.service()).sleep_blocked_by]).toEqual([
+        "running",
+        "membership_mismatch",
+      ]);
+      h.ecs.iapTasks.delete(stranger);
+      h.ecs.listIapTasksError = new AwsRequestError("ThrottlingException: Rate exceeded", 400, "ThrottlingException");
+      await report(h, {});
+      await h.runtime.sleep.tick();
+      expect((await h.service()).sleep_blocked_by).toBe("membership_unchecked");
+      h.ecs.listIapTasksError = null;
+
+      // A retired member that still reports: a live IAP outside the membership.
+      const retired = IAP.replace("iap1", "iap3");
+      await registerIap(h, retired);
+      await h.handle(
+        new Request(`${DATAPLANE}/activity`, {
+          method: "POST",
+          body: JSON.stringify({ task_arn: retired, seq: 1, bye: true, apps: {} }),
+        }),
+      );
+      h.ecs.iapTasks.delete(retired);
+      await h.handle(
+        new Request(`${DATAPLANE}/activity`, {
+          method: "POST",
+          body: JSON.stringify({ task_arn: retired, seq: 2, bye: false, apps: {} }),
+        }),
+      );
+      await report(h, {});
+      await h.runtime.sleep.tick();
+      expect((await h.service()).sleep_blocked_by).toBe("retired_reporter");
+    });
+
+    test("shadow mode is unchanged: it records the would-be sleep and stops nothing, whatever the membership", async () => {
+      const h = await harness({ sleep: "shadow" });
+      await h.deployLive();
+      await registerIap(h);
+      h.ecs.iapTasks.set(IAP.replace("iap1", "iap2"), "RUNNING");
+      const calls = h.ecs.calls.length;
+      await confirmSleep(h);
+      const row = await h.service();
+      expect([row.state, row.phase, row.op_kind, row.desired_count]).toEqual(["running", "steady", "deploy", 1]);
+      expect(row.slept_at).toBe(h.clock.now);
+      expect(await audits(h, "app.slept")).toEqual([]);
+      await h.rounds(3);
+      expect(h.ecs.calls.slice(calls).filter((c) => c.includes("desired=0"))).toEqual([]);
+      expect((await wake(h)).body).toEqual({ state: "running" });
+    });
+
+    test("a deploy of a sleeping app wakes it (app.woke: deploy) with the 10-minute window", async () => {
+      const h = await harness();
+      await asleep(h);
+      await h.deployLive();
+      expect((await h.service()).state).toBe("running");
+      const woke = await audits(h, "app.woke");
+      expect(JSON.parse(woke.at(-1)!.metadata_json)).toMatchObject({ trigger: "deploy" });
+      await report(h, {});
+      await h.runtime.sleep.tick();
+      expect((await h.status()).runtime.sleep.idle_window_min).toBe(10);
+    });
+
+    test("always on: owner only; reserves a slot (409 when none) and wakes; never sleeps", async () => {
+      const h = await harness({ perEnvironment: 1 });
+      await asleep(h);
+      const other = await h.createApp(h.api, "other-app");
+      await h.deployLive(undefined, other);
+      // The other app holds the only slot.
+      let res = await h.api("PUT", `/v1/apps/${h.appId}/always-on`, { always_on: true });
+      expect([res.status, ((await res.json()) as any).error]).toEqual([409, "container_capacity_reached"]);
+      const bob = await h.login("bob@acme.com");
+      res = await bob("PUT", `/v1/apps/${h.appId}/always-on`, { always_on: true });
+      expect([403, 404]).toContain(res.status);
+
+      await h.api("POST", `/v1/apps/${other}/quarantine`);
+      await h.settle(other);
+      await h.afterGrace();
+      res = await h.api("PUT", `/v1/apps/${h.appId}/always-on`, { always_on: true });
+      expect(res.status).toBe(200);
+      expect(((await res.json()) as any).app.always_on).toBe(1);
+      expect((await h.service()).next_op_kind).toBe("wake");
+      await h.settle();
+      expect((await h.service()).state).toBe("running");
+      expect(JSON.parse((await audits(h, "app.woke")).at(-1)!.metadata_json)).toMatchObject({ trigger: "always_on" });
+
+      await confirmSleep(h);
+      const row = await h.service();
+      expect([row.state, row.sleep_blocked_by]).toEqual(["running", "always_on"]);
+    });
+
+    test("Run Now wakes a sleeping app, waits until it runs, and posts the cron once (retrying only undelivered)", async () => {
+      const h = await harness();
+      await asleep(h);
+      await h.store.db.run(
+        "UPDATE apps SET manifest_json = ? WHERE id = ?",
+        JSON.stringify({ crons: [{ name: "nightly", path: "/cron-nightly", schedule: "0 3 * * *" }] }),
+        h.appId,
+      );
+      const posts: Array<{ url: string; signature: string | null }> = [];
+      const realFetch = globalThis.fetch;
+      let undelivered = 1;
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const headers = new Headers(init?.headers);
+        posts.push({ url: String(input), signature: headers.get("X-Easier-Cron-Signature") });
+        if (undelivered-- > 0) {
+          return new Response('{"error":"app_starting"}', { status: 503, headers: { "X-Easier-Undelivered": "1" } });
+        }
+        return new Response("done", { status: 200 });
+      }) as typeof fetch;
+      try {
+        const pending = h.api("POST", `/v1/apps/${h.appId}/crons/nightly/run`);
+        await Bun.sleep(50);
+        expect(posts).toEqual([]); // nothing before the app runs
+        await h.settle();
+        const res = await pending;
+        expect(res.status).toBe(200);
+        expect(((await res.json()) as any).status).toBe(200);
+        expect(posts).toHaveLength(2);
+        expect(posts[1]!.signature).toMatch(/^t=\d+,v1=[0-9a-f]{64}$/);
+      } finally {
+        globalThis.fetch = realFetch;
+      }
+      expect(JSON.parse((await audits(h, "app.woke")).at(-1)!.metadata_json)).toMatchObject({ trigger: "run_now" });
+    });
+
+    test("Run Now gives up with 504 (nothing ran) when the app doesn't start in time", async () => {
+      const h = await harness({ runNowTimeoutMs: 200 });
+      await asleep(h);
+      await h.store.db.run(
+        "UPDATE apps SET manifest_json = ? WHERE id = ?",
+        JSON.stringify({ crons: [{ name: "nightly", path: "/cron-nightly", schedule: "0 3 * * *" }] }),
+        h.appId,
+      );
+      const realFetch = globalThis.fetch;
+      let posted = 0;
+      globalThis.fetch = (async () => {
+        posted++;
+        return new Response("done");
+      }) as unknown as typeof fetch;
+      try {
+        const res = await h.api("POST", `/v1/apps/${h.appId}/crons/nightly/run`);
+        expect(res.status).toBe(504);
+        expect(((await res.json()) as any).message).toContain("nothing ran. Try again.");
+        expect(posted).toBe(0);
+      } finally {
+        globalThis.fetch = realFetch;
+      }
+    });
+    test("container-wake: an operator wakes every sleeping app (caps apply, cooldown doesn't), audited", async () => {
+      const h = await harness();
+      const release = await asleep(h);
+      h.ecs.behaviour.set(release, "health-check-failure");
+      await wake(h);
+      await h.settle();
+      expect((await h.service()).wake_failed_until).toBeGreaterThan(h.clock.now);
+      h.ecs.behaviour.delete(release);
+      expect(typeof parseContainerWakeArgs(["--all"])).toBe("string");
+      const args = parseContainerWakeArgs(["--all", "--operator", "ops@acme.com"]);
+      if (typeof args === "string") throw new Error(args);
+      const result = await containerWake(h.store, args, { perEnvironment: 25, perOwner: 3 }, h.clock.now);
+      expect(result).toEqual({ ok: true, message: `sqlite-app (${h.appId}): waking` });
+      expect(await audits(h, "app.wake.requested")).toHaveLength(1);
+      await h.settle();
+      const row = await h.service();
+      expect([row.state, row.wake_failed_until]).toEqual(["running", 0]);
+      expect(JSON.parse((await audits(h, "app.woke")).at(-1)!.metadata_json)).toMatchObject({ trigger: "operator" });
+      expect(await containerWake(h.store, args, { perEnvironment: 25, perOwner: 3 }, h.clock.now)).toEqual({
+        ok: true,
+        message: "No sleeping apps",
+      });
+    });
+    test("ContainerSleepAllowlist: with enabled, only listed owners' apps sleep; the others behave as in shadow", async () => {
+      const h = await harness({ sleepAllowlist: " BOB@acme.com " });
+      await h.deployLive();
+      const bob = await h.login("bob@acme.com");
+      const bobApp = await h.createApp(bob, "bob-app");
+      await h.deployLive(undefined, bobApp, bob);
+      await registerIap(h);
+      // A running IAP task outside the membership blocks real sleeps only (shadow ignores the cross-check).
+      h.ecs.iapTasks.set(IAP.replace("iap1", "iap2"), "RUNNING");
+      h.clock.now += 61 * MINUTE;
+      await report(h, { [h.appId]: 61 * MINUTE, [bobApp]: 61 * MINUTE });
+      await h.runtime.sleep.tick();
+      h.clock.now += 30_000;
+      await report(h, {});
+      await h.runtime.sleep.tick();
+      expect([(await h.service(bobApp)).state, (await h.service(bobApp)).sleep_blocked_by]).toEqual([
+        "running",
+        "membership_mismatch",
+      ]);
+      let alice = await h.service();
+      expect([alice.state, alice.slept_at]).toEqual(["running", h.clock.now]);
+      expect(h.logs.some((l) => l.includes(`${h.appId}: shadow decision confirming → would_sleep`))).toBe(true);
+
+      h.ecs.iapTasks.delete(IAP.replace("iap1", "iap2"));
+      h.clock.now += 30_000;
+      await report(h, {});
+      await h.runtime.sleep.tick();
+      h.clock.now += 30_000;
+      await report(h, {});
+      await h.runtime.sleep.tick();
+      expect((await h.service(bobApp)).state).toBe("asleep");
+      alice = await h.service();
+      expect([alice.state, alice.phase, alice.desired_count]).toEqual(["running", "steady", 1]);
+      expect((await h.status()).runtime.sleep.mode).toBe("shadow");
+      const bobStatus = (await (await bob("GET", `/v1/apps/${bobApp}/status`)).json()) as any;
+      expect(bobStatus.runtime.sleep.mode).toBe("enabled");
+    });
+
+    test("ContainerSleepAllowlist: empty means nobody sleeps, even with enabled", async () => {
+      const h = await harness({ sleepAllowlist: "" });
+      await h.deployLive();
+      await registerIap(h);
+      await confirmSleep(h);
+      const row = await h.service();
+      expect([row.state, row.op_kind, row.slept_at]).toEqual(["running", "deploy", h.clock.now]);
+      expect(await audits(h, "app.slept")).toEqual([]);
+      expect((await h.status()).runtime.sleep.mode).toBe("shadow");
+    });
+
+    test("sleepAllowlist: comma-separated owner emails, any case; * is everyone; empty is nobody", async () => {
+      const listed = sleepAllowlist("a@acme.com, B@Acme.com");
+      expect([listed("A@ACME.COM"), listed("b@acme.com"), listed("c@acme.com")]).toEqual([true, true, false]);
+      expect(sleepAllowlist("*")("anyone@x.io")).toBe(true);
+      expect([sleepAllowlist("")("a@acme.com"), sleepAllowlist(undefined)("a@acme.com")]).toEqual([false, false]);
+    });
+    // Opus review of steps 2–4.
+    test("an idle check doesn't release a slot that a wake reserved (and queued) meanwhile", async () => {
+      const h = await harness();
+      await asleep(h);
+      // Idle and still holding its slot (the next clean check would release it)…
+      await h.store.db.run(
+        "UPDATE container_services SET capacity_reserved = 1, capacity_reserved_at = ?, retry_at = 0 WHERE app_id = ?",
+        h.clock.now - 10 * MINUTE,
+        h.appId,
+      );
+      // …while a wake renews the reservation and queues, during that check's ECS reads.
+      let armed = true;
+      h.ecs.hooks.set("listTasks", async () => {
+        if (!armed) return;
+        armed = false;
+        expect((await wake(h)).body).toEqual({ state: "starting" });
+      });
+      await h.reconcile();
+      h.ecs.hooks.delete("listTasks");
+      expect(armed).toBe(false);
+      const row = await h.service();
+      expect([row.capacity_reserved, row.capacity_reserved_at]).toEqual([1, h.clock.now]);
+      expect((await h.settle()).state).toBe("running");
+    });
+
+    test("Run Now stops waiting as soon as the wake failed, and says why", async () => {
+      const h = await harness({ runNowTimeoutMs: 20_000 });
+      const release = await asleep(h);
+      await h.store.db.run(
+        "UPDATE apps SET manifest_json = ? WHERE id = ?",
+        JSON.stringify({ crons: [{ name: "nightly", path: "/cron-nightly", schedule: "0 3 * * *" }] }),
+        h.appId,
+      );
+      h.ecs.behaviour.set(release, "pull-error");
+      const realFetch = globalThis.fetch;
+      let posted = 0;
+      globalThis.fetch = (async () => {
+        posted++;
+        return new Response("done");
+      }) as unknown as typeof fetch;
+      try {
+        const started = Date.now();
+        const pending = h.api("POST", `/v1/apps/${h.appId}/crons/nightly/run`);
+        await Bun.sleep(50);
+        await h.settle();
+        const res = await pending;
+        const body = (await res.json()) as any;
+        expect([res.status, body.error, body.reason]).toEqual([503, "app_not_started", "failed"]);
+        expect(body.message).toContain("The app failed to wake");
+        expect(body.message).toContain("nothing ran");
+        expect(Date.now() - started).toBeLessThan(10_000);
+        expect(posted).toBe(0);
+      } finally {
+        globalThis.fetch = realFetch;
+      }
+    });
+
+    test("anonymous budgets are charged only for wakes that pass the capacity check", async () => {
+      const h = await harness({ perEnvironment: 1 });
+      await asleep(h);
+      const other = await h.createApp(h.api, "other-app");
+      await h.deployLive(undefined, other);
+      const refused = await wake(h, { anonymous: true, client: "203.0.113.9" });
+      expect(refused.body).toMatchObject({ state: "refused", reason: "too_many_awake_apps" });
+      const charged = await h.store.db.get<{ n: number | string }>(
+        "SELECT COALESCE(SUM(count), 0) AS n FROM wake_budget",
+      );
+      expect(Number(charged?.n)).toBe(0);
+    });
+    // Council on steps 2–4 (GPT, reproduced on Postgres): a report committing inside the sleep transaction.
+    test("report ingestion and the sleep serialize: a report waits for the sleep transaction, never commits inside it", async () => {
+      let entered!: () => void;
+      const inside = new Promise<void>((r) => (entered = r));
+      let release!: () => void;
+      const released = new Promise<void>((r) => (release = r));
+      let armed = false;
+      const h = await harness({
+        beforeSleepWrites: async () => {
+          if (!armed) return;
+          armed = false;
+          entered();
+          await released;
+        },
+      });
+      await h.deployLive();
+      await registerIap(h);
+      h.clock.now += 61 * MINUTE;
+      await report(h, { [h.appId]: 61 * MINUTE });
+      await h.runtime.sleep.tick();
+      h.clock.now += 30_000;
+      await report(h, {});
+      armed = true;
+      const sleeping = h.runtime.sleep.tick();
+      await inside;
+      // From outside the transaction: a request now in flight.
+      let committed = false;
+      const seq = (seqs.get(IAP) ?? 0) + 1;
+      seqs.set(IAP, seq);
+      const inFlight = h
+        .handle(
+          new Request(`${DATAPLANE}/activity`, {
+            method: "POST",
+            body: JSON.stringify({
+              task_arn: IAP,
+              seq,
+              bye: false,
+              wake: 1,
+              apps: { [h.appId]: { ms_since_last_request: 0, in_flight: 1 } },
+            }),
+          }),
+        )
+        .then((res) => {
+          committed = true;
+          return res.status;
+        });
+      await Bun.sleep(300);
+      const committedInside = committed;
+      release();
+      await sleeping;
+      expect(await inFlight).toBe(204);
+      expect(committedInside).toBe(false);
+      // The sleep committed first; the request came after it (the accepted residual), and wakes the app as usual.
+      expect((await h.service()).state).toBe("asleep");
+    });
+
+    test("the sleep transaction revalidates the membership: every member must have reported since the confirmation began", async () => {
+      const h = await harness();
+      await h.deployLive();
+      await registerIap(h);
+      h.clock.now += 61 * MINUTE;
+      await report(h, { [h.appId]: 61 * MINUTE });
+      await h.runtime.sleep.tick();
+      const row = await h.service();
+      expect(row.sleep_check_at).toBe(h.clock.now);
+      // No report since the confirmation began: the transaction refuses, whatever its caller decided.
+      const before = {
+        sleep_check_at: row.sleep_check_at,
+        sleep_blocked_by: row.sleep_blocked_by,
+        slept_at: 0,
+        short_idle_since: row.short_idle_since,
+      };
+      const next = { ...before, sleep_check_at: 0, slept_at: h.clock.now };
+      expect(await h.runtime.applySleep(row, { before, next }, { windowMs: 60 * MINUTE, idleSince: 0 })).toBe(false);
+      expect((await h.service()).state).toBe("running");
+    });
+
+    test("an IAP that can't wake (no wake capability in its reports) blocks every real sleep", async () => {
+      const h = await harness();
+      await h.deployLive();
+      await registerIap(h);
+      h.clock.now += 61 * MINUTE;
+      const old = (ms: number) =>
+        h.handle(
+          new Request(`${DATAPLANE}/activity`, {
+            method: "POST",
+            body: JSON.stringify({
+              task_arn: IAP,
+              seq: (seqs.set(IAP, (seqs.get(IAP) ?? 0) + 1), seqs.get(IAP)),
+              bye: false,
+              apps: { [h.appId]: { ms_since_last_request: ms, in_flight: 0 } },
+            }),
+          }),
+        );
+      await old(61 * MINUTE);
+      await h.runtime.sleep.tick();
+      h.clock.now += 30_000;
+      await old(62 * MINUTE);
+      await h.runtime.sleep.tick();
+      expect([(await h.service()).state, (await h.service()).sleep_blocked_by]).toEqual([
+        "running",
+        "member_cannot_wake",
+      ]);
+    });
+
+    test("the wake records its request's class: app.woke and the sleep log", async () => {
+      const h = await harness();
+      await asleep(h);
+      expect((await wake(h, { class: "api" })).body).toEqual({ state: "starting" });
+      expect((await wake(h, { class: "robots" })).status).toBe(400);
+      await h.settle();
+      expect(JSON.parse((await audits(h, "app.woke")).at(-1)!.metadata_json)).toMatchObject({
+        trigger: "request",
+        class: "api",
+      });
+      await report(h, {});
+      await h.runtime.sleep.tick();
+      const log = await h.store.db.all<{ woke_class: string }>("SELECT woke_class FROM container_sleep_shadow");
+      expect(log).toEqual([{ woke_class: "api" }]);
+    });
+
+    test("charging an anonymous wake prunes budget rows older than two hours", async () => {
+      const h = await harness();
+      await asleep(h);
+      const stale = Math.floor(h.clock.now / 3_600_000) * 3_600_000 - 3 * 3_600_000;
+      await h.store.db.run(
+        "INSERT INTO wake_budget (key, window_start, count) VALUES ('client:test-env:192.0.2.1', ?, 3)",
+        stale,
+      );
+      expect((await wake(h, { anonymous: true, client: "198.51.100.1" })).body).toEqual({ state: "starting" });
+      const rows = await h.store.db.all<{ key: string }>("SELECT key FROM wake_budget ORDER BY key");
+      expect(rows.map((r) => r.key)).toEqual([`app:${h.appId}`, "client:test-env:198.51.100.1", "env:test-env"]);
+    });
+
+    test("always on wakes a sleeping app even in its failed-wake cooldown (the owner's action ends it)", async () => {
+      const h = await harness();
+      const release = await asleep(h);
+      h.ecs.behaviour.set(release, "health-check-failure");
+      await wake(h);
+      await h.settle();
+      expect((await h.service()).wake_failed_until).toBeGreaterThan(h.clock.now);
+      h.ecs.behaviour.delete(release);
+      const res = await h.api("PUT", `/v1/apps/${h.appId}/always-on`, { always_on: true });
+      expect(res.status).toBe(200);
+      const row = await h.service();
+      expect([row.next_op_kind, row.wake_failed_until, row.capacity_reserved]).toEqual(["wake", 0, 1]);
+      expect((await h.settle()).state).toBe("running");
+    });
+
+    test("always on is refused (and stays off) while the app can't wake: a maintenance hold", async () => {
+      const h = await harness();
+      await asleep(h);
+      await h.store.containerServices.setHold(h.appId, true);
+      const res = await h.api("PUT", `/v1/apps/${h.appId}/always-on`, { always_on: true });
+      expect([res.status, ((await res.json()) as any).error]).toEqual([409, "maintenance_hold"]);
+      expect((await h.app()).always_on).toBe(0);
+      expect((await h.service()).next_op_kind).not.toBe("wake");
+    });
+
+    test("Run Now never follows a redirect: the app's 3xx is the answer, one POST", async () => {
+      const h = await harness();
+      await h.deployLive();
+      await h.store.db.run(
+        "UPDATE apps SET manifest_json = ? WHERE id = ?",
+        JSON.stringify({ crons: [{ name: "nightly", path: "/cron-nightly", schedule: "0 3 * * *" }] }),
+        h.appId,
+      );
+      const realFetch = globalThis.fetch;
+      const posts: Array<RequestInit | undefined> = [];
+      globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+        posts.push(init);
+        return new Response(null, { status: 307, headers: { Location: "https://elsewhere.example/steal" } });
+      }) as typeof fetch;
+      try {
+        const res = await h.api("POST", `/v1/apps/${h.appId}/crons/nightly/run`);
+        expect([res.status, ((await res.json()) as any).status]).toEqual([200, 307]);
+        expect(posts).toHaveLength(1);
+        expect(posts[0]!.redirect).toBe("manual");
+      } finally {
+        globalThis.fetch = realFetch;
+      }
+    });
+
+    test("Run Now sends nothing once its deadline passed", async () => {
+      const h = await harness({ runNowTimeoutMs: 0 });
+      await h.deployLive();
+      await h.store.db.run(
+        "UPDATE apps SET manifest_json = ? WHERE id = ?",
+        JSON.stringify({ crons: [{ name: "nightly", path: "/cron-nightly", schedule: "0 3 * * *" }] }),
+        h.appId,
+      );
+      const realFetch = globalThis.fetch;
+      let posted = 0;
+      globalThis.fetch = (async () => {
+        posted++;
+        return new Response("done");
+      }) as unknown as typeof fetch;
+      try {
+        await Bun.sleep(5);
+        const res = await h.api("POST", `/v1/apps/${h.appId}/crons/nightly/run`);
+        expect(res.status).toBe(504);
+        expect(posted).toBe(0);
+      } finally {
+        globalThis.fetch = realFetch;
+      }
+    });
+    // GPT round 2 (reproduced on Postgres): always on committed while a validated sleep was paused, then the sleep.
+    test("always on and the sleep serialize: turned on during a sleep, the app ends awake or with a wake queued", async () => {
+      let entered!: () => void;
+      const inside = new Promise<void>((r) => (entered = r));
+      let release!: () => void;
+      const released = new Promise<void>((r) => (release = r));
+      let armed = false;
+      const h = await harness({
+        beforeSleepWrites: async () => {
+          if (!armed) return;
+          armed = false;
+          entered();
+          await released;
+        },
+      });
+      await h.deployLive();
+      await registerIap(h);
+      h.clock.now += 61 * MINUTE;
+      await report(h, { [h.appId]: 61 * MINUTE });
+      await h.runtime.sleep.tick();
+      h.clock.now += 30_000;
+      await report(h, {});
+      armed = true;
+      const sleeping = h.runtime.sleep.tick();
+      await inside;
+      let answered = false;
+      const alwaysOn = h.api("PUT", `/v1/apps/${h.appId}/always-on`, { always_on: true }).then((res) => {
+        answered = true;
+        return res.status;
+      });
+      await Bun.sleep(300);
+      const answeredInside = answered;
+      release();
+      await sleeping;
+      expect(await alwaysOn).toBe(200);
+      expect(answeredInside).toBe(false);
+      const row = await h.service();
+      expect((await h.app()).always_on).toBe(1);
+      // Never asleep with nothing to wake it: the sleep committed first, and always on queued the wake under the lock.
+      expect([row.state, row.next_op_kind]).toEqual(["asleep", "wake"]);
+      expect((await h.settle()).state).toBe("running");
+    });
+    // Sonnet round 2: a deploy replacing a queued wake doesn't inherit that wake's request class.
+    test("a deploy that replaces a queued wake logs no stale request class", async () => {
+      const h = await harness();
+      await asleep(h);
+      expect((await wake(h, { class: "api" })).body).toEqual({ state: "starting" });
+      expect((await h.service()).wake_class).toBe("api");
+      await h.deployLive();
+      const row = await h.service();
+      expect([row.state, row.wake_class]).toEqual(["running", ""]);
+      const woke = JSON.parse((await audits(h, "app.woke")).at(-1)!.metadata_json);
+      expect(woke.trigger).toBe("deploy");
+      expect(woke.class).toBeUndefined();
+    });
+  });

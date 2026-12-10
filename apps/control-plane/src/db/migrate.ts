@@ -371,6 +371,29 @@ export async function migrate(db: DbAdapter, options: { readonly defaultEnvId: s
   await ensureColumn(db, "container_services", "sleep_blocked_by", "TEXT NOT NULL DEFAULT ''");
   await ensureColumn(db, "container_services", "slept_at", "BIGINT NOT NULL DEFAULT 0");
   await ensureColumn(db, "container_services", "short_idle_since", "BIGINT NOT NULL DEFAULT 0");
+  // Sleep and wake (§6.3, §6.6): the failed-wake cooldown (consecutive failed wakes, until when wakes are refused);
+  // whether the current wake already retried once (infrastructure failures only); what woke the app (cleared once
+  // the start completed, for `app.woke`); whether an anonymous visitor woke it (they hold at most 10 slots); when a
+  // refused wake was last audited (at most hourly); and the owner's always-on switch.
+  await ensureColumn(db, "container_services", "wake_failures", "INTEGER NOT NULL DEFAULT 0");
+  await ensureColumn(db, "container_services", "wake_failed_until", "BIGINT NOT NULL DEFAULT 0");
+  await ensureColumn(db, "container_services", "wake_retried", "INTEGER NOT NULL DEFAULT 0");
+  await ensureColumn(db, "container_services", "wake_trigger", "TEXT NOT NULL DEFAULT ''");
+  await ensureColumn(db, "container_services", "woken_anonymously", "INTEGER NOT NULL DEFAULT 0");
+  await ensureColumn(db, "container_services", "wake_refused_audit_at", "BIGINT NOT NULL DEFAULT 0");
+  // The class of the request whose wake started the app (browser, api, webhook, cron), for the sleep log; and the
+  // IAP's wake capability (the version of the wake protocol it implements; 0: none, it can't wake a sleeping app).
+  await ensureColumn(db, "container_services", "wake_class", "TEXT NOT NULL DEFAULT ''");
+  await ensureColumn(db, "iap_members", "wake_version", "INTEGER NOT NULL DEFAULT 0");
+  await ensureColumn(db, "apps", "always_on", "INTEGER NOT NULL DEFAULT 0");
+  // Anonymous wake budgets (§6.6), shared by every control-plane task: one counter per key and hourly window.
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS wake_budget (
+      key TEXT PRIMARY KEY,
+      window_start BIGINT NOT NULL,
+      count INTEGER NOT NULL DEFAULT 0
+    );
+  `);
   // The runtime shim version a build wrapped the app image with (the CP's EASIER_RUNTIME_SHIM_VERSION at the time).
   await ensureColumn(db, "release_builds", "shim_version", "TEXT NOT NULL DEFAULT ''");
   // What the IAP needs for a container app's route: its state and the serving task definition's token.

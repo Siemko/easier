@@ -1,8 +1,11 @@
 import type { ServiceObservation, TaskObservation } from "@easier/aws-reconciler";
 import { publishAppChangeInTx } from "./app-events.ts";
+import { requestWake, type WakeAnswer, type WakeRequest } from "./container-wake.ts";
 import {
   ContainerSleep,
+  REPORT_FRESH_MS,
   loadContainerSleepMode,
+  sleepAllowlist,
   type ContainerSleepAws,
   type ContainerSleepMode,
 } from "./container-sleep.ts";
@@ -18,9 +21,12 @@ import {
   type CapacityLimits,
   type ContainerServicePatch,
   type ContainerServiceRecord,
+  type ContainerSleepFields,
   type ContainerState,
   type ContainerTaskDefRecord,
   type ControlPlaneStore,
+  lockActivity,
+  prepareActivityLock,
   type QueuedOpKind,
   type ReleaseRecord,
   type UserRecord,
@@ -49,6 +55,8 @@ export interface ContainerRuntimeConfig {
   readonly writerLock: { readonly stallSeconds?: number; readonly timeoutSeconds?: number };
   /** EASIER_CONTAINER_SLEEP (see container-sleep.ts). */
   readonly sleep: ContainerSleepMode;
+  /** EASIER_CONTAINER_SLEEP_ALLOWLIST: with `enabled`, whose apps really sleep (see sleepAllowlist). */
+  readonly sleepAllowlist: string;
 }
 
 /** Whether semantic version `version` is at least `min` ('' and malformed versions are not). */
@@ -122,6 +130,7 @@ export function loadContainerRuntimeConfig(
       timeoutSeconds: positiveInt(env, "EASIER_CONTAINER_WRITER_LOCK_TIMEOUT"),
     },
     sleep: loadContainerSleepMode(env),
+    sleepAllowlist: env["EASIER_CONTAINER_SLEEP_ALLOWLIST"] ?? "",
   };
 }
 
@@ -237,6 +246,7 @@ export interface ContainerRuntimeSettings {
   readonly capacity: CapacityLimits;
   readonly writerLock?: ContainerRuntimeConfig["writerLock"];
   readonly sleep?: ContainerSleepMode;
+  readonly sleepAllowlist?: string;
   /** The environment's AWS account (IAP registrations must name it). */
   readonly accountId?: string;
 }
@@ -254,6 +264,8 @@ export interface ContainerRuntimeOptions {
   readonly fastPollLimit?: number;
   /** Jitter source (tests pin it). */
   readonly random?: () => number;
+  /** Tests: runs inside the sleep transaction, after its checks and before its writes. */
+  readonly beforeSleepWrites?: () => Promise<void>;
 }
 
 const MINUTE = 60_000;
@@ -283,6 +295,18 @@ const HEALTH_CHECK_FAILURE = /failed container health checks/i;
 /** A reservation this young is in use even without an op or build yet (the deploy creating its build row). */
 const RESERVATION_GRACE_MS = 2 * MINUTE;
 const PORT_HINT = "the app must listen on $PORT (8080)";
+/** A sleep op stops the task this long after the `asleep` route went out, so the IAPs have it first (§6.5). */
+export const SLEEP_ROUTE_GRACE_MS = 5_000;
+const WAKE_COOLDOWN_MS = 5 * MINUTE;
+const MAX_WAKE_COOLDOWN_MS = 30 * MINUTE;
+
+/**
+ * A wake that failed for the infrastructure (pulling the image, setting up the task, ECS refusing, a timeout) is
+ * retried once; the app failing its health checks or exiting is the app's own failure.
+ */
+function isInfrastructureFailure(reason: string): boolean {
+  return !reason.startsWith("The app failed its health checks") && !reason.startsWith("The app stopped twice");
+}
 const IDLE_DRIFT_ERROR = "Amazon ECS ran the app while it was meant to be stopped (a late or stale change); stopped it";
 
 function backoffMs(attempts: number): number {
@@ -403,6 +427,8 @@ export class ContainerRuntime {
       config.accountId ?? "",
       this.now,
       this.log,
+      this,
+      sleepAllowlist(config.sleepAllowlist),
     );
   }
 
@@ -571,6 +597,98 @@ export class ContainerRuntime {
       actorId: actor.id,
       actorType: "human",
     });
+  }
+
+  /**
+   * Wakes a sleeping app (the IAP's wake call, Run Now, always-on, operators): see `requestWake`. Kicks the loop when
+   * a wake was queued.
+   */
+  async wake(app: AppRecord | null, req: WakeRequest): Promise<WakeAnswer> {
+    const answer = await requestWake(this.store, app, req, { capacity: this.config.capacity, now: this.now() });
+    if (answer.state === "starting") this.kick();
+    return answer;
+  }
+
+  /**
+   * The owner's always-on switch (§6.2). On: in one transaction under the environment's activity lock (taken first,
+   * like the sleep transaction and report ingestion, then the capacity lock), so a sleep can't commit around it: the
+   * app must be active and not held, its capacity slot is reserved (409 when the caps are full), the flag set, and, if
+   * it sleeps (read under the lock), a wake queued (the owner's explicit action ends a failed-wake cooldown, as a
+   * deploy does). Any refusal leaves it off. Off restores the normal sleep rule.
+   */
+  async setAlwaysOn(app: AppRecord, on: boolean, actor: UserRecord): Promise<AppRecord> {
+    const audit = (tx: DbQueries) =>
+      this.store.audit.record(
+        app.id,
+        actor.email,
+        "human",
+        on ? "app.always_on.on" : "app.always_on.off",
+        on
+          ? "Always on: the app never sleeps and keeps its capacity slot"
+          : "Always on cleared: the app sleeps when idle",
+        {},
+        tx,
+      );
+    if (!on) {
+      await this.store.db.transaction(async (tx) => {
+        await tx.run("UPDATE apps SET always_on = 0 WHERE id = ?", app.id);
+        await audit(tx);
+      });
+      return (await this.store.apps.getById(app.id))!;
+    }
+    if (app.runtime_tier !== "container" || !(await this.store.containerServices.get(app.id))) {
+      throw new DomainError("not_a_container_app", 409, "Only apps with persistent storage (ECS) can be always on.");
+    }
+    const { capacity } = this.config;
+    await this.store.containerServices.prepareReservation(app.id, app.env_id);
+    await prepareActivityLock(this.store.db, app.env_id);
+    const refusal = await this.store.db.transaction(async (tx) => {
+      await lockActivity(tx, app.env_id);
+      const cur = await this.store.apps.getById(app.id, tx);
+      const row = await this.store.containerServices.get(app.id, tx);
+      if (!cur || !row || cur.state !== "active") {
+        return new DomainError("app_not_active", 409, "The app is paused; resume it first.");
+      }
+      if (row.maintenance_hold) {
+        return new DomainError("maintenance_hold", 409, "The app is under maintenance; try again once it's over.");
+      }
+      const res = await this.store.containerServices.reserveInTx(
+        tx,
+        app.id,
+        app.env_id,
+        app.owner_email,
+        capacity,
+        this.now(),
+      );
+      if (!res.reserved) {
+        return new DomainError(
+          "container_capacity_reached",
+          409,
+          res.reason === "owner"
+            ? `You already have ${capacity.perOwner} awake apps with persistent storage; let one sleep or stop it first.`
+            : `This environment already has ${capacity.perEnvironment} awake apps with persistent storage.`,
+          { limit: res.reason === "owner" ? capacity.perOwner : capacity.perEnvironment, scope: res.reason },
+        );
+      }
+      await tx.run("UPDATE apps SET always_on = 1 WHERE id = ?", app.id);
+      if (row.state === "asleep") {
+        await tx.run(
+          "UPDATE container_services SET wake_failures = 0, wake_failed_until = 0, wake_class = '' WHERE app_id = ?",
+          app.id,
+        );
+        await this.store.containerServices.queue(tx, app.id, {
+          kind: "wake",
+          releaseId: cur.active_release_id,
+          actorId: actor.id,
+          actorType: "always_on",
+        });
+      }
+      await audit(tx);
+      return null;
+    });
+    if (refusal) throw refusal;
+    this.kick();
+    return (await this.store.apps.getById(app.id))!;
   }
 
   // ---------------------------------------------------------------------------------------------------------------
@@ -779,6 +897,7 @@ export class ContainerRuntime {
     options: {
       readonly state?: ContainerState;
       readonly nextGen?: number;
+      readonly capacityReservedAt?: number;
       readonly inTx?: (tx: DbQueries) => Promise<void>;
       /** Why (logged with phase and op changes). */
       readonly reason?: string;
@@ -789,7 +908,13 @@ export class ContainerRuntime {
         tx,
         row.app_id,
         { ...patch, ...(options.state ? { state: options.state } : {}) },
-        { owner: lease.owner, now: this.now(), opGen: row.op_gen, nextGen: options.nextGen },
+        {
+          owner: lease.owner,
+          now: this.now(),
+          opGen: row.op_gen,
+          nextGen: options.nextGen,
+          capacityReservedAt: options.capacityReservedAt,
+        },
       );
       if (!written) return false;
       if (options.state && options.state !== row.state) {
@@ -972,6 +1097,7 @@ export class ContainerRuntime {
   private async applyNext(lease: Lease, row: ContainerServiceRecord, app: AppRecord): Promise<boolean> {
     const kind = row.next_op_kind as QueuedOpKind;
     const isDeploy = kind === "deploy";
+    const isWake = kind === "wake";
     const releaseId = isDeploy || kind === "rollback" ? row.next_release_id : app.active_release_id;
     const fail = async (reason: string) => {
       if (isDeploy) await this.failDeployBuild(lease, row.next_release_id, app.id, reason);
@@ -999,6 +1125,14 @@ export class ContainerRuntime {
         this.now(),
       );
       if (!res.reserved) return fail("No capacity left for apps with persistent storage");
+    }
+
+    // A wake reuses the revision the app served before it slept, unless the release or environment changed since: no
+    // registration, no resource ensures (the service and its resources exist), the same serving token.
+    const serving = isWake ? await this.store.containerServices.getTaskDef(row.serving_task_def_id) : null;
+    if (serving?.arn && serving.release_id === release.id && serving.env_gen >= row.env_gen && row.service_arn) {
+      this.info(app.id, `wake reuses :${serving.arn.split(":").pop()} (no registration)`);
+      return this.takeDown(lease, row, app, kind, release.id, serving, row.service_arn);
     }
 
     // The revision: its row (with a fresh token) before RegisterTaskDefinition. The env generation is read before the
@@ -1097,14 +1231,32 @@ export class ContainerRuntime {
       return false;
     }
 
+    return this.takeDown(lease, row, app, kind, release.id, td, serviceArn);
+  }
+
+  /**
+   * The queued op's transaction: the new target, and the app goes down (`stopping`). From asleep, what started it is
+   * recorded for `app.woke`; an editor's deploy, rollback or resume ends a failed-wake cooldown.
+   */
+  private async takeDown(
+    lease: Lease,
+    row: ContainerServiceRecord,
+    app: AppRecord,
+    kind: QueuedOpKind,
+    releaseId: string,
+    td: ContainerTaskDefRecord,
+    serviceArn: string,
+  ): Promise<true> {
     const now = this.now();
+    const fromSleep = row.state === "asleep";
+    const editorStart = kind === "deploy" || kind === "rollback" || kind === "resume";
     await this.transition(
       lease,
       row,
       {
         ...this.clearNextPatch(row),
         target_task_def_id: td.id,
-        target_release_id: release.id,
+        target_release_id: releaseId,
         target_env_gen: td.env_gen,
         desired_count: 1,
         op_gen: row.op_gen + 1,
@@ -1112,7 +1264,7 @@ export class ContainerRuntime {
         op_actor_id: row.next_actor_id,
         op_actor_type: row.next_actor_type,
         // Downtime starts now unless the app was already down (e.g. restoring after a failed deploy).
-        op_started_at: row.state === "running" || !row.op_started_at ? now : row.op_started_at,
+        op_started_at: row.state === "running" || !row.op_started_at || fromSleep ? now : row.op_started_at,
         restore_reason: kind === "restore" ? row.restore_reason : "",
         phase: "stopping",
         phase_started_at: now,
@@ -1122,8 +1274,13 @@ export class ContainerRuntime {
         service_arn: serviceArn,
         attempts: 0,
         retry_at: 0,
+        wake_retried: 0,
+        ...(fromSleep ? { wake_trigger: kind === "wake" ? row.next_actor_type || "request" : kind } : {}),
+        // Another start (a deploy replacing a queued wake, say) wasn't asked for by that wake's request.
+        ...(kind === "wake" ? {} : { woken_anonymously: 0, wake_class: "" }),
+        ...(editorStart ? { wake_failures: 0, wake_failed_until: 0 } : {}),
       },
-      { state: "updating", nextGen: row.next_gen },
+      { state: kind === "wake" ? "waking" : "updating", nextGen: row.next_gen },
     );
     return true;
   }
@@ -1209,6 +1366,9 @@ export class ContainerRuntime {
 
   private async stepStopping(lease: Lease, row: ContainerServiceRecord, app: AppRecord): Promise<boolean> {
     if (await this.deployAbandoned(lease, row, app)) return true;
+    // A sleep: the IAPs get the `asleep` route first.
+    const graceLeft = row.op_kind === "sleep" ? row.phase_started_at + SLEEP_ROUTE_GRACE_MS - this.now() : 0;
+    if (graceLeft > 0) return this.scheduleNext(lease, row, graceLeft);
     const fence = () => this.fence(lease);
     const name = this.serviceName(app);
     const svc = await this.aws.describeService(name);
@@ -1224,7 +1384,13 @@ export class ContainerRuntime {
       const baseline = tasks.reduce((max, t) => Math.max(max, t.createdAt), 0);
       const cleared = row.last_error === SLOW_STOP_ERROR ? { last_error: "" } : {};
       if (row.desired_count === 0) {
-        const state: ContainerState = row.maintenance_hold ? "updating" : row.state === "failed" ? "failed" : "stopped";
+        const state: ContainerState = row.maintenance_hold
+          ? "updating"
+          : row.op_kind === "sleep"
+            ? "asleep"
+            : row.state === "failed"
+              ? "failed"
+              : "stopped";
         await this.transition(
           lease,
           row,
@@ -1695,17 +1861,21 @@ export class ContainerRuntime {
     const release =
       row.capacity_reserved &&
       !row.maintenance_hold &&
+      !(app.always_on && app.state === "active") &&
       row.desired_count === 0 &&
       !row.next_op_kind &&
       this.now() - row.capacity_reserved_at >= RESERVATION_GRACE_MS &&
       !(await this.store.containerServices.hasBuildInFlight(row.app_id));
     const checks = row.idle_checks + 1;
     const retryAt = this.now() + Math.min(IDLE_POLL_MS * 2 ** (checks - 1), MAX_IDLE_POLL_MS);
-    await this.transition(lease, row, {
-      ...(release ? { capacity_reserved: 0 } : {}),
-      idle_checks: checks,
-      retry_at: retryAt,
-    });
+    // Conditional on nothing queued and the reservation unchanged since this pass read them: a wake reserves the slot
+    // (renewing it) before it queues, and must keep it.
+    await this.transition(
+      lease,
+      row,
+      { ...(release ? { capacity_reserved: 0, woken_anonymously: 0 } : {}), idle_checks: checks, retry_at: retryAt },
+      { nextGen: row.next_gen, ...(release ? { capacityReservedAt: row.capacity_reserved_at } : {}) },
+    );
     return false;
   }
 
@@ -1794,6 +1964,11 @@ export class ContainerRuntime {
       return;
     }
 
+    if (row.op_kind === "wake") {
+      await this.failWake(lease, row, app, cleanReason, diagnostics, logTail);
+      return;
+    }
+
     // A config change goes back to the last good revision (it still holds the previous environment) and stays unsynced
     // until the config changes again.
     const serving =
@@ -1839,6 +2014,215 @@ export class ContainerRuntime {
   }
 
   /**
+   * A wake that didn't start (§6.3 "Failed wake"):
+   * 1. on a fresh revision (the config changed while the app slept): back to the last good one, as for a config op;
+   * 2. on the serving revision, an infrastructure failure: retried once, through confirmed STOPPED;
+   * 3. otherwise the op ends asleep: the task stops, wakes are refused for a cooldown (5 minutes, doubling up to 30),
+   *    and the capacity slot goes once the task is confirmed STOPPED.
+   */
+  private async failWake(
+    lease: Lease,
+    row: ContainerServiceRecord,
+    app: AppRecord,
+    reason: string,
+    diagnostics: string,
+    logTail: string,
+  ): Promise<void> {
+    const now = this.now();
+    const report = { diagnostics_json: diagnostics, log_tail: logTail };
+    const serving = await this.store.containerServices.getTaskDef(row.serving_task_def_id);
+    if (serving?.arn && serving.id !== row.target_task_def_id) {
+      await this.transition(lease, row, {
+        ...report,
+        target_task_def_id: serving.id,
+        target_release_id: serving.release_id,
+        target_env_gen: serving.env_gen,
+        op_gen: row.op_gen + 1,
+        failed_env_gen: row.target_env_gen,
+        restore_reason: "Applying the configuration change failed",
+        start_window_at: 0,
+        phase: "stopping",
+        phase_started_at: now,
+        last_error: `Applying the configuration change failed: ${reason}`,
+        retry_at: 0,
+      });
+      return;
+    }
+    if (isInfrastructureFailure(reason) && !row.wake_retried) {
+      await this.transition(
+        lease,
+        row,
+        {
+          ...report,
+          wake_retried: 1,
+          force_new_deployment: 1,
+          start_window_at: 0,
+          phase: "stopping",
+          phase_started_at: now,
+          last_error: `The app failed to wake (retrying once): ${reason}`,
+          retry_at: 0,
+        },
+        { reason: "wake failed for the infrastructure; one retry" },
+      );
+      return;
+    }
+    const failures = row.wake_failures + 1;
+    const cooldown = Math.min(WAKE_COOLDOWN_MS * 2 ** (failures - 1), MAX_WAKE_COOLDOWN_MS);
+    const message = `The app failed to wake: ${reason}`;
+    await this.transition(
+      lease,
+      row,
+      {
+        ...report,
+        desired_count: 0,
+        op_gen: row.op_gen + 1,
+        op_kind: "sleep",
+        op_actor_id: "system",
+        op_actor_type: "system",
+        phase: "stopping",
+        phase_started_at: now,
+        restore_reason: "",
+        wake_failures: failures,
+        wake_failed_until: now + cooldown,
+        wake_retried: 0,
+        wake_trigger: "",
+        woken_anonymously: 0,
+        last_error: message,
+        retry_at: 0,
+      },
+      {
+        state: "asleep",
+        reason: `wake failed; wakes refused for ${cooldown / MINUTE} minutes`,
+        inTx: (tx) => this.store.audit.record(app.id, "system", "system", "app.wake_failed", message, { failures }, tx),
+      },
+    );
+  }
+
+  /**
+   * The sleep (§6.5), decided by ContainerSleep once confirmed: in one transaction under the environment's activity
+   * lock (which every report's ingestion takes too, so none commits around it), re-checked against what's committed:
+   * no op, hold or newer request since, nothing in flight, and every member fresh, verified, able to wake, and
+   * reported since the confirmation began, with no retired member still reporting. Then the route goes `asleep` and a
+   * `sleep` op (a stop that keeps the app asleep) starts; it stops the task SLEEP_ROUTE_GRACE_MS later. False when
+   * the app moved on meanwhile.
+   */
+  async applySleep(
+    row: ContainerServiceRecord,
+    sleep: { readonly before: ContainerSleepFields; readonly next: ContainerSleepFields },
+    detail: { readonly windowMs: number; readonly idleSince: number },
+  ): Promise<boolean> {
+    const now = this.now();
+    const envId = this.config.envId;
+    await prepareActivityLock(this.store.db, envId);
+    const done = await this.store.db
+      .transaction(async (tx) => {
+        await lockActivity(tx, envId);
+        const cur = await this.store.containerServices.get(row.app_id, tx);
+        const app = await this.store.apps.getById(row.app_id, tx);
+        const inFlight = await tx.get<{ n: number | string }>(
+          `SELECT COUNT(*) AS n FROM iap_activity a JOIN iap_members m ON m.task_arn = a.task_arn
+           WHERE a.app_id = ? AND a.in_flight > 0 AND m.retired_at = 0`,
+          row.app_id,
+        );
+        const members = await tx.all<Record<string, unknown>>(
+          "SELECT verified, wake_version, last_report_at FROM iap_members WHERE env_id = ? AND retired_at = 0",
+          envId,
+        );
+        const retiredReporting = await tx.get<{ n: number | string }>(
+          "SELECT COUNT(*) AS n FROM iap_members WHERE env_id = ? AND retired_at > 0 AND last_retired_report_at >= ?",
+          envId,
+          now - REPORT_FRESH_MS,
+        );
+        const membersOk =
+          members.length > 0 &&
+          Number(retiredReporting?.n ?? 0) === 0 &&
+          members.every(
+            (m) =>
+              Number(m["verified"]) === 1 &&
+              Number(m["wake_version"]) >= 1 &&
+              Number(m["last_report_at"]) >= now - REPORT_FRESH_MS &&
+              Number(m["last_report_at"]) > sleep.before.sleep_check_at,
+          );
+        if (
+          !membersOk ||
+          !cur ||
+          !app ||
+          app.state !== "active" ||
+          app.always_on ||
+          cur.op_gen !== row.op_gen ||
+          cur.next_gen !== row.next_gen ||
+          cur.next_op_kind ||
+          cur.maintenance_hold ||
+          cur.desired_count !== 1 ||
+          (cur.phase !== "steady" && cur.phase !== "failed") ||
+          cur.last_request_at !== row.last_request_at ||
+          Number(inFlight?.n ?? 0) > 0
+        ) {
+          return false;
+        }
+        await this.options.beforeSleepWrites?.();
+        if (!(await this.store.containerServices.updateSleep(tx, row.app_id, sleep.before, sleep.next))) return false;
+        const written = await this.store.containerServices.patch(
+          tx,
+          row.app_id,
+          {
+            desired_count: 0,
+            op_gen: row.op_gen + 1,
+            op_kind: "sleep",
+            op_actor_id: "system",
+            op_actor_type: "system",
+            op_started_at: now,
+            phase: "stopping",
+            phase_started_at: now,
+            force_new_deployment: 0,
+            restore_reason: "",
+            attempts: 0,
+            woken_anonymously: 0,
+            wake_class: "",
+            retry_at: now + SLEEP_ROUTE_GRACE_MS,
+            state: "asleep",
+          },
+          { opGen: row.op_gen, nextGen: row.next_gen },
+        );
+        if (!written) throw new Overtaken();
+        await tx.run("UPDATE apps SET container_state = 'asleep' WHERE id = ?", row.app_id);
+        await this.sse.publishInTx(
+          tx,
+          { type: "route.upsert", route: this.store.dataplane.routeRecord({ ...app, container_state: "asleep" }) },
+          app.env_id,
+        );
+        await tx.run(
+          "INSERT INTO container_sleep_shadow (id, app_id, env_id, slept_at, idle_window_ms) VALUES (?, ?, ?, ?, ?)",
+          makeId("slp"),
+          row.app_id,
+          app.env_id,
+          sleep.next.slept_at,
+          detail.windowMs,
+        );
+        const idleMin = Math.round((now - detail.idleSince) / MINUTE);
+        await this.store.audit.record(
+          row.app_id,
+          "system",
+          "system",
+          "app.slept",
+          `The app went to sleep after ${idleMin} minutes without requests; the next request wakes it`,
+          { idle_minutes: idleMin, idle_window_minutes: detail.windowMs / MINUTE },
+          tx,
+        );
+        return true;
+      })
+      .catch((err: unknown) => {
+        if (err instanceof Overtaken) return false;
+        throw err;
+      });
+    if (done) {
+      this.info(row.app_id, `sleep op steady → stopping [${row.state} → asleep]: idle for the window; stops in 5 s`);
+      this.kick();
+    }
+    return done;
+  }
+
+  /**
    * The completion transaction (conditional on the lease and the op generation, after observing the target revision
    * serving): the route switches to the revision's token, and a deploy or rollback activates its release.
    */
@@ -1875,10 +2259,30 @@ export class ContainerRuntime {
           retry_at: now + STEADY_POLL_MS,
           last_error: restored,
           ...(restored ? {} : { diagnostics_json: "", log_tail: "" }),
+          wake_trigger: "",
+          wake_retried: 0,
+          wake_failures: 0,
+          wake_failed_until: 0,
         },
         { owner: lease.owner, now, opGen: row.op_gen },
       );
       if (!written) throw new Overtaken();
+      if (row.wake_trigger) {
+        const seconds = Math.round((now - (row.op_started_at || now)) / 1000);
+        await this.store.audit.record(
+          app.id,
+          "system",
+          "system",
+          "app.woke",
+          `The app woke up (${row.wake_trigger}) in ${seconds} s`,
+          {
+            trigger: row.wake_trigger,
+            ...(row.wake_class ? { class: row.wake_class } : {}),
+            wake_duration_ms: now - (row.op_started_at || now),
+          },
+          tx,
+        );
+      }
       await tx.run("UPDATE apps SET container_state = 'running', container_token = ? WHERE id = ?", td.token, app.id);
       let activated: AppRecord | null = null;
       if (row.op_kind === "deploy") {

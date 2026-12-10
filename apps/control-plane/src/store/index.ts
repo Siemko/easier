@@ -35,6 +35,8 @@ export type {
 } from "./container-services.ts";
 export {
   REQUEST_CLASSES,
+  lockActivity,
+  prepareActivityLock,
   type ActivityLine,
   type ActivityReport,
   type IapActivityRecord,

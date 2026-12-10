@@ -414,12 +414,42 @@ checks once, or exits twice, while starting fails the deploy.
   that starts it again is undone and reported. Every phase transition and ECS write is logged at info level
   (`[container-runtime] <app>: …`) in the control plane's log group.
 
-Sleep of idle apps (4b.2) is being rolled out. So far, with `ContainerSleep=shadow` on the control-plane stack, the
-control plane evaluates when each app would sleep, without stopping anything. The IAPs on ECS register on their
-stream connection and report per-app activity every minute (`POST /v1/dataplane/environments/<env>/activity`). The
-editor status shows `runtime.sleep` (the decision, `blocked_by`, `sleeps_in_s`), and decision changes are logged as
-`[container-sleep] <app>: …`. Each would-be sleep is a `container_sleep_shadow` row, closed by the first request (or
-deploy) after it.
+**Sleep and wake (4b.2).** The control-plane parameter `ContainerSleep` sets the mode:
+- `shadow`: the control plane only records when each app would sleep;
+- `enabled`: it puts apps to sleep, but only those of the owners in `ContainerSleepAllowlist` (comma-separated
+  emails, `*` for everyone; required). Other owners' apps behave as in shadow.
+
+The IAPs on ECS register on their stream connection and report per-app activity every minute
+(`POST /v1/dataplane/environments/<env>/activity`).
+
+- **Sleep.** After 60 minutes without requests (10 after a deploy, rollback, resume or operator wake of a sleeping
+  app, until its first request), every IAP's next report must confirm it. One transaction then turns the route
+  `asleep` and starts a `sleep` op, which stops the task 5 s later. Failed and restarting apps sleep too.
+  - Before any sleep, every running task of the IAP service must be a fresh, verified member, and no retired member
+    may still report.
+  - `always_on` apps never sleep. Config and secret changes don't wake an app; they apply at its next start.
+- **Wake.** A request the IAP would serve asks the control plane to wake the app
+  (`POST /v1/dataplane/environments/<env>/apps/<id>/wake`). The control plane reserves a capacity slot (409
+  `too_many_awake_apps` when the caps are full) and queues a `wake` op. The op reuses the revision the app served
+  before it slept, unless its release or environment changed.
+  - **Anonymous visitors** of public apps have budgets: 6 wakes per app, 3 per visitor address across apps, 300 per
+    environment, per hour each, and at most 10 awake slots in total.
+  - **No request is held.** Browsers get a Starting page that polls `/__easier/status`, then loads the app with a
+    GET. A browser form POST is therefore not sent again; the visitor submits it once more. Everything else gets 503
+    `{"error":"app_starting"}` with `Retry-After` (15 s; WebSockets 10 s, webhooks 30 s). Every response the IAP
+    makes for a request the app never saw carries `X-Easier-Undelivered: 1`; it's stripped from
+    every app response.
+  - **A failed wake** is retried once if the infrastructure failed (image pull, task setup, ECS, timeouts). Then the
+    app goes back to sleep, and wakes are refused for 5 minutes, doubling up to 30. A deploy, rollback or resume ends
+    the cooldown.
+- **Run Now** wakes the app, waits until it runs, then sends the cron, all within 120 s. Otherwise it answers 504
+  and nothing ran.
+- **Always on.** The owner keeps an app awake with `PUT /v1/apps/<id>/always-on {"always_on": true}`: it never
+  sleeps and holds one of the owner's slots (409 when none is free).
+- **Observability.** The editor status shows `runtime.sleep` (decision, `blocked_by`, `sleeps_in_s`, `asleep_since`)
+  and `wake_failed_until`. Decision changes are logged as `[container-sleep] <app>: …`, and the audit log records
+  `app.slept`, `app.woke` (trigger and wake duration), `app.wake_failed` and `app.wake_refused`. Every sleep, or
+  would-be sleep in shadow mode, is a `container_sleep_shadow` row, closed by the first request or start after it.
 
 SQLite's default rollback journal is supported; WAL is not (4b.1). Migrations must be backward-compatible: a failed
 deploy or a rollback runs the previous release against a possibly newer schema.
@@ -452,6 +482,29 @@ hold() {  # hold <app id or slug> --on|--off|--status
     --overrides "{\"containerOverrides\":[{\"name\":\"control-plane\",\"command\":[\"bun\",\"scripts/ops/container-hold.ts\",\"--app\",\"$1\",\"$2\",\"--operator\",\"$(git config user.email)\"]}]}"
 }  # output: the control plane's log group, stream cp/control-plane/<task id>
 ```
+
+**Sleep modes.** Flip `ContainerSleep` on the control-plane stack (`shadow` → `enabled`) together with
+`ContainerSleepAllowlist`: the smoke account's email first, then `*`. The default stays `shadow` in deploys. Every IAP
+must run a version that wakes apps (reports `wake: 1`); until then sleep stays blocked (`member_cannot_wake`).
+
+As an admin, use a change set that keeps every other parameter. Pass the control-plane template of the live deploy
+(the commit the Deploy workflow uploaded it for); it must already have `ContainerSleepAllowlist`. It's a parameter-only
+change, inside the CI service role's limits:
+
+```bash
+AWS_PROFILE=private AWS_REGION=eu-west-1 bun scripts/deploy/cfn-update.ts --stack easier-hosted-dev-cp \
+  --role-arn arn:aws:iam::378529104742:role/easier-hosted-dev-cfn \
+  --template-url https://easier-cfn-artifacts-378529104742-euw1.s3.eu-west-1.amazonaws.com/templates/ci/<live commit sha>/easier-control-plane.yaml \
+  --set ContainerSleep=enabled --set ContainerSleepAllowlist=smoke@smoke.invalid
+```
+
+Before going back from `enabled`, wake every sleeping app: `scripts/ops/container-wake.ts --all --operator <email>`,
+run the same way as `hold` above. Each wake is audited (`app.wake.requested`).
+- The caps apply and the failed-wake cooldown doesn't. An app it can't wake past the caps is reported, and the script
+  exits non-zero.
+- The script only queues the wakes. The running control plane's loop starts them within about 5 s, so its stack must
+  still run.
+- An app left asleep still wakes on its next request: the wake endpoint works in every mode.
 
 **Ghost IAP member** (sleep, shadow mode or later). Apps stay `sleep_blocked_by=stale_report`, and the control plane
 logs `IAP <task id>: silent, and ECS lookup failed (…AccessDenied…); kept` for an IAP task that is gone. ECS forgets

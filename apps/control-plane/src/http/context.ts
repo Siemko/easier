@@ -11,6 +11,8 @@ import type { Router } from "./router.ts";
 export interface ControlPlaneConfig {
   readonly iapPort: number;
   readonly webOrigin: string;
+  /** How long a manual cron run may take, waking the app included (default 120 s; tests shorten it). */
+  readonly runNowTimeoutMs?: number;
 }
 
 export type Session = { readonly user: UserRecord; readonly actorType: "human" | "agent" };

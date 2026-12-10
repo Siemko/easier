@@ -13,6 +13,9 @@ import { LIMITS } from "../limits.ts";
 import type { BuildRecord } from "../store/index.ts";
 import { extractZip } from "../zip.ts";
 
+const RUN_NOW_TIMEOUT_MS = 120_000;
+const RUN_NOW_POLL_MS = 1_000;
+
 function buildPayload(build: BuildRecord) {
   return {
     release_id: build.release_id,
@@ -156,27 +159,78 @@ export function registerDeployRoutes(router: AppRouter, ctx: AppContext): void {
 
     const cronSecret = process.env["EASIER_CRON_SECRET"] ?? (ctx.isProduction ? "" : "dev-local-cron-secret");
     if (!cronSecret) return jsonResponse({ error: "cron_secret_not_configured" }, 503);
-    const ts = Math.floor(Date.now() / 1000).toString();
-    const sig = createHmac("sha256", cronSecret).update(`${ts}:${app.id}:${cron.path}`).digest("hex");
+    // Bounded at 120 s overall, waking the app included (the control plane's ALB idle timeout is 130 s).
     const started = Date.now();
+    const deadline = started + (ctx.config.runNowTimeoutMs ?? RUN_NOW_TIMEOUT_MS);
+    const notRun = (message: string) =>
+      jsonResponse({ error: "app_starting", message: `${message}; nothing ran. Try again.` }, 504);
+    // A sleeping container app is woken first, and the cron sent only once it serves (§6.7).
+    if (app.runtime_tier === "container" && ctx.containerRuntime) {
+      const answer = await ctx.containerRuntime.wake(app, { trigger: "run_now", anonymous: false });
+      if (answer.state === "refused" || answer.state === "failed") {
+        return jsonResponse(
+          {
+            error: "app_not_started",
+            reason: answer.state === "refused" ? answer.reason : "failed",
+            message: answer.message,
+          },
+          answer.state === "failed" ? 503 : 409,
+        );
+      }
+      // Until it runs; it stops early once the wake ended without starting it (a failed wake, a dropped one).
+      for (;;) {
+        const row = await store.containerServices.get(app.id);
+        if (row?.state === "running") break;
+        const settled = row?.phase === "idle" && !row.next_op_kind;
+        const ended = !row || row.state === "failed" || row.state === "stopped" || (row.state === "asleep" && settled);
+        if (ended) {
+          const cooling = row && row.wake_failed_until > ctx.containerRuntime.now();
+          return jsonResponse(
+            {
+              error: "app_not_started",
+              reason: cooling || row?.state === "failed" ? "failed" : (row?.state ?? "not_found"),
+              message: `${row?.last_error || "The app didn't start"}; nothing ran.`,
+            },
+            cooling || row?.state === "failed" ? 503 : 409,
+          );
+        }
+        if (Date.now() >= deadline) return notRun("The app didn't start in time");
+        await Bun.sleep(RUN_NOW_POLL_MS);
+      }
+    }
     try {
-      const res = await fetch(targetUrl.toString(), {
-        method: "POST",
-        headers: { "X-Easier-Cron-Signature": `t=${ts},v1=${sig}` },
-        // A container app may be starting (a deploy now; a wake with item 4b.2): cold starts take 1–3 minutes.
-        signal: AbortSignal.timeout(120_000),
-      });
-      const body = await res.text();
-      const durationMs = Date.now() - started;
-      await store.audit.record(
-        app.id,
-        session.user.email,
-        session.actorType,
-        "cron.ran",
-        `Cron '${cron.name}' executed -> HTTP ${res.status} (${durationMs}ms)`,
-        { cron: cron.name, status: res.status, duration_ms: durationMs },
-      );
-      return jsonResponse({ ok: res.ok, status: res.status, duration_ms: durationMs, body: body.slice(0, 1000) });
+      for (;;) {
+        // Never past the deadline: not a single POST after it (the caller is told nothing ran).
+        const left = deadline - Date.now();
+        if (left <= 0) return notRun("The app didn't take the request in time");
+        // Minted only now: signatures are valid for ±60 s, and waking may have taken longer.
+        const ts = Math.floor(Date.now() / 1000).toString();
+        const sig = createHmac("sha256", cronSecret).update(`${ts}:${app.id}:${cron.path}`).digest("hex");
+        const res = await fetch(targetUrl.toString(), {
+          method: "POST",
+          headers: { "X-Easier-Cron-Signature": `t=${ts},v1=${sig}` },
+          // The app's answer, a redirect included, is final: following it would send the signed POST elsewhere.
+          redirect: "manual",
+          signal: AbortSignal.timeout(left),
+        });
+        const body = await res.text();
+        // The IAP answered for an app that never saw the request (starting, a stale route): safe to send again.
+        if (res.headers.get("X-Easier-Undelivered") === "1") {
+          if (Date.now() + RUN_NOW_POLL_MS >= deadline) return notRun("The app didn't take the request in time");
+          await Bun.sleep(RUN_NOW_POLL_MS);
+          continue;
+        }
+        const durationMs = Date.now() - started;
+        await store.audit.record(
+          app.id,
+          session.user.email,
+          session.actorType,
+          "cron.ran",
+          `Cron '${cron.name}' executed -> HTTP ${res.status} (${durationMs}ms)`,
+          { cron: cron.name, status: res.status, duration_ms: durationMs },
+        );
+        return jsonResponse({ ok: res.ok, status: res.status, duration_ms: durationMs, body: body.slice(0, 1000) });
+      }
     } catch (err) {
       return jsonResponse(
         { error: "cron_invoke_failed", message: err instanceof Error ? err.message : String(err) },

@@ -114,10 +114,13 @@ for (const engine of ["sqlite", "postgres"] as const)
         }
       });
 
-    it("EASIER_CONTAINER_SLEEP accepts disabled (default) and shadow only", () => {
+    test("EASIER_CONTAINER_SLEEP accepts disabled (default), shadow and enabled", () => {
       expect(loadContainerSleepMode({})).toBe("disabled");
       expect(loadContainerSleepMode({ EASIER_CONTAINER_SLEEP: "shadow" })).toBe("shadow");
-      expect(() => loadContainerSleepMode({ EASIER_CONTAINER_SLEEP: "enabled" })).toThrow(/later step/);
+      expect(loadContainerSleepMode({ EASIER_CONTAINER_SLEEP: "enabled" })).toBe("enabled");
+      expect(() => loadContainerSleepMode({ EASIER_CONTAINER_SLEEP: "on" })).toThrow(
+        /disabled', 'shadow' or 'enabled'/,
+      );
     });
 
     it("IAPs register on their stream; reports need a newer seq, keep request times monotonic, and bye retires", async () => {

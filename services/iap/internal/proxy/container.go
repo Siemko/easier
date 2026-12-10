@@ -11,9 +11,11 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"path"
 	"sync"
 	"time"
 
+	"github.com/Siemko/easier/services/iap/internal/activity"
 	"github.com/Siemko/easier/services/iap/internal/state"
 )
 
@@ -123,9 +125,17 @@ func (pool *containerPool) RoundTrip(req *http.Request) (*http.Response, error) 
 }
 
 // dispatchContainer serves a container app (a SQLite app on ECS) through its proxy sidecar, or the page matching
-// what the app is doing.
-func (s *Server) dispatchContainer(w http.ResponseWriter, r *http.Request, route state.RouteRecord) {
+// what the app is doing. A sleeping app is asked to wake (serveAsleep); no request is held. Every response the IAP
+// makes itself, for a request the app never saw, carries X-Easier-Undelivered: 1.
+func (s *Server) dispatchContainer(w http.ResponseWriter, r *http.Request, route state.RouteRecord, class activity.Class, authenticated bool) {
+	if path.Clean("/"+r.URL.Path) == "/__easier/status" {
+		s.containerStatus(w, r, route, authenticated)
+		return
+	}
 	switch route.ContainerState {
+	case "asleep", "waking":
+		s.serveAsleep(w, r, route, class, authenticated)
+		return
 	case "updating":
 		containerPage(w, http.StatusServiceUnavailable, 30, "Updating "+route.Slug,
 			"A new version of this app is starting. This page refreshes on its own.")
@@ -165,6 +175,8 @@ func (s *Server) dispatchContainer(w http.ResponseWriter, r *http.Request, route
 		Transport:     pool,
 		FlushInterval: -1,
 		ModifyResponse: func(res *http.Response) error {
+			// Only the IAP says a request wasn't delivered: an app setting it could make Run Now send its POST again.
+			res.Header.Del(undeliveredHeader)
 			// A pre-forward rejection still there after the retry (or of a request that can't be retried).
 			if res.Header.Get(containerMarkerHeader) != "" {
 				return errSidecarMismatch
@@ -175,6 +187,7 @@ func (s *Server) dispatchContainer(w http.ResponseWriter, r *http.Request, route
 			switch {
 			case errors.Is(err, context.Canceled):
 			case errors.Is(err, errSidecarMismatch):
+				w.Header().Set(undeliveredHeader, "1")
 				w.Header().Set("Retry-After", "1")
 				w.Header().Set("Cache-Control", "no-store")
 				http.Error(w, "app is updating, try again", http.StatusServiceUnavailable)
@@ -197,13 +210,22 @@ func restartingPage(w http.ResponseWriter, route state.RouteRecord) {
 		"The app is starting again. This page refreshes on its own.")
 }
 
+// containerPage is a page the IAP serves instead of the app (the app never saw the request), refreshing itself
+// every refreshSeconds (0: never).
 func containerPage(w http.ResponseWriter, status, refreshSeconds int, title, message string) {
+	renderPage(w, status, refreshSeconds, refreshSeconds, title, message)
+}
+
+func renderPage(w http.ResponseWriter, status, refreshSeconds, retryAfter int, title, message string) {
 	h := w.Header()
+	h.Set(undeliveredHeader, "1")
 	h.Set("Content-Type", "text/html; charset=utf-8")
 	h.Set("Cache-Control", "no-store")
+	if retryAfter > 0 {
+		h.Set("Retry-After", fmt.Sprint(retryAfter))
+	}
 	refresh := ""
 	if refreshSeconds > 0 {
-		h.Set("Retry-After", fmt.Sprint(refreshSeconds))
 		refresh = fmt.Sprintf(`<meta http-equiv="refresh" content="%d">`, refreshSeconds)
 	}
 	w.WriteHeader(status)

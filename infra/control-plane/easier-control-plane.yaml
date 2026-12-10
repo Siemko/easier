@@ -96,11 +96,19 @@ Parameters:
   ContainerSleep:
     Type: String
     Default: disabled
-    AllowedValues: ["disabled", "shadow"]
+    AllowedValues: ["disabled", "shadow", "enabled"]
     Description: >-
       With ContainerRuntime=ecs: "shadow" evaluates when idle container apps would sleep (from the IAPs' activity
-      reports) and records it, without stopping anything. Needs the data-plane stack with the IAP membership
-      permission and an IAP that reports. Sleeping itself ships later.
+      reports) and records it, without stopping anything. "enabled" puts them to sleep (after 60 minutes without
+      requests; the next request wakes them). Both need the data-plane stack with the IAP membership permission and
+      an IAP that reports and wakes. Before going back from "enabled", wake sleeping apps (scripts/ops/container-wake.ts).
+  ContainerSleepAllowlist:
+    Type: String
+    Default: ""
+    Description: >-
+      With ContainerSleep=enabled: comma-separated app-owner emails whose apps really sleep, or "*" for everyone.
+      Other owners' apps behave as in shadow (evaluated and logged, never slept). Empty allows nobody (and is
+      rejected when ContainerSleep=enabled).
   AppComputeSecurityGroupId:
     Type: String
     Default: ""
@@ -125,6 +133,11 @@ Rules:
     Assertions:
       - Assert: !Not [!Equals [!Ref DynamicRuntimeAllowlist, ""]]
         AssertDescription: DynamicRuntime=lambda requires DynamicRuntimeAllowlist (owner emails, or "*" for everyone)
+  ContainerSleepNeedsAllowlist:
+    RuleCondition: !Equals [!Ref ContainerSleep, "enabled"]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref ContainerSleepAllowlist, ""]]
+        AssertDescription: ContainerSleep=enabled requires ContainerSleepAllowlist (owner emails, or "*" for everyone)
   ContainerRuntimeNeedsLambdaAndDataPlane:
     RuleCondition: !Equals [!Ref ContainerRuntime, "ecs"]
     Assertions:
@@ -490,6 +503,11 @@ Resources:
               - EnableContainerRuntime
               - Name: EASIER_CONTAINER_SLEEP
                 Value: !Ref ContainerSleep
+              - !Ref AWS::NoValue
+            - !If
+              - EnableContainerRuntime
+              - Name: EASIER_CONTAINER_SLEEP_ALLOWLIST
+                Value: !Ref ContainerSleepAllowlist
               - !Ref AWS::NoValue
           Secrets: !If
             - HasTaskSecrets

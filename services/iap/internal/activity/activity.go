@@ -24,6 +24,11 @@ const Window = 120 * time.Minute
 // Interval is the time between reports.
 const Interval = 60 * time.Second
 
+// WakeVersion is the wake protocol this IAP implements (declared in every report): it asks the control plane to wake
+// sleeping apps, and never holds a request (docs/design/4b-ecs-efs.md §6.6–6.7). The control plane lets nothing sleep
+// while a member declares less.
+const WakeVersion = 1
+
 // Class is what kind of request reached an app.
 type Class string
 
@@ -215,6 +220,7 @@ type Report struct {
 	TaskARN string               `json:"task_arn"`
 	Seq     int64                `json:"seq"`
 	Bye     bool                 `json:"bye"`
+	Wake    int                  `json:"wake"`
 	Apps    map[string]AppReport `json:"apps"`
 }
 
@@ -314,7 +320,7 @@ func (r *Reporter) sendLogged(ctx context.Context) {
 // Send posts one report; an undelivered one's per-class counts go back into the tracker.
 func (r *Reporter) Send(ctx context.Context, bye bool) error {
 	apps := r.Tracker.Snapshot()
-	err := r.post(ctx, Report{TaskARN: r.TaskARN, Seq: r.nextSeq(), Bye: bye, Apps: apps})
+	err := r.post(ctx, Report{TaskARN: r.TaskARN, Seq: r.nextSeq(), Bye: bye, Wake: WakeVersion, Apps: apps})
 	if err != nil {
 		r.Tracker.Requeue(apps)
 	}

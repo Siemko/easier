@@ -1,7 +1,8 @@
 # 4b — SQLite apps on ECS Fargate with EFS (design, rev 7, approved)
 
 Status: **4b.1 shipped** (cp-v0.1.24, live for everyone). §6 rev 7 (4b.2, sleep and wake) is approved, with the
-final review notes folded in; the cold-start part is live (cp-v0.1.26), and rollout step 1 (§6.11) is in progress.
+final review notes folded in. The cold-start part is live (cp-v0.1.26), as is rollout step 1 (shadow, cp-v0.1.29);
+steps 2–4 are implemented (§6.11 "As built"), and `ContainerSleep=enabled` is flipped separately.
 §§1–5 and §7–§12 still describe 4b.1 as approved in rev 4; the code and README are authoritative where review rounds
 changed details (e.g. the two-step start, §6.1).
 
@@ -721,6 +722,73 @@ Sleeping costs only EFS storage (≈ $0.33/GB-month, backups ≈ $0.06/GB-month)
    (`ListTasks --service-name easier-<env>-iap`) must be a fresh member, and a retired member that still reports
    blocks too. An IAP that serves without reporting must never let an app sleep.
 4. **`always_on`** (API, owner only).
+
+**As built (steps 2–4).** `ContainerSleep = disabled | shadow | enabled`; deploys keep `shadow` until it's flipped,
+and shadow behaves as in step 1. With `enabled`, only apps of owners in `ContainerSleepAllowlist`
+(`EASIER_CONTAINER_SLEEP_ALLOWLIST`: comma-separated emails, `*` everyone, empty nobody; a template rule requires it)
+really sleep. The others behave as in shadow, so the smoke account goes first.
+- **Sleep** (enabled only). `ContainerSleep` confirms as in step 1, then runs the membership cross-check
+  (`membership_mismatch`, `membership_unchecked`, `retired_reporter`). `ContainerRuntime.applySleep` is one
+  transaction:
+  - it re-checks the op generation, nothing queued or held, the same `last_request_at` and nothing in flight;
+  - it writes the sleep fields, op `sleep` (desired 0) and route state `asleep` (route event in the same
+    transaction), plus a `container_sleep_shadow` row and `app.slept`.
+
+  The transaction takes the environment's activity lock (`runtime_capacity` row `activity:<env>`) first, as every
+  report's ingestion does, so no report commits around it. Under that lock it revalidates every member: fresh,
+  verified, `wake_version ≥ 1`, and reported since the confirmation began; no retired member may still report. IAPs
+  declare `wake: 1` in their reports; a member without it blocks real sleeps (`member_cannot_wake`).
+
+  The stop waits `SLEEP_ROUTE_GRACE_MS` (5 s), even on an early pass. Confirmed STOPPED ends `idle`/`asleep`, and the
+  slot goes at the next clean idle check.
+- **Wake.** `POST /v1/dataplane/environments/<env>/apps/<id>/wake` (with the request's class, kept as `wake_class`
+  for `app.woke` and the sleep log's `woke_class`) → `requestWake` (`container-wake.ts`). It answers
+  `running | starting | refused | failed`:
+  - 409 `too_many_awake_apps` and `anonymous_share`, 429 `anonymous_limit`, 503 `failed` during the cooldown;
+  - budgets live in `wake_budget` (hourly windows), counted under the environment's capacity lock, and charged only
+    for wakes that pass the capacity check (in the transaction that queues the wake; rows older than two hours are
+    pruned then);
+  - an accepted request-like wake moves `last_request_at`; an operator's or always-on wake doesn't (then the
+    10-minute window applies).
+
+  The `wake` op reuses the serving revision when release and `env_gen` are unchanged: no RegisterTaskDefinition, no
+  resource ensures, the same token. Its route state is `waking`.
+- **Failed wake** (`failWake`):
+  - a fresh revision falls back to the last good one (`restore_reason` "Applying the configuration change failed");
+  - an infrastructure failure on the serving revision (anything but "failed its health checks" or "stopped twice")
+    retries once through confirmed STOPPED;
+  - otherwise op `sleep` with `wake_failed_until` (5 → 10 → 20 → 30 min) and `app.wake_failed`.
+
+  A deploy, rollback or resume clears the cooldown, and so does any completed start.
+- **IAP** (`internal/proxy/wake.go`):
+  - wake answers about the app are cached per app (`starting` 10 s; `failed`, full caps, hold… until `retry_after`);
+    anonymous refusals (`anonymous_limit`, `anonymous_share`) only per app and visitor, and never served to an
+    authenticated request; at most 10 calls per second;
+  - the client key is the rightmost `X-Forwarded-For` entry, IPv6 by /64;
+  - the Starting page polls `/__easier/status` every 3 s, then loads the app with a GET; the failed page doesn't
+    poll;
+  - `X-Easier-Undelivered: 1` is set on every page and error the IAP serves instead of the app, and stripped from
+    every app response (container, Lambda, local runtime), so an app can't make Run Now send again;
+  - requests to an `asleep` or `waking` route aren't activity.
+- **Run Now**: wake (`run_now`) → poll the route until `running` → mint the signature → POST (`redirect: "manual"`:
+  a 3xx is the answer; the deadline is checked before every POST). It retries only on
+  `X-Easier-Undelivered`, within 120 s; otherwise 504 "…; nothing ran. Try again." It stops early (503 or 409, with
+  the reason) once the wake ended without starting the app.
+- **Slot release** (`stepIdle`) is conditional on `next_gen` and `capacity_reserved_at`: a wake that reserved the
+  slot meanwhile keeps it.
+- **`app.woke`** (trigger and `wake_duration_ms`) is written by the start's completion when it began from `asleep`
+  (`wake_trigger`: request, anonymous, cron, webhook, status, run_now, operator, always_on, or the op: deploy,
+  rollback, resume).
+- **`always_on`**: `PUT /v1/apps/:id/always-on` (owner, humans only). On, one transaction, under the activity lock
+  first (as the sleep and report ingestion take it, then the capacity lock), so a sleep can't commit around it:
+  - checks the app is active and not held;
+  - reserves a slot (409 `container_capacity_reached`);
+  - sets the flag;
+  - queues a wake if the app sleeps; the owner's action ends a failed-wake cooldown.
+
+  A refusal leaves it off. It blocks sleep (`always_on`), and an active always-on app keeps
+  its slot while idle.
+- **Operators**: `scripts/ops/container-wake.ts --all | --app` (the caps apply, the cooldown doesn't; audited).
 
 **Canary additions**:
 - time to first response from `asleep` (gate §6.8), the scale-up → PROVISIONING time of each start, and how long

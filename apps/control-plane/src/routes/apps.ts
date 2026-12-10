@@ -32,6 +32,9 @@ function containerRuntimeStatus(
     serving_release: serving ? { id: serving.id, seq_num: Number(serving.seq_num) } : null,
     maintenance_hold: row.maintenance_hold === 1,
     sleep: canEdit && sleep.mode !== "disabled" ? sleepStatus(row, sleep.mode, sleep.now) : null,
+    // Wakes are refused until then after a failed wake (an editor's deploy, rollback or resume ends it).
+    wake_failed_until:
+      canEdit && row.wake_failed_until > sleep.now ? new Date(row.wake_failed_until).toISOString() : null,
   };
 }
 
@@ -104,7 +107,7 @@ export function registerAppRoutes(router: AppRouter, ctx: AppContext): void {
       // SQLite apps on ECS: what the app's task is doing (null for apps that never ran in a container).
       runtime: container
         ? containerRuntimeStatus(container, releases, canEdit, {
-            mode: ctx.containerRuntime?.sleep.mode ?? "disabled",
+            mode: ctx.containerRuntime?.sleep.modeFor(app.owner_email) ?? "disabled",
             now: ctx.containerRuntime?.now() ?? Date.now(),
           })
         : null,
@@ -112,6 +115,20 @@ export function registerAppRoutes(router: AppRouter, ctx: AppContext): void {
       webhooks: manifest.webhooks ?? [],
       crons: manifest.crons ?? [],
     });
+  });
+
+  // Always on (§6.2): the owner keeps a container app awake; it holds one of their capacity slots (409 when none is
+  // free). Never set from the manifest.
+  router.put("/v1/apps/:id/always-on", "session", async ({ req, params, session }) => {
+    if (session.actorType === "agent") return jsonResponse({ error: "agents_cannot_set_always_on" }, 403);
+    const app = await ctx.loadApp(params["id"]!, session, "view");
+    if (app instanceof Response) return app;
+    if (app.owner_user_id !== session.user.id) return jsonResponse({ error: "only_owner_can_set_always_on" }, 403);
+    const body = await readJson<{ always_on: boolean }>(req);
+    if (typeof body?.always_on !== "boolean") return jsonResponse({ error: "always_on (boolean) required" }, 400);
+    if (!ctx.containerRuntime) return jsonResponse({ error: "not_a_container_app" }, 409);
+    const updated = await ctx.containerRuntime.setAlwaysOn(app, body.always_on, session.user);
+    return jsonResponse({ app: ctx.appView(updated) });
   });
 
   // Owner kill switch: rename, quarantine, resume & delete

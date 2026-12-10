@@ -24,6 +24,8 @@ export interface IapMemberRecord {
   /** Reports it sent after it was retired, and the last one's time: a live IAP outside the membership. */
   readonly retired_reports: number;
   readonly last_retired_report_at: number;
+  /** The wake protocol version its latest report declared (0: it can't wake a sleeping app). */
+  readonly wake_version: number;
 }
 
 export const REQUEST_CLASSES = ["browser", "api", "webhook", "cron"] as const;
@@ -53,6 +55,8 @@ export interface ActivityReport {
   readonly task_arn: string;
   readonly seq: number;
   readonly bye: boolean;
+  /** The wake protocol version the IAP implements (0 or absent: none). */
+  readonly wake?: number;
   readonly apps: Readonly<Record<string, ActivityLine>>;
 }
 
@@ -80,6 +84,7 @@ const NUMERIC_MEMBER = [
   "retired_reports",
   "last_retired_report_at",
   "verified",
+  "wake_version",
 ] as const;
 
 function mapMember(r: Record<string, unknown>): IapMemberRecord {
@@ -110,6 +115,19 @@ function mapActivity(r: Record<string, unknown>): IapActivityRecord {
     first_request_at: n("first_request_at"),
     first_request_class: String(r["first_request_class"] ?? "") as RequestClass | "",
   };
+}
+
+/**
+ * The environment's activity lock (a `runtime_capacity` row of its own, `activity:<env>`): every report's ingestion
+ * and every sleep take it first, so a sleep never commits around a report it didn't see (§6.5). Call
+ * prepareActivityLock outside the transaction first.
+ */
+export async function lockActivity(tx: DbQueries, envId: string): Promise<void> {
+  await tx.run("UPDATE runtime_capacity SET version = version + 1 WHERE env_id = ?", `activity:${envId}`);
+}
+
+export async function prepareActivityLock(db: DbQueries, envId: string): Promise<void> {
+  await db.run("INSERT INTO runtime_capacity (env_id) VALUES (?) ON CONFLICT (env_id) DO NOTHING", `activity:${envId}`);
 }
 
 /** IAP membership and activity reports, the input of container apps' sleep decisions. */
@@ -171,12 +189,15 @@ export class IapActivity {
    * STOPPED. A report from a retired member is counted on it (a live IAP outside the membership).
    */
   async report(envId: string, report: ActivityReport, now: number): Promise<ReportOutcome> {
+    await prepareActivityLock(this.db, envId);
     return this.db.transaction(async (tx) => {
+      await lockActivity(tx, envId);
       const { changes } = await tx.run(
-        `UPDATE iap_members SET last_seq = ?, last_report_at = ?
+        `UPDATE iap_members SET last_seq = ?, last_report_at = ?, wake_version = ?
          WHERE task_arn = ? AND env_id = ? AND retired_at = 0 AND last_seq < ?`,
         report.seq,
         now,
+        report.wake ?? 0,
         report.task_arn,
         envId,
         report.seq,
@@ -262,6 +283,16 @@ export class IapActivity {
       error.slice(0, 500),
       taskArn,
     );
+  }
+
+  /** Whether a retired member of the environment reported since `since` (a live IAP outside the membership). */
+  async retiredReporting(envId: string, since: number): Promise<boolean> {
+    const row = await this.db.get<{ n: number | string }>(
+      "SELECT COUNT(*) AS n FROM iap_members WHERE env_id = ? AND retired_at > 0 AND last_retired_report_at >= ?",
+      envId,
+      since,
+    );
+    return Number(row?.n ?? 0) > 0;
   }
 
   /** Claims the ECS check of a member (one control-plane task at a time). */

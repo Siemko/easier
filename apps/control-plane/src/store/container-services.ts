@@ -4,11 +4,17 @@ import { makeId } from "./records.ts";
 
 /** Where the convergent rollout of an app's ECS service stands (see container-runtime.ts). */
 export type ContainerPhase = "stopping" | "starting" | "steady" | "failed" | "idle";
-export type ContainerOpKind = "deploy" | "restore" | "config" | "rollback" | "resume" | "stop";
-/** Ops that wait in the next-op slot; a hold is applied as a `stop` from the `maintenance_hold` flag. */
-export type QueuedOpKind = "deploy" | "restore" | "config" | "rollback" | "resume";
-/** What the route advertises; `stopped` apps aren't served by a task at all. */
-export type ContainerState = "stopped" | "updating" | "running" | "restarting" | "failed";
+export type ContainerOpKind = "deploy" | "restore" | "config" | "rollback" | "resume" | "stop" | "sleep" | "wake";
+/**
+ * Ops that wait in the next-op slot; a hold is applied as a `stop` from the `maintenance_hold` flag, a sleep by
+ * ContainerSleep (never queued: it never displaces anything).
+ */
+export type QueuedOpKind = "deploy" | "restore" | "config" | "rollback" | "resume" | "wake";
+/**
+ * What the route advertises; `stopped` apps aren't served by a task at all, `asleep` ones neither, but a request wakes
+ * them (`waking` while a wake starts them).
+ */
+export type ContainerState = "stopped" | "updating" | "running" | "restarting" | "failed" | "asleep" | "waking";
 
 export interface ContainerServiceRecord {
   readonly app_id: string;
@@ -88,6 +94,18 @@ export interface ContainerServiceRecord {
   readonly slept_at: number;
   /** Completion of the op that started the (would-be) sleeping app; the 10-minute window applies until a request. */
   readonly short_idle_since: number;
+  /** Consecutive failed wakes, and until when wakes are refused (5 minutes, doubling up to 30). */
+  readonly wake_failures: number;
+  readonly wake_failed_until: number;
+  /** 1 once the current wake retried through confirmed STOPPED (infrastructure failures only, once). */
+  readonly wake_retried: number;
+  /** What started the app from asleep (`request`, `anonymous`, `cron`, `deploy`, …); '' once that start completed. */
+  readonly wake_trigger: string;
+  /** 1 while the app is awake because an anonymous visitor woke it (and no authenticated request came since). */
+  readonly woken_anonymously: number;
+  readonly wake_refused_audit_at: number;
+  /** The class of the request whose wake started the app ('' otherwise; reset when it sleeps again). */
+  readonly wake_class: string;
 }
 
 /** The columns ContainerSleep owns (written compare-and-set, never by the reconciler). */
@@ -143,6 +161,11 @@ const NUMERIC = new Set([
   "sleep_check_at",
   "slept_at",
   "short_idle_since",
+  "wake_failures",
+  "wake_failed_until",
+  "wake_retried",
+  "woken_anonymously",
+  "wake_refused_audit_at",
 ]);
 
 function mapRow(row: Record<string, unknown>): ContainerServiceRecord {
@@ -172,6 +195,8 @@ export interface ContainerWriteGuard {
   readonly now?: number;
   readonly opGen?: number;
   readonly nextGen?: number;
+  /** The capacity reservation's time: a renewed (or new) reservation fails the write. */
+  readonly capacityReservedAt?: number;
 }
 
 export interface CapacityLimits {
@@ -216,6 +241,10 @@ export class ContainerServices {
       where.push("next_gen = ?");
       args.push(guard.nextGen);
     }
+    if (guard.capacityReservedAt !== undefined) {
+      where.push("capacity_reserved_at = ?");
+      args.push(guard.capacityReservedAt);
+    }
     const { changes } = await q.run(
       `UPDATE container_services SET ${entries.map(([k]) => `${k} = ?`).join(", ")} WHERE ${where.join(" AND ")}`,
       ...entries.map(([, v]) => v),
@@ -245,7 +274,8 @@ export class ContainerServices {
   /**
    * Queues an op to run once the current one settles. Deploys, rollbacks, resumes and restores replace whatever is
    * queued (latest wins); a config change only fills an empty slot (or refreshes a queued config): the others
-   * register a fresh revision with the current environment anyway.
+   * register a fresh revision with the current environment anyway. A wake only fills an empty slot (any other op
+   * starts the app anyway).
    */
   async queue(
     q: DbQueries,
@@ -265,7 +295,13 @@ export class ContainerServices {
          next_env_gen = CASE WHEN next_op_kind = ? AND next_release_id = ? THEN next_env_gen ELSE 0 END,
          next_op_kind = ?, next_release_id = ?,
          next_actor_id = ?, next_actor_type = ?, next_gen = next_gen + 1, retry_at = 0, idle_checks = 0, updated_at = ?
-       WHERE app_id = ?${op.kind === "config" ? " AND next_op_kind IN ('', 'config')" : ""}`,
+       WHERE app_id = ?${
+         op.kind === "config"
+           ? " AND next_op_kind IN ('', 'config')"
+           : op.kind === "wake"
+             ? " AND next_op_kind = ''"
+             : ""
+       }`,
       op.kind,
       op.releaseId,
       op.kind,
@@ -388,9 +424,26 @@ export class ContainerServices {
     limits: CapacityLimits,
     now: number,
   ): Promise<{ readonly reserved: boolean; readonly reason?: "environment" | "owner" }> {
+    await this.prepareReservation(appId, envId);
+    return this.db.transaction((tx) => this.reserveInTx(tx, appId, envId, ownerEmail, limits, now));
+  }
+
+  /** The rows reserveInTx needs (created outside the transaction). */
+  async prepareReservation(appId: string, envId: string): Promise<void> {
     await this.ensure(appId);
     await this.db.run("INSERT INTO runtime_capacity (env_id) VALUES (?) ON CONFLICT (env_id) DO NOTHING", envId);
-    return this.db.transaction(async (tx) => {
+  }
+
+  /** reserveCapacity inside the caller's transaction (after prepareReservation), so more can commit with it. */
+  async reserveInTx(
+    tx: DbQueries,
+    appId: string,
+    envId: string,
+    ownerEmail: string,
+    limits: CapacityLimits,
+    now: number,
+  ): Promise<{ readonly reserved: boolean; readonly reason?: "environment" | "owner" }> {
+    {
       // Serializes reservations in this environment (a row lock on Postgres, the write lock on SQLite).
       await tx.run("UPDATE runtime_capacity SET version = version + 1 WHERE env_id = ?", envId);
       const own = await tx.get<{ capacity_reserved: number | string }>(
@@ -419,7 +472,7 @@ export class ContainerServices {
         appId,
       );
       return { reserved: true };
-    });
+    }
   }
 
   async createTaskDef(

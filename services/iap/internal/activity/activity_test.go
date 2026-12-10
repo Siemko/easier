@@ -127,7 +127,7 @@ func TestReporterSendsAfterRegistrationWithMonotonicSeqAndSaysBye(t *testing.T) 
 	mu.Lock()
 	defer mu.Unlock()
 	for i, rep := range reports {
-		if rep.TaskARN != r.TaskARN || rep.Apps["app_a"].MsSinceLastAuthenticatedRequest == nil {
+		if rep.TaskARN != r.TaskARN || rep.Wake != WakeVersion || rep.Apps["app_a"].MsSinceLastAuthenticatedRequest == nil {
 			t.Fatalf("report %d: %+v", i, rep)
 		}
 		if i > 0 && rep.Seq <= reports[i-1].Seq {

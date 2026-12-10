@@ -33,6 +33,8 @@ export interface AppRecord {
   /** Container apps: what the route advertises (running | updating | restarting | failed) and the serving token. */
   readonly container_state: string;
   readonly container_token: string;
+  /** 1: the owner keeps the container app awake (it never sleeps, and holds a capacity slot). */
+  readonly always_on: number;
   readonly env_id: string;
   readonly created_at: string;
 }
@@ -165,6 +167,7 @@ export function mapAppRow(row: Record<string, unknown>): AppRecord {
     lambda_arn: String(row["lambda_arn"] ?? ""),
     container_state: String(row["container_state"] ?? ""),
     container_token: String(row["container_token"] ?? ""),
+    always_on: Number(row["always_on"] ?? 0),
     env_id: String(row["env_id"] ?? "local"),
     created_at: String(row["created_at"]),
   };

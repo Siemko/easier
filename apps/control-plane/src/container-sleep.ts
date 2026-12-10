@@ -9,15 +9,30 @@ import type {
 import { makeId } from "./store/index.ts";
 
 /**
- * Sleep of idle container apps (docs/design/4b-ecs-efs.md §6). `shadow` (rollout step 1) evaluates the sleep rule
- * and records its decisions without stopping anything; sleeping itself ships later.
+ * Sleep of idle container apps (docs/design/4b-ecs-efs.md §6). `shadow` evaluates the sleep rule and records its
+ * decisions without stopping anything; `enabled` also puts confirmed apps to sleep (after cross-checking the IAP
+ * membership against ECS).
  */
-export type ContainerSleepMode = "disabled" | "shadow";
+export type ContainerSleepMode = "disabled" | "shadow" | "enabled";
+
+/**
+ * EASIER_CONTAINER_SLEEP_ALLOWLIST, as ContainerRuntimeAllowlist: comma-separated owner emails, `*` is everyone,
+ * empty or unset is nobody. With `enabled`, only these owners' apps really sleep; the others behave as in shadow.
+ */
+export function sleepAllowlist(raw: string | undefined): (ownerEmail: string) => boolean {
+  const allowed = new Set(
+    (raw ?? "")
+      .split(",")
+      .map((e) => e.trim().toLowerCase())
+      .filter(Boolean),
+  );
+  return (ownerEmail) => allowed.has("*") || allowed.has(ownerEmail.toLowerCase());
+}
 
 export function loadContainerSleepMode(env: Record<string, string | undefined>): ContainerSleepMode {
   const mode = env["EASIER_CONTAINER_SLEEP"] || "disabled";
-  if (mode === "disabled" || mode === "shadow") return mode;
-  throw new Error("EASIER_CONTAINER_SLEEP must be 'disabled' or 'shadow' (sleeping itself ships in a later step)");
+  if (mode === "disabled" || mode === "shadow" || mode === "enabled") return mode;
+  throw new Error("EASIER_CONTAINER_SLEEP must be 'disabled', 'shadow' or 'enabled'");
 }
 
 const MINUTE = 60_000;
@@ -35,11 +50,17 @@ export type SleepBlocker =
   | "op_in_progress"
   | "queued_op"
   | "hold"
+  | "always_on"
   | "no_reporters"
   | "unverified_member"
   | "stale_report"
   | "in_flight"
-  | "recent_request";
+  | "recent_request"
+  // Enabled mode only (the membership cross-check before a real sleep):
+  | "membership_unchecked"
+  | "membership_mismatch"
+  | "retired_reporter"
+  | "member_cannot_wake";
 
 export interface SleepVerdict {
   readonly blocker: SleepBlocker | null;
@@ -70,6 +91,7 @@ export function sleepVerdict(input: {
   readonly members: readonly IapMemberRecord[];
   readonly activity: readonly IapActivityRecord[];
   readonly now: number;
+  readonly alwaysOn?: boolean;
 }): SleepVerdict {
   const { row, members, activity, now } = input;
   const window = idleWindow(row);
@@ -80,17 +102,19 @@ export function sleepVerdict(input: {
         ? "queued_op"
         : row.maintenance_hold
           ? "hold"
-          : members.length === 0
-            ? "no_reporters"
-            : members.some((m) => !m.verified)
-              ? "unverified_member"
-              : members.some((m) => m.last_report_at < now - REPORT_FRESH_MS)
-                ? "stale_report"
-                : activity.some((a) => a.app_id === row.app_id && a.in_flight > 0)
-                  ? "in_flight"
-                  : window.dueAt > now
-                    ? "recent_request"
-                    : null;
+          : input.alwaysOn
+            ? "always_on"
+            : members.length === 0
+              ? "no_reporters"
+              : members.some((m) => !m.verified)
+                ? "unverified_member"
+                : members.some((m) => m.last_report_at < now - REPORT_FRESH_MS)
+                  ? "stale_report"
+                  : activity.some((a) => a.app_id === row.app_id && a.in_flight > 0)
+                    ? "in_flight"
+                    : window.dueAt > now
+                      ? "recent_request"
+                      : null;
   return { blocker, ...window };
 }
 
@@ -101,13 +125,27 @@ export function sleepDecision(row: ContainerSleepFields): string {
   return row.sleep_blocked_by || "none";
 }
 
-/** Ops that start a sleeping app (config changes and restores don't: they wait for the next start). */
-const STARTING_OPS = new Set(["deploy", "rollback", "resume"]);
+/**
+ * Ops that start a sleeping app without a request (config changes and restores don't: they wait for the next
+ * start). A wake by a request counts as that request instead (requestWake moves `last_request_at`).
+ */
+const STARTING_OPS = new Set(["deploy", "rollback", "resume", "wake"]);
 
 export interface ContainerSleepAws {
   describeTasks(
     taskArns: readonly string[],
   ): Promise<{ readonly tasks: readonly TaskObservation[]; readonly missing: readonly string[] }>;
+  /** Every task of a service (here: the IAP's), desired RUNNING and STOPPED. */
+  listTasks(serviceName: string): Promise<readonly TaskObservation[]>;
+}
+
+/** Puts a confirmed app to sleep (ContainerRuntime.applySleep); false when the app moved on meanwhile. */
+export interface ContainerSleepActions {
+  applySleep(
+    row: ContainerServiceRecord,
+    sleep: { readonly before: ContainerSleepFields; readonly next: ContainerSleepFields },
+    detail: { readonly windowMs: number; readonly idleSince: number },
+  ): Promise<boolean>;
 }
 
 /**
@@ -133,7 +171,15 @@ export class ContainerSleep {
     private readonly accountId: string,
     private readonly now: () => number = Date.now,
     private readonly log: (line: string) => void = (line) => console.info(line),
+    private readonly actions: ContainerSleepActions | null = null,
+    /** With `enabled`: whose apps really sleep (the others behave as in shadow). */
+    private readonly sleepsFor: (ownerEmail: string) => boolean = () => false,
   ) {}
+
+  /** The mode an owner's apps are in: `enabled` only for owners on the allowlist, else `shadow`. */
+  modeFor(ownerEmail: string): ContainerSleepMode {
+    return this.mode === "enabled" && !this.sleepsFor(ownerEmail) ? "shadow" : this.mode;
+  }
 
   start(): void {
     if (this.mode === "disabled" || this.timer) return;
@@ -206,21 +252,61 @@ export class ContainerSleep {
     await this.checkMembers();
     const members = await this.store.iapActivity.members(this.envId);
     const activity = await this.store.iapActivity.activity(this.envId);
-    const rows = await this.store.db.all<{ app_id: string }>(
-      `SELECT cs.app_id FROM container_services cs JOIN apps a ON a.id = cs.app_id
+    const rows = await this.store.db.all<{ app_id: string; always_on: number | string; owner_email: string }>(
+      `SELECT cs.app_id, a.always_on, a.owner_email FROM container_services cs JOIN apps a ON a.id = cs.app_id
        WHERE a.env_id = ? AND a.runtime_tier = 'container' AND a.state = 'active'`,
       this.envId,
     );
-    for (const { app_id } of rows) {
+    // Before anything really sleeps: the membership must match what ECS runs.
+    const anyReal = rows.some((r) => this.modeFor(r.owner_email) === "enabled");
+    const membership = anyReal ? await this.crossCheck(members) : null;
+    for (const { app_id, always_on, owner_email } of rows) {
       const row = await this.store.containerServices.get(app_id);
-      if (row) await this.evaluate(row, members, activity);
+      const mode = this.modeFor(owner_email);
+      if (row)
+        await this.evaluate(
+          row,
+          members,
+          activity,
+          Number(always_on) === 1,
+          mode,
+          mode === "enabled" ? membership : null,
+        );
     }
+  }
+
+  /**
+   * Enabled mode: every task of the IAP service that may still serve (not STOPPED or DEPROVISIONING) must be a fresh,
+   * verified member, and no retired member may still report: an IAP whose traffic isn't counted must never let an app
+   * sleep. A failed listing blocks too.
+   */
+  private async crossCheck(members: readonly IapMemberRecord[]): Promise<SleepBlocker | null> {
+    const now = this.now();
+    if (await this.store.iapActivity.retiredReporting(this.envId, now - REPORT_FRESH_MS)) return "retired_reporter";
+    let tasks: readonly TaskObservation[];
+    try {
+      tasks = await this.aws.listTasks(`easier-${this.envId}-iap`);
+    } catch (err) {
+      this.log(`[container-sleep] listing the IAP service's tasks failed (${(err as Error).message}); no sleeps`);
+      return "membership_unchecked";
+    }
+    // An IAP that can't wake a sleeping app (an older one) would serve its visitors an error page.
+    if (members.some((m) => m.wake_version < 1)) return "member_cannot_wake";
+    const serving = tasks.filter((t) => t.lastStatus !== "STOPPED" && t.lastStatus !== "DEPROVISIONING");
+    const fresh = new Set(
+      members.filter((m) => m.verified && m.last_report_at >= now - REPORT_FRESH_MS).map((m) => m.task_arn),
+    );
+    if (serving.length === 0 || serving.some((t) => !fresh.has(t.taskArn))) return "membership_mismatch";
+    return null;
   }
 
   private async evaluate(
     row: ContainerServiceRecord,
     members: readonly IapMemberRecord[],
     activity: readonly IapActivityRecord[],
+    alwaysOn: boolean,
+    mode: ContainerSleepMode,
+    membership: SleepBlocker | null,
   ): Promise<void> {
     const now = this.now();
     const before: ContainerSleepFields = {
@@ -231,7 +317,7 @@ export class ContainerSleep {
     };
     const next = { ...before };
     let wake: { readonly at: number; readonly by: string; readonly cls: string } | null = null;
-    let slept: { readonly windowMs: number } | null = null;
+    let slept: { readonly windowMs: number; readonly idleSince: number } | null = null;
     let detail = "";
 
     if (row.phase === "idle") {
@@ -245,7 +331,8 @@ export class ContainerSleep {
         const first = activity
           .filter((a) => a.app_id === row.app_id && a.first_request_at > row.slept_at)
           .sort((a, b) => a.first_request_at - b.first_request_at)[0];
-        wake = { at: row.last_request_at, by, cls: first?.first_request_class ?? "" };
+        // A real sleep's wake carries its request's class; a would-be sleep only has the reports' first request.
+        wake = { at: row.last_request_at, by, cls: row.wake_class || first?.first_request_class || "" };
         next.slept_at = 0;
         detail = `a request ${Math.round((row.last_request_at - row.slept_at) / 1000)} s after`;
       } else if (
@@ -262,9 +349,10 @@ export class ContainerSleep {
       if (!next.slept_at) {
         if (next.short_idle_since && row.last_request_at > next.short_idle_since) next.short_idle_since = 0;
         if (wake) next.sleep_check_at = 0;
-        const verdict = sleepVerdict({ row: { ...row, ...next }, members, activity, now });
-        if (verdict.blocker) {
-          Object.assign(next, { sleep_check_at: 0, sleep_blocked_by: verdict.blocker });
+        const verdict = sleepVerdict({ row: { ...row, ...next }, members, activity, now, alwaysOn });
+        const blocker = verdict.blocker ?? membership;
+        if (blocker) {
+          Object.assign(next, { sleep_check_at: 0, sleep_blocked_by: blocker });
         } else if (!next.sleep_check_at) {
           Object.assign(next, { sleep_check_at: now, sleep_blocked_by: "" });
           if (!wake) {
@@ -272,8 +360,11 @@ export class ContainerSleep {
           }
         } else if (members.every((m) => m.last_report_at > next.sleep_check_at)) {
           Object.assign(next, { slept_at: now, sleep_check_at: 0, sleep_blocked_by: "" });
-          slept = { windowMs: verdict.windowMs };
-          detail = `confirmed by ${members.length} IAP report(s); shadow mode: nothing stopped`;
+          slept = { windowMs: verdict.windowMs, idleSince: verdict.idleSince };
+          detail =
+            mode === "enabled"
+              ? `confirmed by ${members.length} IAP report(s); stopping it`
+              : `confirmed by ${members.length} IAP report(s); shadow mode: nothing stopped`;
         }
         if (wake) detail += `; now ${sleepDecision(next)}`;
       }
@@ -281,6 +372,12 @@ export class ContainerSleep {
 
     const changed = (Object.keys(next) as (keyof ContainerSleepFields)[]).some((k) => next[k] !== before[k]);
     if (!changed) return;
+    if (slept && mode === "enabled") {
+      // A real sleep: the route and the op change with the sleep fields, in one transaction (or not at all).
+      if (!this.actions || !(await this.actions.applySleep(row, { before, next }, slept))) return;
+      this.log(`[container-sleep] ${row.app_id}: enabled decision ${sleepDecision(before)} → sleep (${detail})`);
+      return;
+    }
     const written = await this.store.db.transaction(async (tx) => {
       if (!(await this.store.containerServices.updateSleep(tx, row.app_id, before, next))) return false;
       if (slept) {
@@ -310,7 +407,7 @@ export class ContainerSleep {
     const from = sleepDecision(before);
     const to = slept ? "would_sleep" : wake ? "would_wake" : sleepDecision(next);
     if (from !== to || detail) {
-      this.log(`[container-sleep] ${row.app_id}: ${this.mode} decision ${from} → ${to}${detail ? ` (${detail})` : ""}`);
+      this.log(`[container-sleep] ${row.app_id}: ${mode} decision ${from} → ${to}${detail ? ` (${detail})` : ""}`);
     }
   }
 

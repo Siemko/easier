@@ -304,8 +304,15 @@ export class FakeEcs implements ContainerAws {
     };
   }
 
+  /** Listing the IAP service's tasks fails with this. */
+  listIapTasksError: Error | null = null;
+
   async listTasks(serviceName: string): Promise<readonly TaskObservation[]> {
     await this.hooks.get("listTasks")?.();
+    if (serviceName === "easier-test-env-iap") {
+      if (this.listIapTasksError) throw this.listIapTasksError;
+      return (await this.describeTasks([...this.iapTasks.keys()])).tasks;
+    }
     return (this.tasks.get(serviceName) ?? []).map((t) => ({
       taskArn: t.taskArn,
       taskDefinitionArn: t.taskDefinitionArn,
@@ -645,7 +652,13 @@ export interface HarnessOptions {
   readonly fastPollLimit?: number;
   readonly random?: () => number;
   /** EASIER_CONTAINER_SLEEP (default disabled). */
-  readonly sleep?: "disabled" | "shadow";
+  readonly sleep?: "disabled" | "shadow" | "enabled";
+  /** EASIER_CONTAINER_SLEEP_ALLOWLIST (default "*" here: every owner's apps sleep when enabled). */
+  readonly sleepAllowlist?: string;
+  /** ControlPlaneConfig.runNowTimeoutMs. */
+  readonly runNowTimeoutMs?: number;
+  /** ContainerRuntimeOptions.beforeSleepWrites. */
+  readonly beforeSleepWrites?: () => Promise<void>;
   readonly cleanups: Array<() => void>;
 }
 
@@ -678,6 +691,7 @@ export async function containerHarness(options: HarnessOptions) {
     shimRepositoryUri: SHIM_REPO,
     capacity: { perEnvironment: options.perEnvironment ?? 25, perOwner: options.perOwner ?? 3 },
     sleep: options.sleep,
+    sleepAllowlist: options.sleepAllowlist ?? "*",
     accountId: "123456789012",
   };
   /** The runtime's info log (phase transitions, ECS writes). */
@@ -689,6 +703,7 @@ export async function containerHarness(options: HarnessOptions) {
       log: (line) => logs.push(line),
       fastPollLimit: options.fastPollLimit,
       random: options.random,
+      beforeSleepWrites: options.beforeSleepWrites,
     });
   const runtime = newRuntime();
 
@@ -702,7 +717,7 @@ export async function containerHarness(options: HarnessOptions) {
   const handle = createControlPlaneHandler(
     store,
     sse,
-    { iapPort: 8080, webOrigin: "http://localhost:3000" },
+    { iapPort: 8080, webOrigin: "http://localhost:3000", runNowTimeoutMs: options.runNowTimeoutMs },
     lambda,
     runtime,
   );

@@ -9,7 +9,7 @@ export function containerHost(app: Pick<AppRecord, "short_id" | "env_id">): stri
   return `app-${app.short_id}.easier-${app.env_id}.internal:8088`;
 }
 
-const ROUTE_CONTAINER_STATES = new Set(["running", "updating", "restarting", "failed"]);
+const ROUTE_CONTAINER_STATES = new Set(["running", "updating", "restarting", "failed", "asleep", "waking"]);
 
 /** A container app not served by a task (e.g. under a maintenance hold) shows the "updating" page. */
 function routeContainerState(state: string): NonNullable<IapRouteRecord["container_state"]> {
