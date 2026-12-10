@@ -257,6 +257,13 @@ checks once, or exits twice, while starting fails the deploy.
   that starts it again is undone and reported. Every phase transition and ECS write is logged at info level
   (`[container-runtime] <app>: …`) in the control plane's log group.
 
+Sleep of idle apps (4b.2) is being rolled out. So far, with `ContainerSleep=shadow` on the control-plane stack, the
+control plane evaluates when each app would sleep, without stopping anything. The IAPs on ECS register on their
+stream connection and report per-app activity every minute (`POST /v1/dataplane/environments/<env>/activity`). The
+editor status shows `runtime.sleep` (the decision, `blocked_by`, `sleeps_in_s`), and decision changes are logged as
+`[container-sleep] <app>: …`. Each would-be sleep is a `container_sleep_shadow` row, closed by the first request (or
+deploy) after it.
+
 SQLite's default rollback journal is supported; WAL is not (4b.1). Migrations must be backward-compatible: a failed
 deploy or a rollback runs the previous release against a possibly newer schema.
 

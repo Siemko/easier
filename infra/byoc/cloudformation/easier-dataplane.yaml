@@ -940,6 +940,12 @@ Resources:
       TaskDefinition: !Ref IapTaskDefinition
       DesiredCount: 1
       LaunchType: FARGATE
+      # Its tasks carry the tag, so the control plane may look them up (IAP membership, InspectIapTasks).
+      Tags:
+        - Key: easier:component
+          Value: iap
+      PropagateTags: SERVICE
+      EnableECSManagedTags: true
       DeploymentConfiguration:
         DeploymentCircuitBreaker:
           Enable: true
@@ -1182,6 +1188,16 @@ Resources:
                     ecs:cluster: !GetAtt EnvEcsCluster.Arn
                   StringLike:
                     aws:ResourceTag/easier-app-id: "*"
+              # The IAP's own tasks (tag propagated from its service): whether a silent IAP still runs. Read-only.
+              - Sid: InspectIapTasks
+                Effect: Allow
+                Action: ecs:DescribeTasks
+                Resource: !Sub "arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task/easier-${EnvId}/*"
+                Condition:
+                  ArnEquals:
+                    ecs:cluster: !GetAtt EnvEcsCluster.Arn
+                  StringEquals:
+                    aws:ResourceTag/easier:component: iap
               - Sid: TagAppEcsResourcesOnCreate
                 Effect: Allow
                 Action:

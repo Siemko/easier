@@ -1,5 +1,11 @@
 import type { ServiceObservation, TaskObservation } from "@easier/aws-reconciler";
 import { publishAppChangeInTx } from "./app-events.ts";
+import {
+  ContainerSleep,
+  loadContainerSleepMode,
+  type ContainerSleepAws,
+  type ContainerSleepMode,
+} from "./container-sleep.ts";
 import type { DbQueries } from "./db/adapter.ts";
 import { DomainError } from "./errors.ts";
 import { containerEnvironment, redact, redactedLogTail } from "./lambda-env.ts";
@@ -41,6 +47,8 @@ export interface ContainerRuntimeConfig {
   readonly shimVersion: string;
   readonly capacity: CapacityLimits;
   readonly writerLock: { readonly stallSeconds?: number; readonly timeoutSeconds?: number };
+  /** EASIER_CONTAINER_SLEEP (see container-sleep.ts). */
+  readonly sleep: ContainerSleepMode;
 }
 
 /** Whether semantic version `version` is at least `min` ('' and malformed versions are not). */
@@ -113,6 +121,7 @@ export function loadContainerRuntimeConfig(
       stallSeconds: positiveInt(env, "EASIER_CONTAINER_WRITER_LOCK_STALL"),
       timeoutSeconds: positiveInt(env, "EASIER_CONTAINER_WRITER_LOCK_TIMEOUT"),
     },
+    sleep: loadContainerSleepMode(env),
   };
 }
 
@@ -179,7 +188,7 @@ export function taskSize(manifestJson: string | null): { readonly cpu: number; r
 }
 
 /** The AWS operations of the container runtime, performed as the environment role (faked in tests). */
-export interface ContainerAws {
+export interface ContainerAws extends ContainerSleepAws {
   /** Access point (available), task role on it, Cloud Map service and log group; ids recorded earlier are reused. */
   ensureAppResources(
     input: {
@@ -227,6 +236,7 @@ export interface ContainerRuntimeSettings {
   readonly shimRepositoryUri: string;
   readonly capacity: CapacityLimits;
   readonly writerLock?: ContainerRuntimeConfig["writerLock"];
+  readonly sleep?: ContainerSleepMode;
 }
 
 export interface ContainerRuntimeOptions {
@@ -350,13 +360,16 @@ const SYSTEM_ACTOR: UserRecord = {
 export class ContainerRuntime {
   private readonly pollIntervalMs: number;
   private readonly leaseMs: number;
-  private readonly now: () => number;
+  /** The runtime's clock (tests move it); data-plane reports are stamped with it too. */
+  readonly now: () => number;
   private readonly log: (line: string) => void;
   private readonly ops = new Map<string, Promise<void>>();
   private ticking: Promise<void> | null = null;
   private rerun = false;
   private running = false;
   private timer: ReturnType<typeof setTimeout> | null = null;
+  /** Sleep decisions of idle apps (shadow mode only, so far). */
+  readonly sleep: ContainerSleep;
   /** When the pending timer fires, and the earliest tick a pending start asked for (see wakeAt). */
   private timerAt = 0;
   private wakeAtMs = Infinity;
@@ -380,6 +393,7 @@ export class ContainerRuntime {
     this.log = options.log ?? ((line) => console.info(line));
     this.fastPollLimit = options.fastPollLimit ?? FAST_POLL_LIMIT;
     this.random = options.random ?? Math.random;
+    this.sleep = new ContainerSleep(store, aws, config.sleep ?? "disabled", config.envId, this.now, this.log);
   }
 
   private info(appId: string, message: string): void {
@@ -561,13 +575,15 @@ export class ContainerRuntime {
     if (this.running) return;
     this.running = true;
     this.schedule(0);
+    this.sleep.start();
   }
 
   async stop(timeoutMs = 5_000): Promise<void> {
     this.running = false;
+    const sleepStopped = this.sleep.stop();
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
-    await Promise.race([Promise.allSettled([this.ticking, ...this.ops.values()]), Bun.sleep(timeoutMs)]);
+    await Promise.race([Promise.allSettled([this.ticking, sleepStopped, ...this.ops.values()]), Bun.sleep(timeoutMs)]);
   }
 
   /** Resolves once every operation started by previous ticks has finished. */

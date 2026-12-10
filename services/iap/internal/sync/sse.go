@@ -18,9 +18,18 @@ const (
 	maxBackoff     = 5 * time.Second
 )
 
-func RunLoop(ctx context.Context, controlPlaneURL, envID, bearerToken string, store *state.Store) {
+// Options describe this IAP to the control plane.
+type Options struct {
+	// TaskARN is this IAP's ECS task ARN ("" outside ECS). Sent with every stream request: the control plane registers
+	// the IAP as a member (whose activity reports count for sleep decisions) before it sends any route.
+	TaskARN string
+	// OnConnected runs each time the control plane accepted the stream (so it registered the IAP).
+	OnConnected func()
+}
+
+func RunLoop(ctx context.Context, controlPlaneURL, envID, bearerToken string, store *state.Store, opts Options) {
 	connect := func(ctx context.Context) (bool, error) {
-		return streamOnce(ctx, controlPlaneURL, envID, bearerToken, store)
+		return streamOnce(ctx, controlPlaneURL, envID, bearerToken, store, opts)
 	}
 	runLoop(ctx, connect, sleepCtx)
 }
@@ -60,7 +69,7 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 
 // streamOnce consumes one SSE connection. connected reports whether the
 // control plane accepted the stream (HTTP 200), regardless of how it ended.
-func streamOnce(ctx context.Context, controlPlaneURL, envID, bearerToken string, store *state.Store) (connected bool, err error) {
+func streamOnce(ctx context.Context, controlPlaneURL, envID, bearerToken string, store *state.Store, opts Options) (connected bool, err error) {
 	endpoint := fmt.Sprintf("%s/v1/dataplane/environments/%s/stream", strings.TrimRight(controlPlaneURL, "/"), envID)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -69,6 +78,9 @@ func streamOnce(ctx context.Context, controlPlaneURL, envID, bearerToken string,
 	req.Header.Set("Accept", "text/event-stream")
 	if bearerToken != "" {
 		req.Header.Set("Authorization", "Bearer "+bearerToken)
+	}
+	if opts.TaskARN != "" {
+		req.Header.Set("X-Easier-Iap-Task", opts.TaskARN)
 	}
 
 	resp, err := http.DefaultClient.Do(req)
@@ -81,6 +93,9 @@ func streamOnce(ctx context.Context, controlPlaneURL, envID, bearerToken string,
 		return false, fmt.Errorf("unexpected status %d", resp.StatusCode)
 	}
 	log.Printf("[iap-sse] connected to %s", endpoint)
+	if opts.OnConnected != nil {
+		opts.OnConnected()
+	}
 
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)

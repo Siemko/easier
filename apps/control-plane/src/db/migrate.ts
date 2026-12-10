@@ -309,6 +309,54 @@ export async function migrate(db: DbAdapter, options: { readonly defaultEnvId: s
   await ensureColumn(db, "container_services", "start_window_at", "BIGINT NOT NULL DEFAULT 0");
   // 1 once the start scaled its deployment (created at desired 0) to 1.
   await ensureColumn(db, "container_services", "start_scaled", "INTEGER NOT NULL DEFAULT 0");
+  // Sleep of idle container apps (docs/design/4b-ecs-efs.md §6.4–6.5, see container-sleep.ts). The IAPs that must
+  // report before anything sleeps, and each one's latest activity report (one row per app it listed); the sleep
+  // decisions the evaluator made in shadow mode and whether a request followed them.
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS iap_members (
+      task_arn TEXT PRIMARY KEY,
+      env_id TEXT NOT NULL,
+      registered_at BIGINT NOT NULL,
+      last_seq BIGINT NOT NULL DEFAULT 0,
+      last_report_at BIGINT NOT NULL DEFAULT 0,
+      retired_at BIGINT NOT NULL DEFAULT 0,
+      retired_reason TEXT NOT NULL DEFAULT '',
+      checked_at BIGINT NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS iap_members_env_idx ON iap_members (env_id);
+
+    CREATE TABLE IF NOT EXISTS iap_activity (
+      task_arn TEXT NOT NULL,
+      app_id TEXT NOT NULL,
+      env_id TEXT NOT NULL,
+      received_at BIGINT NOT NULL,
+      last_request_at BIGINT NOT NULL,
+      last_authenticated_request_at BIGINT NOT NULL DEFAULT 0,
+      in_flight INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (task_arn, app_id)
+    );
+    CREATE INDEX IF NOT EXISTS iap_activity_app_idx ON iap_activity (app_id);
+
+    CREATE TABLE IF NOT EXISTS container_sleep_shadow (
+      id TEXT PRIMARY KEY,
+      app_id TEXT NOT NULL,
+      env_id TEXT NOT NULL,
+      slept_at BIGINT NOT NULL,
+      idle_window_ms BIGINT NOT NULL,
+      woke_at BIGINT NOT NULL DEFAULT 0,
+      woke_by TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX IF NOT EXISTS container_sleep_shadow_app_idx ON container_sleep_shadow (app_id, slept_at);
+  `);
+  // The last request (any, and authenticated) the IAPs reported, only ever moving forward; the pending confirmation of
+  // a sleep decision; what blocks sleep; since when the app is asleep (in shadow mode: would be); and, after an op
+  // started a (would-be) sleeping app, that op's completion (the 10-minute window applies until a request).
+  await ensureColumn(db, "container_services", "last_request_at", "BIGINT NOT NULL DEFAULT 0");
+  await ensureColumn(db, "container_services", "last_authenticated_request_at", "BIGINT NOT NULL DEFAULT 0");
+  await ensureColumn(db, "container_services", "sleep_check_at", "BIGINT NOT NULL DEFAULT 0");
+  await ensureColumn(db, "container_services", "sleep_blocked_by", "TEXT NOT NULL DEFAULT ''");
+  await ensureColumn(db, "container_services", "slept_at", "BIGINT NOT NULL DEFAULT 0");
+  await ensureColumn(db, "container_services", "short_idle_since", "BIGINT NOT NULL DEFAULT 0");
   // The runtime shim version a build wrapped the app image with (the CP's EASIER_RUNTIME_SHIM_VERSION at the time).
   await ensureColumn(db, "release_builds", "shim_version", "TEXT NOT NULL DEFAULT ''");
   // What the IAP needs for a container app's route: its state and the serving task definition's token.

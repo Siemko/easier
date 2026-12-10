@@ -77,7 +77,24 @@ export interface ContainerServiceRecord {
   readonly diagnostics_json: string;
   readonly log_tail: string;
   readonly updated_at: number;
+  /** The last request (any, and authenticated) the IAPs reported (epoch ms; only ever moves forward). */
+  readonly last_request_at: number;
+  readonly last_authenticated_request_at: number;
+  /** When the sleep rule last held for the first time; a newer report from every IAP confirms it (0: none pending). */
+  readonly sleep_check_at: number;
+  /** What keeps the app from sleeping ('' when nothing does, see container-sleep.ts). */
+  readonly sleep_blocked_by: string;
+  /** Since when the app sleeps; in shadow mode, would sleep (0: awake). */
+  readonly slept_at: number;
+  /** Completion of the op that started the (would-be) sleeping app; the 10-minute window applies until a request. */
+  readonly short_idle_since: number;
 }
+
+/** The columns ContainerSleep owns (written compare-and-set, never by the reconciler). */
+export type ContainerSleepFields = Pick<
+  ContainerServiceRecord,
+  "sleep_check_at" | "sleep_blocked_by" | "slept_at" | "short_idle_since"
+>;
 
 /** One registered (or about to be registered) task definition revision; its token is baked into the sidecar. */
 export interface ContainerTaskDefRecord {
@@ -121,6 +138,11 @@ const NUMERIC = new Set([
   "attempts",
   "retry_at",
   "updated_at",
+  "last_request_at",
+  "last_authenticated_request_at",
+  "sleep_check_at",
+  "slept_at",
+  "short_idle_since",
 ]);
 
 function mapRow(row: Record<string, unknown>): ContainerServiceRecord {
@@ -198,6 +220,24 @@ export class ContainerServices {
       `UPDATE container_services SET ${entries.map(([k]) => `${k} = ?`).join(", ")} WHERE ${where.join(" AND ")}`,
       ...entries.map(([, v]) => v),
       ...args,
+    );
+    return changes === 1;
+  }
+
+  /** Writes the sleep columns if they still hold `expected` (another control-plane task may have moved them). */
+  async updateSleep(
+    q: DbQueries,
+    appId: string,
+    expected: ContainerSleepFields,
+    next: ContainerSleepFields,
+  ): Promise<boolean> {
+    const cols = ["sleep_check_at", "sleep_blocked_by", "slept_at", "short_idle_since"] as const;
+    const { changes } = await q.run(
+      `UPDATE container_services SET ${cols.map((c) => `${c} = ?`).join(", ")}
+       WHERE app_id = ? AND ${cols.map((c) => `${c} = ?`).join(" AND ")}`,
+      ...cols.map((c) => next[c]),
+      appId,
+      ...cols.map((c) => expected[c]),
     );
     return changes === 1;
   }

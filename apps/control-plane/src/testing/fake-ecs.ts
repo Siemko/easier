@@ -345,6 +345,42 @@ export class FakeEcs implements ContainerAws {
     return health;
   }
 
+  /** IAP tasks by ARN, with their lastStatus (absent: MISSING), for the membership checks. */
+  readonly iapTasks = new Map<string, string>();
+  /** DescribeTasks fails with this (e.g. throttling): an inconclusive answer. */
+  describeTasksError: Error | null = null;
+  readonly describedTasks: string[] = [];
+
+  async describeTasks(
+    taskArns: readonly string[],
+  ): Promise<{ readonly tasks: readonly TaskObservation[]; readonly missing: readonly string[] }> {
+    this.describedTasks.push(...taskArns);
+    if (this.describeTasksError) throw this.describeTasksError;
+    const tasks: TaskObservation[] = [];
+    const missing: string[] = [];
+    for (const arn of taskArns) {
+      const lastStatus = this.iapTasks.get(arn);
+      if (lastStatus === undefined) {
+        missing.push(arn);
+        continue;
+      }
+      tasks.push({
+        taskArn: arn,
+        taskDefinitionArn: "arn:aws:ecs:eu-west-1:123456789012:task-definition/easier-test-env-iap:1",
+        lastStatus,
+        desiredStatus: lastStatus === "STOPPED" ? "STOPPED" : "RUNNING",
+        healthStatus: "UNKNOWN",
+        stopCode: "",
+        stoppedReason: "",
+        startedBy: "ecs-svc/iap",
+        createdAt: 0,
+        stoppedAt: 0,
+        containers: [],
+      });
+    }
+    return { tasks, missing };
+  }
+
   async stopTask(taskArn: string, reason: string, fence: Fence): Promise<void> {
     await fence();
     this.calls.push(`StopTask ${taskArn.split("/").pop()}`);
@@ -604,6 +640,8 @@ export interface HarnessOptions {
   /** ContainerRuntimeOptions.fastPollLimit and .random. */
   readonly fastPollLimit?: number;
   readonly random?: () => number;
+  /** EASIER_CONTAINER_SLEEP (default disabled). */
+  readonly sleep?: "disabled" | "shadow";
   readonly cleanups: Array<() => void>;
 }
 
@@ -635,6 +673,7 @@ export async function containerHarness(options: HarnessOptions) {
     envId: "test-env",
     shimRepositoryUri: SHIM_REPO,
     capacity: { perEnvironment: options.perEnvironment ?? 25, perOwner: options.perOwner ?? 3 },
+    sleep: options.sleep,
   };
   /** The runtime's info log (phase transitions, ECS writes). */
   const logs: string[] = [];

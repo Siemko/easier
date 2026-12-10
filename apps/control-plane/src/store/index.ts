@@ -12,6 +12,7 @@ import { ContainerServices } from "./container-services.ts";
 import { DataPlane } from "./dataplane.ts";
 import { FsControlDocuments, S3ControlDocuments, type ControlDocuments, type S3Sender } from "./documents.ts";
 import { Environments } from "./environments.ts";
+import { IapActivity } from "./iap-activity.ts";
 import { IntegrationRequests } from "./integrations.ts";
 import { LambdaFunctions } from "./lambda-functions.ts";
 import { Releases } from "./releases.ts";
@@ -27,10 +28,12 @@ export type {
   ContainerPhase,
   ContainerServicePatch,
   ContainerServiceRecord,
+  ContainerSleepFields,
   ContainerState,
   ContainerTaskDefRecord,
   QueuedOpKind,
 } from "./container-services.ts";
+export type { ActivityReport, IapActivityRecord, IapMemberRecord, ReportOutcome } from "./iap-activity.ts";
 export { ControlDocs, type ControlDocument, type ControlDocuments } from "./documents.ts";
 export type { LambdaFunctionRecord } from "./lambda-functions.ts";
 export { DYNAMIC_ENTRYPOINTS, isDynamicRelease, releaseDbEngine } from "./releases.ts";
@@ -75,6 +78,7 @@ export class ControlPlaneStore {
   readonly environments: Environments;
   readonly integrations: IntegrationRequests;
   readonly dataplane: DataPlane;
+  readonly iapActivity: IapActivity;
   readonly documents: ControlDocuments;
 
   /** Opens the database (Postgres when `databaseUrl` is a postgres URL, SQLite otherwise) and runs migrations. */
@@ -122,5 +126,6 @@ export class ControlPlaneStore {
     this.environments = new Environments(db);
     this.integrations = new IntegrationRequests(db);
     this.dataplane = new DataPlane(db, this.apps, this.connectors);
+    this.iapActivity = new IapActivity(db);
   }
 }

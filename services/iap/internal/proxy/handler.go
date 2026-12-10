@@ -25,6 +25,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Siemko/easier/services/iap/internal/activity"
 	iapcrypto "github.com/Siemko/easier/services/iap/internal/crypto"
 	"github.com/Siemko/easier/services/iap/internal/docs"
 	iapruntime "github.com/Siemko/easier/services/iap/internal/runtime"
@@ -47,6 +48,8 @@ type Config struct {
 	AllowLocalRuntime bool
 	AllowPrivateProxy bool
 	HTTPClient        *http.Client
+	// Activity counts requests to container apps for the control plane's sleep decisions (nil: not tracked).
+	Activity *activity.Tracker
 }
 
 // StripUntrustedEasierHeaders removes any client-supplied X-Easier-* or X_Easier_* headers
@@ -209,7 +212,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r.Header.Set("X-Easier-App-Id", route.AppID)
 		r.Header.Set("X-Easier-Actor-Type", "cron")
 		r.Header.Set("X-Easier-Cron-Name", cronRule.Name)
-		s.dispatchApp(w, r, route)
+		s.dispatchApp(w, r, route, true)
 		return
 	}
 
@@ -225,7 +228,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		r.Header.Set("X-Easier-App-Id", route.AppID)
 		r.Header.Set("X-Easier-Actor-Type", "webhook")
-		s.dispatchApp(w, r, route)
+		s.dispatchApp(w, r, route, true)
 		return
 	}
 
@@ -303,11 +306,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.dispatchApp(w, r, route)
+	s.dispatchApp(w, r, route, authedValid)
 }
 
-func (s *Server) dispatchApp(w http.ResponseWriter, r *http.Request, route state.RouteRecord) {
+// dispatchApp serves a request that passed the IAP's checks; authenticated: with a session, a verified webhook
+// signature or a signed cron (not an anonymous visitor of a public app).
+func (s *Server) dispatchApp(w http.ResponseWriter, r *http.Request, route state.RouteRecord, authenticated bool) {
 	if route.RuntimeTier == "container" {
+		if s.cfg.Activity != nil && !strings.HasPrefix(path.Clean("/"+r.URL.Path), "/__easier/") {
+			defer s.cfg.Activity.Begin(route.AppID, authenticated)()
+		}
 		s.dispatchContainer(w, r, route)
 		return
 	}

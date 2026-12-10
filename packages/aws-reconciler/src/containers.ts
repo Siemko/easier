@@ -601,6 +601,29 @@ export async function listServiceTasksWith(
   return tasks;
 }
 
+/**
+ * Looks tasks up by ARN: those ECS describes, and those it reports `MISSING` (stopped long enough ago that it forgot
+ * them, or never existed). Any other failure throws: the answer is inconclusive.
+ */
+export async function describeTasksWith(
+  ecs: AwsApi,
+  input: { readonly cluster: string; readonly taskArns: readonly string[] },
+): Promise<{ readonly tasks: readonly TaskObservation[]; readonly missing: readonly string[] }> {
+  const tasks: TaskObservation[] = [];
+  const missing: string[] = [];
+  for (let i = 0; i < input.taskArns.length; i += 100) {
+    const res = await ecs.send(
+      new DescribeTasksCommand({ cluster: input.cluster, tasks: input.taskArns.slice(i, i + 100) }),
+    );
+    for (const t of res.tasks ?? []) tasks.push(mapTask(t));
+    for (const f of res.failures ?? []) {
+      if (f.reason !== "MISSING") throw new Error(`DescribeTasks failed for ${f.arn}: ${f.reason} ${f.detail ?? ""}`);
+      missing.push(String(f.arn ?? ""));
+    }
+  }
+  return { tasks, missing };
+}
+
 export async function stopTaskWith(
   ecs: AwsApi,
   input: {

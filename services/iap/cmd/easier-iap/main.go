@@ -9,9 +9,11 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
+	"github.com/Siemko/easier/services/iap/internal/activity"
 	iapcrypto "github.com/Siemko/easier/services/iap/internal/crypto"
 	"github.com/Siemko/easier/services/iap/internal/docs"
 	"github.com/Siemko/easier/services/iap/internal/proxy"
@@ -41,6 +43,22 @@ func requireSecret(name, devDefault string, devMode bool) string {
 		log.Fatalf("FATAL: %s is too weak or uses a dev default in production", name)
 	}
 	return val
+}
+
+// ecsTaskARN is this task's ARN from the ECS task metadata endpoint ("" outside ECS), retried briefly at startup.
+func ecsTaskARN(ctx context.Context) string {
+	client := &http.Client{Timeout: 2 * time.Second}
+	for attempt := 1; ; attempt++ {
+		arn, err := activity.TaskARN(ctx, client)
+		if err == nil {
+			return arn
+		}
+		if attempt == 5 || ctx.Err() != nil {
+			log.Printf("easier-iap: no ECS task ARN (%v); not reporting activity, so no container app will sleep", err)
+			return ""
+		}
+		time.Sleep(time.Duration(attempt) * time.Second)
+	}
 }
 
 func main() {
@@ -101,11 +119,23 @@ func main() {
 	defer stop()
 	syncCtx, cancelSync := context.WithCancel(ctx)
 	defer cancelSync()
+	tracker := activity.NewTracker()
+	var reporter *activity.Reporter
 	if cpURL != "" && cpURL != "none" {
 		if !devMode && !strings.HasPrefix(cpURL, "https://") {
 			log.Fatalf("FATAL: CONTROL_PLANE_URL must use https:// in production (got %q)", cpURL)
 		}
-		go iapsync.RunLoop(syncCtx, cpURL, envID, dpToken, st)
+		opts := iapsync.Options{}
+		// On ECS, this IAP registers with the control plane and reports activity (for container apps' sleep).
+		if arn := ecsTaskARN(ctx); arn != "" {
+			registered := make(chan struct{})
+			var once sync.Once
+			opts = iapsync.Options{TaskARN: arn, OnConnected: func() { once.Do(func() { close(registered) }) }}
+			reporter = &activity.Reporter{ControlPlaneURL: cpURL, EnvID: envID, Token: dpToken, TaskARN: arn, Tracker: tracker}
+			go reporter.Run(syncCtx, registered, activity.Interval)
+			log.Printf("easier-iap reporting activity as %s", arn)
+		}
+		go iapsync.RunLoop(syncCtx, cpURL, envID, dpToken, st, opts)
 	}
 
 	srv := proxy.NewServer(proxy.Config{
@@ -122,6 +152,7 @@ func main() {
 		SecureCookies:     secureCookies,
 		AllowLocalRuntime: allowLocalRuntime,
 		AllowPrivateProxy: devMode,
+		Activity:          tracker,
 	}, st, kr)
 
 	httpSrv := &http.Server{
@@ -149,6 +180,13 @@ func main() {
 		defer cancelShutdown()
 		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
 			log.Printf("http shutdown: %v", err)
+		}
+		if reporter != nil {
+			byeCtx, cancelBye := context.WithTimeout(context.Background(), 3*time.Second)
+			if err := reporter.Bye(byeCtx); err != nil {
+				log.Printf("activity bye: %v", err)
+			}
+			cancelBye()
 		}
 	}
 

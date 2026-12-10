@@ -93,6 +93,14 @@ Parameters:
     Description: >-
       With ContainerRuntime=ecs: comma-separated app-owner emails allowed to deploy apps using SQLite, or "*" for
       everyone. Empty allows nobody (and is rejected when ContainerRuntime=ecs).
+  ContainerSleep:
+    Type: String
+    Default: disabled
+    AllowedValues: ["disabled", "shadow"]
+    Description: >-
+      With ContainerRuntime=ecs: "shadow" evaluates when idle container apps would sleep (from the IAPs' activity
+      reports) and records it, without stopping anything. Needs the data-plane stack with the IAP membership
+      permission and an IAP that reports. Sleeping itself ships later.
   AppComputeSecurityGroupId:
     Type: String
     Default: ""
@@ -477,6 +485,11 @@ Resources:
               - EnableContainerRuntime
               - Name: EASIER_EFS_FILE_SYSTEM_ID
                 Value: !Ref EfsFileSystemId
+              - !Ref AWS::NoValue
+            - !If
+              - EnableContainerRuntime
+              - Name: EASIER_CONTAINER_SLEEP
+                Value: !Ref ContainerSleep
               - !Ref AWS::NoValue
           Secrets: !If
             - HasTaskSecrets
