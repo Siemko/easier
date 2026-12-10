@@ -257,6 +257,8 @@ const TRANSITION_POLL_MS = 5_000;
 const START_POLL_MS = 3_000;
 const START_POLL_JITTER_MS = 500;
 const FAST_POLL_LIMIT = 8;
+/** A failing Cloud Map health read is logged the first time, then every 20th time (about once a minute per start). */
+const DISCOVERY_LOG_EVERY = 20;
 const STEADY_POLL_MS = 30_000;
 const IDLE_POLL_MS = 60_000;
 const MAX_IDLE_POLL_MS = 10 * MINUTE;
@@ -362,8 +364,8 @@ export class ContainerRuntime {
   private readonly random: () => number;
   /** Apps polled at START_POLL_MS, until when (a lapsed entry frees its slot). */
   private readonly fastPollers = new Map<string, number>();
-  /** Apps whose Cloud Map health couldn't be read (logged once). */
-  private readonly discoveryUnavailable = new Set<string>();
+  /** Failed Cloud Map health reads in a row, by app (see healthyInCloudMap). */
+  private readonly discoveryFailures = new Map<string, number>();
 
   constructor(
     private readonly store: ControlPlaneStore,
@@ -1330,7 +1332,6 @@ export class ContainerRuntime {
     }
     const tasks = await this.aws.listTasks(name);
     const primary = svc.deployments.find((d) => d.status === "PRIMARY");
-    const live = tasks.filter((t) => t.lastStatus !== "STOPPED");
     // What the start's own calls produce: the target revision in our PRIMARY deployment, desired 0 until we scale it
     // (1 after; 1 before we recorded it means our scale's answer was lost), and no other deployment's task that ECS
     // still wants running (tasks it is replacing or stopping are not drift).
@@ -1438,15 +1439,18 @@ export class ContainerRuntime {
       await this.transition(lease, row, { start_scaled: 1, retry_at: this.now() + this.startPollMs(app.id) });
       return false;
     }
-    // Done when our deployment's task, the only one left, passes its health checks (both containers'), and the IAP can
-    // reach it: Cloud Map answers it as healthy. That comes a minute or two before ECS calls the deployment COMPLETED,
-    // which also does (e.g. when Cloud Map's health can't be read). A later FAILED is the steady phase's (stepSteady).
-    const only = live.length === 1 ? live[0]! : null;
+    // Done when our deployment's task, the only one not down (as for the scale-up gate, STOPPED and DEPROVISIONING
+    // tasks are), runs, is meant to keep running, passes its health checks (both containers'), and the IAP can reach
+    // it: Cloud Map answers it as healthy. That comes a minute or two before ECS calls the deployment COMPLETED, which
+    // also does (e.g. when Cloud Map's health can't be read). A later FAILED is the steady phase's (stepSteady).
+    const up = tasks.filter((t) => t.lastStatus !== "STOPPED" && t.lastStatus !== "DEPROVISIONING");
+    const only = up.length === 1 ? up[0]! : null;
     if (
       only &&
       only.startedBy === row.deployment_id &&
       only.taskDefinitionArn === target &&
       only.lastStatus === "RUNNING" &&
+      only.desiredStatus === "RUNNING" &&
       only.healthStatus === "HEALTHY"
     ) {
       const via =
@@ -1456,6 +1460,7 @@ export class ContainerRuntime {
             ? "healthy in Cloud Map"
             : "";
       if (via) {
+        this.discoveryFailures.delete(app.id);
         this.info(app.id, `task ${taskId(only.taskArn)} of deployment ${row.deployment_id} is healthy (${via})`);
         await this.complete(lease, row, app, td);
         return true;
@@ -1464,18 +1469,26 @@ export class ContainerRuntime {
     return this.scheduleNext(lease, row, this.startPollMs(app.id));
   }
 
-  /** Whether Cloud Map answers the task as healthy; false when its health can't be read (logged once per app). */
+  /**
+   * Whether Cloud Map answers the task as healthy; false when its health can't be read (logged on the first failure
+   * in a row, then every DISCOVERY_LOG_EVERY-th).
+   */
   private async healthyInCloudMap(app: AppRecord, row: ContainerServiceRecord, task: TaskObservation) {
     if (!row.discovery_service_arn) return false;
     try {
       const health = await this.aws.discoveryHealth(row.discovery_service_arn);
-      this.discoveryUnavailable.delete(app.id);
+      this.discoveryFailures.delete(app.id);
       return health[taskId(task.taskArn)] === "HEALTHY";
     } catch (err) {
       // E.g. a data-plane stack without servicediscovery:GetInstancesHealthStatus yet.
-      if (!this.discoveryUnavailable.has(app.id)) {
-        this.discoveryUnavailable.add(app.id);
-        this.info(app.id, `Cloud Map health unavailable (${describeError(err)}); completing on ECS's COMPLETED`);
+      const failures = (this.discoveryFailures.get(app.id) ?? 0) + 1;
+      this.discoveryFailures.set(app.id, failures);
+      if (failures === 1 || failures % DISCOVERY_LOG_EVERY === 0) {
+        this.info(
+          app.id,
+          `Cloud Map health unavailable (${describeError(err)}; ${failures} failed reads in a row); ` +
+            "completing on ECS's COMPLETED",
+        );
       }
       return false;
     }

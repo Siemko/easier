@@ -1361,7 +1361,16 @@ describe("ContainerRuntime", () => {
     await h.rounds(8);
     expect(h.ecs.running(name).filter((t) => t.healthStatus === "HEALTHY")).toHaveLength(1);
     expect((await h.service()).phase).toBe("starting");
-    expect(h.logs.filter((l) => l.includes("Cloud Map health unavailable"))).toHaveLength(1);
+    const unavailable = () => h.logs.filter((l) => l.includes("Cloud Map health unavailable"));
+    expect(unavailable()).toHaveLength(1);
+    // Logged again every 20th failed read in a row, not on every 3-second pass.
+    for (let i = 0; i < 40 && h.ecs.discoveryReads < 20; i++) {
+      h.clock.now += 5_000;
+      await h.reconcile();
+    }
+    expect(h.ecs.discoveryReads).toBe(20);
+    expect(unavailable()).toHaveLength(2);
+    expect(unavailable()[1]).toContain("20 failed reads in a row");
     h.ecs.holdRollout = false;
     const row = await h.settle();
     expect([row.phase, row.serving_release_id]).toEqual(["steady", release2]);
@@ -1396,6 +1405,65 @@ describe("ContainerRuntime", () => {
     h.clock.now += 5_000;
     await h.reconcile();
     expect((await h.service()).phase).toBe("steady");
+  });
+
+  /** Runs rounds until our deployment's task is RUNNING and HEALTHY (Cloud Map lagging); returns it. */
+  async function untilHealthyTask(h: Harness, name: string) {
+    for (let i = 0; i < 20; i++) {
+      await h.rounds(1);
+      const row = await h.service();
+      const task = h.ecs.running(name).find((t) => t.startedBy === row.deployment_id && t.healthStatus === "HEALTHY");
+      if (row.phase === "starting" && task) return task;
+    }
+    throw new Error("no healthy task of the start's deployment");
+  }
+
+  // Council round on 5ab3ef2 (GPT, reproduced): ECS may already want the task stopped while Cloud Map still has it.
+  test("a healthy task ECS already wants stopped never completes the start", async () => {
+    const h = await harness();
+    await h.deployLive();
+    const name = await h.serviceName();
+    h.ecs.holdRollout = true;
+    h.ecs.discoveryLag = 100;
+    const release2 = await built(h);
+    const task = await untilHealthyTask(h, name);
+    task.desiredStatus = "STOPPED";
+    task.stopCode = "ServiceSchedulerInitiated";
+    h.ecs.discoveryLag = 0;
+    const logged = h.logs.length;
+    expect(await h.ecs.discoveryHealth((await h.service()).discovery_service_arn)).toEqual({
+      [task.taskArn.split("/").pop()!]: "HEALTHY",
+    });
+    for (let i = 0; i < 3; i++) {
+      h.clock.now += 5_000;
+      await h.reconcile();
+    }
+    expect((await h.service()).phase).toBe("starting");
+    expect((await h.app()).active_release_id).not.toBe(release2);
+    expect(h.logs.slice(logged).some((l) => l.includes("is healthy ("))).toBe(false);
+  });
+
+  // Council round on 5ab3ef2 (Sonnet): a task that is down doesn't count against "the only task", as for the gate.
+  test("a lingering DEPROVISIONING task of an older deployment doesn't hold back the completion", async () => {
+    const h = await harness();
+    await h.deployLive();
+    const name = await h.serviceName();
+    h.ecs.holdRollout = true;
+    h.ecs.discoveryLag = 100;
+    const release2 = await built(h);
+    await untilHealthyTask(h, name);
+    h.ecs.addTask(name, {
+      taskDefinitionArn: [...h.ecs.taskDefs.keys()][0]!,
+      startedBy: "ecs-svc/older",
+      lastStatus: "DEPROVISIONING",
+      desiredStatus: "STOPPED",
+      stopCode: "ServiceSchedulerInitiated",
+    });
+    h.ecs.discoveryLag = 0;
+    h.clock.now += 5_000;
+    await h.reconcile();
+    const row = await h.service();
+    expect([row.phase, row.serving_release_id]).toEqual(["steady", release2]);
   });
 
   test("ECS failing the deployment after an early completion restores the app through confirmed STOPPED", async () => {
