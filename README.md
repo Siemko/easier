@@ -291,10 +291,15 @@ Restoring an app's data from AWS Backup (daily, kept 35 days):
    (`aws backup list-recovery-points-by-resource --resource-arn <file system ARN>`, then `aws backup
    start-restore-job` with `newFileSystem=false` and `ItemsToRestore=["/app-data/<app_id>"]`); it lands under
    `/aws-backup-restore_<timestamp>/`.
-3. Create a temporary ops access point and run a one-off task in `AppComputeSecurityGroup` (public subnet) whose role
-   may `ClientMount`/`ClientWrite` only through that access point. In it: move `/app-data/<app_id>` aside, copy the
-   restored tree into place, and run `sqlite3 app.db 'PRAGMA integrity_check'`. Whether the access point needs uid 0
-   (and `ClientRootAccess` for the ops role only) is decided by the restore drill; app roles never get it.
+3. Create a temporary ops access point rooted at `/` with POSIX user uid/gid 0 (renaming entries under the
+   root-owned `/app-data` needs it), and a role that may `ClientMount`/`ClientWrite`/`ClientRootAccess` only through
+   that access point (app roles never get `ClientRootAccess`). Run a one-off task in `AppComputeSecurityGroup` (public
+   subnet) with that role and the shared `EasierAppTaskExecRole-<env>`, logging to a group under
+   `/easier/<env>/apps/` (the only prefix the execution role may write). In it: check
+   `sqlite3 <restored>/app.db 'PRAGMA integrity_check'`, move `/app-data/<app_id>` aside, `cp -a` the restored tree into
+   place (ownership stays 1000:1000), and remove the `/aws-backup-restore_<timestamp>` tree.
+   Drill (2026-12-10): an AWS Backup partial restore into the same file system works under the access-point-only
+   file-system policy; the restored database passed `integrity_check` and the app served the restored rows.
 4. Delete the ops access point (and its role and task definition), `hold <app> --off`, and check the app.
 
 Always on (4b.1), a container app costs about $11 per month at 0.25 vCPU / 512 MiB, $20 at 0.5 vCPU / 1 GB and $35 at
