@@ -38,7 +38,8 @@ export const EASIER_MCP_TOOLS: readonly McpToolSpec[] = [
     name: "get_app_status",
     description:
       "Return app state, URL, visibility, releases, grants, env schema status, and `build` (the latest server " +
-      "release's build: queued, building, deploying, succeeded or failed).",
+      "release's build: queued, building, deploying, succeeded or failed). Apps using SQLite (persistent storage) " +
+      "also return `runtime`: state (running, updating, restarting or failed) and last_error.",
   },
   {
     name: "set_app_config",
@@ -51,7 +52,9 @@ export const EASIER_MCP_TOOLS: readonly McpToolSpec[] = [
   },
   {
     name: "rollback_app",
-    description: "Atomically roll back an app to a previous release.",
+    description:
+      "Atomically roll back an app to a previous release. For apps using SQLite (persistent storage) it answers " +
+      "rollback.status 'pending': the release goes live once its task is running (poll get_app_status).",
   },
 ] as const;
 

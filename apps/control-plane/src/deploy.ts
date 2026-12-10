@@ -7,6 +7,7 @@ import { parseEnvSchema, scanTextForSecrets } from "@easier/varlock-bridge";
 import { Either, ParseResult, Schema } from "effect";
 import { DomainError } from "./errors.ts";
 import { fileText, mimeFor, type DeployFiles } from "./files.ts";
+import type { ContainerRuntime } from "./container-runtime.ts";
 import type { LambdaRuntime } from "./lambda-runtime.ts";
 import { runCommand } from "./process.ts";
 import type { IapSseHub } from "./sse.ts";
@@ -142,25 +143,34 @@ export interface DeployPipeline {
   ): Promise<PublishResult>;
 }
 
-/** With `lambdaRuntime`, server releases are built and run on AWS Lambda; otherwise they activate right away. */
+/** Comma-separated owner emails; `*` is everyone, empty or unset is nobody. */
+function ownerAllowlist(raw: string | undefined): (app: AppRecord) => boolean {
+  const allowed = new Set(
+    (raw ?? "")
+      .split(",")
+      .map((e) => e.trim().toLowerCase())
+      .filter(Boolean),
+  );
+  return (app) => allowed.has("*") || allowed.has(app.owner_email.toLowerCase());
+}
+
+/**
+ * With `lambdaRuntime`, server releases are built and run on AWS Lambda, and with `containerRuntime` too, those using
+ * SQLite run on ECS with their data on EFS; otherwise they activate right away.
+ */
 export function createDeployPipeline(
   store: ControlPlaneStore,
   sse: IapSseHub,
   lambdaRuntime?: LambdaRuntime,
+  containerRuntime?: ContainerRuntime,
 ): DeployPipeline {
   const s3Bucket = process.env["EASIER_S3_BUCKET"] ?? "";
   const s3 = s3Bucket ? new S3Client({ region: process.env["AWS_REGION"] ?? "eu-west-1" }) : null;
   const dynamicRuntimeEnabled =
     process.env["EASIER_DYNAMIC_RUNTIME"] === "true" || process.env["NODE_ENV"] !== "production";
-  // App owners allowed to deploy server releases to Lambda: `*` is everyone; empty or unset is nobody.
-  const lambdaAllowlist = new Set(
-    (process.env["EASIER_DYNAMIC_RUNTIME_ALLOWLIST"] ?? "")
-      .split(",")
-      .map((e) => e.trim().toLowerCase())
-      .filter(Boolean),
-  );
-  const lambdaAllowed = (app: AppRecord) =>
-    lambdaAllowlist.has("*") || lambdaAllowlist.has(app.owner_email.toLowerCase());
+  // App owners allowed to deploy server releases, and (among them) SQLite apps on ECS.
+  const lambdaAllowed = ownerAllowlist(process.env["EASIER_DYNAMIC_RUNTIME_ALLOWLIST"]);
+  const containerAllowed = ownerAllowlist(process.env["EASIER_CONTAINER_RUNTIME_ALLOWLIST"]);
 
   const uploadRelease = async (appId: string, release: ReleaseRecord, files: DeployFiles) => {
     if (!s3) return;
@@ -189,7 +199,9 @@ export function createDeployPipeline(
           "Server apps are in limited preview in this environment. Deploy prebuilt static files for now.",
         );
       }
-      if (dynamic && lambdaRuntime && releaseDbEngine(app, files) === "sqlite") {
+      const usesSqlite = dynamic && releaseDbEngine(app, files) === "sqlite";
+      const container = Boolean(usesSqlite && lambdaRuntime && containerRuntime && containerAllowed(app));
+      if (usesSqlite && lambdaRuntime && !container) {
         throw new DomainError(
           "persistent_storage_unavailable",
           422,
@@ -207,11 +219,20 @@ export function createDeployPipeline(
       const envSchemaText = envSchemaFile ? fileText(envSchemaFile) : null;
       const parsedEnvSchema = envSchemaText ? parseEnvSchema(envSchemaText) : undefined;
 
+      // A container app holds a capacity slot from its first deploy on (409 when none is left).
+      if (container) await containerRuntime!.reserveCapacity(app);
+
       // Stage → upload → activate: the app never points at a release whose artifacts are missing.
-      const release = await store.releases.create(app, actor, files, { actorType, parsedEnvSchema, manifest });
+      const release = await store.releases.create(app, actor, files, {
+        actorType,
+        parsedEnvSchema,
+        manifest,
+        ...(container ? { serverTier: "container" as const } : {}),
+      });
       if (dynamic && lambdaRuntime) {
         try {
-          // The app keeps serving its current release until the build is deployed (see LambdaRuntime).
+          // The app keeps serving its current release until the build is deployed (see LambdaRuntime and
+          // ContainerRuntime).
           return { app, release, build: await lambdaRuntime.startBuild(app, release, files, actor, actorType) };
         } catch (err) {
           await store.releases
@@ -225,7 +246,10 @@ export function createDeployPipeline(
         await uploadRelease(app.id, release, files);
         // An older release still building must not go live after this one.
         if (lambdaRuntime) await lambdaRuntime.supersedeOlder(app.id, Number(release.seq_num));
-        updated = await store.releases.activate(app, release, actor, actorType, "deployed");
+        // A container app leaving the container tier: its task stops once this commits.
+        updated = await store.releases.activate(app, release, actor, actorType, "deployed", (tx) =>
+          containerRuntime ? containerRuntime.leaveTierInTx(tx, app.id, actor) : Promise.resolve(),
+        );
       } catch (err) {
         // Never leave a half-published release behind as a rollback target.
         await store.releases
@@ -234,6 +258,7 @@ export function createDeployPipeline(
         throw err;
       }
 
+      containerRuntime?.kick();
       sse.broadcast({ type: "route.upsert", route: store.dataplane.routeRecord(updated) }, updated.env_id);
       sse.broadcast({ type: "acl.upsert", acl: await store.dataplane.aclRecord(updated) }, updated.env_id);
       // Activation rewrote the runtime config from the release's env schema.

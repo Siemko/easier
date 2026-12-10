@@ -69,6 +69,39 @@ Parameters:
     Description: >-
       With DynamicRuntime=lambda: comma-separated app-owner emails allowed to deploy server apps, or "*" for everyone.
       Empty allows nobody (and is rejected when DynamicRuntime=lambda).
+  RuntimeShimVersion:
+    Type: String
+    Default: ""
+    AllowedPattern: '^$|^[0-9]+\.[0-9]+\.[0-9]+$'
+    Description: >-
+      Runtime shim every server app build is wrapped with (pushed to the data plane's runtime-shim repository as
+      runtime-shim-<version>); recorded on each build. Empty leaves the builder's default. ContainerRuntime=ecs needs
+      0.2.0 or later.
+  ContainerRuntime:
+    Type: String
+    Default: disabled
+    AllowedValues: ["disabled", "ecs"]
+    Description: >-
+      "ecs" runs server apps using SQLite as one ECS Fargate task each, with their data on the data plane's EFS
+      (requires DynamicRuntime=lambda, which builds them). "disabled" refuses them (422).
+  ContainerRuntimeAllowlist:
+    Type: String
+    Default: ""
+    Description: >-
+      With ContainerRuntime=ecs: comma-separated app-owner emails allowed to deploy apps using SQLite, or "*" for
+      everyone. Empty allows nobody (and is rejected when ContainerRuntime=ecs).
+  AppComputeSecurityGroupId:
+    Type: String
+    Default: ""
+    Description: With ContainerRuntime=ecs, the data plane's output AppComputeSecurityGroupId.
+  AppServiceNamespaceId:
+    Type: String
+    Default: ""
+    Description: With ContainerRuntime=ecs, the data plane's output AppServiceNamespaceId (Cloud Map).
+  EfsFileSystemId:
+    Type: String
+    Default: ""
+    Description: With ContainerRuntime=ecs, the data plane's output EfsFileSystemId.
 
 Rules:
   LambdaRuntimeNeedsExternalId:
@@ -81,11 +114,28 @@ Rules:
     Assertions:
       - Assert: !Not [!Equals [!Ref DynamicRuntimeAllowlist, ""]]
         AssertDescription: DynamicRuntime=lambda requires DynamicRuntimeAllowlist (owner emails, or "*" for everyone)
+  ContainerRuntimeNeedsLambdaAndDataPlane:
+    RuleCondition: !Equals [!Ref ContainerRuntime, "ecs"]
+    Assertions:
+      - Assert: !Equals [!Ref DynamicRuntime, "lambda"]
+        AssertDescription: ContainerRuntime=ecs requires DynamicRuntime=lambda (container apps use its builder)
+      - Assert: !Not [!Equals [!Ref ContainerRuntimeAllowlist, ""]]
+        AssertDescription: ContainerRuntime=ecs requires ContainerRuntimeAllowlist (owner emails, or "*" for everyone)
+      - Assert: !And
+          - !Not [!Equals [!Ref AppComputeSecurityGroupId, ""]]
+          - !Not [!Equals [!Ref AppServiceNamespaceId, ""]]
+          - !Not [!Equals [!Ref EfsFileSystemId, ""]]
+        AssertDescription: ContainerRuntime=ecs requires AppComputeSecurityGroupId, AppServiceNamespaceId and EfsFileSystemId
+      # The control plane also refuses to start unless the version is at least 0.2.0.
+      - Assert: !Not [!Contains [["", "0.0.0", "0.1.0"], !Ref RuntimeShimVersion]]
+        AssertDescription: ContainerRuntime=ecs requires RuntimeShimVersion 0.2.0 or later
 
 Conditions:
   HasHttpsCert: !Not [!Equals [!Ref CertificateArn, ""]]
   HasSmokeToken: !Not [!Equals [!Ref SmokeTokenSecretArn, ""]]
   EnableLambdaRuntime: !Equals [!Ref DynamicRuntime, "lambda"]
+  EnableContainerRuntime: !Equals [!Ref ContainerRuntime, "ecs"]
+  HasRuntimeShimVersion: !Not [!Equals [!Ref RuntimeShimVersion, ""]]
   HasTaskSecrets: !Or [!Condition HasSmokeToken, !Condition EnableLambdaRuntime]
 
 Resources:
@@ -379,6 +429,47 @@ Resources:
               - EnableLambdaRuntime
               - Name: EASIER_APP_BOUNDARY_ARN
                 Value: !Sub "arn:aws:iam::${AWS::AccountId}:policy/EasierAppPermissionsBoundary-${EnvId}"
+              - !Ref AWS::NoValue
+            - !If
+              - HasRuntimeShimVersion
+              - Name: EASIER_RUNTIME_SHIM_VERSION
+                Value: !Ref RuntimeShimVersion
+              - !Ref AWS::NoValue
+            # SQLite apps on ECS Fargate + EFS, through the same data-plane role (see container-runtime.ts).
+            - !If
+              - EnableContainerRuntime
+              - Name: EASIER_CONTAINER_RUNTIME
+                Value: "ecs"
+              - !Ref AWS::NoValue
+            - !If
+              - EnableContainerRuntime
+              - Name: EASIER_CONTAINER_RUNTIME_ALLOWLIST
+                Value: !Ref ContainerRuntimeAllowlist
+              - !Ref AWS::NoValue
+            - !If
+              - EnableContainerRuntime
+              - Name: EASIER_ECS_CLUSTER
+                Value: !Ref EcsClusterName
+              - !Ref AWS::NoValue
+            - !If
+              - EnableContainerRuntime
+              - Name: EASIER_CONTAINER_SUBNETS
+                Value: !Join [",", !Ref PublicSubnets]
+              - !Ref AWS::NoValue
+            - !If
+              - EnableContainerRuntime
+              - Name: EASIER_CONTAINER_SECURITY_GROUP
+                Value: !Ref AppComputeSecurityGroupId
+              - !Ref AWS::NoValue
+            - !If
+              - EnableContainerRuntime
+              - Name: EASIER_CONTAINER_NAMESPACE_ID
+                Value: !Ref AppServiceNamespaceId
+              - !Ref AWS::NoValue
+            - !If
+              - EnableContainerRuntime
+              - Name: EASIER_EFS_FILE_SYSTEM_ID
+                Value: !Ref EfsFileSystemId
               - !Ref AWS::NoValue
           Secrets: !If
             - HasTaskSecrets

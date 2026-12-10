@@ -110,3 +110,15 @@ func TestSyncEventsInvalidateCachedSecrets(t *testing.T) {
 		t.Fatal("expected decode error for malformed app.secrets payload")
 	}
 }
+
+func TestContainerRouteFields(t *testing.T) {
+	s := NewStore()
+	mustApply(t, s, "route.upsert", `{"route": {
+		"app_id": "app_c", "slug": "c", "hostname": "c.example.com", "runtime_tier": "container", "state": "active",
+		"container_host": "app-abc.easier-hosted-dev.internal:8088", "container_state": "running", "serving_token": "tok"
+	}}`)
+	r, ok := s.RouteForHost("c.example.com")
+	if !ok || r.ContainerHost != "app-abc.easier-hosted-dev.internal:8088" || r.ContainerState != "running" || r.ServingToken != "tok" {
+		t.Fatalf("route %+v ok=%v", r, ok)
+	}
+}

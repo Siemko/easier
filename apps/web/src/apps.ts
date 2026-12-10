@@ -200,3 +200,37 @@ export async function waitForBuild(
   }
   return { ok: false, message: "still building after 20 minutes" };
 }
+
+/** What a container app's task is doing (status API `runtime`, apps with persistent storage on ECS). */
+export interface ContainerRuntimeState {
+  readonly kind: "container";
+  readonly state: "stopped" | "updating" | "running" | "restarting" | "failed";
+  readonly pending_op?: string | null;
+  readonly last_error?: string | null;
+  /** Editors only. */
+  readonly log_tail?: string | null;
+  readonly diagnostics?: unknown;
+  readonly serving_release?: { readonly id: string; readonly seq_num: number } | null;
+  readonly maintenance_hold?: boolean;
+}
+
+/** The dashboard's banner for a container app, or null when there is nothing to say. */
+export function containerBanner(
+  runtime: ContainerRuntimeState | null | undefined,
+): { readonly tone: "info" | "err"; readonly text: string } | null {
+  if (!runtime) return null;
+  const error = runtime.last_error ?? "";
+  if (runtime.maintenance_hold) {
+    return { tone: "info", text: "Under maintenance: an operator stopped this app; deploys wait until they are done." };
+  }
+  switch (runtime.state) {
+    case "updating":
+      return { tone: "info", text: "Updating: the app is unavailable until its new version is running." };
+    case "restarting":
+      return { tone: "info", text: "Restarting: the app's task stopped and is starting again." };
+    case "failed":
+      return { tone: "err", text: `The app is unavailable${error ? `: ${error}` : "."}` };
+    default:
+      return error ? { tone: runtime.state === "running" ? "info" : "err", text: error } : null;
+  }
+}

@@ -4,6 +4,18 @@ import { groupGrantsByApp, type AppGrantRow, type Apps } from "./apps.ts";
 import type { Connectors } from "./connectors.ts";
 import { mapAppRow, type AppRecord, type ConnectorRecord } from "./records.ts";
 
+/** Where the IAP reaches a container app: its proxy sidecar, through the environment's Cloud Map namespace. */
+export function containerHost(app: Pick<AppRecord, "short_id" | "env_id">): string {
+  return `app-${app.short_id}.easier-${app.env_id}.internal:8088`;
+}
+
+const ROUTE_CONTAINER_STATES = new Set(["running", "updating", "restarting", "failed"]);
+
+/** A container app not served by a task (e.g. under a maintenance hold) shows the "updating" page. */
+function routeContainerState(state: string): NonNullable<IapRouteRecord["container_state"]> {
+  return (ROUTE_CONTAINER_STATES.has(state) ? state : "updating") as NonNullable<IapRouteRecord["container_state"]>;
+}
+
 /** Builds the route/ACL records the IAP consumes, individually and as an environment snapshot. */
 export class DataPlane {
   constructor(
@@ -24,8 +36,15 @@ export class DataPlane {
       spa_fallback: app.spa_fallback,
       state: app.state,
       owner_email: app.owner_email,
-      // The IAP invokes the function whenever an ARN is present; a static release must be served from S3 instead.
-      lambda_arn: app.runtime_tier !== "static" && app.lambda_arn ? app.lambda_arn : undefined,
+      // The IAP invokes the function whenever an ARN is present; any other release must be served by its own tier.
+      lambda_arn: app.runtime_tier === "serverless" && app.lambda_arn ? app.lambda_arn : undefined,
+      ...(app.runtime_tier === "container"
+        ? {
+            container_host: containerHost(app),
+            container_state: routeContainerState(app.container_state),
+            serving_token: app.container_token || undefined,
+          }
+        : {}),
       webhooks: manifest.webhooks ?? [],
       crons: manifest.crons ?? [],
     };

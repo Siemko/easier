@@ -4,9 +4,12 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ContainerBuildStatus } from "@easier/aws-reconciler";
+import { ContainerRuntime } from "./container-runtime.ts";
 import { LambdaRuntime, type FunctionSpec, type RuntimeAws } from "./lambda-runtime.ts";
 import { IapSseHub } from "./sse.ts";
+import type { PostgresAdapter } from "./db/adapter.ts";
 import { ControlPlaneStore, type UserRecord } from "./store/index.ts";
+import { FakeBuilder, FakeEcs, SHIM_REPO, SQLITE_SERVER } from "./testing/fake-ecs.ts";
 
 // Opt-in: runs the store against a disposable Postgres, e.g.
 //   EASIER_TEST_DATABASE_URL=postgres://postgres:test@localhost:55432/easier bun test
@@ -173,6 +176,111 @@ describe.skipIf(!databaseUrl)("ControlPlaneStore on Postgres", () => {
         seq_num: 1,
         status: "succeeded",
       });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("container capacity: concurrent reservations never exceed the caps", async () => {
+    const admin = new SQL(databaseUrl!);
+    await admin.unsafe("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+    await admin.close();
+
+    const dir = mkdtempSync(join(tmpdir(), "easier-pg-test-"));
+    try {
+      const open = () =>
+        ControlPlaneStore.open({ dbPath: ":memory:", databaseUrl, storageDir: dir, defaultEnvId: "pg-env" });
+      const [a, b] = [await open(), await open()];
+      const alice = await a.users.upsert("alice@acme.com");
+      const bob = await a.users.upsert("bob@acme.com");
+      const apps = await Promise.all(
+        [
+          ...Array.from({ length: 6 }, (_, i) => [alice, `alice-${i}`] as const),
+          [bob, "bob-0"] as const,
+          [bob, "bob-1"] as const,
+        ].map(async ([owner, slug]) => (await a.apps.createOrGet(owner, slug)).app),
+      );
+      const limits = { perEnvironment: 4, perOwner: 3 };
+      const results = await Promise.all(
+        apps.map((app, i) =>
+          (i % 2 ? a : b).containerServices.reserveCapacity(app.id, "pg-env", app.owner_email, limits),
+        ),
+      );
+      const reserved = apps.filter((_, i) => results[i]!.reserved);
+      expect(reserved).toHaveLength(4);
+      expect(reserved.filter((app) => app.owner_email === "alice@acme.com").length).toBeLessThanOrEqual(3);
+      // Asking again for an app that holds a slot keeps it.
+      expect(
+        (await a.containerServices.reserveCapacity(reserved[0]!.id, "pg-env", reserved[0]!.owner_email, limits))
+          .reserved,
+      ).toBe(true);
+      await Promise.all([a, b].map((s) => (s.db as PostgresAdapter).close()));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("two control-plane processes racing on one container rollout register, start and activate it once", async () => {
+    const admin = new SQL(databaseUrl!);
+    await admin.unsafe("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+    await admin.close();
+
+    const dir = mkdtempSync(join(tmpdir(), "easier-pg-test-"));
+    try {
+      const open = () =>
+        ControlPlaneStore.open({ dbPath: ":memory:", databaseUrl, storageDir: dir, defaultEnvId: "pg-env" });
+      const [a, b] = [await open(), await open()];
+      const clock = { now: Date.now() };
+      const ecs = new FakeEcs(clock);
+      const builder = new FakeBuilder();
+      const lambda = new LambdaRuntime(a, new IapSseHub(a.db), builder, {
+        envId: "pg-env",
+        ecrRepositoryUri: "ecr/apps",
+        runtimeShimVersion: "0.2.0",
+        runtimeShimRepositoryUri: SHIM_REPO,
+      });
+      const settings = { envId: "pg-env", shimRepositoryUri: SHIM_REPO, capacity: { perEnvironment: 25, perOwner: 3 } };
+      const runtimes = [a, b].map(
+        (s) => new ContainerRuntime(s, new IapSseHub(s.db), ecs, settings, { now: () => clock.now }),
+      );
+
+      const alice = await a.users.upsert("alice@acme.com");
+      const { app } = await a.apps.createOrGet(alice, "pg-sqlite");
+      const files = { "server.ts": new TextEncoder().encode(SQLITE_SERVER) };
+      await runtimes[0]!.reserveCapacity(app);
+      const release = await a.releases.create(app, alice, files, { actorType: "human", serverTier: "container" });
+      await lambda.startBuild(app, release, files, alice, "human");
+      builder.finish(release.id, "SUCCEEDED");
+      await lambda.tick();
+      await lambda.idle();
+
+      for (let round = 0; round < 8; round++) {
+        await Promise.all(runtimes.map((r) => r.tick()));
+        await Promise.all(runtimes.map((r) => r.idle()));
+        ecs.advance();
+        clock.now += 5_000;
+      }
+      expect(ecs.calls.filter((c) => c.startsWith("Register"))).toHaveLength(1);
+      expect(ecs.calls.filter((c) => c.startsWith("CreateService"))).toHaveLength(1);
+      const live = (await b.apps.getById(app.id))!;
+      expect(live.active_release_id).toBe(release.id);
+      expect(live.container_state).toBe("running");
+      expect((await a.builds.get(release.id))!.status).toBe("succeeded");
+      expect((await a.audit.listAppLogs(app.id, 50)).filter((e) => e.event_type === "app.deployed")).toHaveLength(1);
+      const row = (await a.containerServices.get(app.id))!;
+      expect([row.phase, row.capacity_reserved, row.applied_op_gen]).toEqual(["steady", 1, row.op_gen]);
+
+      // A stop pre-empting from the other process wins over the lease holder's later writes.
+      await b.containerServices.preemptStop(b.db, app.id, { id: alice.id, type: "human" });
+      for (let round = 0; round < 6; round++) {
+        await Promise.all(runtimes.map((r) => r.tick()));
+        await Promise.all(runtimes.map((r) => r.idle()));
+        ecs.advance();
+        clock.now += 5_000;
+      }
+      const stopped = (await a.containerServices.get(app.id))!;
+      expect([stopped.phase, stopped.desired_count, stopped.capacity_reserved]).toEqual(["idle", 0, 0]);
+      await Promise.all([a, b].map((s) => (s.db as PostgresAdapter).close()));
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

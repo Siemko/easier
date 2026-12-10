@@ -1,0 +1,214 @@
+package proxy
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"html"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"sync"
+	"time"
+
+	"github.com/Siemko/easier/services/iap/internal/state"
+)
+
+const (
+	// containerTargetHeader tells the app's proxy sidecar which app and task definition revision the request is for.
+	containerTargetHeader = "X-Easier-Target"
+	// containerMarkerHeader is set by the sidecar only on rejections made before forwarding (wrong app, stale token):
+	// the app never saw the request, so retrying it is safe.
+	containerMarkerHeader = "X-Easier-Sidecar"
+	containerDialTimeout  = 2 * time.Second
+)
+
+var errSidecarMismatch = errors.New("the task doesn't serve this app revision (yet)")
+
+// containerPool holds one app's connections to its sidecar. Requests that may be replayed (GET, HEAD, OPTIONS) reuse
+// connections; every other method gets a fresh connection each time (keep-alives disabled): Go's transport only
+// re-sends a request it already wrote when the connection was reused, and it considers any request carrying an
+// Idempotency-Key or X-Idempotency-Key header replayable, whatever its method.
+type containerPool struct {
+	host  string
+	reuse *http.Transport
+	fresh *http.Transport
+}
+
+func newContainerTransport(dial func(ctx context.Context, network, addr string) (net.Conn, error), keepAlive bool) *http.Transport {
+	return &http.Transport{
+		Proxy:               nil,
+		DialContext:         dial,
+		DisableKeepAlives:   !keepAlive,
+		DisableCompression:  true,
+		MaxIdleConnsPerHost: 32,
+		// Shorter than the sidecar's idle timeout, so the IAP closes idle connections first.
+		IdleConnTimeout: 60 * time.Second,
+	}
+}
+
+type containerPools struct {
+	mu    sync.Mutex
+	pools map[string]*containerPool
+	dial  func(ctx context.Context, network, addr string) (net.Conn, error)
+}
+
+func newContainerPools() *containerPools {
+	return &containerPools{
+		pools: map[string]*containerPool{},
+		dial:  (&net.Dialer{Timeout: containerDialTimeout, KeepAlive: 30 * time.Second}).DialContext,
+	}
+}
+
+// get returns the app's pool for host, replacing one built for an older host.
+func (p *containerPools) get(appID, host string) *containerPool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	pool := p.pools[appID]
+	if pool != nil && pool.host == host {
+		return pool
+	}
+	if pool != nil {
+		pool.reuse.CloseIdleConnections()
+	}
+	pool = &containerPool{
+		host:  host,
+		reuse: newContainerTransport(p.dial, true),
+		fresh: newContainerTransport(p.dial, false),
+	}
+	p.pools[appID] = pool
+	return pool
+}
+
+func (p *containerPools) closeIdle() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, pool := range p.pools {
+		pool.reuse.CloseIdleConnections()
+	}
+}
+
+func replayable(method string) bool {
+	return method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions
+}
+
+func isDialError(err error) bool {
+	var op *net.OpError
+	return errors.As(err, &op) && op.Op == "dial"
+}
+
+// RoundTrip sends the request; a replayable one without a body is sent exactly once more, after evicting idle
+// connections (so the host is resolved again), when the sidecar rejected it before forwarding or the dial failed.
+func (pool *containerPool) RoundTrip(req *http.Request) (*http.Response, error) {
+	if !replayable(req.Method) {
+		return pool.fresh.RoundTrip(req)
+	}
+	res, err := pool.reuse.RoundTrip(req)
+	mismatch := err == nil && res.Header.Get(containerMarkerHeader) != ""
+	if !mismatch && !(err != nil && isDialError(err)) {
+		return res, err
+	}
+	if req.Body != nil && req.Body != http.NoBody {
+		return res, err
+	}
+	if mismatch {
+		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 64<<10))
+		_ = res.Body.Close()
+	}
+	pool.reuse.CloseIdleConnections()
+	return pool.reuse.RoundTrip(req)
+}
+
+// dispatchContainer serves a container app (a SQLite app on ECS) through its proxy sidecar, or the page matching
+// what the app is doing.
+func (s *Server) dispatchContainer(w http.ResponseWriter, r *http.Request, route state.RouteRecord) {
+	switch route.ContainerState {
+	case "updating":
+		containerPage(w, http.StatusServiceUnavailable, 30, "Updating "+route.Slug,
+			"A new version of this app is starting. This page refreshes on its own.")
+		return
+	case "restarting":
+		restartingPage(w, route)
+		return
+	case "failed":
+		containerPage(w, http.StatusServiceUnavailable, 0, route.Slug+" is unavailable",
+			"This app couldn't start. Its owner can see why in the Easier dashboard.")
+		return
+	}
+	if route.ContainerHost == "" || route.ServingToken == "" {
+		containerPage(w, http.StatusServiceUnavailable, 30, "Updating "+route.Slug,
+			"This app is starting. This page refreshes on its own.")
+		return
+	}
+	if r.Method == http.MethodTrace {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	pool := s.containers.get(route.AppID, route.ContainerHost)
+	upstream := &url.URL{Scheme: "http", Host: route.ContainerHost}
+	target := route.AppID + "." + route.ServingToken
+	rp := &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(upstream)
+			pr.Out.Host = pr.In.Host
+			// Rewrite drops X-Forwarded-*; the app sees what reached the IAP, as on Lambda.
+			for _, h := range []string{"X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto"} {
+				if v, ok := pr.In.Header[h]; ok {
+					pr.Out.Header[h] = v
+				}
+			}
+			pr.Out.Header.Set(containerTargetHeader, target)
+		},
+		Transport:     pool,
+		FlushInterval: -1,
+		ModifyResponse: func(res *http.Response) error {
+			// A pre-forward rejection still there after the retry (or of a request that can't be retried).
+			if res.Header.Get(containerMarkerHeader) != "" {
+				return errSidecarMismatch
+			}
+			return nil
+		},
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			switch {
+			case errors.Is(err, context.Canceled):
+			case errors.Is(err, errSidecarMismatch):
+				w.Header().Set("Retry-After", "1")
+				w.Header().Set("Cache-Control", "no-store")
+				http.Error(w, "app is updating, try again", http.StatusServiceUnavailable)
+			case isDialError(err):
+				// Typically ECS replacing a crashed task; the control plane sets the real state on its next pass.
+				restartingPage(w, route)
+			default:
+				// The request may have reached the app: never replayed.
+				log.Printf("[iap] container request to %s failed: %v", route.AppID, err)
+				w.Header().Set("Cache-Control", "no-store")
+				http.Error(w, "upstream service unavailable", http.StatusBadGateway)
+			}
+		},
+	}
+	rp.ServeHTTP(w, r)
+}
+
+func restartingPage(w http.ResponseWriter, route state.RouteRecord) {
+	containerPage(w, http.StatusServiceUnavailable, 5, route.Slug+" is restarting",
+		"The app is starting again. This page refreshes on its own.")
+}
+
+func containerPage(w http.ResponseWriter, status, refreshSeconds int, title, message string) {
+	h := w.Header()
+	h.Set("Content-Type", "text/html; charset=utf-8")
+	h.Set("Cache-Control", "no-store")
+	refresh := ""
+	if refreshSeconds > 0 {
+		h.Set("Retry-After", fmt.Sprint(refreshSeconds))
+		refresh = fmt.Sprintf(`<meta http-equiv="refresh" content="%d">`, refreshSeconds)
+	}
+	w.WriteHeader(status)
+	_, _ = fmt.Fprintf(w, `<!doctype html><html><head><meta charset="utf-8">%s<title>%s</title></head>`+
+		`<body style="font-family:system-ui,sans-serif;max-width:32rem;margin:4rem auto;padding:0 1rem">`+
+		`<h1>%s</h1><p>%s</p></body></html>`,
+		refresh, html.EscapeString(title), html.EscapeString(title), html.EscapeString(message))
+}

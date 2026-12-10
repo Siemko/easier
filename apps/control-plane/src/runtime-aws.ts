@@ -7,6 +7,7 @@ import {
   type StsAssumeRoleError,
 } from "@easier/aws-reconciler";
 import { Cause, Effect, Exit } from "effect";
+import type { ContainerAws, ContainerRuntimeConfig } from "./container-runtime.ts";
 import { ConcurrentChange, type LambdaRuntimeConfig, type RuntimeAws } from "./lambda-runtime.ts";
 
 async function run<A>(effect: Effect.Effect<A, ReconcileError | StsAssumeRoleError>): Promise<A> {
@@ -53,5 +54,94 @@ export function createRuntimeAws(config: LambdaRuntimeConfig): RuntimeAws {
         }),
       ),
     deployFunction: (spec, fence) => run(reconciler.deployLambdaImage({ env, ...spec, beforeMutation: fence })),
+  };
+}
+
+/** IAM needs a few seconds before ECS can assume a role it just created. */
+const ROLE_PROPAGATION_MS = 10_000;
+
+/** The container runtime's AWS operations, performed by the aws-reconciler as the environment's control-plane role. */
+export function createContainerAws(config: ContainerRuntimeConfig): ContainerAws {
+  const reconciler = Effect.runSync(AwsReconciler.pipe(Effect.provide(AwsReconcilerLive)));
+  const env: EnvironmentCredentials = {
+    accountId: config.accountId,
+    region: config.region,
+    roleArn: config.envRoleArn,
+    externalId: config.envExternalId,
+  };
+  const fileSystemArn = `arn:aws:elasticfilesystem:${config.region}:${config.accountId}:file-system/${config.fileSystemId}`;
+  const cluster = config.cluster;
+  return {
+    async ensureAppResources(input, fence) {
+      await run(reconciler.ensureLogGroup({ env, logGroupName: input.logGroupName, beforeMutation: fence }));
+      const ap = await run(
+        reconciler.ensureAppAccessPoint({
+          env,
+          appId: input.appId,
+          fileSystemId: config.fileSystemId,
+          accessPointId: input.accessPointId || undefined,
+          beforeMutation: fence,
+        }),
+      );
+      const role = await run(
+        reconciler.ensureAppTaskRole({
+          env,
+          roleName: input.roleName,
+          appId: input.appId,
+          accountId: config.accountId,
+          permissionsBoundaryArn: config.appBoundaryArn,
+          fileSystemArn,
+          accessPointArn: ap.accessPointArn,
+          beforeMutation: fence,
+        }),
+      );
+      if (role.created) await Bun.sleep(ROLE_PROPAGATION_MS);
+      const discovery = input.discoveryServiceArn
+        ? { serviceArn: input.discoveryServiceArn }
+        : await run(
+            reconciler.ensureAppDiscoveryService({
+              env,
+              appId: input.appId,
+              name: input.discoveryName,
+              namespaceId: config.namespaceId,
+              beforeMutation: fence,
+            }),
+          );
+      return { accessPointId: ap.accessPointId, taskRoleArn: role.roleArn, discoveryServiceArn: discovery.serviceArn };
+    },
+    registerTaskDefinition: (input, fence) =>
+      run(
+        reconciler.registerAppTaskDefinition({
+          env,
+          spec: {
+            ...input,
+            region: config.region,
+            executionRoleArn: config.executionRoleArn,
+            fileSystemId: config.fileSystemId,
+            cpu: 256,
+            memoryMiB: 512,
+          },
+          beforeMutation: fence,
+        }),
+      ),
+    ensureService: (input, fence) =>
+      run(
+        reconciler.ensureAppEcsService({
+          env,
+          cluster,
+          subnets: config.subnets,
+          securityGroups: [config.securityGroupId],
+          ...input,
+          beforeMutation: fence,
+        }),
+      ),
+    updateService: (input, fence) =>
+      run(reconciler.updateAppEcsService({ env, cluster, ...input, beforeMutation: fence })),
+    describeService: (serviceName) => run(reconciler.describeAppEcsService({ env, cluster, serviceName })),
+    listTasks: (serviceName) => run(reconciler.listAppEcsTasks({ env, cluster, serviceName })),
+    stopTask: (taskArn, reason, fence) =>
+      run(reconciler.stopAppEcsTask({ env, cluster, taskArn, reason, beforeMutation: fence })),
+    getLogTail: (logGroupName, logStreamName) =>
+      run(reconciler.getBuildLogTail({ env, logGroupName, logStreamName, lines: 100 })),
   };
 }

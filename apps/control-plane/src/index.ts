@@ -1,13 +1,15 @@
 import { join, resolve } from "node:path";
+import { ContainerRuntime, loadContainerRuntimeConfig } from "./container-runtime.ts";
 import { LambdaRuntime, loadLambdaRuntimeConfig } from "./lambda-runtime.ts";
 import { LIMITS } from "./limits.ts";
-import { createRuntimeAws } from "./runtime-aws.ts";
+import { createContainerAws, createRuntimeAws } from "./runtime-aws.ts";
 import { createControlPlaneHandler } from "./server.ts";
 import { parseSmokeCredential, SMOKE_EMAIL, syncSmokeAccount } from "./smoke-account.ts";
 import { IapSseHub } from "./sse.ts";
 import { ControlPlaneStore } from "./store/index.ts";
 
 export { createControlPlaneHandler } from "./server.ts";
+export { ContainerRuntime } from "./container-runtime.ts";
 export { LambdaRuntime } from "./lambda-runtime.ts";
 export { IapSseHub } from "./sse.ts";
 export { ControlPlaneStore } from "./store/index.ts";
@@ -20,8 +22,10 @@ if (import.meta.main) {
   const appDomain = process.env["EASIER_APP_DOMAIN"] ?? "localhost";
   const s3Bucket = process.env["EASIER_S3_BUCKET"] || undefined;
   let lambdaConfig: ReturnType<typeof loadLambdaRuntimeConfig>;
+  let containerConfig: ReturnType<typeof loadContainerRuntimeConfig>;
   try {
     lambdaConfig = loadLambdaRuntimeConfig(process.env);
+    containerConfig = loadContainerRuntimeConfig(process.env, lambdaConfig);
   } catch (err) {
     console.error(`refusing to start: ${(err as Error).message}`);
     process.exit(1);
@@ -49,7 +53,14 @@ if (import.meta.main) {
     ? new LambdaRuntime(store, sse, createRuntimeAws(lambdaConfig), lambdaConfig)
     : undefined;
   lambdaRuntime?.start();
-  const handler = createControlPlaneHandler(store, sse, { iapPort, webOrigin }, lambdaRuntime);
+  const containerRuntime =
+    containerConfig && lambdaRuntime
+      ? new ContainerRuntime(store, sse, createContainerAws(containerConfig), containerConfig, {
+          stopBuilds: (ids) => lambdaRuntime.stopBuildsById(ids),
+        })
+      : undefined;
+  containerRuntime?.start();
+  const handler = createControlPlaneHandler(store, sse, { iapPort, webOrigin }, lambdaRuntime, containerRuntime);
 
   const server = Bun.serve({
     port,
@@ -58,7 +69,7 @@ if (import.meta.main) {
     maxRequestBodySize: LIMITS.serverRequestBytes,
   });
   console.log(
-    `easier control-plane listening on http://localhost:${port} (db=${store.db.kind}, storage=${store.storageDir}, control_docs=${s3Bucket ? `s3://${s3Bucket}/control` : "fs"}, server_runtime=${lambdaConfig ? "lambda" : "local"})`,
+    `easier control-plane listening on http://localhost:${port} (db=${store.db.kind}, storage=${store.storageDir}, control_docs=${s3Bucket ? `s3://${s3Bucket}/control` : "fs"}, server_runtime=${lambdaConfig ? "lambda" : "local"}${containerConfig ? "+ecs" : ""})`,
   );
 
   let shuttingDown = false;
@@ -71,7 +82,7 @@ if (import.meta.main) {
       // 1. Close IAP streams first so they reconnect right away, to a task that is not draining.
       await sse.stop(2_000);
       // Stop starting build/function work; leases of work cut short expire and another task resumes it.
-      await lambdaRuntime?.stop(3_000);
+      await Promise.all([lambdaRuntime?.stop(3_000), containerRuntime?.stop(3_000)]);
       // 2. Let in-flight requests finish.
       const drained = await Promise.race([server.stop().then(() => true), Bun.sleep(10_000).then(() => false)]);
       if (!drained) await server.stop(true);

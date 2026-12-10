@@ -174,6 +174,11 @@ export class PostgresAdapter implements DbAdapter {
     this.queries = pgQueries(this.sql);
   }
 
+  /** Closes the pool (tests opening several stores). */
+  close(): Promise<void> {
+    return this.sql.close();
+  }
+
   exec(statement: string): Promise<void> {
     this.scope.assertOutside();
     return this.queries.exec(statement);

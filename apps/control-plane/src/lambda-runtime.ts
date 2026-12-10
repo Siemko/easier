@@ -28,6 +28,10 @@ export interface LambdaRuntimeConfig {
   readonly ecrRepositoryUri: string;
   readonly dataBucket: string;
   readonly appBoundaryArn: string;
+  /** EASIER_RUNTIME_SHIM_VERSION: every build is wrapped with this shim ('' leaves the builder's default). */
+  readonly runtimeShimVersion: string;
+  /** Where runtime shim images are (the data plane's runtime-shim repository). */
+  readonly runtimeShimRepositoryUri: string;
 }
 
 /** Null unless `EASIER_DYNAMIC_RUNTIME=lambda`; throws when that mode is requested but not fully configured. */
@@ -49,6 +53,11 @@ export function loadLambdaRuntimeConfig(env: Record<string, string | undefined>)
   if (!accountId) throw new Error("EASIER_ENV_ROLE_ARN must be an IAM role ARN");
   const envId = env["EASIER_DEFAULT_ENV_ID"]!;
   if (envId === "local") throw new Error("EASIER_DYNAMIC_RUNTIME=lambda needs a real EASIER_DEFAULT_ENV_ID");
+  const runtimeShimVersion = env["EASIER_RUNTIME_SHIM_VERSION"] ?? "";
+  if (runtimeShimVersion && !/^\d+\.\d+\.\d+$/.test(runtimeShimVersion)) {
+    throw new Error("EASIER_RUNTIME_SHIM_VERSION must be a version like 0.2.0");
+  }
+  const ecrRepositoryUri = env["EASIER_ECR_REPOSITORY_URI"]!;
   return {
     envId,
     region: env["AWS_REGION"] || "eu-west-1",
@@ -56,9 +65,12 @@ export function loadLambdaRuntimeConfig(env: Record<string, string | undefined>)
     envRoleArn: roleArn,
     envExternalId: env["EASIER_ENV_EXTERNAL_ID"]!,
     buildProject: env["EASIER_BUILD_PROJECT"]!,
-    ecrRepositoryUri: env["EASIER_ECR_REPOSITORY_URI"]!,
+    ecrRepositoryUri,
     dataBucket: env["EASIER_S3_BUCKET"]!,
     appBoundaryArn: env["EASIER_APP_BOUNDARY_ARN"]!,
+    runtimeShimVersion,
+    runtimeShimRepositoryUri:
+      env["EASIER_RUNTIME_SHIM_REPOSITORY_URI"] || ecrRepositoryUri.replace(/\/apps$/, "/runtime-shim"),
   };
 }
 
@@ -78,7 +90,12 @@ export type Fence = () => Promise<void>;
 /** The AWS operations the runtime needs, all performed as the environment role (faked in tests). */
 export interface RuntimeAws {
   uploadBuildSource(key: string, body: Uint8Array): Promise<void>;
-  startBuild(input: { readonly appId: string; readonly releaseId: string; readonly sourceS3Key: string }): Promise<{
+  startBuild(input: {
+    readonly appId: string;
+    readonly releaseId: string;
+    readonly sourceS3Key: string;
+    readonly shimImage?: string;
+  }): Promise<{
     readonly buildId: string;
   }>;
   stopBuild(buildId: string): Promise<void>;
@@ -189,7 +206,8 @@ export class LambdaRuntime {
     private readonly store: ControlPlaneStore,
     private readonly sse: IapSseHub,
     private readonly aws: RuntimeAws,
-    private readonly config: Pick<LambdaRuntimeConfig, "envId" | "ecrRepositoryUri">,
+    private readonly config: Pick<LambdaRuntimeConfig, "envId" | "ecrRepositoryUri"> &
+      Partial<Pick<LambdaRuntimeConfig, "runtimeShimVersion" | "runtimeShimRepositoryUri">>,
     options: LambdaRuntimeOptions = {},
   ) {
     this.pollIntervalMs = options.pollIntervalMs ?? 5_000;
@@ -229,12 +247,25 @@ export class LambdaRuntime {
       throw new DomainError("dynamic_runtime_unavailable", 422, "Server apps can't run in this app's environment yet.");
     }
     const sourceS3Key = LambdaRuntime.buildSourceKey(app.id, release.id);
-    await this.store.builds.create(app.id, release.id);
+    // The control plane's configuration decides which runtime shim wraps the image, and the build records it.
+    const shimVersion = this.config.runtimeShimVersion ?? "";
+    const shimImage =
+      shimVersion && this.config.runtimeShimRepositoryUri
+        ? `${this.config.runtimeShimRepositoryUri}:runtime-shim-${shimVersion}`
+        : undefined;
+    await this.store.builds.create(app.id, release.id, shimImage ? shimVersion : "");
     let marked: { readonly started: boolean; readonly superseded: readonly string[] };
     let buildId: string;
     try {
       await this.aws.uploadBuildSource(sourceS3Key, createZip(files));
-      buildId = (await this.aws.startBuild({ appId: app.id, releaseId: release.id, sourceS3Key })).buildId;
+      buildId = (
+        await this.aws.startBuild({
+          appId: app.id,
+          releaseId: release.id,
+          sourceS3Key,
+          ...(shimImage ? { shimImage } : {}),
+        })
+      ).buildId;
       marked = await this.store.builds.markBuilding(release, buildId);
     } catch (err) {
       console.error(`[lambda-runtime] could not start the build of ${release.id}:`, err);
@@ -247,10 +278,20 @@ export class LambdaRuntime {
       actor.email,
       actorType,
       "app.build.started",
-      `Building release #${release.seq_num} for AWS Lambda`,
+      `Building release #${release.seq_num} for ${release.runtime_tier === "container" ? "Amazon ECS" : "AWS Lambda"}`,
       { release_id: release.id },
     );
     return (await this.store.builds.get(release.id))!;
+  }
+
+  /** Fails and stops every in-flight build of the app (a rollback decides what goes live). */
+  async supersedeAll(appId: string, reason: string): Promise<void> {
+    await this.stopBuilds(await this.store.builds.supersedeAll(appId, reason));
+  }
+
+  /** Best-effort stop of CodeBuild builds that are no longer wanted. */
+  stopBuildsById(buildIds: readonly string[]): Promise<void> {
+    return this.stopBuilds(buildIds);
   }
 
   /** A non-server release of `seqNum` goes live: older builds must not follow it, so they are failed and stopped. */
@@ -351,7 +392,8 @@ export class LambdaRuntime {
     await this.step("build polling", () => this.pollBuilds());
     await this.step("deploys", async () => {
       const now = Date.now();
-      for (const build of await this.store.builds.listByStatus(["deploying"])) {
+      // Container releases are rolled out by the ContainerRuntime.
+      for (const build of await this.store.builds.listDeploying("serverless")) {
         if (build.next_attempt_at <= now) this.launch(build.app_id, () => this.deployBuild(build.release_id));
       }
     });

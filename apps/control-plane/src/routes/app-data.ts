@@ -29,6 +29,7 @@ export function registerAppDataRoutes(router: AppRouter, ctx: AppContext): void 
       const result = await store.appConfig.setNonSensitive(app, session.user, session.actorType, vars);
       sse.broadcast({ type: "app.secrets", app_id: app.id }, app.env_id);
       ctx.lambdaRuntime?.kick();
+      ctx.containerRuntime?.kick();
       return jsonResponse({ ok: true, updated_keys: result.updatedKeys });
     } catch (err) {
       if (err instanceof DomainError && err.code === "sensitive_keys_require_human_channel") {
@@ -63,8 +64,10 @@ export function registerAppDataRoutes(router: AppRouter, ctx: AppContext): void 
     }
     const updatedKeys = await store.appConfig.setSecrets(app, session.user, secrets);
     sse.broadcast({ type: "app.secrets", app_id: app.id }, app.env_id);
-    // Functions read config and secrets from their environment; the reconcile loop updates (and retries) it.
+    // Functions and container tasks read config and secrets from their environment; the reconcile loops update (and
+    // retry) it.
     ctx.lambdaRuntime?.kick();
+    ctx.containerRuntime?.kick();
     return jsonResponse({ ok: true, updated_keys: updatedKeys });
   });
 

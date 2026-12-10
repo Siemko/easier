@@ -66,6 +66,7 @@ type Server struct {
 	keyring            *iapcrypto.Keyring
 	runtime            *iapruntime.Manager
 	connectorTransport *http.Transport
+	containers         *containerPools
 }
 
 // NewServer builds the IAP handler. An empty CronSecret or ConnectorSecret
@@ -88,6 +89,7 @@ func NewServer(cfg Config, store *state.Store, keyring *iapcrypto.Keyring) *Serv
 		keyring:            keyring,
 		runtime:            iapruntime.NewManager(cfg.StorageDir, cfg.S3Bucket, cfg.S3Client),
 		connectorTransport: newConnectorTransport(cfg.AllowPrivateProxy),
+		containers:         newContainerPools(),
 	}
 }
 
@@ -96,6 +98,7 @@ func NewServer(cfg Config, store *state.Store, keyring *iapcrypto.Keyring) *Serv
 func (s *Server) Close() {
 	s.runtime.StopAll()
 	s.connectorTransport.CloseIdleConnections()
+	s.containers.closeIdle()
 }
 
 // newConnectorTransport returns the shared transport for the connector proxy.
@@ -304,6 +307,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) dispatchApp(w http.ResponseWriter, r *http.Request, route state.RouteRecord) {
+	if route.RuntimeTier == "container" {
+		s.dispatchContainer(w, r, route)
+		return
+	}
 	if route.LambdaArn != "" && s.cfg.LambdaClient != nil {
 		if route.DBEngine == "sqlite" {
 			release, err := s.runtime.AcquireSQLiteSlot(r.Context(), route.AppID)

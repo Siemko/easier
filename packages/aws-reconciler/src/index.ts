@@ -22,11 +22,36 @@ import {
   UpdateFunctionConfigurationCommand,
   type FunctionConfiguration,
 } from "@aws-sdk/client-lambda";
+import { ECSClient } from "@aws-sdk/client-ecs";
+import { EFSClient } from "@aws-sdk/client-efs";
 import { PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
+import { ServiceDiscoveryClient } from "@aws-sdk/client-servicediscovery";
 import { AssumeRoleCommand, STSClient } from "@aws-sdk/client-sts";
 import { fromIni, fromTemporaryCredentials } from "@aws-sdk/credential-providers";
 import { Context, Data, Effect, Layer } from "effect";
 import type { DatabaseEngine, RuntimeTier } from "@easier/schema";
+import {
+  describeEcsServiceWith,
+  ensureAccessPointWith,
+  ensureDiscoveryServiceWith,
+  ensureEcsServiceWith,
+  ensureTaskRoleWith,
+  listServiceTasksWith,
+  registerTaskDefinitionWith,
+  stopTaskWith,
+  updateEcsServiceWith,
+  type AccessPointRef,
+  type AppTaskDefinitionSpec,
+  type EnsureAccessPointInput,
+  type EnsureDiscoveryServiceInput,
+  type EnsureEcsServiceInput,
+  type EnsureTaskRoleInput,
+  type ServiceObservation,
+  type TaskObservation,
+  type UpdateEcsServiceInput,
+} from "./containers.ts";
+
+export * from "./containers.ts";
 
 export class StsAssumeRoleError extends Data.TaggedError("StsAssumeRoleError")<{
   readonly roleArn: string;
@@ -75,6 +100,8 @@ export interface TriggerContainerBuildInput {
   readonly appId: string;
   readonly releaseId: string;
   readonly sourceS3Key: string;
+  /** Overrides the project's SHIM_IMAGE (the runtime shim image every app image is wrapped with). */
+  readonly shimImage?: string;
 }
 
 export interface GetContainerBuildsInput {
@@ -139,6 +166,15 @@ export interface DeployLambdaImageInput {
   readonly beforeMutation?: () => Promise<void>;
 }
 
+/** Inputs of the container-app operations, performed as the environment role. */
+type WithEnv<T> = T & { readonly env: EnvironmentCredentials };
+
+export interface EcsServiceRef {
+  readonly env: EnvironmentCredentials;
+  readonly cluster: string;
+  readonly serviceName: string;
+}
+
 export interface AwsReconcilerService {
   readonly verifyEnvironmentRole: (
     env: EnvironmentCredentials,
@@ -186,6 +222,57 @@ export interface AwsReconcilerService {
   readonly deployLambdaImage: (
     input: DeployLambdaImageInput,
   ) => Effect.Effect<{ readonly versionArn: string }, ReconcileError | StsAssumeRoleError>;
+
+  /** Creates (or keeps) a log group with the given retention. */
+  readonly ensureLogGroup: (
+    input: WithEnv<{ readonly logGroupName: string; readonly retentionDays?: number; readonly beforeMutation?: () => Promise<void> }>,
+  ) => Effect.Effect<void, ReconcileError | StsAssumeRoleError>;
+
+  /** The app's EFS access point (created once, idempotently), once it is available. */
+  readonly ensureAppAccessPoint: (
+    input: WithEnv<EnsureAccessPointInput>,
+  ) => Effect.Effect<AccessPointRef, ReconcileError | StsAssumeRoleError>;
+
+  /** The app's ECS task role, allowed on its own access point only. */
+  readonly ensureAppTaskRole: (
+    input: WithEnv<EnsureTaskRoleInput>,
+  ) => Effect.Effect<{ readonly roleArn: string; readonly created: boolean }, ReconcileError | StsAssumeRoleError>;
+
+  readonly ensureAppDiscoveryService: (
+    input: WithEnv<EnsureDiscoveryServiceInput>,
+  ) => Effect.Effect<{ readonly serviceArn: string }, ReconcileError | StsAssumeRoleError>;
+
+  readonly registerAppTaskDefinition: (
+    input: WithEnv<{ readonly spec: AppTaskDefinitionSpec; readonly beforeMutation?: () => Promise<void> }>,
+  ) => Effect.Effect<{ readonly taskDefinitionArn: string }, ReconcileError | StsAssumeRoleError>;
+
+  /** Creates the app's ECS service at desired 0 unless it exists. */
+  readonly ensureAppEcsService: (
+    input: WithEnv<EnsureEcsServiceInput>,
+  ) => Effect.Effect<{ readonly serviceArn: string }, ReconcileError | StsAssumeRoleError>;
+
+  readonly updateAppEcsService: (
+    input: WithEnv<UpdateEcsServiceInput>,
+  ) => Effect.Effect<void, ReconcileError | StsAssumeRoleError>;
+
+  /** Null when the service doesn't exist (or is INACTIVE). */
+  readonly describeAppEcsService: (
+    input: EcsServiceRef,
+  ) => Effect.Effect<ServiceObservation | null, ReconcileError | StsAssumeRoleError>;
+
+  /** Every task of the service ECS still reports, running or stopped. */
+  readonly listAppEcsTasks: (
+    input: EcsServiceRef,
+  ) => Effect.Effect<readonly TaskObservation[], ReconcileError | StsAssumeRoleError>;
+
+  readonly stopAppEcsTask: (
+    input: WithEnv<{
+      readonly cluster: string;
+      readonly taskArn: string;
+      readonly reason: string;
+      readonly beforeMutation?: () => Promise<void>;
+    }>,
+  ) => Effect.Effect<void, ReconcileError | StsAssumeRoleError>;
 }
 
 export class AwsReconciler extends Context.Tag("@easier/AwsReconciler")<
@@ -250,6 +337,9 @@ function assumeRoleCredentials(env: EnvironmentCredentials, sessionName: string)
 
 interface EnvClients {
   readonly codebuild: CodeBuildClient;
+  readonly ecs: ECSClient;
+  readonly efs: EFSClient;
+  readonly sd: ServiceDiscoveryClient;
   readonly lambda: LambdaClient;
   readonly iam: IAMClient;
   readonly logs: CloudWatchLogsClient;
@@ -281,6 +371,9 @@ function envClients(env: EnvironmentCredentials): EnvClients {
     };
     clients = {
       codebuild: new CodeBuildClient(config),
+      ecs: new ECSClient(config),
+      efs: new EFSClient(config),
+      sd: new ServiceDiscoveryClient(config),
       lambda: new LambdaClient(config),
       iam: new IAMClient(config),
       logs: new CloudWatchLogsClient(config),
@@ -673,6 +766,7 @@ export const AwsReconcilerLive = Layer.succeed(AwsReconciler, {
             { name: "APP_ID", value: input.appId, type: "PLAINTEXT" },
             { name: "RELEASE_ID", value: input.releaseId, type: "PLAINTEXT" },
             { name: "SOURCE_S3_KEY", value: input.sourceS3Key, type: "PLAINTEXT" },
+            ...(input.shimImage ? [{ name: "SHIM_IMAGE", value: input.shimImage, type: "PLAINTEXT" as const }] : []),
           ],
         }),
       );
@@ -703,14 +797,21 @@ export const AwsReconcilerLive = Layer.succeed(AwsReconciler, {
 
   getBuildLogTail: (input) =>
     awsCall("", async () => {
-      const res = await envClients(input.env).logs.send(
-        new GetLogEventsCommand({
-          logGroupName: input.logGroupName,
-          logStreamName: input.logStreamName,
-          limit: input.lines,
-          startFromHead: false,
-        }),
-      );
+      let res;
+      try {
+        res = await envClients(input.env).logs.send(
+          new GetLogEventsCommand({
+            logGroupName: input.logGroupName,
+            logStreamName: input.logStreamName,
+            limit: input.lines,
+            startFromHead: false,
+          }),
+        );
+      } catch (err) {
+        // A task that never started has no log stream.
+        if (errorName(err) === "ResourceNotFoundException") return [];
+        throw err;
+      }
       return (res.events ?? []).map((e) => (e.message ?? "").replace(/\r?\n$/, ""));
     }),
 
@@ -743,6 +844,36 @@ export const AwsReconcilerLive = Layer.succeed(AwsReconciler, {
     awsCall(input.functionName, async () => ({
       versionArn: await deployFunctionWith(envClients(input.env).lambda, input),
     })),
+
+  ensureLogGroup: (input) =>
+    awsCall(input.logGroupName, async () => {
+      const { logs } = envClients(input.env);
+      await input.beforeMutation?.();
+      try {
+        await logs.send(new CreateLogGroupCommand({ logGroupName: input.logGroupName }));
+      } catch (err) {
+        if (errorName(err) !== "ResourceAlreadyExistsException") throw err;
+      }
+      await input.beforeMutation?.();
+      await logs.send(
+        new PutRetentionPolicyCommand({ logGroupName: input.logGroupName, retentionInDays: input.retentionDays ?? 14 }),
+      );
+    }),
+  ensureAppAccessPoint: (input) => awsCall(input.appId, () => ensureAccessPointWith(envClients(input.env).efs, input)),
+  ensureAppTaskRole: (input) => awsCall(input.appId, () => ensureTaskRoleWith(envClients(input.env).iam, input)),
+  ensureAppDiscoveryService: (input) =>
+    awsCall(input.appId, () => ensureDiscoveryServiceWith(envClients(input.env).sd, input)),
+  registerAppTaskDefinition: (input) =>
+    awsCall(input.spec.appId, () =>
+      registerTaskDefinitionWith(envClients(input.env).ecs, input.spec, input.beforeMutation),
+    ),
+  ensureAppEcsService: (input) => awsCall(input.appId, () => ensureEcsServiceWith(envClients(input.env).ecs, input)),
+  updateAppEcsService: (input) =>
+    awsCall(input.serviceName, () => updateEcsServiceWith(envClients(input.env).ecs, input)),
+  describeAppEcsService: (input) =>
+    awsCall(input.serviceName, () => describeEcsServiceWith(envClients(input.env).ecs, input)),
+  listAppEcsTasks: (input) => awsCall(input.serviceName, () => listServiceTasksWith(envClients(input.env).ecs, input)),
+  stopAppEcsTask: (input) => awsCall(input.taskArn, () => stopTaskWith(envClients(input.env).ecs, input)),
 });
 
 export const AwsReconcilerStubLive = Layer.succeed(AwsReconciler, {
@@ -775,4 +906,28 @@ export const AwsReconcilerStubLive = Layer.succeed(AwsReconciler, {
     Effect.succeed({
       versionArn: `arn:aws:lambda:${input.env.region}:${input.env.accountId}:function:${input.functionName}:1`,
     }),
+  ensureLogGroup: () => Effect.void,
+  ensureAppAccessPoint: (input) =>
+    Effect.succeed({
+      accessPointId: "fsap-stub",
+      accessPointArn: `arn:aws:elasticfilesystem:${input.env.region}:${input.env.accountId}:access-point/fsap-stub`,
+    }),
+  ensureAppTaskRole: (input) =>
+    Effect.succeed({ roleArn: `arn:aws:iam::${input.env.accountId}:role/${input.roleName}`, created: false }),
+  ensureAppDiscoveryService: (input) =>
+    Effect.succeed({
+      serviceArn: `arn:aws:servicediscovery:${input.env.region}:${input.env.accountId}:service/srv-stub`,
+    }),
+  registerAppTaskDefinition: (input) =>
+    Effect.succeed({
+      taskDefinitionArn: `arn:aws:ecs:${input.env.region}:${input.env.accountId}:task-definition/${input.spec.family}:1`,
+    }),
+  ensureAppEcsService: (input) =>
+    Effect.succeed({
+      serviceArn: `arn:aws:ecs:${input.env.region}:${input.env.accountId}:service/${input.cluster}/${input.serviceName}`,
+    }),
+  updateAppEcsService: () => Effect.void,
+  describeAppEcsService: () => Effect.succeed(null),
+  listAppEcsTasks: () => Effect.succeed([]),
+  stopAppEcsTask: () => Effect.void,
 });

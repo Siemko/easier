@@ -112,6 +112,10 @@ export const IapRouteRecord = Schema.Struct({
   state: AppState,
   owner_email: Schema.String,
   lambda_arn: Schema.optional(Schema.String),
+  /** Container apps: the proxy sidecar's address, what the app is doing, and the token its serving task expects. */
+  container_host: Schema.optional(Schema.String),
+  container_state: Schema.optional(Schema.Literal("running", "updating", "restarting", "failed")),
+  serving_token: Schema.optional(Schema.String),
   webhooks: Schema.optional(Schema.Array(WebhookRule)),
   crons: Schema.optional(Schema.Array(CronRule)),
 });

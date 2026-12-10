@@ -8,6 +8,7 @@ import { Approvals } from "./approvals.ts";
 import { AuditLog } from "./audit.ts";
 import { Builds } from "./builds.ts";
 import { Connectors } from "./connectors.ts";
+import { ContainerServices } from "./container-services.ts";
 import { DataPlane } from "./dataplane.ts";
 import { FsControlDocuments, S3ControlDocuments, type ControlDocuments, type S3Sender } from "./documents.ts";
 import { Environments } from "./environments.ts";
@@ -20,6 +21,16 @@ import { Users } from "./users.ts";
 export { DomainError } from "../errors.ts";
 export type { AppWithRole } from "./apps.ts";
 export type { BuildRecord, BuildStatus, BuildSummary } from "./builds.ts";
+export type {
+  CapacityLimits,
+  ContainerOpKind,
+  ContainerPhase,
+  ContainerServicePatch,
+  ContainerServiceRecord,
+  ContainerState,
+  ContainerTaskDefRecord,
+  QueuedOpKind,
+} from "./container-services.ts";
 export { ControlDocs, type ControlDocument, type ControlDocuments } from "./documents.ts";
 export type { LambdaFunctionRecord } from "./lambda-functions.ts";
 export { DYNAMIC_ENTRYPOINTS, isDynamicRelease, releaseDbEngine } from "./releases.ts";
@@ -58,6 +69,7 @@ export class ControlPlaneStore {
   readonly releases: Releases;
   readonly builds: Builds;
   readonly lambdaFunctions: LambdaFunctions;
+  readonly containerServices: ContainerServices;
   readonly approvals: Approvals;
   readonly connectors: Connectors;
   readonly environments: Environments;
@@ -101,7 +113,8 @@ export class ControlPlaneStore {
     this.audit = new AuditLog(db, storageDir);
     this.apps = new Apps(db, this.audit, { appDomain, defaultEnvId });
     this.lambdaFunctions = new LambdaFunctions(db);
-    this.appConfig = new AppConfig(db, this.apps, this.audit, documents, this.lambdaFunctions);
+    this.containerServices = new ContainerServices(db);
+    this.appConfig = new AppConfig(db, this.apps, this.audit, documents, this.lambdaFunctions, this.containerServices);
     this.releases = new Releases(db, this.apps, this.appConfig, this.audit, storageDir);
     this.builds = new Builds(db);
     this.approvals = new Approvals(db, this.apps, this.audit);

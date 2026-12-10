@@ -56,7 +56,7 @@ Parameters:
 
   RuntimeShimVersion:
     Type: String
-    Default: "0.1.0"
+    Default: "0.2.0"
     AllowedPattern: "^[0-9]+\\.[0-9]+\\.[0-9]+$"
     Description: >-
       Version of the runtime shim image (services/runtime-shim) the builder wraps every app image with; it must be
@@ -381,10 +381,11 @@ Resources:
     Properties:
       GroupDescription: !Sub "Isolated App Compute SG (${EnvId})"
       VpcId: !Ref EnvVpc
+      # Only the proxy sidecar's port: the app's own port (8080) is reachable from inside its task only.
       SecurityGroupIngress:
         - IpProtocol: tcp
-          FromPort: 8080
-          ToPort: 8080
+          FromPort: 8088
+          ToPort: 8088
           SourceSecurityGroupId: !Ref IapSecurityGroup
 
   EfsSecurityGroup:
@@ -405,11 +406,16 @@ Resources:
       Encrypted: true
       KmsKeyId: !GetAtt EnvKmsKey.Arn
       ThroughputMode: elastic
+      # Daily AWS Backup (default plan, 35-day retention).
+      BackupPolicy:
+        Status: ENABLED
+      # Phase B: no Allow. Clients need an identity policy (each app's task role: its own access point only), must
+      # mount through an access point, and must use TLS; anonymous mounts are refused.
       FileSystemPolicy:
         Version: "2012-10-17"
         Statement:
-          - Sid: AllowMountViaMountTargets
-            Effect: Allow
+          - Sid: DenyMountWithoutAccessPoint
+            Effect: Deny
             Principal:
               AWS: "*"
             Action:
@@ -418,8 +424,8 @@ Resources:
               - elasticfilesystem:ClientRootAccess
             Resource: "*"
             Condition:
-              Bool:
-                elasticfilesystem:AccessedViaMountTarget: "true"
+              "Null":
+                elasticfilesystem:AccessPointArn: "true"
           - Sid: EnforceTlsMount
             Effect: Deny
             Principal:
@@ -478,6 +484,64 @@ Resources:
     Properties:
       LogGroupName: !Sub "/easier/${EnvId}/builds"
       RetentionInDays: 14
+
+  # 6c. Container apps (SQLite apps on ECS Fargate + EFS): service discovery for the IAP, and the shared execution role.
+  AppServiceNamespace:
+    Type: AWS::ServiceDiscovery::PrivateDnsNamespace
+    Properties:
+      Name: !Sub "easier-${EnvId}.internal"
+      Vpc: !Ref EnvVpc
+      Properties:
+        DnsProperties:
+          SOA: # negative caching: a new app's name resolves soon after its first task registers
+            TTL: 5
+      Tags:
+        - Key: easier:managed
+          Value: "true"
+        - Key: easier:env-id
+          Value: !Ref EnvId
+
+  AppTaskExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "EasierAppTaskExecRole-${EnvId}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: EasierAppTaskExecution
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ecr:GetAuthorizationToken
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                Resource:
+                  - !GetAtt AppsEcrRepository.Arn
+                  - !GetAtt RuntimeShimEcrRepository.Arn
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/easier/${EnvId}/apps/*"
+      Tags:
+        - Key: easier:managed
+          Value: "true"
+        - Key: easier:env-id
+          Value: !Ref EnvId
 
   # 6a. Ephemeral ARM64 CodeBuild Project ($0 idle, isolated per build, zero access to prod secrets)
   CodeBuildServiceRole:
@@ -998,6 +1062,13 @@ Resources:
               - logs:CreateLogStream
               - logs:PutLogEvents
             Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/easier/${EnvId}/apps/${!aws:PrincipalTag/easier-app-id}:*"
+          # Container apps' task roles narrow this to their own access point; ClientRootAccess is never granted.
+          - Sid: AppEfsClientViaAccessPoint
+            Effect: Allow
+            Action:
+              - elasticfilesystem:ClientMount
+              - elasticfilesystem:ClientWrite
+            Resource: !GetAtt EnvEfsFileSystem.Arn
           - Sid: DenyLateralOrPrivilegeEscalation
             Effect: Deny
             Action:
@@ -1120,6 +1191,123 @@ Resources:
                     aws:TagKeys:
                       - easier-app-id
                       - easier:managed
+              # Container apps. ...IfExists: a desired-count-only UpdateService (and DescribeServices) carry none of these.
+              - Sid: RegisterAppTaskDefinitions
+                Effect: Allow
+                Action:
+                  - ecs:RegisterTaskDefinition
+                Resource: !Sub "arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/easier-${EnvId}-app-*:*"
+                Condition:
+                  "Null":
+                    aws:RequestTag/easier-app-id: "false"
+                  NumericLessThanEquals:
+                    ecs:task-cpu: "256"
+                    ecs:task-memory: "2048"
+                  BoolIfExists:
+                    ecs:privileged: "false"
+              - Sid: ManageAppServices
+                Effect: Allow
+                Action:
+                  - ecs:CreateService
+                  - ecs:UpdateService
+                  - ecs:DescribeServices
+                Resource: !Sub "arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:service/easier-${EnvId}/easier-${EnvId}-app-*"
+                Condition:
+                  ArnEquals:
+                    ecs:cluster: !GetAtt EnvEcsCluster.Arn
+                  NumericLessThanEqualsIfExists:
+                    ecs:task-cpu: "256"
+                    ecs:task-memory: "2048"
+                  BoolIfExists:
+                    ecs:enable-execute-command: "false"
+                  ArnLikeIfExists:
+                    ecs:task-definition: !Sub "arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/easier-${EnvId}-app-*"
+              - Sid: ListClusterTasks
+                Effect: Allow
+                Action:
+                  - ecs:ListTasks
+                Resource: "*"
+                Condition:
+                  ArnEquals:
+                    ecs:cluster: !GetAtt EnvEcsCluster.Arn
+              # App tasks inherit their service's easier-app-id tag (propagateTags); the IAP's tasks have none.
+              - Sid: InspectAndStopAppTasks
+                Effect: Allow
+                Action:
+                  - ecs:DescribeTasks
+                  - ecs:StopTask
+                Resource: !Sub "arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task/easier-${EnvId}/*"
+                Condition:
+                  ArnEquals:
+                    ecs:cluster: !GetAtt EnvEcsCluster.Arn
+                  StringLike:
+                    aws:ResourceTag/easier-app-id: "*"
+              - Sid: TagAppEcsResourcesOnCreate
+                Effect: Allow
+                Action:
+                  - ecs:TagResource
+                Resource:
+                  - !Sub "arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:service/easier-${EnvId}/easier-${EnvId}-app-*"
+                  - !Sub "arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/easier-${EnvId}-app-*:*"
+                Condition:
+                  StringEquals:
+                    ecs:CreateAction:
+                      - CreateService
+                      - RegisterTaskDefinition
+              - Sid: DescribeTaskDefinitions
+                Effect: Allow
+                Action:
+                  - ecs:DescribeTaskDefinition
+                Resource: "*"
+              - Sid: PassAppRolesToEcsTasks
+                Effect: Allow
+                Action:
+                  - iam:PassRole
+                Resource:
+                  - !Sub "arn:aws:iam::${AWS::AccountId}:role/easier-${EnvId}-app-*-ecs"
+                  - !GetAtt AppTaskExecutionRole.Arn
+                Condition:
+                  StringEquals:
+                    "iam:PassedToService": "ecs-tasks.amazonaws.com"
+              - Sid: CreateAppAccessPoints
+                Effect: Allow
+                Action:
+                  - elasticfilesystem:CreateAccessPoint
+                Resource: !GetAtt EnvEfsFileSystem.Arn
+                Condition:
+                  "Null":
+                    aws:RequestTag/easier-app-id: "false"
+              - Sid: TagAppAccessPointsOnCreate
+                Effect: Allow
+                Action:
+                  - elasticfilesystem:TagResource
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    elasticfilesystem:CreateAction: CreateAccessPoint
+              - Sid: DescribeAppAccessPoints
+                Effect: Allow
+                Action:
+                  - elasticfilesystem:DescribeAccessPoints
+                Resource:
+                  - !GetAtt EnvEfsFileSystem.Arn
+                  - !Sub "arn:aws:elasticfilesystem:${AWS::Region}:${AWS::AccountId}:access-point/*"
+              - Sid: ManageAppDiscoveryServices
+                Effect: Allow
+                Action:
+                  - servicediscovery:CreateService
+                  - servicediscovery:GetService
+                  - servicediscovery:TagResource
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    servicediscovery:NamespaceArn: !GetAtt AppServiceNamespace.Arn
+              # Container apps' log tail (diagnostics of a failed start), shown to the app's editors.
+              - Sid: ReadAppLogs
+                Effect: Allow
+                Action:
+                  - logs:GetLogEvents
+                Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/easier/${EnvId}/apps/*"
               - Sid: DenyControlPlaneReadingAppSecrets
                 Effect: Deny
                 Action:
@@ -1161,6 +1349,13 @@ Outputs:
     Value: !Ref EnvEfsFileSystem
   EcsClusterName:
     Value: !Ref EnvEcsCluster
+  # Control-plane parameters for container apps (ContainerRuntime=ecs).
+  PublicSubnetIds:
+    Value: !Join [",", [!Ref PublicSubnetA, !Ref PublicSubnetB]]
+  AppComputeSecurityGroupId:
+    Value: !Ref AppComputeSecurityGroup
+  AppServiceNamespaceId:
+    Value: !Ref AppServiceNamespace
   CodeBuildProjectName:
     Value: !Ref AppBuilderProject
   VpcId:

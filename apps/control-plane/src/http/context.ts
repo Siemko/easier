@@ -1,5 +1,6 @@
 import { timingSafeEqual } from "node:crypto";
 import type { AclGrant } from "@easier/schema";
+import type { ContainerRuntime } from "../container-runtime.ts";
 import { createDeployPipeline, type DeployPipeline } from "../deploy.ts";
 import type { LambdaRuntime } from "../lambda-runtime.ts";
 import type { IapSseHub } from "../sse.ts";
@@ -25,6 +26,8 @@ export interface AppContext {
   readonly deploys: DeployPipeline;
   /** Present when server apps run on AWS Lambda (`EASIER_DYNAMIC_RUNTIME=lambda`). */
   readonly lambdaRuntime?: LambdaRuntime;
+  /** Present when SQLite apps run on ECS Fargate + EFS (`EASIER_CONTAINER_RUNTIME=ecs`). */
+  readonly containerRuntime?: ContainerRuntime;
   readonly config: ControlPlaneConfig;
   readonly isProduction: boolean;
   /** Browser origins allowed to make credentialed CORS requests and cookie-authenticated mutations. */
@@ -53,6 +56,7 @@ export function createAppContext(
   sse: IapSseHub,
   config: ControlPlaneConfig,
   lambdaRuntime?: LambdaRuntime,
+  containerRuntime?: ContainerRuntime,
 ): AppContext {
   const isProduction = process.env["NODE_ENV"] === "production";
   const appUrl = (hostname: string) =>
@@ -61,8 +65,9 @@ export function createAppContext(
   return {
     store,
     sse,
-    deploys: createDeployPipeline(store, sse, lambdaRuntime),
+    deploys: createDeployPipeline(store, sse, lambdaRuntime, containerRuntime),
     lambdaRuntime,
+    containerRuntime,
     config,
     isProduction,
     allowedOrigins: new Set([config.webOrigin, "https://easier.sh", "https://www.easier.sh"]),
@@ -94,7 +99,12 @@ export function createAppContext(
       return allowed ? app : jsonResponse({ error: "forbidden" }, 403);
     },
 
-    appPayload: async (app) => ({ ...app, url: appUrl(app.hostname), grants: await store.apps.grants(app.id) }),
+    appPayload: async ({ container_token: _, ...app }) => ({
+      ...app,
+      container_token: "",
+      url: appUrl(app.hostname),
+      grants: await store.apps.grants(app.id),
+    }),
 
     async broadcastApp(app) {
       sse.broadcast({ type: "route.upsert", route: store.dataplane.routeRecord(app) }, app.env_id);

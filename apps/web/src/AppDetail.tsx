@@ -1,6 +1,6 @@
 import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
 import { apiFetch, apiRequest, describeError } from "./api.ts";
-import { formatAppUrl, type AppSummary } from "./apps.ts";
+import { containerBanner, formatAppUrl, type AppSummary, type ContainerRuntimeState } from "./apps.ts";
 
 interface ReleaseItem {
   readonly id: string;
@@ -69,6 +69,7 @@ export function AppDetail(props: {
   const [dbTables, setDbTables] = createSignal<readonly DbTableInfo[]>([]);
   const [build, setBuild] = createSignal<BuildState | null>(null);
   const [runtimeError, setRuntimeError] = createSignal<string | null>(null);
+  const [container, setContainer] = createSignal<ContainerRuntimeState | null>(null);
 
   const [secretKey, setSecretKey] = createSignal("");
   const [secretVal, setSecretVal] = createSignal("");
@@ -96,6 +97,7 @@ export function AppDetail(props: {
         crons?: CronItem[];
         build?: BuildState | null;
         runtime_sync?: { pending: boolean; error: string | null } | null;
+        runtime?: ContainerRuntimeState | null;
       }>(`/v1/apps/${id}/status`),
       apiRequest<{ logs: LogItem[] }>(`/v1/apps/${id}/logs?limit=60`),
       apiRequest<{ initialized: boolean; tables: DbTableInfo[] }>(`/v1/apps/${id}/db`),
@@ -108,6 +110,7 @@ export function AppDetail(props: {
       setCrons(s.crons ?? []);
       setBuild(s.build ?? null);
       setRuntimeError(s.runtime_sync?.error ?? null);
+      setContainer(s.runtime ?? null);
     }
     if (logsRes.status === "fulfilled") {
       setLogs(logsRes.value.logs ?? []);
@@ -147,13 +150,17 @@ export function AppDetail(props: {
 
   const rollbackTo = async (releaseId: string, seqNum: number) => {
     try {
-      await apiRequest(`/v1/apps/${props.app.id}/rollback`, {
+      const res = await apiRequest<{ rollback?: { status: string } }>(`/v1/apps/${props.app.id}/rollback`, {
         method: "POST",
         body: JSON.stringify({ release_id: releaseId }),
       });
-      ok(`Rolled back ${props.app.slug} to release #${seqNum}`);
+      // Apps with persistent storage go live on the release once its task is running.
+      const msg = res.rollback
+        ? `Rolling back ${props.app.slug} to release #${seqNum}; it goes live once its task is running`
+        : `Rolled back ${props.app.slug} to release #${seqNum}`;
+      ok(msg);
       await loadWorkspace();
-      await props.onMutated(`Rolled back ${props.app.slug} to release #${seqNum}`);
+      await props.onMutated(msg);
     } catch (err) {
       fail("Rollback failed", err);
     }
@@ -281,6 +288,29 @@ export function AppDetail(props: {
                 <summary style={{ cursor: "pointer" }}>Build log (last lines)</summary>
                 <pre style={{ "max-height": "280px", overflow: "auto", "font-size": "0.75rem", "white-space": "pre-wrap", margin: "0.4rem 0 0" }}>
                   {b().log_tail}
+                </pre>
+              </details>
+            </Show>
+          </div>
+        )}
+      </Show>
+      <Show when={containerBanner(container())}>
+        {(banner) => (
+          <div class={banner().tone === "err" ? "banner banner-err" : "banner"} style={{ "margin-bottom": "0.85rem" }}>
+            {banner().text}
+            <Show when={container()?.log_tail}>
+              <details style={{ "margin-top": "0.5rem" }}>
+                <summary style={{ cursor: "pointer" }}>App log (last lines)</summary>
+                <pre style={{ "max-height": "280px", overflow: "auto", "font-size": "0.75rem", "white-space": "pre-wrap", margin: "0.4rem 0 0" }}>
+                  {container()!.log_tail}
+                </pre>
+              </details>
+            </Show>
+            <Show when={container()?.diagnostics}>
+              <details style={{ "margin-top": "0.5rem" }}>
+                <summary style={{ cursor: "pointer" }}>Diagnostics (ECS)</summary>
+                <pre style={{ "max-height": "280px", overflow: "auto", "font-size": "0.75rem", "white-space": "pre-wrap", margin: "0.4rem 0 0" }}>
+                  {JSON.stringify(container()!.diagnostics, null, 2)}
                 </pre>
               </details>
             </Show>

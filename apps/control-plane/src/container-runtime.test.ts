@@ -1,0 +1,899 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { loadContainerRuntimeConfig, shimAtLeast } from "./container-runtime.ts";
+import { loadLambdaRuntimeConfig } from "./lambda-runtime.ts";
+import { containerHold, parseContainerHoldArgs } from "./ops/container-hold.ts";
+import { containerHarness, SHIM_REPO, SQLITE_SERVER, type HarnessOptions } from "./testing/fake-ecs.ts";
+
+const cleanups: Array<() => void> = [];
+afterEach(() => {
+  for (const fn of cleanups.splice(0)) fn();
+});
+
+const harness = (options: Partial<Omit<HarnessOptions, "cleanups">> = {}) =>
+  containerHarness({ allowlist: "*", ...options, cleanups });
+
+type Harness = Awaited<ReturnType<typeof harness>>;
+
+/** Deploys a SQLite release and lets its build finish, without rolling it out yet. */
+async function built(h: Harness, files?: Record<string, string>, id = h.appId) {
+  const { res, body } = await h.deploy(files, id);
+  expect(res.status).toBe(202);
+  h.builder.finish(body["release"].id, "SUCCEEDED");
+  return body["release"].id as string;
+}
+
+/** The serving token the route advertises and the token baked into the app's running task. */
+async function tokens(h: Harness, id = h.appId) {
+  const name = await h.serviceName(id);
+  const running = h.ecs.running(name)[0];
+  return {
+    route: (await h.route(id)).serving_token,
+    task: running ? h.ecs.revision(running.taskDefinitionArn).token : undefined,
+  };
+}
+
+const registrations = (h: Harness) => h.ecs.calls.filter((c) => c.startsWith("Register"));
+
+describe("ContainerRuntime", () => {
+  test("a SQLite deploy builds, reserves capacity, starts on ECS and goes live with its own serving token", async () => {
+    const h = await harness();
+    await h.store.appConfig.setSecrets(await h.app(), await h.alice(), { API_TOKEN: "tok-secret-123456" });
+
+    const { res, body } = await h.deploy();
+    expect(res.status).toBe(202);
+    expect(body["release"].runtime_tier).toBe("container");
+    expect(body["build"].status).toBe("building");
+    const releaseId = body["release"].id as string;
+    expect((await h.service()).capacity_reserved).toBe(1);
+    // The CP's shim version wraps the image and is recorded on the build.
+    expect(h.builder.started[0]!.shimImage).toBe(`${SHIM_REPO}:runtime-shim-0.2.0`);
+    expect((await h.store.builds.get(releaseId))!.shim_version).toBe("0.2.0");
+
+    h.builder.finish(releaseId, "SUCCEEDED");
+    await h.reconcile();
+    const name = await h.serviceName();
+    expect(name).toBe(`easier-test-env-app-${(await h.app()).short_id}`);
+    // Revision registered first, service created at 0, then started (nothing was running to stop).
+    expect(h.ecs.calls).toEqual([
+      `Register arn:aws:ecs:eu-west-1:123456789012:task-definition/${name}:1`,
+      `CreateService ${name} desired=0`,
+      `UpdateService ${name} td=1 desired=1`,
+    ]);
+    const row = await h.service();
+    expect(row.phase).toBe("starting");
+    const td = (await h.store.containerServices.getTaskDef(row.target_task_def_id))!;
+    const revision = h.ecs.revision(td.arn!);
+    expect(revision.token).toBe(td.token);
+    expect(td.token).not.toContain(".");
+    expect(revision.env).toMatchObject({
+      PORT: "8080",
+      EASIER_DATA_DIR: "/data",
+      EASIER_DB_PATH: "/data/app.db",
+      EASIER_WRITER_LOCK: "/data/.easier/writer.lock",
+      API_TOKEN: "tok-secret-123456",
+      EASIER_REDACT_KEYS: "API_TOKEN",
+    });
+    expect(h.ecs.taskDefs.get(td.arn!)!.shimImage).toBe(`${SHIM_REPO}:runtime-shim-0.2.0`);
+    // Not live before its task is.
+    expect((await h.app()).active_release_id).toBe("");
+
+    await h.settle();
+    const app = await h.app();
+    expect(app.active_release_id).toBe(releaseId);
+    expect(app.runtime_tier).toBe("container");
+    expect((await h.store.builds.get(releaseId))!.status).toBe("succeeded");
+    const route = await h.route();
+    expect(route.lambda_arn).toBeUndefined();
+    expect(route.container_host).toBe(`app-${app.short_id}.easier-test-env.internal:8088`);
+    expect(route.container_state).toBe("running");
+    expect(route.serving_token).toBe(td.token);
+    const status = await h.status();
+    expect(status["runtime"]).toMatchObject({ kind: "container", state: "running", serving_release: { seq_num: 1 } });
+    expect(status["app"].container_token).toBeUndefined();
+    // The activation and its route reached the outbox.
+    const outbox = await h.outbox();
+    expect(outbox.some((e) => e["type"] === "route.upsert" && e["route"].serving_token === td.token)).toBe(true);
+  });
+
+  test("stopping: desired > 0 is scaled to 0 first; the new revision starts only after every task is STOPPED", async () => {
+    const h = await harness();
+    await h.deployLive();
+    const before = await tokens(h);
+    const name = await h.serviceName();
+    const release2 = await built(h);
+    await h.reconcile();
+
+    const row = await h.service();
+    expect(row.phase).toBe("stopping");
+    expect(row.state).toBe("updating");
+    expect(h.ecs.calls.slice(-2)).toEqual([
+      expect.stringMatching(/^Register .*:2$/),
+      `UpdateService ${name} desired=0`,
+    ]);
+    // The route keeps the serving token; the old release stays active until the new one serves.
+    expect(await h.route()).toMatchObject({ container_state: "updating", serving_token: before.route });
+
+    await h.rounds(2);
+    // The old task stopped (two ECS scheduler rounds: STOPPING, then STOPPED), then the start.
+    expect(h.ecs.calls.at(-1)).toBe(`UpdateService ${name} td=2 desired=1`);
+    await h.settle();
+    expect((await h.app()).active_release_id).toBe(release2);
+    const after = await tokens(h);
+    expect(after.route).toBe(after.task);
+    expect(after.route).not.toBe(before.route);
+  });
+
+  test("STOPPING is not STOPPED: no start while a task is still stopping, even with running = pending = 0", async () => {
+    const h = await harness();
+    await h.deployLive();
+    const name = await h.serviceName();
+    h.ecs.slowStop = true;
+    await built(h);
+    await h.rounds(3);
+    const svc = (await h.ecs.describeService(name))!;
+    expect([svc.desiredCount, svc.runningCount, svc.pendingCount]).toEqual([0, 0, 0]);
+    expect(h.ecs.running(name).map((t) => t.lastStatus)).toEqual(["STOPPING"]);
+    expect((await h.service()).phase).toBe("stopping");
+    expect(h.ecs.calls.filter((c) => c.includes("desired=1"))).toHaveLength(1); // the first deploy's only
+  });
+
+  test("stopping deadline: StopTask after 5 minutes, an error after 10, and the start once STOPPED", async () => {
+    const h = await harness();
+    await h.deployLive();
+    const name = await h.serviceName();
+    h.ecs.slowStop = true;
+    h.ecs.ignoreStopTask = true;
+    await built(h);
+    await h.rounds(2);
+    expect(h.ecs.calls.some((c) => c.startsWith("StopTask"))).toBe(false);
+
+    h.clock.now += 5 * 60_000;
+    await h.rounds(1);
+    expect(h.ecs.calls.filter((c) => c.startsWith("StopTask")).length).toBeGreaterThan(0);
+    expect((await h.service()).last_error).toBe("");
+
+    h.clock.now += 5 * 60_000;
+    await h.rounds(1);
+    expect((await h.service()).last_error).toContain("more than 10 minutes to stop");
+    expect((await h.service()).phase).toBe("stopping");
+
+    h.ecs.ignoreStopTask = false;
+    await h.settle();
+    const row = await h.service();
+    expect(row.phase).toBe("steady");
+    expect(row.last_error).toBe("");
+    expect(h.ecs.running(name)).toHaveLength(1);
+  });
+
+  test("starting: CannotPullContainerError fails at once and restores the active release (fresh revision)", async () => {
+    const h = await harness();
+    const release1 = await h.deployLive();
+    const release2 = await built(h);
+    h.ecs.behaviour.set(release2, "pull-error");
+    await h.settle();
+
+    const build = (await h.store.builds.get(release2))!;
+    expect(build.status).toBe("failed");
+    expect(build.error).toContain("CannotPullContainerError");
+    const app = await h.app();
+    expect(app.active_release_id).toBe(release1);
+    const row = await h.service();
+    expect(row.state).toBe("running");
+    expect(row.serving_release_id).toBe(release1);
+    // Restored with a third revision (fresh token, current environment), not the first one.
+    expect(registrations(h)).toHaveLength(3);
+    const now = await tokens(h);
+    expect(now.route).toBe(now.task);
+    expect(row.last_error).toMatch(
+      /^Deploy of release #2 failed\. Restored release #1; the app was unavailable from \S+ to \S+$/,
+    );
+    const diagnostics = JSON.parse(row.diagnostics_json) as { tasks: Array<{ stopped_reason: string | null }> };
+    expect(diagnostics.tasks.some((t) => t.stopped_reason?.includes("CannotPullContainerError"))).toBe(true);
+    expect((await h.status())["runtime"].last_error).toBe(row.last_error);
+  });
+
+  test("starting: ResourceInitializationError fails a first deploy at once; stopped, reported, capacity released", async () => {
+    const h = await harness();
+    const releaseId = await built(h);
+    h.ecs.behaviour.set(releaseId, "init-error");
+    await h.settle();
+
+    expect((await h.store.builds.get(releaseId))!.status).toBe("failed");
+    const row = await h.service();
+    expect(row.phase).toBe("idle");
+    expect(row.state).toBe("failed");
+    expect(row.last_error).toContain("ResourceInitializationError");
+    expect(row.capacity_reserved).toBe(0);
+    expect((await h.ecs.describeService(await h.serviceName()))!.desiredCount).toBe(0);
+    expect((await h.app()).active_release_id).toBe("");
+  });
+
+  test("starting: the second failure stop fails; stops by the control plane or the scheduler don't count", async () => {
+    const h = await harness();
+    await h.deployLive();
+    const name = await h.serviceName();
+    const release2 = await built(h);
+    h.ecs.behaviour.set(release2, "unhealthy");
+    await h.rounds(2);
+    const row = await h.service();
+    expect(row.phase).toBe("starting");
+    const target = (await h.store.containerServices.getTaskDef(row.target_task_def_id))!.arn!;
+    const stopped = { lastStatus: "STOPPED", desiredStatus: "STOPPED", taskDefinitionArn: target };
+    h.ecs.addTask(name, { ...stopped, stopCode: "UserInitiated", exitCode: 137 });
+    h.ecs.addTask(name, { ...stopped, stopCode: "ServiceSchedulerInitiated", exitCode: 143 });
+    h.ecs.addTask(name, { ...stopped, stopCode: "EssentialContainerExited", exitCode: 1 });
+    h.clock.now += 5_000;
+    await h.reconcile();
+    expect((await h.service()).phase).toBe("starting");
+
+    h.ecs.addTask(name, { ...stopped, stopCode: "TaskFailedToStart", stoppedReason: "Task failed to start" });
+    h.clock.now += 5_000;
+    await h.reconcile();
+    expect((await h.store.builds.get(release2))!.error).toContain("exited twice");
+  });
+
+  test("starting: rolloutState FAILED fails the deploy (never a concurrent change)", async () => {
+    const h = await harness();
+    await h.deployLive();
+    const name = await h.serviceName();
+    const release2 = await built(h);
+    h.ecs.behaviour.set(release2, "unhealthy");
+    await h.rounds(2);
+    const svc = h.ecs.services.get(name)!;
+    svc.deployment.rolloutState = "FAILED";
+    svc.deployment.reason = "ECS deployment circuit breaker: tasks failed to start.";
+    svc.deployment.updatedAt = h.clock.now + 1_000;
+    h.clock.now += 5_000;
+    await h.reconcile();
+    expect((await h.store.builds.get(release2))!.error).toContain("circuit breaker");
+  });
+
+  test("starting: the 10-minute ceiling fails a deploy that never becomes healthy", async () => {
+    const h = await harness();
+    const release1 = await h.deployLive();
+    const release2 = await built(h);
+    h.ecs.behaviour.set(release2, "unhealthy");
+    await h.rounds(3);
+    expect((await h.service()).phase).toBe("starting");
+    h.clock.now += 10 * 60_000;
+    await h.settle();
+    expect((await h.store.builds.get(release2))!.error).toContain("didn't become healthy within 10 minutes");
+    expect((await h.app()).active_release_id).toBe(release1);
+    expect((await h.service()).state).toBe("running");
+  });
+
+  test("steady: a stale UpdateService is visible (token mismatch) and corrected with the same revision and token", async () => {
+    const h = await harness();
+    await h.deployLive();
+    await h.deployLive();
+    const name = await h.serviceName();
+    const serving = await tokens(h);
+    const oldArn = [...h.ecs.taskDefs.keys()][0]!;
+
+    // A stale writer (e.g. a control-plane task that lost its lease) rolls the service back to revision 1.
+    h.ecs.applyUpdate({ serviceName: name, taskDefinitionArn: oldArn });
+    h.ecs.advance();
+    h.ecs.advance();
+    h.ecs.advance();
+    const stale = await tokens(h);
+    expect(stale.task).toBeDefined();
+    expect(stale.task).not.toBe(stale.route); // the sidecar answers 503 "updating" until corrected
+    expect(stale.route).toBe(serving.route);
+
+    h.clock.now += 30_000;
+    await h.reconcile();
+    expect((await h.service()).state).toBe("restarting");
+    await h.settle();
+    const fixed = await tokens(h);
+    expect(fixed).toEqual(serving);
+    expect(registrations(h)).toHaveLength(2); // no new revision
+    expect((await h.service()).state).toBe("running");
+  });
+
+  test("steady: a crashed task shows 'restarting' until ECS has a healthy one again", async () => {
+    const h = await harness();
+    await h.deployLive();
+    const name = await h.serviceName();
+    const task = h.ecs.running(name)[0]!;
+    Object.assign(task, {
+      lastStatus: "STOPPED",
+      desiredStatus: "STOPPED",
+      stopCode: "EssentialContainerExited",
+      exitCode: 1,
+    });
+    h.ecs.advance(); // ECS launches a replacement (PENDING)
+    h.clock.now += 30_000;
+    await h.reconcile();
+    expect((await h.service()).state).toBe("restarting");
+    expect((await h.route()).container_state).toBe("restarting");
+    await h.rounds(2);
+    expect((await h.service()).state).toBe("running");
+    expect(registrations(h)).toHaveLength(1);
+  });
+
+  test("steady → failed after 10 minutes without a healthy task, then backoff and a forced new deployment", async () => {
+    const h = await harness();
+    const releaseId = await h.deployLive();
+    const name = await h.serviceName();
+    h.ecs.behaviour.set(releaseId, "unhealthy");
+    const task = h.ecs.running(name)[0]!;
+    Object.assign(task, {
+      lastStatus: "STOPPED",
+      desiredStatus: "STOPPED",
+      stopCode: "EssentialContainerExited",
+      exitCode: 1,
+    });
+    await h.rounds(2, 30_000);
+    expect((await h.service()).state).toBe("restarting");
+    h.clock.now += 10 * 60_000;
+    await h.reconcile();
+    let row = await h.service();
+    expect(row.phase).toBe("failed");
+    expect(row.state).toBe("failed");
+    expect((await h.route()).container_state).toBe("failed");
+    expect(row.last_error).toContain("didn't come back within 10 minutes");
+
+    // Backoff elapsed: stop → STOPPED → start again with forceNewDeployment (the flag is cleared once sent).
+    h.ecs.behaviour.set(releaseId, "healthy");
+    h.clock.now += 10_000;
+    await h.reconcile();
+    row = await h.service();
+    expect(row.phase).toBe("stopping");
+    expect(row.force_new_deployment).toBe(1);
+    expect(row.state).toBe("restarting");
+    await h.settle();
+    expect(h.ecs.calls.some((c) => c.startsWith(`UpdateService ${name}`) && c.endsWith("force"))).toBe(true);
+    row = await h.service();
+    expect(row.force_new_deployment).toBe(0);
+    expect(row.state).toBe("running");
+    expect(registrations(h)).toHaveLength(1); // the same revision throughout
+  });
+
+  test("rollback goes live only once its fresh revision serves (new token, current secrets)", async () => {
+    const h = await harness();
+    await h.store.appConfig.setSecrets(await h.app(), await h.alice(), { API_TOKEN: "first-secret-value" });
+    const release1 = await h.deployLive();
+    const release2 = await h.deployLive();
+    await h.store.appConfig.setSecrets(await h.app(), await h.alice(), { API_TOKEN: "rotated-secret-value" });
+    await h.settle(); // the config change rolls out first
+    const served = await tokens(h);
+
+    const res = await h.api("POST", `/v1/apps/${h.appId}/rollback`, { release_id: release1 });
+    expect(res.status).toBe(202);
+    expect(((await res.json()) as Record<string, any>)["rollback"]).toEqual({ status: "pending" });
+    expect((await h.app()).active_release_id).toBe(release2);
+
+    await h.reconcile();
+    const row = await h.service();
+    expect(row.op_kind).toBe("rollback");
+    const target = (await h.store.containerServices.getTaskDef(row.target_task_def_id))!;
+    expect(target.release_id).toBe(release1);
+    // Advertised only after completion.
+    expect((await h.route()).serving_token).toBe(served.route);
+    expect((await h.app()).active_release_id).toBe(release2);
+
+    await h.settle();
+    expect((await h.app()).active_release_id).toBe(release1);
+    const now = await tokens(h);
+    expect(now.route).toBe(target.token);
+    expect(now.task).toBe(target.token);
+    expect(now.route).not.toBe(served.route);
+    expect(h.ecs.revision(target.arn!).env["API_TOKEN"]).toBe("rotated-secret-value");
+    const audit = await h.store.audit.listAppLogs(h.appId, 50);
+    expect(audit.some((e) => e.event_type === "app.rolled_back")).toBe(true);
+  });
+
+  test("a rollback that fails to start restores the previously active release and reports it", async () => {
+    const h = await harness();
+    const release1 = await h.deployLive();
+    const release2 = await h.deployLive();
+    h.ecs.behaviour.set(release1, "crash");
+    expect((await h.api("POST", `/v1/apps/${h.appId}/rollback`, { release_id: release1 })).status).toBe(202);
+    await h.settle();
+
+    expect((await h.app()).active_release_id).toBe(release2);
+    const row = await h.service();
+    expect(row.serving_release_id).toBe(release2);
+    expect(row.state).toBe("running");
+    expect(row.last_error).toMatch(/^Rollback to release #1 failed\. Restored release #2; the app was unavailable/);
+    const audit = await h.store.audit.listAppLogs(h.appId, 50);
+    expect(audit.some((e) => e.event_type === "app.rollback.failed")).toBe(true);
+    expect(audit.some((e) => e.event_type === "app.rolled_back")).toBe(false);
+  });
+
+  test("rollbacks are refused without an image, with an old shim, and across Lambda and ECS", async () => {
+    const h = await harness();
+    const release1 = await h.deployLive();
+    await h.deployLive();
+    await h.store.db.run("UPDATE release_builds SET shim_version = '0.1.0' WHERE release_id = ?", release1);
+    let res = await h.api("POST", `/v1/apps/${h.appId}/rollback`, { release_id: release1 });
+    expect(res.status).toBe(409);
+    expect(((await res.json()) as Record<string, string>)["message"]).toContain("older runtime shim; redeploy");
+
+    await h.store.db.run(
+      "UPDATE release_builds SET shim_version = '0.2.0', image_uri = '' WHERE release_id = ?",
+      release1,
+    );
+    res = await h.api("POST", `/v1/apps/${h.appId}/rollback`, { release_id: release1 });
+    expect(res.status).toBe(409);
+    expect(((await res.json()) as Record<string, string>)["message"]).toContain("no container image; redeploy it");
+
+    // A Lambda release can't come back while the app runs on ECS.
+    const files = { "server.ts": new TextEncoder().encode("x") };
+    const lambdaRelease = await h.store.releases.create(await h.app(), await h.alice(), files, { actorType: "human" });
+    await h.store.db.run("UPDATE releases SET activated_at = created_at WHERE id = ?", lambdaRelease.id);
+    res = await h.api("POST", `/v1/apps/${h.appId}/rollback`, { release_id: lambdaRelease.id });
+    expect(res.status).toBe(409);
+    expect(((await res.json()) as Record<string, string>)["error"]).toBe("cross_runtime_rollback");
+  });
+
+  test("a container rollback is refused while the app runs on Lambda", async () => {
+    const h = await harness();
+    const release1 = await h.deployLive();
+    const alice = await h.alice();
+    const files = { "server.ts": new TextEncoder().encode("x") };
+    const lambdaRelease = await h.store.releases.create(await h.app(), alice, files, { actorType: "human" });
+    await h.store.releases.activate(await h.app(), lambdaRelease, alice, "human", "deployed");
+    const res = await h.api("POST", `/v1/apps/${h.appId}/rollback`, { release_id: release1 });
+    expect(res.status).toBe(409);
+    expect(((await res.json()) as Record<string, string>)["error"]).toBe("cross_runtime_rollback");
+  });
+
+  test("an old-shim build is refused when its deploy is applied", async () => {
+    const h = await harness();
+    await h.deployLive();
+    h.ecs.failNext.set("ensureAppResources", 1); // keep the deploy queued for a moment
+    const release2 = await built(h);
+    await h.reconcile();
+    expect((await h.service()).next_op_kind).toBe("deploy");
+    await h.store.db.run("UPDATE release_builds SET shim_version = '0.1.0' WHERE release_id = ?", release2);
+    h.clock.now += 20_000;
+    await h.settle();
+    const build = (await h.store.builds.get(release2))!;
+    expect(build.status).toBe("failed");
+    expect(build.error).toContain("older runtime shim");
+  });
+
+  test("one op at a time: a deploy during a rollout waits; among queued ops the latest wins", async () => {
+    const h = await harness();
+    const release1 = await h.deployLive();
+    await h.deployLive();
+    expect((await h.api("POST", `/v1/apps/${h.appId}/rollback`, { release_id: release1 })).status).toBe(202);
+    await h.reconcile();
+    expect((await h.service()).op_kind).toBe("rollback");
+
+    const release3 = await built(h);
+    await h.reconcile();
+    let row = await h.service();
+    expect(row.op_kind).toBe("rollback"); // not interrupted
+    expect([row.next_op_kind, row.next_release_id]).toEqual(["deploy", release3]);
+
+    // A newer deploy replaces the queued one (its build is superseded and stopped).
+    const release4 = await built(h);
+    await h.reconcile();
+    row = await h.service();
+    expect([row.next_op_kind, row.next_release_id]).toEqual(["deploy", release4]);
+    expect((await h.store.builds.get(release3))!.superseded).toBe(1);
+
+    await h.settle();
+    expect((await h.app()).active_release_id).toBe(release4);
+    // What the route served, in commit order (the outbox is strictly ordered).
+    const served = (await h.outbox())
+      .filter((e) => e["type"] === "route.upsert" && e["route"].app_id === h.appId)
+      .map((e) => e["route"].active_release_id as string)
+      .filter((id, i, all) => id && id !== all[i - 1]);
+    expect(served.slice(-2)).toEqual([release1, release4]);
+    expect(served).not.toContain(release3);
+  });
+
+  test("a config change never displaces a queued deploy, rollback or resume; they register with the current env", async () => {
+    const h = await harness();
+    const release1 = await h.deployLive();
+    await h.deployLive();
+    // A rollback in progress, with a deploy queued behind it.
+    expect((await h.api("POST", `/v1/apps/${h.appId}/rollback`, { release_id: release1 })).status).toBe(202);
+    await h.reconcile();
+    const release3 = await built(h);
+    await h.reconcile();
+    expect([(await h.service()).next_op_kind, (await h.service()).next_release_id]).toEqual(["deploy", release3]);
+
+    await h.store.appConfig.setSecrets(await h.app(), await h.alice(), { API_TOKEN: "changed-while-queued" });
+    const config = { kind: "config" as const, releaseId: "", actorId: "system", actorType: "system" };
+    expect(await h.store.containerServices.queue(h.store.db, h.appId, config)).toBe(false);
+    for (const kind of ["rollback", "resume"] as const) {
+      await h.store.containerServices.queue(h.store.db, h.appId, { ...config, kind, releaseId: release1 });
+      expect(await h.store.containerServices.queue(h.store.db, h.appId, config)).toBe(false);
+      expect((await h.service()).next_op_kind).toBe(kind);
+    }
+    // The deploy, displaced by those, comes back from its build row once the rollback settled.
+    await h.settle();
+    expect((await h.app()).active_release_id).toBe(release3);
+    const row = await h.service();
+    const serving = (await h.store.containerServices.getTaskDef(row.serving_task_def_id))!;
+    expect(h.ecs.revision(serving.arn!).env["API_TOKEN"]).toBe("changed-while-queued");
+    expect(row.synced_env_gen).toBe(row.env_gen);
+    // Deploy 1, deploy 2, the rollback, deploy 3 (re-derived over the queued resume): no separate config rollout.
+    expect(registrations(h)).toHaveLength(4);
+  });
+
+  test("a revision registered for a queued op is registered again when the environment changed before it applied", async () => {
+    const h = await harness();
+    await h.deployLive();
+    h.ecs.failNext.set("ensureService", 1);
+    const name = await h.serviceName();
+    h.ecs.services.delete(name); // so ensureService has to create it again (and fails once)
+    h.ecs.tasks.delete(name);
+    const release2 = await built(h);
+    await h.reconcile();
+    let row = await h.service();
+    expect(row.next_op_kind).toBe("deploy");
+    const first = (await h.store.containerServices.getTaskDef(row.next_task_def_id))!;
+    expect(first.arn).not.toBeNull();
+
+    await h.store.appConfig.setSecrets(await h.app(), await h.alice(), { API_TOKEN: "newer-secret-value" });
+    h.clock.now += 20_000;
+    await h.settle();
+    row = await h.service();
+    expect((await h.app()).active_release_id).toBe(release2);
+    const serving = (await h.store.containerServices.getTaskDef(row.serving_task_def_id))!;
+    expect(serving.id).not.toBe(first.id);
+    expect(h.ecs.revision(serving.arn!).env["API_TOKEN"]).toBe("newer-secret-value");
+  });
+
+  test("deploys are derived again from their deploying builds when displaced from the queue", async () => {
+    const h = await harness();
+    const release1 = await h.deployLive();
+    await h.deployLive();
+    expect((await h.api("POST", `/v1/apps/${h.appId}/rollback`, { release_id: release1 })).status).toBe(202);
+    await h.reconcile();
+    const release3 = await built(h);
+    await h.reconcile();
+    // Latest wins: e.g. a resume displaces the queued deploy...
+    await h.store.containerServices.queue(h.store.db, h.appId, {
+      kind: "resume",
+      releaseId: release1,
+      actorId: "system",
+      actorType: "system",
+    });
+    expect((await h.service()).next_op_kind).toBe("resume");
+    // ...and the deploy comes back from its build row.
+    await h.settle();
+    expect((await h.app()).active_release_id).toBe(release3);
+    expect((await h.store.builds.get(release3))!.status).toBe("succeeded");
+  });
+
+  test("a stop pre-empts the op in flight: its completion is refused and capacity goes back once STOPPED", async () => {
+    const h = await harness();
+    const release1 = await h.deployLive();
+    const name = await h.serviceName();
+    const release2 = await built(h);
+    let quarantined = false;
+    h.ecs.hooks.set("listTasks", async () => {
+      const row = await h.store.containerServices.get(h.appId);
+      // Right before the pass that would complete the deploy, the owner quarantines the app.
+      if (!quarantined && row?.phase === "starting" && h.ecs.running(name)[0]?.healthStatus === "HEALTHY") {
+        quarantined = true;
+        expect((await h.api("POST", `/v1/apps/${h.appId}/quarantine`)).status).toBe(200);
+      }
+    });
+    await h.settle();
+    expect(quarantined).toBe(true);
+    expect((await h.app()).active_release_id).toBe(release1);
+    expect((await h.store.builds.get(release2))!.status).toBe("failed");
+    const row = await h.service();
+    expect(row.phase).toBe("idle");
+    expect(row.capacity_reserved).toBe(0);
+    expect((await h.ecs.describeService(name))!.desiredCount).toBe(0);
+  });
+
+  test("capacity: the 4th app of one owner gets 409; a slot comes back only after its task is confirmed STOPPED", async () => {
+    const h = await harness();
+    const apps = [h.appId, await h.createApp(h.api, "second"), await h.createApp(h.api, "third")];
+    for (const id of apps) await h.deployLive(undefined, id);
+    const fourth = await h.createApp(h.api, "fourth");
+    const refused = await h.deploy(undefined, fourth);
+    expect(refused.res.status).toBe(409);
+    expect(refused.body["error"]).toBe("container_capacity_reached");
+
+    h.ecs.slowStop = true;
+    h.ecs.ignoreStopTask = true;
+    expect((await h.api("POST", `/v1/apps/${apps[0]}/quarantine`)).status).toBe(200);
+    await h.rounds(3);
+    expect((await h.service(apps[0])).capacity_reserved).toBe(1); // still STOPPING: still counts
+    expect((await h.deploy(undefined, fourth)).res.status).toBe(409);
+
+    h.ecs.ignoreStopTask = false;
+    h.clock.now += 6 * 60_000;
+    await h.settle(apps[0]);
+    expect((await h.service(apps[0])).capacity_reserved).toBe(0);
+    expect((await h.deploy(undefined, fourth)).res.status).toBe(202);
+
+    // Resuming the quarantined app needs a slot again.
+    const resumed = await h.api("POST", `/v1/apps/${apps[0]}/resume`);
+    expect(resumed.status).toBe(409);
+    expect((await h.app(apps[0])).state).toBe("quarantined");
+  });
+
+  test("the environment cap applies across owners", async () => {
+    const h = await harness({ perEnvironment: 1 });
+    await h.deployLive();
+    const bob = await h.login("bob@acme.com");
+    const bobs = await h.createApp(bob, "bobs-app");
+    const refused = await h.deploy(undefined, bobs, bob);
+    expect(refused.res.status).toBe(409);
+    expect(refused.body["scope"]).toBe("environment");
+  });
+
+  test("resume after quarantine starts the active release with a fresh revision", async () => {
+    const h = await harness();
+    const releaseId = await h.deployLive();
+    expect((await h.api("POST", `/v1/apps/${h.appId}/quarantine`)).status).toBe(200);
+    await h.settle();
+    expect((await h.service()).capacity_reserved).toBe(0);
+    expect((await h.api("POST", `/v1/apps/${h.appId}/resume`)).status).toBe(200);
+    expect((await h.service()).capacity_reserved).toBe(1);
+    await h.settle();
+    const row = await h.service();
+    expect([row.state, row.serving_release_id, row.op_kind]).toEqual(["running", releaseId, "resume"]);
+    expect(registrations(h)).toHaveLength(2);
+  });
+
+  test("deleting an app stops its task and releases its slot", async () => {
+    const h = await harness();
+    await h.deployLive();
+    expect((await h.api("DELETE", `/v1/apps/${h.appId}`)).status).toBe(200);
+    await h.settle();
+    const row = await h.service();
+    expect([row.phase, row.capacity_reserved, row.desired_count]).toEqual(["idle", 0, 0]);
+    expect(h.ecs.running(await h.serviceName())).toHaveLength(0);
+  });
+
+  test("leaving the container tier: a static deploy stops the task and releases the slot", async () => {
+    const h = await harness();
+    await h.deployLive();
+    const { res } = await h.deploy({ "index.html": "<h1>static now</h1>" });
+    expect(res.status).toBe(200);
+    expect((await h.app()).runtime_tier).toBe("static");
+    expect((await h.service()).op_kind).toBe("stop");
+    await h.settle();
+    const row = await h.service();
+    expect([row.phase, row.capacity_reserved, row.desired_count]).toEqual(["idle", 0, 0]);
+    expect(h.ecs.running(await h.serviceName())).toHaveLength(0);
+    expect((await h.route()).container_host).toBeUndefined();
+  });
+
+  test("rolling back from a static release to a container release reserves a slot and goes live on completion", async () => {
+    const h = await harness();
+    const release1 = await h.deployLive();
+    await h.deploy({ "index.html": "<h1>static</h1>" });
+    await h.settle();
+    expect((await h.service()).capacity_reserved).toBe(0);
+    const res = await h.api("POST", `/v1/apps/${h.appId}/rollback`, { release_id: release1 });
+    expect(res.status).toBe(202);
+    expect((await h.service()).capacity_reserved).toBe(1);
+    expect((await h.app()).runtime_tier).toBe("static");
+    await h.settle();
+    expect((await h.app()).active_release_id).toBe(release1);
+    expect((await h.app()).runtime_tier).toBe("container");
+    expect((await h.route()).container_state).toBe("running");
+  });
+
+  test("maintenance hold: stops once settled, keeps the slot, deploys wait; clearing it starts again", async () => {
+    const h = await harness();
+    await h.deployLive();
+    expect(await h.store.containerServices.setHold(h.appId, true)).toBe(true);
+    await h.settle();
+    let row = await h.service();
+    expect([row.phase, row.op_kind, row.capacity_reserved, row.state]).toEqual(["idle", "stop", 1, "updating"]);
+    expect((await h.route()).container_state).toBe("updating");
+    expect(h.ecs.running(await h.serviceName())).toHaveLength(0);
+
+    const release2 = await built(h);
+    await h.rounds(5);
+    row = await h.service();
+    expect(row.phase).toBe("idle"); // the deploy waits
+    expect((await h.store.builds.get(release2))!.status).toBe("deploying");
+    expect(row.capacity_reserved).toBe(1);
+
+    await h.store.containerServices.setHold(h.appId, false);
+    await h.settle();
+    expect((await h.app()).active_release_id).toBe(release2);
+    expect((await h.service()).state).toBe("running");
+  });
+
+  test("clearing a hold without a queued op restores the active release", async () => {
+    const h = await harness();
+    const releaseId = await h.deployLive();
+    await h.store.containerServices.setHold(h.appId, true);
+    await h.settle();
+    await h.store.containerServices.setHold(h.appId, false);
+    await h.settle();
+    const row = await h.service();
+    expect([row.state, row.serving_release_id, row.op_kind]).toEqual(["running", releaseId, "restore"]);
+  });
+
+  test("the operator's hold script refuses non-container apps and audits what it does", async () => {
+    const h = await harness();
+    const staticApp = await h.createApp(h.api, "static-one");
+    await h.deploy({ "index.html": "<h1>hi</h1>" }, staticApp);
+    const refused = await containerHold(h.store, { app: staticApp, action: "on", operator: "ops@acme.com" });
+    expect(refused.ok).toBe(false);
+    expect(refused.message).toContain("not a container app");
+
+    await h.deployLive();
+    const slug = (await h.app()).slug;
+    expect((await containerHold(h.store, { app: slug, action: "on", operator: "ops@acme.com" })).ok).toBe(true);
+    expect((await h.service()).maintenance_hold).toBe(1);
+    await h.settle();
+    const status = await containerHold(h.store, { app: h.appId, action: "status", operator: "" });
+    expect(status.message).toContain("(confirmed STOPPED)");
+    expect((await containerHold(h.store, { app: h.appId, action: "off", operator: "ops@acme.com" })).ok).toBe(true);
+    await h.settle();
+    expect((await h.service()).state).toBe("running");
+    const audit = (await h.store.audit.listAppLogs(h.appId, 50)).filter((e) =>
+      e.event_type.startsWith("app.maintenance_hold"),
+    );
+    expect(audit.map((e) => `${e.event_type} ${e.actor_email}`).sort()).toEqual([
+      "app.maintenance_hold.off ops@acme.com",
+      "app.maintenance_hold.on ops@acme.com",
+    ]);
+
+    expect(parseContainerHoldArgs(["--app", "x", "--on"])).toContain("--operator <email> is required");
+    expect(parseContainerHoldArgs(["--app", "x", "--on", "--off", "--operator", "a@b.c"])).toContain("Usage");
+    expect(parseContainerHoldArgs(["--app", "x", "--status"])).toEqual({ app: "x", action: "status", operator: "" });
+  });
+
+  test("config changes roll out as a fresh revision; a failing one goes back to the last good revision, unsynced", async () => {
+    const h = await harness();
+    await h.deployLive();
+    h.ecs.behaviourFor = (td) => (td.environment["CRASH"] === "1" ? "crash" : undefined);
+    await h.store.appConfig.setSecrets(await h.app(), await h.alice(), { CRASH: "0" });
+    await h.settle();
+    let row = await h.service();
+    expect(row.synced_env_gen).toBe(row.env_gen);
+    const good = (await h.store.containerServices.getTaskDef(row.serving_task_def_id))!;
+    expect(h.ecs.revision(good.arn!).env["CRASH"]).toBe("0");
+
+    await h.store.appConfig.setSecrets(await h.app(), await h.alice(), { CRASH: "1" });
+    await h.settle();
+    row = await h.service();
+    expect(row.state).toBe("running");
+    expect(row.serving_task_def_id).toBe(good.id); // the previous revision, with the previous environment
+    expect(row.synced_env_gen).toBeLessThan(row.env_gen);
+    expect(row.last_error).toContain("Applying the configuration change failed");
+    expect((await h.route()).serving_token).toBe(good.token);
+    const count = registrations(h).length;
+    await h.rounds(10, 30_000);
+    expect(registrations(h)).toHaveLength(count); // not retried until the config changes again
+
+    await h.store.appConfig.setSecrets(await h.app(), await h.alice(), { CRASH: "0" });
+    await h.settle();
+    row = await h.service();
+    expect(row.synced_env_gen).toBe(row.env_gen);
+    expect(row.serving_task_def_id).not.toBe(good.id);
+    expect(row.last_error).toBe("");
+  });
+
+  test("config and secrets a container's environment can't hold are refused with 413", async () => {
+    const h = await harness();
+    await h.deployLive();
+    const res = await h.api("POST", `/v1/apps/${h.appId}/secrets`, { secrets: { BIG: "x".repeat(5_000) } });
+    expect(res.status).toBe(413);
+  });
+
+  test("resume with a persisted ARN: a crash after registering never registers again", async () => {
+    const h = await harness();
+    h.ecs.failNext.set("ensureService", 1);
+    const releaseId = await built(h);
+    await h.reconcile();
+    let row = await h.service();
+    expect(row.next_op_kind).toBe("deploy");
+    expect(row.last_error).toContain("ensureService failed");
+    const td = (await h.store.containerServices.getTaskDef(row.next_task_def_id))!;
+    expect(td.arn).not.toBeNull();
+
+    h.clock.now += 20_000;
+    await h.settle();
+    expect(registrations(h)).toHaveLength(1);
+    row = await h.service();
+    expect(row.serving_task_def_id).toBe(td.id);
+    expect((await h.app()).active_release_id).toBe(releaseId);
+  });
+
+  test("a crash between the revision's row and RegisterTaskDefinition registers again with the same token", async () => {
+    const h = await harness();
+    h.ecs.failNext.set("registerTaskDefinition", 1);
+    await built(h);
+    await h.reconcile();
+    const row = await h.service();
+    const td = (await h.store.containerServices.getTaskDef(row.next_task_def_id))!;
+    expect(td.arn).toBeNull();
+    h.clock.now += 20_000;
+    await h.settle();
+    expect(h.ecs.taskDefs.size).toBe(1);
+    expect([...h.ecs.taskDefs.values()][0]!.servingToken).toBe(td.token);
+    expect((await h.service()).serving_task_def_id).toBe(td.id);
+  });
+
+  test("another control-plane task resumes a rollout from the database", async () => {
+    const h = await harness();
+    await h.deployLive();
+    const release2 = await built(h);
+    await h.rounds(2);
+    expect((await h.service()).phase).toBe("starting");
+    // This task goes away; a fresh one (no memory of the rollout) carries on.
+    const other = h.newRuntime();
+    for (let i = 0; i < 6; i++) {
+      await h.reconcile(other);
+      h.ecs.advance();
+      h.clock.now += 5_000;
+    }
+    expect((await h.app()).active_release_id).toBe(release2);
+    expect(registrations(h)).toHaveLength(2);
+  });
+
+  test("a worker that lost its lease aborts before its next AWS write", async () => {
+    const h = await harness();
+    h.ecs.hooks.set("registerTaskDefinition", async () => {
+      await h.store.db.run(
+        "UPDATE container_services SET lease_owner = 'someone-else', lease_until = ? WHERE app_id = ?",
+        h.clock.now + 90_000,
+        h.appId,
+      );
+    });
+    await built(h);
+    await h.reconcile();
+    expect(h.ecs.calls).toHaveLength(1); // the registration, then nothing
+    expect((await h.service()).phase).toBe("idle");
+  });
+
+  test("the allowlist decides who may deploy SQLite apps: empty is nobody, `*` everyone", async () => {
+    for (const [allowlist, status] of [
+      [undefined, 422],
+      ["", 422],
+      ["bob@acme.com", 422],
+      ["*", 202],
+      ["alice@acme.com", 202],
+    ] as const) {
+      const h = await harness({ allowlist });
+      const { res, body } = await h.deploy({ "server.ts": SQLITE_SERVER });
+      expect([allowlist, res.status]).toEqual([allowlist, status]);
+      if (status === 422) expect(body["error"]).toBe("persistent_storage_unavailable");
+    }
+  });
+
+  test("loading the configuration requires shim >= 0.2.0 and the Lambda runtime", () => {
+    expect(shimAtLeast("0.2.0")).toBe(true);
+    expect(shimAtLeast("0.10.0")).toBe(true);
+    expect(shimAtLeast("0.1.9")).toBe(false);
+    expect(shimAtLeast("")).toBe(false);
+    const env = {
+      EASIER_DYNAMIC_RUNTIME: "lambda",
+      EASIER_DEFAULT_ENV_ID: "hosted-dev",
+      EASIER_ENV_ROLE_ARN: "arn:aws:iam::123456789012:role/EasierControlPlaneRole-hosted-dev",
+      EASIER_ENV_EXTERNAL_ID: "x".repeat(16),
+      EASIER_BUILD_PROJECT: "easier-hosted-dev-builder",
+      EASIER_ECR_REPOSITORY_URI: "123456789012.dkr.ecr.eu-west-1.amazonaws.com/easier-hosted-dev/apps",
+      EASIER_S3_BUCKET: "bucket",
+      EASIER_APP_BOUNDARY_ARN: "arn:aws:iam::123456789012:policy/b",
+      EASIER_CONTAINER_RUNTIME: "ecs",
+      EASIER_CONTAINER_SUBNETS: "subnet-a, subnet-b",
+      EASIER_CONTAINER_SECURITY_GROUP: "sg-1",
+      EASIER_CONTAINER_NAMESPACE_ID: "ns-1",
+      EASIER_EFS_FILE_SYSTEM_ID: "fs-1",
+    };
+    expect(() => loadContainerRuntimeConfig(env, loadLambdaRuntimeConfig(env))).toThrow(
+      "EASIER_RUNTIME_SHIM_VERSION >= 0.2.0",
+    );
+    const withShim = { ...env, EASIER_RUNTIME_SHIM_VERSION: "0.2.0" };
+    expect(() => loadContainerRuntimeConfig(withShim, null)).toThrow("EASIER_DYNAMIC_RUNTIME=lambda");
+    expect(loadContainerRuntimeConfig(withShim, loadLambdaRuntimeConfig(withShim))).toMatchObject({
+      cluster: "easier-hosted-dev",
+      subnets: ["subnet-a", "subnet-b"],
+      executionRoleArn: "arn:aws:iam::123456789012:role/EasierAppTaskExecRole-hosted-dev",
+      shimRepositoryUri: "123456789012.dkr.ecr.eu-west-1.amazonaws.com/easier-hosted-dev/runtime-shim",
+      capacity: { perEnvironment: 25, perOwner: 3 },
+    });
+    expect(loadContainerRuntimeConfig({ ...withShim, EASIER_CONTAINER_RUNTIME: "disabled" }, null)).toBeNull();
+  });
+});

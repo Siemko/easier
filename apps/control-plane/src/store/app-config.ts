@@ -4,6 +4,7 @@ import { DomainError } from "../errors.ts";
 import { lambdaEnvironment } from "../lambda-env.ts";
 import type { Apps } from "./apps.ts";
 import type { AuditLog } from "./audit.ts";
+import type { ContainerServices } from "./container-services.ts";
 import { ControlDocs, type ControlDocuments } from "./documents.ts";
 import type { LambdaFunctions } from "./lambda-functions.ts";
 import { parseJsonOr, type AppRecord, type UserRecord } from "./records.ts";
@@ -15,6 +16,7 @@ export class AppConfig {
     private readonly audit: AuditLog,
     private readonly documents: ControlDocuments,
     private readonly lambdaFunctions: LambdaFunctions,
+    private readonly containerServices: ContainerServices,
   ) {}
 
   envSchemaSummary(app: AppRecord) {
@@ -93,7 +95,7 @@ export class AppConfig {
     const envConfigJson = JSON.stringify(configMap);
     const envKeysSetJson = JSON.stringify([...keysSet]);
     const next = { ...app, env_config_json: envConfigJson, env_keys_set_json: envKeysSetJson };
-    if (await this.runsOnLambda(app.id)) {
+    if (await this.runsOnServerRuntime(app.id)) {
       lambdaEnvironment(app.id, this.runtimeConfig(next), await this.documents.read(ControlDocs.appSecrets(app.id)));
     }
     // Runtime document first: if it can't be written (e.g. 413) the database keeps the old config, and an explicit
@@ -106,6 +108,7 @@ export class AppConfig {
       app.id,
     );
     await this.lambdaFunctions.bumpEnvGeneration(app.id);
+    await this.containerServices.bumpEnvGeneration(app.id);
 
     const updatedKeys = Object.keys(vars);
     await this.audit.record(
@@ -120,7 +123,7 @@ export class AppConfig {
   }
 
   async setSecrets(app: AppRecord, actor: UserRecord, secrets: Record<string, string>): Promise<readonly string[]> {
-    const lambdaConfig = (await this.runsOnLambda(app.id)) ? this.runtimeConfig(app) : null;
+    const lambdaConfig = (await this.runsOnServerRuntime(app.id)) ? this.runtimeConfig(app) : null;
     await this.documents.update(ControlDocs.appSecrets(app.id), (current) => {
       const next = { ...current, ...secrets };
       // Refused before anything is stored: the function's environment couldn't hold it.
@@ -131,6 +134,7 @@ export class AppConfig {
     const keysSet = new Set<string>([...parseJsonOr<string[]>(app.env_keys_set_json, []), ...Object.keys(secrets)]);
     await this.db.run("UPDATE apps SET env_keys_set_json = ? WHERE id = ?", JSON.stringify([...keysSet]), app.id);
     await this.lambdaFunctions.bumpEnvGeneration(app.id);
+    await this.containerServices.bumpEnvGeneration(app.id);
 
     const updatedKeys = Object.keys(secrets);
     await this.audit.record(
@@ -144,9 +148,12 @@ export class AppConfig {
     return updatedKeys;
   }
 
-  /** Apps with a Lambda function get config and secrets as its (size-limited) environment. */
-  private async runsOnLambda(appId: string): Promise<boolean> {
-    return (await this.lambdaFunctions.get(appId)) !== null;
+  /**
+   * Apps with a Lambda function or an ECS service get config and secrets as its environment, held to Lambda's 4 KB
+   * limit on both runtimes.
+   */
+  private async runsOnServerRuntime(appId: string): Promise<boolean> {
+    return (await this.lambdaFunctions.get(appId)) !== null || (await this.containerServices.get(appId)) !== null;
   }
 
   /** Best-effort: a failed write is logged, never thrown. */

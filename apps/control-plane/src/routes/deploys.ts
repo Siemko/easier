@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { publishAppChangeInTx } from "../app-events.ts";
 import { buildProjectIfNeeded, cloneRepo } from "../deploy.ts";
+import { DomainError } from "../errors.ts";
 import { collectDirFiles, decodeDeployFiles } from "../files.ts";
 import { readBody, readJson } from "../http/body.ts";
 import type { AppContext, AppRouter } from "../http/context.ts";
@@ -100,18 +101,44 @@ export function registerDeployRoutes(router: AppRouter, ctx: AppContext): void {
     const body = await readJson<{ release_id: string }>(req);
     const releaseId = typeof body?.release_id === "string" ? body.release_id : undefined;
     const runtime = ctx.lambdaRuntime;
+    const containers = ctx.containerRuntime;
     const lambdaHooks = runtime?.rollbackHooks(app);
-    const { app: updated, release } = await store.releases.rollback(app, session.user, session.actorType, releaseId, {
-      beforeActivate: lambdaHooks?.beforeActivate,
+    const rolled = await store.releases.rollback(app, session.user, session.actorType, releaseId, {
+      beforeActivate: async (target) => {
+        if (target.runtime_tier === "container") {
+          if (!containers) {
+            throw new DomainError("container_runtime_unavailable", 409, "Apps with persistent storage can't run here.");
+          }
+          return; // Checked when it is queued (deferActivation).
+        }
+        if (target.runtime_tier === "serverless" && app.runtime_tier === "container") {
+          throw new DomainError(
+            "cross_runtime_rollback",
+            409,
+            "That release runs on AWS Lambda and the app runs with persistent storage (ECS); redeploy it instead.",
+          );
+        }
+        await lambdaHooks?.beforeActivate(target);
+      },
+      // A container release goes live once its task serves it; the app keeps its current release until then.
+      deferActivation: async (target) => {
+        if (target.runtime_tier !== "container" || !containers) return false;
+        await containers.requestRollback(app, target, session.user, session.actorType);
+        return true;
+      },
       // The IAP sync events commit with the activation (and the Lambda version switch), never after it.
       duringActivate: async (tx, target) => {
         await lambdaHooks?.duringActivate(tx, target);
+        // Leaving the container tier (a static release): its task stops.
+        await containers?.leaveTierInTx(tx, app.id, session.user);
         await publishAppChangeInTx(store, sse, tx, app.id, { acl: true });
       },
     });
     // Without a Lambda version for that release, the reconcile loop republishes it from its image.
     runtime?.kick();
-    return jsonResponse({ app: { ...updated, url: ctx.appUrl(updated.hostname) }, release });
+    containers?.kick();
+    const payload = { app: { ...rolled.app, url: ctx.appUrl(rolled.app.hostname) }, release: rolled.release };
+    return rolled.deferred ? jsonResponse({ ...payload, rollback: { status: "pending" } }, 202) : jsonResponse(payload);
   });
 
   // Manual "Run Now" cron trigger (routes through the IAP with a signed X-Easier-Cron-Signature)

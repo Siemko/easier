@@ -1,0 +1,1413 @@
+import type { ServiceObservation, TaskObservation } from "@easier/aws-reconciler";
+import { publishAppChangeInTx } from "./app-events.ts";
+import type { DbQueries } from "./db/adapter.ts";
+import { DomainError } from "./errors.ts";
+import { containerEnvironment, redact, redactedLogTail } from "./lambda-env.ts";
+import type { LambdaRuntimeConfig } from "./lambda-runtime.ts";
+import type { IapSseHub } from "./sse.ts";
+import {
+  ControlDocs,
+  makeId,
+  type AppRecord,
+  type CapacityLimits,
+  type ContainerServicePatch,
+  type ContainerServiceRecord,
+  type ContainerState,
+  type ContainerTaskDefRecord,
+  type ControlPlaneStore,
+  type QueuedOpKind,
+  type ReleaseRecord,
+  type UserRecord,
+} from "./store/index.ts";
+
+/** The oldest runtime shim with the proxy sidecar, the health check and the writer lock. */
+export const MIN_CONTAINER_SHIM = "0.2.0";
+
+/** Production wiring for SQLite apps on ECS Fargate + EFS (`EASIER_CONTAINER_RUNTIME=ecs`). */
+export interface ContainerRuntimeConfig {
+  readonly envId: string;
+  readonly region: string;
+  readonly accountId: string;
+  readonly envRoleArn: string;
+  readonly envExternalId: string;
+  readonly appBoundaryArn: string;
+  readonly cluster: string;
+  readonly subnets: readonly string[];
+  readonly securityGroupId: string;
+  readonly namespaceId: string;
+  readonly fileSystemId: string;
+  readonly executionRoleArn: string;
+  readonly shimRepositoryUri: string;
+  readonly shimVersion: string;
+  readonly capacity: CapacityLimits;
+  readonly writerLock: { readonly stallSeconds?: number; readonly timeoutSeconds?: number };
+}
+
+/** Whether semantic version `version` is at least `min` ('' and malformed versions are not). */
+export function shimAtLeast(version: string, min: string = MIN_CONTAINER_SHIM): boolean {
+  const parse = (v: string) => (/^\d+\.\d+\.\d+$/.test(v) ? v.split(".").map(Number) : null);
+  const a = parse(version);
+  const b = parse(min)!;
+  if (!a) return false;
+  for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i]! > b[i]!;
+  return true;
+}
+
+function positiveInt(env: Record<string, string | undefined>, name: string, fallback?: number): number | undefined {
+  const raw = env[name];
+  if (!raw) return fallback;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n <= 0) throw new Error(`${name} must be a positive integer`);
+  return n;
+}
+
+/**
+ * Null unless `EASIER_CONTAINER_RUNTIME=ecs`; throws when that mode is requested but not fully configured. Container
+ * apps share the Lambda runtime's builder and environment role, so that mode must be configured too.
+ */
+export function loadContainerRuntimeConfig(
+  env: Record<string, string | undefined>,
+  lambda: LambdaRuntimeConfig | null,
+): ContainerRuntimeConfig | null {
+  const mode = env["EASIER_CONTAINER_RUNTIME"] ?? "disabled";
+  if (mode === "disabled" || mode === "") return null;
+  if (mode !== "ecs") throw new Error("EASIER_CONTAINER_RUNTIME must be 'ecs' or 'disabled'");
+  if (!lambda) throw new Error("EASIER_CONTAINER_RUNTIME=ecs requires EASIER_DYNAMIC_RUNTIME=lambda (shared builder)");
+  const shimVersion = env["EASIER_RUNTIME_SHIM_VERSION"] ?? "";
+  if (!shimAtLeast(shimVersion)) {
+    throw new Error(`EASIER_CONTAINER_RUNTIME=ecs requires EASIER_RUNTIME_SHIM_VERSION >= ${MIN_CONTAINER_SHIM}`);
+  }
+  const required = [
+    "EASIER_CONTAINER_SUBNETS",
+    "EASIER_CONTAINER_SECURITY_GROUP",
+    "EASIER_CONTAINER_NAMESPACE_ID",
+    "EASIER_EFS_FILE_SYSTEM_ID",
+  ] as const;
+  const missing = required.filter((name) => !env[name]);
+  if (missing.length > 0) throw new Error(`EASIER_CONTAINER_RUNTIME=ecs requires ${missing.join(", ")}`);
+  const subnets = env["EASIER_CONTAINER_SUBNETS"]!.split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return {
+    envId: lambda.envId,
+    region: lambda.region,
+    accountId: lambda.accountId,
+    envRoleArn: lambda.envRoleArn,
+    envExternalId: lambda.envExternalId,
+    appBoundaryArn: lambda.appBoundaryArn,
+    cluster: env["EASIER_ECS_CLUSTER"] || `easier-${lambda.envId}`,
+    subnets,
+    securityGroupId: env["EASIER_CONTAINER_SECURITY_GROUP"]!,
+    namespaceId: env["EASIER_CONTAINER_NAMESPACE_ID"]!,
+    fileSystemId: env["EASIER_EFS_FILE_SYSTEM_ID"]!,
+    executionRoleArn:
+      env["EASIER_CONTAINER_EXECUTION_ROLE_ARN"] ||
+      `arn:aws:iam::${lambda.accountId}:role/EasierAppTaskExecRole-${lambda.envId}`,
+    shimRepositoryUri: lambda.runtimeShimRepositoryUri,
+    shimVersion,
+    capacity: {
+      perEnvironment: positiveInt(env, "EASIER_CONTAINER_CAP_PER_ENV", 25)!,
+      perOwner: positiveInt(env, "EASIER_CONTAINER_CAP_PER_OWNER", 3)!,
+    },
+    writerLock: {
+      stallSeconds: positiveInt(env, "EASIER_CONTAINER_WRITER_LOCK_STALL"),
+      timeoutSeconds: positiveInt(env, "EASIER_CONTAINER_WRITER_LOCK_TIMEOUT"),
+    },
+  };
+}
+
+/** Called right before every AWS write; throws when the caller no longer holds the app's service lease. */
+export type Fence = () => Promise<void>;
+
+export interface TaskDefinitionInput {
+  readonly family: string;
+  readonly appId: string;
+  readonly releaseId: string;
+  readonly taskRoleArn: string;
+  readonly appImage: string;
+  readonly shimImage: string;
+  readonly servingToken: string;
+  readonly environment: Readonly<Record<string, string>>;
+  readonly accessPointId: string;
+  readonly logGroupName: string;
+}
+
+/** The AWS operations of the container runtime, performed as the environment role (faked in tests). */
+export interface ContainerAws {
+  /** Access point (available), task role on it, Cloud Map service and log group; ids recorded earlier are reused. */
+  ensureAppResources(
+    input: {
+      readonly appId: string;
+      readonly roleName: string;
+      readonly discoveryName: string;
+      readonly logGroupName: string;
+      readonly accessPointId: string;
+      readonly discoveryServiceArn: string;
+    },
+    fence: Fence,
+  ): Promise<{ readonly accessPointId: string; readonly taskRoleArn: string; readonly discoveryServiceArn: string }>;
+  registerTaskDefinition(input: TaskDefinitionInput, fence: Fence): Promise<{ readonly taskDefinitionArn: string }>;
+  /** Creates the service at desired 0 unless it exists. */
+  ensureService(
+    input: {
+      readonly appId: string;
+      readonly serviceName: string;
+      readonly taskDefinitionArn: string;
+      readonly discoveryServiceArn: string;
+    },
+    fence: Fence,
+  ): Promise<{ readonly serviceArn: string }>;
+  updateService(
+    input: {
+      readonly serviceName: string;
+      readonly taskDefinitionArn?: string;
+      readonly desiredCount?: number;
+      readonly forceNewDeployment?: boolean;
+    },
+    fence: Fence,
+  ): Promise<void>;
+  describeService(serviceName: string): Promise<ServiceObservation | null>;
+  /** Every task of the service ECS reports (desired RUNNING and STOPPED, all pages). */
+  listTasks(serviceName: string): Promise<readonly TaskObservation[]>;
+  stopTask(taskArn: string, reason: string, fence: Fence): Promise<void>;
+  /** The last lines of a log stream (oldest first); [] when it doesn't exist. */
+  getLogTail(logGroupName: string, logStreamName: string): Promise<readonly string[]>;
+}
+
+export interface ContainerRuntimeSettings {
+  readonly envId: string;
+  readonly shimRepositoryUri: string;
+  readonly capacity: CapacityLimits;
+  readonly writerLock?: ContainerRuntimeConfig["writerLock"];
+}
+
+export interface ContainerRuntimeOptions {
+  readonly pollIntervalMs?: number;
+  readonly leaseMs?: number;
+  /** The clock (tests move it). */
+  readonly now?: () => number;
+  /** Stops pending builds (CodeBuild) a rollback supersedes. */
+  readonly stopBuilds?: (buildIds: readonly string[]) => Promise<void>;
+}
+
+const MINUTE = 60_000;
+const STOP_DEADLINE_MS = 5 * MINUTE;
+const STOP_WARNING_MS = 10 * MINUTE;
+const START_CEILING_MS = 10 * MINUTE;
+const RESTART_CEILING_MS = 10 * MINUTE;
+const TRANSITION_POLL_MS = 5_000;
+const STEADY_POLL_MS = 30_000;
+const IDLE_POLL_MS = 60_000;
+const MAX_APPLY_ATTEMPTS = 5;
+const MAX_STEPS_PER_PASS = 10;
+const SLOW_STOP_ERROR = "The app's previous task is taking more than 10 minutes to stop";
+const LOG_TAIL_LIMITS = { lines: 50, lineChars: 1_000, bytes: 8 * 1024 };
+const PULL_OR_INIT_FAILURE = /CannotPullContainerError|ResourceInitializationError/;
+
+function backoffMs(attempts: number): number {
+  return Math.min(10_000 * 2 ** Math.max(0, attempts - 1), 10 * MINUTE);
+}
+
+function describeError(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function taskId(taskArn: string): string {
+  return taskArn.slice(taskArn.lastIndexOf("/") + 1);
+}
+
+/** A stop that means the app couldn't run: never one the control plane or the scheduler asked for. */
+function isFailureStop(task: TaskObservation): boolean {
+  if (task.stopCode === "TaskFailedToStart") return true;
+  return (
+    task.stopCode === "EssentialContainerExited" && task.containers.some((c) => c.exitCode !== null && c.exitCode !== 0)
+  );
+}
+
+function stopReasons(task: TaskObservation): string {
+  return [task.stoppedReason, ...task.containers.map((c) => c.reason)].filter(Boolean).join("; ");
+}
+
+class LeaseLost extends Error {
+  constructor() {
+    super("lost the service lease");
+  }
+}
+
+/** The row changed under us (a pre-empting stop, a newer op, another task's write); re-read and decide again. */
+class Overtaken extends Error {}
+
+/** A deploy's build stopped being `deploying` before its completion committed. */
+class BuildGone extends Error {}
+
+interface Lease {
+  readonly appId: string;
+  readonly owner: string;
+  lost: boolean;
+}
+
+const SYSTEM_ACTOR: UserRecord = {
+  id: "system",
+  email: "system",
+  display_name: "system",
+  org_domain: "",
+  session_ver: 1,
+};
+
+/**
+ * Runs SQLite apps as one ECS Fargate task each, with their data on EFS. Desired state lives in `container_services`
+ * and is written before any ECS call; a reconcile loop in every control-plane task compares it with ECS on each pass
+ * and corrects drift, under the app's lease (see docs/design/4b-ecs-efs.md §3):
+ *
+ * - every change goes stop → confirmed STOPPED → start, so two tasks never write the app's data at once;
+ * - each op registers a fresh task definition revision with its own serving token; the route advertises the token of
+ *   the revision actually serving, so the IAP's requests reach only the task the control plane meant;
+ * - one op at a time: ops arriving meanwhile wait in the next-op slot (latest wins, see ContainerServices.queue); only
+ *   a `stop` pre-empts. A deploy or rollback goes live (the app's active release changes) only once its task serves.
+ */
+export class ContainerRuntime {
+  private readonly pollIntervalMs: number;
+  private readonly leaseMs: number;
+  private readonly now: () => number;
+  private readonly ops = new Map<string, Promise<void>>();
+  private ticking: Promise<void> | null = null;
+  private rerun = false;
+  private running = false;
+  private timer: ReturnType<typeof setTimeout> | null = null;
+
+  constructor(
+    private readonly store: ControlPlaneStore,
+    private readonly sse: IapSseHub,
+    private readonly aws: ContainerAws,
+    private readonly config: ContainerRuntimeSettings,
+    private readonly options: ContainerRuntimeOptions = {},
+  ) {
+    this.pollIntervalMs = options.pollIntervalMs ?? 5_000;
+    this.leaseMs = options.leaseMs ?? 90_000;
+    this.now = options.now ?? Date.now;
+  }
+
+  /** ECS service and task definition family; within the env role's `easier-<env>-app-*` scope. */
+  serviceName(app: Pick<AppRecord, "short_id">): string {
+    return `easier-${this.config.envId}-app-${app.short_id}`;
+  }
+
+  private taskRoleName(app: Pick<AppRecord, "short_id">): string {
+    return `${this.serviceName(app)}-ecs`;
+  }
+
+  private logGroupName(appId: string): string {
+    return `/easier/${this.config.envId}/apps/${appId}`;
+  }
+
+  private shimImage(version: string): string {
+    return `${this.config.shimRepositoryUri}:runtime-shim-${version}`;
+  }
+
+  // ---------------------------------------------------------------------------------------------------------------
+  // Requests (API paths). They only write the database; the loop does the AWS work.
+
+  /** Reserves the app's capacity slot (kept when it holds one), or refuses with 409 `container_capacity_reached`. */
+  async reserveCapacity(app: AppRecord): Promise<void> {
+    const { capacity } = this.config;
+    const res = await this.store.containerServices.reserveCapacity(app.id, app.env_id, app.owner_email, capacity);
+    if (res.reserved) return;
+    throw new DomainError(
+      "container_capacity_reached",
+      409,
+      res.reason === "owner"
+        ? `You already run ${capacity.perOwner} apps with persistent storage; stop or delete one first.`
+        : `This environment already runs ${capacity.perEnvironment} apps with persistent storage.`,
+      { limit: res.reason === "owner" ? capacity.perOwner : capacity.perEnvironment, scope: res.reason },
+    );
+  }
+
+  /** Refuses a container release whose build can't run here; null when it can. */
+  private refusal(build: { readonly image_uri: string; readonly shim_version: string } | null): string | null {
+    if (!build?.image_uri) return "That release has no container image; redeploy it.";
+    if (!shimAtLeast(build.shim_version)) {
+      return "That release was built with an older runtime shim; redeploy to rebuild it.";
+    }
+    return null;
+  }
+
+  /**
+   * A rollback to a container release: checked and queued here, activated once its task serves it (the app keeps its
+   * current release meanwhile). Rollbacks across Lambda and ECS are refused.
+   */
+  async requestRollback(
+    app: AppRecord,
+    target: ReleaseRecord,
+    actor: UserRecord,
+    actorType: "human" | "agent",
+  ): Promise<void> {
+    if (app.runtime_tier === "serverless") {
+      throw new DomainError(
+        "cross_runtime_rollback",
+        409,
+        "That release needs persistent storage (ECS) and the app runs on AWS Lambda; redeploy it instead.",
+      );
+    }
+    const build = await this.store.builds.get(target.id);
+    const refused =
+      build?.status === "succeeded" ? this.refusal(build) : "That release has no container image; redeploy it.";
+    if (refused) throw new DomainError("release_not_runnable", 409, refused);
+    await this.reserveCapacity(app);
+    await this.supersedeBuilds(app.id, `Superseded by rollback to release #${target.seq_num}`);
+    await this.store.containerServices.queue(this.store.db, app.id, {
+      kind: "rollback",
+      releaseId: target.id,
+      actorId: actor.id,
+      actorType,
+    });
+    await this.store.audit.record(
+      app.id,
+      actor.email,
+      actorType,
+      "app.rollback.requested",
+      `Rolling back to release #${target.seq_num}; it goes live once its task is running`,
+      { release_id: target.id },
+    );
+    this.kick();
+  }
+
+  private async supersedeBuilds(appId: string, reason: string): Promise<void> {
+    const ids = await this.store.builds.supersedeAll(appId, reason);
+    if (ids.length > 0) await this.options.stopBuilds?.(ids);
+  }
+
+  /**
+   * Inside the transaction activating a non-container release of the app (a static deploy or rollback): its task is
+   * stopped, and the capacity slot released once it has.
+   */
+  async leaveTierInTx(tx: DbQueries, appId: string, actor: UserRecord): Promise<void> {
+    const row = await this.store.containerServices.get(appId, tx);
+    if (!row || (row.phase === "idle" && row.desired_count === 0 && !row.next_op_kind)) return;
+    await this.store.containerServices.preemptStop(tx, appId, { id: actor.id, type: "human" });
+  }
+
+  /** Quarantine or delete: the task stops at once. */
+  async stopApp(appId: string, actor: UserRecord): Promise<void> {
+    if (!(await this.store.containerServices.get(appId))) return;
+    await this.store.containerServices.preemptStop(this.store.db, appId, { id: actor.id, type: "human" });
+    this.kick();
+  }
+
+  /** Before a quarantined container app resumes: its capacity slot (409 when none is left). */
+  async prepareResume(app: AppRecord): Promise<boolean> {
+    if (app.runtime_tier !== "container" || !(await this.store.containerServices.get(app.id))) return false;
+    await this.reserveCapacity(app);
+    return true;
+  }
+
+  /** After the app resumed: start its active release again (fresh revision, current environment). */
+  async resume(app: AppRecord, actor: UserRecord): Promise<void> {
+    await this.store.containerServices.queue(this.store.db, app.id, {
+      kind: "resume",
+      releaseId: app.active_release_id,
+      actorId: actor.id,
+      actorType: "human",
+    });
+    this.kick();
+  }
+
+  // ---------------------------------------------------------------------------------------------------------------
+  // The loop.
+
+  /** Asks for a reconcile pass soon; a no-op unless the loop is running. */
+  kick(): void {
+    if (this.running) void this.tick();
+  }
+
+  start(): void {
+    if (this.running) return;
+    this.running = true;
+    this.schedule(0);
+  }
+
+  async stop(timeoutMs = 5_000): Promise<void> {
+    this.running = false;
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = null;
+    await Promise.race([Promise.allSettled([this.ticking, ...this.ops.values()]), Bun.sleep(timeoutMs)]);
+  }
+
+  /** Resolves once every operation started by previous ticks has finished. */
+  async idle(): Promise<void> {
+    while (this.ops.size > 0) await Promise.allSettled([...this.ops.values()]);
+  }
+
+  tick(): Promise<void> {
+    if (this.ticking) {
+      this.rerun = true;
+      return this.ticking;
+    }
+    this.ticking = (async () => {
+      try {
+        do {
+          this.rerun = false;
+          await this.tickOnce();
+        } while (this.rerun);
+      } finally {
+        this.ticking = null;
+      }
+    })();
+    return this.ticking;
+  }
+
+  private schedule(delayMs: number): void {
+    if (!this.running) return;
+    this.timer = setTimeout(async () => {
+      this.timer = null;
+      await this.tick();
+      this.schedule(this.pollIntervalMs);
+    }, delayMs);
+  }
+
+  private async tickOnce(): Promise<void> {
+    await this.step("deploys", () => this.queueDeploys());
+    await this.step("services", async () => {
+      for (const appId of await this.store.containerServices.due(this.now())) {
+        this.launch(appId, () => this.reconcileApp(appId));
+      }
+    });
+  }
+
+  private async step(name: string, fn: () => Promise<void>): Promise<void> {
+    try {
+      await fn();
+    } catch (err) {
+      console.error(`[container-runtime] ${name} failed:`, err);
+    }
+  }
+
+  private launch(appId: string, op: () => Promise<void>): void {
+    if (this.ops.has(appId)) return;
+    const run = op()
+      .catch((err: unknown) => console.error(`[container-runtime] reconciling ${appId} failed:`, err))
+      .finally(() => this.ops.delete(appId));
+    this.ops.set(appId, run);
+  }
+
+  /**
+   * Deploys are derived from their `deploying` builds on every pass, so one displaced from the next-op slot (or lost
+   * to a crash) is queued again. Under a maintenance hold they wait.
+   */
+  private async queueDeploys(): Promise<void> {
+    for (const build of await this.store.builds.listDeploying("container")) {
+      await this.store.containerServices.ensure(build.app_id);
+      const row = (await this.store.containerServices.get(build.app_id))!;
+      if (row.maintenance_hold) continue;
+      if (row.op_kind === "deploy" && row.target_release_id === build.release_id) continue;
+      if (row.next_op_kind === "deploy" && row.next_release_id === build.release_id) continue;
+      const release = await this.store.releases.get(build.app_id, build.release_id);
+      if (!release) continue;
+      await this.store.containerServices.queue(this.store.db, build.app_id, {
+        kind: "deploy",
+        releaseId: build.release_id,
+        actorId: release.created_by,
+        actorType: release.actor_type,
+      });
+    }
+  }
+
+  private async withLease(appId: string, fn: (lease: Lease) => Promise<void>): Promise<void> {
+    const lease: Lease = { appId, owner: makeId("lease"), lost: false };
+    if (!(await this.store.containerServices.acquireLease(appId, lease.owner, this.now(), this.leaseMs))) return;
+    const heartbeat = setInterval(
+      () => {
+        this.store.containerServices.renewLease(appId, lease.owner, this.now() + this.leaseMs).then(
+          (held) => {
+            if (!held) lease.lost = true;
+          },
+          (err: unknown) => {
+            lease.lost = true;
+            console.error(`[container-runtime] renewing the service lease of ${appId} failed:`, err);
+          },
+        );
+      },
+      Math.max(1_000, Math.floor(this.leaseMs / 3)),
+    );
+    try {
+      await fn(lease);
+    } catch (err) {
+      if (!(err instanceof LeaseLost)) throw err;
+      console.warn(`[container-runtime] lost the service lease of ${appId}; aborted`);
+    } finally {
+      clearInterval(heartbeat);
+      await this.store.containerServices.releaseLease(appId, lease.owner).catch((err: unknown) => {
+        console.error(`[container-runtime] releasing the service lease of ${appId} failed:`, err);
+      });
+    }
+  }
+
+  private async fence(lease: Lease): Promise<void> {
+    if (!lease.lost && (await this.store.containerServices.holdsLease(lease.appId, lease.owner, this.now()))) return;
+    lease.lost = true;
+    throw new LeaseLost();
+  }
+
+  /** Steps the app's state machine until it has to wait for ECS. */
+  private async reconcileApp(appId: string): Promise<void> {
+    await this.withLease(appId, async (lease) => {
+      for (let i = 0; i < MAX_STEPS_PER_PASS; i++) {
+        let again: boolean;
+        try {
+          again = await this.advance(lease);
+        } catch (err) {
+          if (err instanceof Overtaken || err instanceof BuildGone) continue;
+          if (lease.lost) throw new LeaseLost();
+          throw err;
+        }
+        if (!again) return;
+      }
+    });
+  }
+
+  /**
+   * Writes `patch` (and, with `state`, the route's state plus its IAP event) if the lease is held and the op hasn't
+   * changed since `row` was read. Throws Overtaken otherwise.
+   */
+  private async transition(
+    lease: Lease,
+    row: ContainerServiceRecord,
+    patch: ContainerServicePatch,
+    options: {
+      readonly state?: ContainerState;
+      readonly nextGen?: number;
+      readonly inTx?: (tx: DbQueries) => Promise<void>;
+    } = {},
+  ): Promise<void> {
+    const ok = await this.store.db.transaction(async (tx) => {
+      const written = await this.store.containerServices.patch(
+        tx,
+        row.app_id,
+        { ...patch, ...(options.state ? { state: options.state } : {}) },
+        { owner: lease.owner, now: this.now(), opGen: row.op_gen, nextGen: options.nextGen },
+      );
+      if (!written) return false;
+      if (options.state && options.state !== row.state) {
+        await tx.run("UPDATE apps SET container_state = ? WHERE id = ?", options.state, row.app_id);
+        const app = (await this.store.apps.getById(row.app_id, tx))!;
+        if (app.runtime_tier === "container" && app.state !== "deleted") {
+          await this.sse.publishInTx(
+            tx,
+            { type: "route.upsert", route: this.store.dataplane.routeRecord(app) },
+            app.env_id,
+          );
+        }
+      }
+      await options.inTx?.(tx);
+      return true;
+    });
+    if (!ok) {
+      await this.fence(lease);
+      throw new Overtaken();
+    }
+  }
+
+  /** The next pass is due in `delayMs` (unless something asks for one sooner). */
+  private async scheduleNext(lease: Lease, row: ContainerServiceRecord, delayMs: number): Promise<false> {
+    await this.store.containerServices.patch(
+      this.store.db,
+      row.app_id,
+      { retry_at: this.now() + delayMs },
+      { owner: lease.owner, now: this.now(), opGen: row.op_gen },
+    );
+    return false;
+  }
+
+  /** One transition-table step; true when it moved on and the app should be evaluated again right away. */
+  private async advance(lease: Lease): Promise<boolean> {
+    const row = await this.store.containerServices.get(lease.appId);
+    const app = await this.store.apps.getById(lease.appId);
+    if (!row || !app) return false;
+
+    if (row.phase === "steady" || row.phase === "failed" || row.phase === "idle") {
+      if (row.maintenance_hold) {
+        if (!(row.op_kind === "stop" && row.desired_count === 0)) return this.applyHold(lease, row);
+      } else {
+        if (!row.next_op_kind && (await this.queueConfigIfStale(row, app))) return true;
+        if (row.next_op_kind) return this.applyNext(lease, row, app);
+      }
+    }
+    switch (row.phase) {
+      case "stopping":
+        return this.stepStopping(lease, row, app);
+      case "starting":
+        return this.stepStarting(lease, row, app);
+      case "steady":
+        return this.stepSteady(lease, row, app);
+      case "failed":
+        return this.stepFailed(lease, row);
+      case "idle":
+        return this.stepIdle(lease, row);
+    }
+  }
+
+  /** Config/secrets changed since the serving revision: a `config` op (only into an empty slot). */
+  private async queueConfigIfStale(row: ContainerServiceRecord, app: AppRecord): Promise<boolean> {
+    if (app.state !== "active" || app.runtime_tier !== "container" || row.desired_count !== 1) return false;
+    if (row.phase === "idle" || row.synced_env_gen >= row.env_gen || row.env_gen <= row.failed_env_gen) return false;
+    return this.store.containerServices.queue(this.store.db, row.app_id, {
+      kind: "config",
+      releaseId: app.active_release_id,
+      actorId: "system",
+      actorType: "system",
+    });
+  }
+
+  /** Maintenance hold, applied once the current op settled: a stop that keeps the capacity slot. */
+  private async applyHold(lease: Lease, row: ContainerServiceRecord): Promise<boolean> {
+    await this.transition(
+      lease,
+      row,
+      {
+        desired_count: 0,
+        op_gen: row.op_gen + 1,
+        op_kind: "stop",
+        op_actor_id: "system",
+        op_actor_type: "system",
+        phase: "stopping",
+        phase_started_at: this.now(),
+        force_new_deployment: 0,
+        restore_reason: "",
+        retry_at: 0,
+      },
+      { state: "updating" },
+    );
+    return true;
+  }
+
+  private clearNextPatch(row: ContainerServiceRecord): ContainerServicePatch {
+    return {
+      next_op_kind: "",
+      next_release_id: "",
+      next_env_gen: 0,
+      next_task_def_id: "",
+      next_actor_id: "",
+      next_actor_type: "",
+      next_gen: row.next_gen + 1,
+    };
+  }
+
+  /** Drops the queued op (it can't run); `lastError` explains why. */
+  private async dropNext(lease: Lease, row: ContainerServiceRecord, lastError: string): Promise<boolean> {
+    await this.transition(
+      lease,
+      row,
+      { ...this.clearNextPatch(row), attempts: 0, retry_at: 0, ...(lastError ? { last_error: lastError } : {}) },
+      { nextGen: row.next_gen },
+    );
+    return true;
+  }
+
+  private async failDeployBuild(
+    lease: Lease,
+    releaseId: string,
+    appId: string,
+    reason: string,
+    logTail = "",
+  ): Promise<void> {
+    const failed = await this.store.builds.markFailed(
+      releaseId,
+      ["deploying"],
+      reason,
+      { owner: lease.owner, now: this.now() },
+      logTail,
+    );
+    if (!failed) return;
+    const release = await this.store.releases.get(appId, releaseId);
+    await this.store.audit.record(
+      appId,
+      "system",
+      "system",
+      "app.build.failed",
+      `Deploy of release #${release?.seq_num ?? "?"} failed: ${reason}`,
+      { release_id: releaseId },
+    );
+  }
+
+  /**
+   * Starts the queued op: ensure the app's resources, register a fresh revision (its row and token first, then the
+   * ARN), make sure the service exists, then one transaction writes the new target and takes the app down
+   * (`stopping`). A crash anywhere before that transaction leaves the op queued; it resumes with the same revision.
+   */
+  private async applyNext(lease: Lease, row: ContainerServiceRecord, app: AppRecord): Promise<boolean> {
+    const kind = row.next_op_kind as QueuedOpKind;
+    const isDeploy = kind === "deploy";
+    const releaseId = isDeploy || kind === "rollback" ? row.next_release_id : app.active_release_id;
+    const fail = async (reason: string) => {
+      if (isDeploy) await this.failDeployBuild(lease, row.next_release_id, app.id, reason);
+      return this.dropNext(lease, row, isDeploy ? "" : reason);
+    };
+    if (app.state === "deleted" || app.state === "quarantined" || (!isDeploy && app.state !== "active")) {
+      return fail(app.state === "deleted" ? "The app was deleted" : "The app is not active");
+    }
+    const release = releaseId ? await this.store.releases.get(app.id, releaseId) : null;
+    if (!release || release.runtime_tier !== "container") {
+      // E.g. a restore after the app left the container tier: nothing to start.
+      return isDeploy ? fail("The release doesn't run in a container") : this.dropNext(lease, row, "");
+    }
+    const build = await this.store.builds.get(release.id);
+    if (isDeploy && build?.status !== "deploying") return this.dropNext(lease, row, "");
+    if (!isDeploy && build?.status !== "succeeded") return fail("The release has no container image; redeploy it.");
+    const refused = this.refusal(build);
+    if (refused) return fail(refused);
+    if (!row.capacity_reserved) {
+      const res = await this.store.containerServices.reserveCapacity(
+        app.id,
+        app.env_id,
+        app.owner_email,
+        this.config.capacity,
+      );
+      if (!res.reserved) return fail("No capacity left for apps with persistent storage");
+    }
+
+    // The revision: its row (with a fresh token) before RegisterTaskDefinition. The env generation is read before the
+    // config and secrets are, so a change racing this registration leaves the app marked out of sync.
+    let td = row.next_task_def_id ? await this.store.containerServices.getTaskDef(row.next_task_def_id) : null;
+    if (!td || td.release_id !== release.id || td.env_gen < row.env_gen) {
+      td = await this.store.db.transaction(async (tx) => {
+        const created = await this.store.containerServices.createTaskDef(tx, {
+          appId: app.id,
+          releaseId: release.id,
+          envGen: row.env_gen,
+          shimVersion: build!.shim_version,
+        });
+        const written = await this.store.containerServices.patch(
+          tx,
+          app.id,
+          { next_task_def_id: created.id, next_env_gen: created.env_gen },
+          { owner: lease.owner, now: this.now(), nextGen: row.next_gen },
+        );
+        if (!written) throw new Overtaken();
+        return created;
+      });
+    }
+
+    const fence = () => this.fence(lease);
+    const secrets = await this.store.documents.read(ControlDocs.appSecrets(app.id));
+    let serviceArn: string;
+    try {
+      const resources = await this.aws.ensureAppResources(
+        {
+          appId: app.id,
+          roleName: this.taskRoleName(app),
+          discoveryName: `app-${app.short_id}`,
+          logGroupName: this.logGroupName(app.id),
+          accessPointId: row.access_point_id,
+          discoveryServiceArn: row.discovery_service_arn,
+        },
+        fence,
+      );
+      if (
+        resources.accessPointId !== row.access_point_id ||
+        resources.discoveryServiceArn !== row.discovery_service_arn
+      ) {
+        await this.store.containerServices.patch(
+          this.store.db,
+          app.id,
+          { access_point_id: resources.accessPointId, discovery_service_arn: resources.discoveryServiceArn },
+          { owner: lease.owner, now: this.now() },
+        );
+      }
+      if (!td.arn) {
+        // The config the release will see once live: its own env schema with the app's current overrides.
+        const config = this.store.appConfig.runtimeConfig({ ...app, env_schema_json: release.env_schema_json });
+        const environment = containerEnvironment(app.id, config, secrets, this.config.writerLock);
+        const { taskDefinitionArn } = await this.aws.registerTaskDefinition(
+          {
+            family: this.serviceName(app),
+            appId: app.id,
+            releaseId: release.id,
+            taskRoleArn: resources.taskRoleArn,
+            appImage: build!.image_uri,
+            shimImage: this.shimImage(td.shim_version),
+            servingToken: td.token,
+            environment,
+            accessPointId: resources.accessPointId,
+            logGroupName: this.logGroupName(app.id),
+          },
+          fence,
+        );
+        await this.store.containerServices.setTaskDefArn(td.id, taskDefinitionArn);
+        td = { ...td, arn: taskDefinitionArn };
+      }
+      ({ serviceArn } = await this.aws.ensureService(
+        {
+          appId: app.id,
+          serviceName: this.serviceName(app),
+          taskDefinitionArn: td.arn!,
+          discoveryServiceArn: resources.discoveryServiceArn,
+        },
+        fence,
+      ));
+    } catch (err) {
+      if (lease.lost) throw new LeaseLost();
+      const message = redact(describeError(err), Object.values(secrets));
+      const attempts = row.attempts + 1;
+      console.error(`[container-runtime] preparing ${kind} of ${app.id} failed (attempt ${attempts}):`, message);
+      if (isDeploy && attempts >= MAX_APPLY_ATTEMPTS) return fail(`Deploying to Amazon ECS failed: ${message}`);
+      await this.store.containerServices.patch(
+        this.store.db,
+        app.id,
+        { attempts, retry_at: this.now() + backoffMs(attempts), last_error: message },
+        { owner: lease.owner, now: this.now(), nextGen: row.next_gen },
+      );
+      return false;
+    }
+
+    const now = this.now();
+    await this.transition(
+      lease,
+      row,
+      {
+        ...this.clearNextPatch(row),
+        target_task_def_id: td.id,
+        target_release_id: release.id,
+        target_env_gen: td.env_gen,
+        desired_count: 1,
+        op_gen: row.op_gen + 1,
+        op_kind: kind,
+        op_actor_id: row.next_actor_id,
+        op_actor_type: row.next_actor_type,
+        // Downtime starts now unless the app was already down (e.g. restoring after a failed deploy).
+        op_started_at: row.state === "running" || !row.op_started_at ? now : row.op_started_at,
+        restore_reason: kind === "restore" ? row.restore_reason : "",
+        phase: "stopping",
+        phase_started_at: now,
+        force_new_deployment: 0,
+        deployment_attempt: 0,
+        service_arn: serviceArn,
+        attempts: 0,
+        retry_at: 0,
+      },
+      { state: "updating", nextGen: row.next_gen },
+    );
+    return true;
+  }
+
+  /**
+   * A deploy whose build stopped being `deploying` (a newer deploy or a rollback superseded it): whatever is queued
+   * takes over, otherwise the active release is restored.
+   */
+  private async deployAbandoned(lease: Lease, row: ContainerServiceRecord, app: AppRecord): Promise<boolean> {
+    if (row.op_kind !== "deploy") return false;
+    const build = await this.store.builds.get(row.target_release_id);
+    if (build?.status === "deploying") return false;
+    await this.restoreOrStop(lease, row, app, { restoreReason: "", lastError: "" });
+    return true;
+  }
+
+  /**
+   * After a failed or abandoned deploy/rollback: a queued op takes over if there is one; otherwise the app's active
+   * release is restored (a fresh revision, current environment) if it runs in a container, else the app stops.
+   */
+  private async restoreOrStop(
+    lease: Lease,
+    row: ContainerServiceRecord,
+    app: AppRecord,
+    outcome: {
+      readonly restoreReason: string;
+      readonly lastError: string;
+      readonly diagnostics?: string;
+      readonly logTail?: string;
+    },
+  ): Promise<void> {
+    const report: ContainerServicePatch = {
+      ...(outcome.lastError ? { last_error: outcome.lastError } : {}),
+      ...(outcome.diagnostics !== undefined ? { diagnostics_json: outcome.diagnostics } : {}),
+      ...(outcome.logTail !== undefined ? { log_tail: outcome.logTail } : {}),
+    };
+    if (row.next_op_kind) {
+      // Settled; the queued op applies on the next step.
+      await this.transition(lease, row, { ...report, phase: "failed", retry_at: 0 });
+      return;
+    }
+    const active = app.active_release_id ? await this.store.releases.get(app.id, app.active_release_id) : null;
+    if (app.state === "active" && active?.runtime_tier === "container") {
+      await this.transition(
+        lease,
+        row,
+        {
+          ...report,
+          phase: "failed",
+          retry_at: 0,
+          restore_reason: outcome.restoreReason,
+          next_op_kind: "restore",
+          next_release_id: active.id,
+          next_env_gen: 0,
+          next_task_def_id: "",
+          next_actor_id: "system",
+          next_actor_type: "system",
+          next_gen: row.next_gen + 1,
+        },
+        { nextGen: row.next_gen },
+      );
+      return;
+    }
+    // Nothing to go back to in a container (a first deploy, or the app serves a static release): stop.
+    await this.transition(
+      lease,
+      row,
+      {
+        ...report,
+        desired_count: 0,
+        op_gen: row.op_gen + 1,
+        op_kind: "stop",
+        op_actor_id: "system",
+        op_actor_type: "system",
+        phase: "stopping",
+        phase_started_at: this.now(),
+        restore_reason: "",
+        retry_at: 0,
+      },
+      { state: outcome.lastError ? "failed" : "stopped" },
+    );
+  }
+
+  private async stepStopping(lease: Lease, row: ContainerServiceRecord, app: AppRecord): Promise<boolean> {
+    if (await this.deployAbandoned(lease, row, app)) return true;
+    const fence = () => this.fence(lease);
+    const name = this.serviceName(app);
+    const svc = await this.aws.describeService(name);
+    const tasks = svc ? await this.aws.listTasks(name) : [];
+    if (svc && svc.desiredCount > 0) {
+      await this.aws.updateService({ serviceName: name, desiredCount: 0 }, fence);
+      return this.scheduleNext(lease, row, TRANSITION_POLL_MS);
+    }
+    // Confirmed STOPPED: every task ECS still reports has lastStatus STOPPED (a STOPPING task is not), and the
+    // service counts nothing running or pending.
+    const live = tasks.filter((t) => t.lastStatus !== "STOPPED");
+    if (live.length === 0 && (!svc || (svc.runningCount === 0 && svc.pendingCount === 0))) {
+      const baseline = tasks.reduce((max, t) => Math.max(max, t.createdAt), 0);
+      const cleared = row.last_error === SLOW_STOP_ERROR ? { last_error: "" } : {};
+      if (row.desired_count === 0) {
+        const state: ContainerState = row.maintenance_hold ? "updating" : row.state === "failed" ? "failed" : "stopped";
+        await this.transition(
+          lease,
+          row,
+          { ...cleared, phase: "idle", phase_started_at: this.now(), task_baseline_at: baseline, retry_at: 0 },
+          { state },
+        );
+      } else {
+        await this.transition(lease, row, {
+          ...cleared,
+          phase: "starting",
+          phase_started_at: this.now(),
+          task_baseline_at: baseline,
+          deployment_attempt: row.deployment_attempt + 1,
+          retry_at: 0,
+        });
+      }
+      return true;
+    }
+    const elapsed = this.now() - row.phase_started_at;
+    if (elapsed > STOP_DEADLINE_MS) {
+      for (const task of live) await this.aws.stopTask(task.taskArn, "Easier: stop deadline passed", fence);
+    }
+    if (elapsed > STOP_WARNING_MS && !row.last_error) {
+      await this.store.containerServices.patch(
+        this.store.db,
+        row.app_id,
+        { last_error: SLOW_STOP_ERROR },
+        { owner: lease.owner, now: this.now(), opGen: row.op_gen },
+      );
+    }
+    return this.scheduleNext(lease, row, TRANSITION_POLL_MS);
+  }
+
+  private async stepStarting(lease: Lease, row: ContainerServiceRecord, app: AppRecord): Promise<boolean> {
+    if (await this.deployAbandoned(lease, row, app)) return true;
+    const fence = () => this.fence(lease);
+    const name = this.serviceName(app);
+    const td = await this.store.containerServices.getTaskDef(row.target_task_def_id);
+    const target = td?.arn;
+    if (!td || !target) {
+      await this.failStart(lease, row, app, "The revision to start isn't registered", null, []);
+      return true;
+    }
+    const svc = await this.aws.describeService(name);
+    if (!svc) {
+      await this.aws.ensureService(
+        { appId: app.id, serviceName: name, taskDefinitionArn: target, discoveryServiceArn: row.discovery_service_arn },
+        fence,
+      );
+      return this.scheduleNext(lease, row, TRANSITION_POLL_MS);
+    }
+    const tasks = await this.aws.listTasks(name);
+    // Tasks ECS created before we confirmed the previous ones STOPPED belong to earlier attempts.
+    const fresh = tasks.filter((t) => t.createdAt > row.task_baseline_at);
+    const stopped = fresh.filter((t) => t.lastStatus === "STOPPED");
+    const unpullable = stopped.find((t) => PULL_OR_INIT_FAILURE.test(stopReasons(t)));
+    if (unpullable) {
+      await this.failStart(lease, row, app, stopReasons(unpullable), svc, fresh);
+      return true;
+    }
+    if (stopped.filter(isFailureStop).length >= 2) {
+      await this.failStart(lease, row, app, "The app exited twice while starting", svc, fresh);
+      return true;
+    }
+    const primary = svc.deployments.find((d) => d.status === "PRIMARY");
+    if (
+      primary?.rolloutState === "FAILED" &&
+      primary.taskDefinition === target &&
+      primary.updatedAt > row.task_baseline_at
+    ) {
+      await this.failStart(
+        lease,
+        row,
+        app,
+        `Amazon ECS failed the deployment: ${primary.rolloutStateReason}`,
+        svc,
+        fresh,
+      );
+      return true;
+    }
+    if (this.now() - row.phase_started_at > START_CEILING_MS) {
+      await this.failStart(lease, row, app, "The app didn't become healthy within 10 minutes", svc, fresh);
+      return true;
+    }
+    if (svc.taskDefinition !== target || svc.desiredCount !== 1 || row.force_new_deployment) {
+      await this.aws.updateService(
+        {
+          serviceName: name,
+          taskDefinitionArn: target,
+          desiredCount: 1,
+          ...(row.force_new_deployment ? { forceNewDeployment: true } : {}),
+        },
+        fence,
+      );
+      if (row.force_new_deployment) {
+        await this.store.containerServices.patch(
+          this.store.db,
+          row.app_id,
+          { force_new_deployment: 0 },
+          { owner: lease.owner, now: this.now(), opGen: row.op_gen },
+        );
+      }
+      return this.scheduleNext(lease, row, TRANSITION_POLL_MS);
+    }
+    const live = tasks.filter((t) => t.lastStatus !== "STOPPED");
+    const healthy = live.filter(
+      (t) => t.lastStatus === "RUNNING" && t.healthStatus === "HEALTHY" && t.taskDefinitionArn === target,
+    );
+    const rolledOut = !primary || (primary.rolloutState === "COMPLETED" && primary.taskDefinition === target);
+    if (live.length === 1 && healthy.length === 1 && rolledOut) {
+      await this.complete(lease, row, app, td);
+      return true;
+    }
+    return this.scheduleNext(lease, row, TRANSITION_POLL_MS);
+  }
+
+  private async stepSteady(lease: Lease, row: ContainerServiceRecord, app: AppRecord): Promise<boolean> {
+    const name = this.serviceName(app);
+    const td = await this.store.containerServices.getTaskDef(row.target_task_def_id);
+    const svc = await this.aws.describeService(name);
+    const tasks = svc ? await this.aws.listTasks(name) : [];
+    const live = tasks.filter((t) => t.lastStatus !== "STOPPED" && t.desiredStatus === "RUNNING");
+    const now = this.now();
+    // Someone changed the service behind our back (or a stale writer did): stop and start the same revision again.
+    const drift =
+      !svc ||
+      !td?.arn ||
+      svc.taskDefinition !== td.arn ||
+      svc.desiredCount !== 1 ||
+      live.some((t) => t.taskDefinitionArn !== td.arn);
+    // From here on the op re-applies the serving revision: a failure to start is a restore's (backoff, retry).
+    if (drift) {
+      await this.transition(
+        lease,
+        row,
+        { op_kind: "restore", phase: "stopping", phase_started_at: now, op_started_at: now, retry_at: 0 },
+        { state: "restarting" },
+      );
+      return true;
+    }
+    const healthy = live.filter((t) => t.lastStatus === "RUNNING" && t.healthStatus === "HEALTHY");
+    if (healthy.length > 0) {
+      if (row.state !== "running") {
+        await this.transition(
+          lease,
+          row,
+          { restarting_since: 0, retry_at: now + STEADY_POLL_MS },
+          { state: "running" },
+        );
+        return false;
+      }
+      return this.scheduleNext(lease, row, STEADY_POLL_MS);
+    }
+    // ECS is replacing the task (a crash, a failed health check, Fargate retirement).
+    if (row.state !== "restarting") {
+      await this.transition(
+        lease,
+        row,
+        { restarting_since: now, retry_at: now + TRANSITION_POLL_MS },
+        { state: "restarting" },
+      );
+      return false;
+    }
+    if (now - row.restarting_since > RESTART_CEILING_MS) {
+      await this.transition(
+        lease,
+        row,
+        {
+          op_kind: "restore",
+          phase: "failed",
+          phase_started_at: now,
+          attempts: 1,
+          retry_at: now + backoffMs(1),
+          last_error: "The app stopped and didn't come back within 10 minutes",
+          diagnostics_json: this.diagnostics(svc, tasks, await this.secretsOf(row.app_id)),
+        },
+        { state: "failed" },
+      );
+      return false;
+    }
+    return this.scheduleNext(lease, row, TRANSITION_POLL_MS);
+  }
+
+  /** Backoff elapsed: try the same revision again with a new ECS deployment. */
+  private async stepFailed(lease: Lease, row: ContainerServiceRecord): Promise<boolean> {
+    if (row.op_kind === "deploy" || row.op_kind === "rollback") {
+      // A failed deploy/rollback handed over to a queued op that was then dropped: never retry it, stop instead.
+      await this.transition(
+        lease,
+        row,
+        {
+          desired_count: 0,
+          op_gen: row.op_gen + 1,
+          op_kind: "stop",
+          op_actor_id: "system",
+          op_actor_type: "system",
+          phase: "stopping",
+          phase_started_at: this.now(),
+          restore_reason: "",
+          retry_at: 0,
+        },
+        { state: "failed" },
+      );
+      return true;
+    }
+    if (row.retry_at > this.now()) return false;
+    await this.transition(
+      lease,
+      row,
+      { force_new_deployment: 1, phase: "stopping", phase_started_at: this.now(), retry_at: 0 },
+      { state: "restarting" },
+    );
+    return true;
+  }
+
+  /** Confirmed STOPPED at desired 0: the capacity slot goes back, unless held or still wanted (an op or build ahead). */
+  private async stepIdle(lease: Lease, row: ContainerServiceRecord): Promise<boolean> {
+    if (
+      row.capacity_reserved &&
+      !row.maintenance_hold &&
+      row.desired_count === 0 &&
+      !row.next_op_kind &&
+      !(await this.store.containerServices.hasBuildInFlight(row.app_id))
+    ) {
+      await this.transition(lease, row, { capacity_reserved: 0, retry_at: this.now() + IDLE_POLL_MS });
+      return false;
+    }
+    return this.scheduleNext(lease, row, IDLE_POLL_MS);
+  }
+
+  private async secretsOf(appId: string): Promise<string[]> {
+    return Object.values(await this.store.documents.read(ControlDocs.appSecrets(appId)));
+  }
+
+  /** Raw ECS facts about a failed start (redacted); friendly classification comes later. */
+  private diagnostics(
+    svc: ServiceObservation | null,
+    tasks: readonly TaskObservation[],
+    secrets: readonly string[],
+  ): string {
+    const clean = (s: string) => redact(s, secrets);
+    return JSON.stringify({
+      tasks: tasks.slice(-5).map((t) => ({
+        task: taskId(t.taskArn),
+        last_status: t.lastStatus,
+        health: t.healthStatus,
+        stop_code: t.stopCode || null,
+        stopped_reason: clean(t.stoppedReason) || null,
+        containers: t.containers.map((c) => ({ name: c.name, exit_code: c.exitCode, reason: clean(c.reason) || null })),
+      })),
+      events: (svc?.events ?? []).map((e) => ({ at: new Date(e.at).toISOString(), message: clean(e.message) })),
+    });
+  }
+
+  /** The end of the app container's log of the latest failed task, redacted and capped; '' when unavailable. */
+  private async appLogTail(app: AppRecord, tasks: readonly TaskObservation[], secrets: readonly string[]) {
+    const task = [...tasks].filter((t) => t.lastStatus === "STOPPED").sort((a, b) => b.stoppedAt - a.stoppedAt)[0];
+    if (!task) return "";
+    try {
+      const lines = await this.aws.getLogTail(this.logGroupName(app.id), `app/app/${taskId(task.taskArn)}`);
+      return redactedLogTail(lines, secrets, LOG_TAIL_LIMITS);
+    } catch (err) {
+      console.error(`[container-runtime] reading the log of ${task.taskArn} failed:`, describeError(err));
+      return "";
+    }
+  }
+
+  /** The op's revision didn't start; what happens next depends on the op (§3 "Failure"). */
+  private async failStart(
+    lease: Lease,
+    row: ContainerServiceRecord,
+    app: AppRecord,
+    reason: string,
+    svc: ServiceObservation | null,
+    fresh: readonly TaskObservation[],
+  ): Promise<void> {
+    const secrets = await this.secretsOf(app.id);
+    const cleanReason = redact(reason, secrets);
+    const diagnostics = this.diagnostics(svc, fresh, secrets);
+    const logTail = await this.appLogTail(app, fresh, secrets);
+    const target = await this.store.releases.get(app.id, row.target_release_id);
+    const seq = target?.seq_num ?? "?";
+    console.warn(`[container-runtime] ${row.op_kind} of ${app.id} failed to start: ${cleanReason}`);
+
+    if (row.op_kind === "deploy" || row.op_kind === "rollback") {
+      const what = row.op_kind === "deploy" ? `Deploy of release #${seq}` : `Rollback to release #${seq}`;
+      if (row.op_kind === "deploy") {
+        await this.failDeployBuild(
+          lease,
+          row.target_release_id,
+          app.id,
+          `The release failed to start: ${cleanReason}`,
+          logTail,
+        );
+      } else {
+        await this.store.audit.record(
+          app.id,
+          "system",
+          "system",
+          "app.rollback.failed",
+          `${what} failed: ${cleanReason}`,
+          {
+            release_id: row.target_release_id,
+          },
+        );
+      }
+      await this.restoreOrStop(lease, row, app, {
+        restoreReason: `${what} failed`,
+        lastError: `${what} failed: ${cleanReason}`,
+        diagnostics,
+        logTail,
+      });
+      return;
+    }
+
+    // A config change goes back to the last good revision (it still holds the previous environment) and stays unsynced
+    // until the config changes again.
+    const serving =
+      row.op_kind === "config" ? await this.store.containerServices.getTaskDef(row.serving_task_def_id) : null;
+    if (serving?.arn && serving.id !== row.target_task_def_id) {
+      await this.transition(lease, row, {
+        target_task_def_id: serving.id,
+        target_release_id: serving.release_id,
+        target_env_gen: serving.env_gen,
+        op_gen: row.op_gen + 1,
+        op_kind: "restore",
+        op_actor_id: "system",
+        op_actor_type: "system",
+        restore_reason: "Applying the configuration change failed",
+        failed_env_gen: row.target_env_gen,
+        phase: "stopping",
+        phase_started_at: this.now(),
+        last_error: `Applying the configuration change failed: ${cleanReason}`,
+        diagnostics_json: diagnostics,
+        log_tail: logTail,
+        retry_at: 0,
+      });
+      return;
+    }
+
+    const attempts = row.attempts + 1;
+    await this.transition(
+      lease,
+      row,
+      {
+        phase: "failed",
+        phase_started_at: this.now(),
+        attempts,
+        retry_at: this.now() + backoffMs(attempts),
+        last_error: `The app failed to start: ${cleanReason}`,
+        diagnostics_json: diagnostics,
+        log_tail: logTail,
+        ...(row.op_kind === "config" ? { failed_env_gen: row.target_env_gen } : {}),
+      },
+      { state: "failed" },
+    );
+  }
+
+  /**
+   * The completion transaction (conditional on the lease and the op generation, after observing the target revision
+   * serving): the route switches to the revision's token, and a deploy or rollback activates its release.
+   */
+  private async complete(
+    lease: Lease,
+    row: ContainerServiceRecord,
+    app: AppRecord,
+    td: ContainerTaskDefRecord,
+  ): Promise<void> {
+    const release = await this.store.releases.get(app.id, td.release_id);
+    if (!release) throw new Error(`release ${td.release_id} disappeared`);
+    const actor = (await this.store.users.getById(row.op_actor_id)) ?? SYSTEM_ACTOR;
+    const now = this.now();
+    const restored = row.restore_reason
+      ? `${row.restore_reason}. Restored release #${release.seq_num}; the app was unavailable from ` +
+        `${new Date(row.op_started_at || now).toISOString()} to ${new Date(now).toISOString()}`
+      : "";
+    const updated = await this.store.db.transaction(async (tx) => {
+      const written = await this.store.containerServices.patch(
+        tx,
+        app.id,
+        {
+          serving_task_def_id: td.id,
+          serving_release_id: td.release_id,
+          applied_op_gen: row.op_gen,
+          synced_env_gen: td.env_gen,
+          phase: "steady",
+          phase_started_at: now,
+          state: "running",
+          restarting_since: 0,
+          op_started_at: 0,
+          restore_reason: "",
+          attempts: 0,
+          retry_at: now + STEADY_POLL_MS,
+          last_error: restored,
+          ...(restored ? {} : { diagnostics_json: "", log_tail: "" }),
+        },
+        { owner: lease.owner, now, opGen: row.op_gen },
+      );
+      if (!written) throw new Overtaken();
+      await tx.run("UPDATE apps SET container_state = 'running', container_token = ? WHERE id = ?", td.token, app.id);
+      let activated: AppRecord | null = null;
+      if (row.op_kind === "deploy") {
+        if (!(await this.store.builds.markSucceeded(tx, release.id, "", td.env_gen))) throw new BuildGone();
+        activated = await this.store.releases.markActive(tx, app, release);
+        await this.store.releases.recordActivated(tx, activated, release, actor, release.actor_type, "deployed");
+      } else if (row.op_kind === "rollback") {
+        activated = await this.store.releases.markActive(tx, app, release);
+        const actorType = row.op_actor_type === "agent" ? "agent" : "human";
+        await this.store.releases.recordActivated(tx, activated, release, actor, actorType, "rolled_back");
+      } else if (restored) {
+        await this.store.audit.record(
+          app.id,
+          "system",
+          "system",
+          "app.restored",
+          restored,
+          { release_id: release.id },
+          tx,
+        );
+      }
+      await publishAppChangeInTx(this.store, this.sse, tx, app.id, { acl: activated !== null });
+      return activated;
+    });
+    if (updated) await this.store.appConfig.writeRuntimeConfig(updated);
+  }
+}

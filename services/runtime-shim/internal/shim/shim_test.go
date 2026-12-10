@@ -3,13 +3,17 @@ package shim
 import (
 	"bytes"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/Siemko/easier/services/runtime-shim/internal/fakeclock"
 	"github.com/Siemko/easier/services/runtime-shim/internal/redact"
+	"github.com/Siemko/easier/services/runtime-shim/internal/writerlock"
 )
 
 // syncBuffer is a bytes.Buffer safe to read while the shim writes to it.
@@ -156,4 +160,78 @@ func TestLineWriterRedactsSecretsStraddlingTheForcedSplit(t *testing.T) {
 			}
 		}
 	}
+}
+
+func lockEnv(dir string) []string {
+	return env("EASIER_WRITER_LOCK="+filepath.Join(dir, ".easier", "writer.lock"), "EASIER_WRITER_LOCK_STALL=30")
+}
+
+func TestRunsTheAppUnderTheWriterLock(t *testing.T) {
+	dir := t.TempDir()
+	var stdout, stderr syncBuffer
+	code := Run([]string{"sh", "-c", "cat " + filepath.Join(dir, ".easier", "writer.lock") + "; exit 4"}, lockEnv(dir), strings.NewReader(""), &stdout, &stderr, make(chan os.Signal))
+	if code != 4 {
+		t.Fatalf("exit code = %d, stderr %q", code, stderr.String())
+	}
+	if h, ok := writerlock.ParseHolder([]byte(stdout.String())); !ok || h.HB == 0 {
+		t.Fatalf("the app started before the lock file was written: %q", stdout.String())
+	}
+}
+
+func TestRefusesABadWriterLockConfiguration(t *testing.T) {
+	var stdout, stderr syncBuffer
+	code := Run([]string{"sh", "-c", "echo started"}, env("EASIER_WRITER_LOCK=relative"), strings.NewReader(""), &stdout, &stderr, make(chan os.Signal))
+	if code != 2 || strings.Contains(stdout.String(), "started") {
+		t.Fatalf("code=%d stdout=%q", code, stdout.String())
+	}
+}
+
+// The heartbeat blocks (a hung fsync); the watchdog kills the app's whole process group, including a process it
+// started in the background.
+func TestWatchdogKillsTheAppsProcessGroup(t *testing.T) {
+	dir := t.TempDir()
+	clock := fakeclock.New()
+	unblock := make(chan struct{})
+	defer close(unblock)
+	hooks := lockHooks{clock: clock, beat: func(beat func(time.Time) error) func(time.Time) error {
+		return func(now time.Time) error {
+			<-unblock
+			return beat(now)
+		}
+	}}
+	pidFile := filepath.Join(dir, "background.pid")
+	script := `sleep 300 & echo $! > ` + pidFile + `; echo ready; wait`
+	var stdout, stderr syncBuffer
+	result := make(chan int, 1)
+	go func() {
+		result <- runApp([]string{"sh", "-c", script}, lockEnv(dir), strings.NewReader(""), &stdout, &stderr, make(chan os.Signal), hooks)
+	}()
+	fakeclock.WaitFor(t, func() bool { return strings.Contains(stdout.String(), "ready") })
+	data, _ := os.ReadFile(pidFile)
+	background, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil {
+		t.Fatalf("pid file: %q", data)
+	}
+
+	clock.WaitForTimers(t, 2)
+	clock.Advance(29 * time.Second)
+	clock.WaitForTimers(t, 1)
+	select {
+	case code := <-result:
+		t.Fatalf("killed before the threshold (exit %d)", code)
+	case <-time.After(100 * time.Millisecond):
+	}
+	clock.Advance(2 * time.Second)
+	select {
+	case code := <-result:
+		if code != 128+int(syscall.SIGKILL) {
+			t.Fatalf("exit code = %d", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the app was not killed")
+	}
+	if !strings.Contains(stderr.String(), "writer lock heartbeat stalled") {
+		t.Fatalf("stderr = %q", stderr.String())
+	}
+	fakeclock.WaitFor(t, func() bool { return syscall.Kill(background, 0) == syscall.ESRCH })
 }

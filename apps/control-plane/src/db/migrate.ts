@@ -227,6 +227,79 @@ export async function migrate(db: DbAdapter, options: { readonly defaultEnvId: s
   await ensureColumn(db, "release_builds", "deploy_attempts", "INTEGER NOT NULL DEFAULT 0");
   await ensureColumn(db, "release_builds", "next_attempt_at", "BIGINT NOT NULL DEFAULT 0");
 
+  // Container apps (SQLite apps on ECS Fargate + EFS, see container-runtime.ts): desired state and progress of each
+  // app's ECS service, every task definition revision registered for it, and the per-environment capacity lock row.
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS container_services (
+      app_id TEXT PRIMARY KEY REFERENCES apps(id) ON DELETE CASCADE,
+      target_task_def_id TEXT NOT NULL DEFAULT '',
+      target_release_id TEXT NOT NULL DEFAULT '',
+      target_env_gen BIGINT NOT NULL DEFAULT 0,
+      desired_count INTEGER NOT NULL DEFAULT 0,
+      op_gen BIGINT NOT NULL DEFAULT 0,
+      op_kind TEXT NOT NULL DEFAULT '',
+      op_actor_id TEXT NOT NULL DEFAULT '',
+      op_actor_type TEXT NOT NULL DEFAULT '',
+      op_started_at BIGINT NOT NULL DEFAULT 0,
+      restore_reason TEXT NOT NULL DEFAULT '',
+      phase TEXT NOT NULL DEFAULT 'idle',
+      phase_started_at BIGINT NOT NULL DEFAULT 0,
+      task_baseline_at BIGINT NOT NULL DEFAULT 0,
+      deployment_attempt INTEGER NOT NULL DEFAULT 0,
+      force_new_deployment INTEGER NOT NULL DEFAULT 0,
+      next_op_kind TEXT NOT NULL DEFAULT '',
+      next_release_id TEXT NOT NULL DEFAULT '',
+      next_env_gen BIGINT NOT NULL DEFAULT 0,
+      next_task_def_id TEXT NOT NULL DEFAULT '',
+      next_actor_id TEXT NOT NULL DEFAULT '',
+      next_actor_type TEXT NOT NULL DEFAULT '',
+      next_gen BIGINT NOT NULL DEFAULT 0,
+      serving_task_def_id TEXT NOT NULL DEFAULT '',
+      serving_release_id TEXT NOT NULL DEFAULT '',
+      applied_op_gen BIGINT NOT NULL DEFAULT 0,
+      env_gen BIGINT NOT NULL DEFAULT 0,
+      synced_env_gen BIGINT NOT NULL DEFAULT 0,
+      failed_env_gen BIGINT NOT NULL DEFAULT 0,
+      access_point_id TEXT NOT NULL DEFAULT '',
+      discovery_service_arn TEXT NOT NULL DEFAULT '',
+      service_arn TEXT NOT NULL DEFAULT '',
+      state TEXT NOT NULL DEFAULT 'stopped',
+      restarting_since BIGINT NOT NULL DEFAULT 0,
+      capacity_reserved INTEGER NOT NULL DEFAULT 0,
+      maintenance_hold INTEGER NOT NULL DEFAULT 0,
+      lease_owner TEXT NOT NULL DEFAULT '',
+      lease_until BIGINT NOT NULL DEFAULT 0,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      retry_at BIGINT NOT NULL DEFAULT 0,
+      last_error TEXT NOT NULL DEFAULT '',
+      diagnostics_json TEXT NOT NULL DEFAULT '',
+      log_tail TEXT NOT NULL DEFAULT '',
+      updated_at BIGINT NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS container_task_defs (
+      id TEXT PRIMARY KEY,
+      app_id TEXT NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
+      release_id TEXT NOT NULL,
+      env_gen BIGINT NOT NULL,
+      shim_version TEXT NOT NULL,
+      token TEXT NOT NULL,
+      arn TEXT,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS container_task_defs_app_idx ON container_task_defs (app_id);
+
+    CREATE TABLE IF NOT EXISTS runtime_capacity (
+      env_id TEXT PRIMARY KEY,
+      version BIGINT NOT NULL DEFAULT 0
+    );
+  `);
+  // The runtime shim version a build wrapped the app image with (the CP's EASIER_RUNTIME_SHIM_VERSION at the time).
+  await ensureColumn(db, "release_builds", "shim_version", "TEXT NOT NULL DEFAULT ''");
+  // What the IAP needs for a container app's route: its state and the serving task definition's token.
+  await ensureColumn(db, "apps", "container_state", "TEXT NOT NULL DEFAULT ''");
+  await ensureColumn(db, "apps", "container_token", "TEXT NOT NULL DEFAULT ''");
+
   // 1 for tokens provisioned from configuration (service accounts), see Sessions.ensureServiceToken.
   await ensureColumn(db, "tokens", "service", "INTEGER NOT NULL DEFAULT 0");
   await ensureColumn(db, "tokens", "service_generation", "BIGINT NOT NULL DEFAULT 0");

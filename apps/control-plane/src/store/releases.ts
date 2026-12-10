@@ -69,9 +69,13 @@ export class Releases {
       readonly actorType: "human" | "agent" | "git";
       readonly parsedEnvSchema?: ParsedEnvSchema;
       readonly manifest?: EasierManifest;
+      /** Runtime of a server release (default `serverless`); `container` for SQLite apps on ECS. */
+      readonly serverTier?: "serverless" | "container";
     },
   ): Promise<ReleaseRecord> {
-    const runtimeTier: AppRecord["runtime_tier"] = isDynamicRelease(files) ? "serverless" : "static";
+    const runtimeTier: AppRecord["runtime_tier"] = isDynamicRelease(files)
+      ? (options.serverTier ?? "serverless")
+      : "static";
     const dbEngine = releaseDbEngine(app, files);
     const releaseId = makeId("rel");
     const releaseDir = this.dir(app.id, { id: releaseId, runtime_tier: runtimeTier });
@@ -224,8 +228,13 @@ export class Releases {
       readonly beforeActivate?: (target: ReleaseRecord) => Promise<void>;
       /** Runs inside the activation transaction. */
       readonly duringActivate?: (tx: DbQueries, target: ReleaseRecord) => Promise<void>;
+      /**
+       * Runs after `beforeActivate`; true means the caller took over and activates the target itself later (a container
+       * release goes live once its task serves it), so nothing is activated now.
+       */
+      readonly deferActivation?: (target: ReleaseRecord) => Promise<boolean>;
     } = {},
-  ): Promise<{ readonly app: AppRecord; readonly release: ReleaseRecord }> {
+  ): Promise<{ readonly app: AppRecord; readonly release: ReleaseRecord; readonly deferred: boolean }> {
     let target: ReleaseRecord | null;
     if (targetReleaseId) {
       target = await this.get(app.id, targetReleaseId);
@@ -248,6 +257,7 @@ export class Releases {
     }
     const chosen = target;
     await hooks.beforeActivate?.(chosen);
+    if (await hooks.deferActivation?.(chosen)) return { app, release: chosen, deferred: true };
     const during = hooks.duringActivate;
     const updated = await this.activate(
       app,
@@ -257,7 +267,7 @@ export class Releases {
       "rolled_back",
       during && ((tx) => during(tx, chosen)),
     );
-    return { app: updated, release: chosen };
+    return { app: updated, release: chosen, deferred: false };
   }
 
   /**

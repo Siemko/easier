@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Siemko/easier/services/runtime-shim/internal/redact"
+	"github.com/Siemko/easier/services/runtime-shim/internal/writerlock"
 )
 
 // RedactKeysVar names the environment variable listing (comma-separated) the variables whose values are secrets.
@@ -43,10 +44,38 @@ func SecretsFromEnv(environ []string) map[string]string {
 // Run starts argv (with environ and stdin passed through), pipes its stdout/stderr line by line through the
 // redactor, forwards signals received on `signals`, and returns the exit code to exit with: the child's, 128+signal
 // when a signal killed it, or 127 when it couldn't be started.
+//
+// With EASIER_WRITER_LOCK set, the app only starts once the writer lock is held (exit 1 when it can't be taken in
+// time), runs in its own process group, and that whole group is SIGKILLed when the lock's watchdog fires.
 func Run(argv []string, environ []string, stdin io.Reader, stdout, stderr io.Writer, signals <-chan os.Signal) int {
+	return runApp(argv, environ, stdin, stdout, stderr, signals, lockHooks{clock: writerlock.RealClock{}})
+}
+
+// lockHooks let tests drive the writer lock's clock and heartbeat.
+type lockHooks struct {
+	clock writerlock.Clock
+	// beat wraps the lock's heartbeat when set.
+	beat func(lock func(time.Time) error) func(time.Time) error
+}
+
+func runApp(argv []string, environ []string, stdin io.Reader, stdout, stderr io.Writer, signals <-chan os.Signal, hooks lockHooks) int {
 	r := redact.New(SecretsFromEnv(environ))
 	outW := &lineWriter{out: stdout, r: r}
 	errW := &lineWriter{out: stderr, r: r}
+
+	lockCfg, err := writerlock.ConfigFromEnv(environ)
+	if err != nil {
+		fmt.Fprintf(stderr, "runtime-shim: %v\n", err)
+		return 2
+	}
+	var lock *writerlock.Lock
+	if lockCfg.Path != "" {
+		if lock, err = writerlock.Acquire(lockCfg, hooks.clock, stderr); err != nil {
+			fmt.Fprintf(stderr, "runtime-shim: writer lock %s: %v\n", lockCfg.Path, err)
+			return 1
+		}
+		defer lock.Release()
+	}
 
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Env = environ
@@ -55,9 +84,24 @@ func Run(argv []string, environ []string, stdin io.Reader, stdout, stderr io.Wri
 	cmd.Stderr = errW
 	// Bounds Wait if a grandchild keeps the output pipes open after the app exits.
 	cmd.WaitDelay = 5 * time.Second
+	if lock != nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	}
 	if err := cmd.Start(); err != nil {
 		fmt.Fprintf(stderr, "runtime-shim: cannot start %s: %v\n", argv[0], err)
 		return 127
+	}
+	if lock != nil {
+		beat := lock.Beat
+		if hooks.beat != nil {
+			beat = hooks.beat(beat)
+		}
+		pid := cmd.Process.Pid
+		stop := writerlock.Watch(lockCfg, hooks.clock, beat, func(err error) {
+			fmt.Fprintf(stderr, "runtime-shim: %v; killing the app\n", err)
+			_ = syscall.Kill(-pid, syscall.SIGKILL)
+		})
+		defer stop()
 	}
 
 	done := make(chan struct{})
@@ -71,7 +115,7 @@ func Run(argv []string, environ []string, stdin io.Reader, stdout, stderr io.Wri
 			}
 		}
 	}()
-	err := cmd.Wait()
+	err = cmd.Wait()
 	close(done)
 	outW.Flush()
 	errW.Flush()

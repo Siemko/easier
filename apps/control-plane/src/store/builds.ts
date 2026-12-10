@@ -2,7 +2,8 @@ import type { DbAdapter, DbQueries } from "../db/adapter.ts";
 
 /**
  * queued → building → deploying → succeeded, or → failed from any non-final state.
- * `deploying` means the image is built and a control-plane task is (or will be) rolling it out to Lambda.
+ * `deploying` means the image is built and a control-plane task is (or will be) rolling it out to Lambda or, for
+ * container releases, to the app's ECS service.
  */
 export type BuildStatus = "queued" | "building" | "deploying" | "succeeded" | "failed";
 
@@ -26,6 +27,8 @@ export interface BuildRecord {
   readonly superseded: number;
   /** Last lines of a failed build's log, with the app's secrets redacted ('' when unavailable). */
   readonly log_tail: string;
+  /** Runtime shim version the image was wrapped with ('' when the control plane didn't choose one). */
+  readonly shim_version: string;
   /** Rollouts of this build abandoned because the function changed concurrently. */
   readonly deploy_attempts: number;
   /** Epoch ms before which a deploying build isn't rolled out again (backoff after a concurrent change). */
@@ -61,12 +64,14 @@ export interface LeaseFence {
 export class Builds {
   constructor(private readonly db: DbAdapter) {}
 
-  async create(appId: string, releaseId: string): Promise<void> {
+  async create(appId: string, releaseId: string, shimVersion = ""): Promise<void> {
     const now = new Date().toISOString();
     await this.db.run(
-      "INSERT INTO release_builds (release_id, app_id, status, created_at, updated_at) VALUES (?, ?, 'queued', ?, ?)",
+      `INSERT INTO release_builds (release_id, app_id, status, shim_version, created_at, updated_at)
+       VALUES (?, ?, 'queued', ?, ?, ?)`,
       releaseId,
       appId,
+      shimVersion,
       now,
       now,
     );
@@ -81,6 +86,16 @@ export class Builds {
     const rows = await this.db.all<Record<string, unknown>>(
       `SELECT * FROM release_builds WHERE status IN (${placeholders(statuses.length)}) ORDER BY created_at`,
       ...statuses,
+    );
+    return rows.map(mapBuild);
+  }
+
+  /** Deploying builds of releases for one runtime: Lambda (`serverless`) or ECS (`container`). */
+  async listDeploying(tier: "serverless" | "container"): Promise<BuildRecord[]> {
+    const rows = await this.db.all<Record<string, unknown>>(
+      `SELECT b.* FROM release_builds b JOIN releases r ON r.id = b.release_id
+       WHERE b.status = 'deploying' AND ${tier === "container" ? "r.runtime_tier = 'container'" : "COALESCE(r.runtime_tier, '') != 'container'"}
+       ORDER BY b.created_at`,
     );
     return rows.map(mapBuild);
   }
@@ -198,7 +213,8 @@ export class Builds {
 
   /**
    * Fails the build if it is still in `from`; true for exactly one caller, which then reports the failure. A deploying
-   * build is never failed while someone other than `fence.owner` holds the app's function lease.
+   * build is never failed while someone other than `fence.owner` holds a live lease on the app's runtime (its Lambda
+   * function or its ECS service).
    */
   async markFailed(
     releaseId: string,
@@ -211,9 +227,13 @@ export class Builds {
     const { changes } = await this.db.run(
       `UPDATE release_builds SET status = 'failed', error = ?, log_tail = ?, updated_at = ?, finished_at = ?
        WHERE release_id = ? AND status IN (${placeholders(from.length)})
-         AND (status != 'deploying' OR NOT EXISTS (
-           SELECT 1 FROM lambda_functions f
-           WHERE f.app_id = release_builds.app_id AND f.lease_until >= ? AND f.lease_owner != ?))`,
+         AND (status != 'deploying' OR (
+           NOT EXISTS (
+             SELECT 1 FROM lambda_functions f
+             WHERE f.app_id = release_builds.app_id AND f.lease_until >= ? AND f.lease_owner != ?)
+           AND NOT EXISTS (
+             SELECT 1 FROM container_services c
+             WHERE c.app_id = release_builds.app_id AND c.lease_until >= ? AND c.lease_owner != ?)))`,
       reason.slice(0, 500),
       logTail,
       now,
@@ -222,15 +242,22 @@ export class Builds {
       ...from,
       fence.now,
       fence.owner,
+      fence.now,
+      fence.owner,
     );
     return changes === 1;
   }
 
-  /** Builds queued/building since before `cutoff`, or deploying since before `cutoff`. */
+  /**
+   * Builds queued/building since before `cutoff`, or deploying to Lambda since before `cutoff`. Container rollouts
+   * have their own deadlines (and may wait for the op ahead of them), see container-runtime.ts.
+   */
   async stuck(cutoff: string): Promise<BuildRecord[]> {
     const rows = await this.db.all<Record<string, unknown>>(
       `SELECT * FROM release_builds
-       WHERE (status IN ('queued', 'building') AND created_at < ?) OR (status = 'deploying' AND updated_at < ?)`,
+       WHERE (status IN ('queued', 'building') AND created_at < ?)
+          OR (status = 'deploying' AND updated_at < ?
+              AND release_id NOT IN (SELECT id FROM releases WHERE runtime_tier = 'container'))`,
       cutoff,
       cutoff,
     );

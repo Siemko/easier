@@ -30,6 +30,9 @@ export interface AppRecord {
   readonly manifest_json: string;
   readonly git_repo_url: string;
   readonly lambda_arn: string;
+  /** Container apps: what the route advertises (running | updating | restarting | failed) and the serving token. */
+  readonly container_state: string;
+  readonly container_token: string;
   readonly env_id: string;
   readonly created_at: string;
 }
@@ -160,6 +163,8 @@ export function mapAppRow(row: Record<string, unknown>): AppRecord {
     manifest_json: String(row["manifest_json"] ?? "{}"),
     git_repo_url: String(row["git_repo_url"] ?? ""),
     lambda_arn: String(row["lambda_arn"] ?? ""),
+    container_state: String(row["container_state"] ?? ""),
+    container_token: String(row["container_token"] ?? ""),
     env_id: String(row["env_id"] ?? "local"),
     created_at: String(row["created_at"]),
   };

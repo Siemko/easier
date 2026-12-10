@@ -56,6 +56,53 @@ export function lambdaEnvironment(
   return vars;
 }
 
+/** Where a container app's data lives (its EFS access point, mounted at /data) and the shim's writer lock. */
+export const CONTAINER_DATA_ENV = {
+  EASIER_DATA_DIR: "/data",
+  EASIER_DB_PATH: "/data/app.db",
+  EASIER_WRITER_LOCK: "/data/.easier/writer.lock",
+} as const;
+
+/**
+ * A container app's environment: the same rules (and 4 KB limit) as on Lambda, plus where its data lives. The writer
+ * lock's tuning comes from the control plane's configuration, never from the app's own config.
+ */
+export function containerEnvironment(
+  appId: string,
+  config: Readonly<Record<string, string>>,
+  secrets: Readonly<Record<string, string>>,
+  writerLock: { readonly stallSeconds?: number; readonly timeoutSeconds?: number } = {},
+): Record<string, string> {
+  const vars = lambdaEnvironment(appId, config, secrets);
+  for (const key of Object.keys(vars)) if (key.startsWith("EASIER_WRITER_LOCK")) delete vars[key];
+  Object.assign(vars, CONTAINER_DATA_ENV);
+  if (writerLock.stallSeconds) vars["EASIER_WRITER_LOCK_STALL"] = String(writerLock.stallSeconds);
+  if (writerLock.timeoutSeconds) vars["EASIER_WRITER_LOCK_TIMEOUT"] = String(writerLock.timeoutSeconds);
+  return vars;
+}
+
+/**
+ * The end of a log for an app's editors: every form of the app's secrets redacted (the whole text first, so a cut can't
+ * split a secret), each line and the whole capped, the newest lines kept.
+ */
+export function redactedLogTail(
+  lines: readonly string[],
+  secrets: readonly string[],
+  limits: { readonly lines: number; readonly lineChars: number; readonly bytes: number },
+): string {
+  const text = redactSecrets(lines.slice(-limits.lines).join("\n"), secrets)
+    .split("\n")
+    .map((l) => l.slice(0, limits.lineChars))
+    .join("\n");
+  const bytes = Buffer.from(text);
+  return bytes.byteLength <= limits.bytes
+    ? text
+    : bytes
+        .subarray(bytes.byteLength - limits.bytes)
+        .toString()
+        .replace(/^[^\n]*\n/, "");
+}
+
 /** Every form a secret value can take in error text: raw, JSON-escaped, base64, and each line of multi-line values. */
 function secretForms(secret: string): string[] {
   const forms = new Set([secret, JSON.stringify(secret).slice(1, -1), Buffer.from(secret).toString("base64")]);

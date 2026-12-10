@@ -34,18 +34,23 @@ type CronRule struct {
 }
 
 type RouteRecord struct {
-	AppID           string        `json:"app_id"`
-	Slug            string        `json:"slug"`
-	Hostname        string        `json:"hostname"`
-	RuntimeTier     string        `json:"runtime_tier"`
-	ActiveReleaseID string        `json:"active_release_id"`
-	DBEngine        string        `json:"db_engine"`
-	SPAFallback     bool          `json:"spa_fallback"`
-	State           string        `json:"state"`
-	OwnerEmail      string        `json:"owner_email"`
-	LambdaArn       string        `json:"lambda_arn,omitempty"`
-	Webhooks        []WebhookRule `json:"webhooks,omitempty"`
-	Crons           []CronRule    `json:"crons,omitempty"`
+	AppID           string `json:"app_id"`
+	Slug            string `json:"slug"`
+	Hostname        string `json:"hostname"`
+	RuntimeTier     string `json:"runtime_tier"`
+	ActiveReleaseID string `json:"active_release_id"`
+	DBEngine        string `json:"db_engine"`
+	SPAFallback     bool   `json:"spa_fallback"`
+	State           string `json:"state"`
+	OwnerEmail      string `json:"owner_email"`
+	LambdaArn       string `json:"lambda_arn,omitempty"`
+	// Container apps (SQLite apps on ECS): the proxy sidecar's host:port, what the app is doing
+	// (running | updating | restarting | failed) and the token the serving task expects.
+	ContainerHost  string        `json:"container_host,omitempty"`
+	ContainerState string        `json:"container_state,omitempty"`
+	ServingToken   string        `json:"serving_token,omitempty"`
+	Webhooks       []WebhookRule `json:"webhooks,omitempty"`
+	Crons          []CronRule    `json:"crons,omitempty"`
 }
 
 type ACLRecord struct {

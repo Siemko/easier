@@ -151,6 +151,13 @@ export function toPlainText(text: string): string {
     .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
 }
 
+/** What a container app's task is doing, from the status API. */
+interface ContainerRuntimeState {
+  readonly kind: "container";
+  readonly state: string;
+  readonly last_error?: string | null;
+}
+
 /** Polls the app's status until the build of `releaseId` succeeded or failed (or another deploy replaced it). */
 async function waitForBuild(
   doFetch: typeof fetch,
@@ -158,6 +165,8 @@ async function waitForBuild(
   headers: Record<string, string>,
   releaseId: string,
   cfg: CliConfig,
+  /** Where the release runs: "AWS Lambda", or "Amazon ECS" for apps with persistent storage. */
+  target = "AWS Lambda",
 ): Promise<{ readonly ok: boolean; readonly message?: string }> {
   const deadline = Date.now() + BUILD_WAIT_MS;
   let last = "";
@@ -165,17 +174,21 @@ async function waitForBuild(
     await new Promise((resolve) => setTimeout(resolve, cfg.buildPollIntervalMs ?? 3_000));
     const res = await doFetch(statusUrl, { headers });
     if (!res.ok) continue;
-    const build = ((await res.json()) as { build?: BuildState | null }).build;
+    const status = (await res.json()) as { build?: BuildState | null; runtime?: ContainerRuntimeState | null };
+    const build = status.build;
     if (!build || build.release_id !== releaseId) {
       return { ok: false, message: "It was superseded by a newer deploy or a rollback." };
     }
     if (build.status === "succeeded") return { ok: true };
     if (build.status === "failed") {
-      const log = build.log_tail ? `\n\nLast lines of the build log:\n${toPlainText(build.log_tail)}` : "";
-      return { ok: false, message: `Build failed: ${toPlainText(build.error ?? "unknown error")}${log}` };
+      const logName = status.runtime ? "log" : "build log";
+      const log = build.log_tail ? `\n\nLast lines of the ${logName}:\n${toPlainText(build.log_tail)}` : "";
+      // A container release that didn't start: the app keeps (or goes back to) its previous release.
+      const app = status.runtime?.last_error ? `\n${toPlainText(status.runtime.last_error)}` : "";
+      return { ok: false, message: `Build failed: ${toPlainText(build.error ?? "unknown error")}${app}${log}` };
     }
     if (build.status !== last) {
-      cfg.onProgress?.(build.status === "deploying" ? "Deploying to AWS Lambda…" : "Building…");
+      cfg.onProgress?.(build.status === "deploying" ? `Deploying to ${target}…` : "Building…");
     }
     last = build.status;
   }
@@ -335,18 +348,20 @@ export async function runCli(
     }
     const depData = (await depRes.json()) as {
       app: { slug: string; url: string; visibility: string };
-      release: { id: string; seq_num: number; file_count: number };
+      release: { id: string; seq_num: number; file_count: number; runtime_tier?: string };
       build?: BuildState;
     };
     // Server apps are built first (202); the previous release stays live until the new one is deployed.
     if (depData.build && depData.build.status !== "succeeded") {
-      cfg.onProgress?.(`Building release #${depData.release.seq_num} for AWS Lambda…`);
+      const target = depData.release.runtime_tier === "container" ? "Amazon ECS" : "AWS Lambda";
+      cfg.onProgress?.(`Building release #${depData.release.seq_num} for ${target}…`);
       const outcome = await waitForBuild(
         doFetch,
         `${apiUrl}/v1/apps/${app.id}/status`,
         authHeaders,
         depData.release.id,
         cfg,
+        target,
       );
       if (!outcome.ok) {
         return { exitCode: 1, output: `Release #${depData.release.seq_num} is not live. ${outcome.message}` };

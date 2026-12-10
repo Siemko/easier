@@ -1,0 +1,399 @@
+import { randomBytes } from "node:crypto";
+import type { DbAdapter, DbQueries } from "../db/adapter.ts";
+import { makeId } from "./records.ts";
+
+/** Where the convergent rollout of an app's ECS service stands (see container-runtime.ts). */
+export type ContainerPhase = "stopping" | "starting" | "steady" | "failed" | "idle";
+export type ContainerOpKind = "deploy" | "restore" | "config" | "rollback" | "resume" | "stop";
+/** Ops that wait in the next-op slot; a hold is applied as a `stop` from the `maintenance_hold` flag. */
+export type QueuedOpKind = "deploy" | "restore" | "config" | "rollback" | "resume";
+/** What the route advertises; `stopped` apps aren't served by a task at all. */
+export type ContainerState = "stopped" | "updating" | "running" | "restarting" | "failed";
+
+export interface ContainerServiceRecord {
+  readonly app_id: string;
+  readonly target_task_def_id: string;
+  readonly target_release_id: string;
+  readonly target_env_gen: number;
+  readonly desired_count: number;
+  readonly op_gen: number;
+  readonly op_kind: ContainerOpKind | "";
+  readonly op_actor_id: string;
+  readonly op_actor_type: string;
+  /** When the app stopped serving for the current op (epoch ms; 0 while it hasn't). */
+  readonly op_started_at: number;
+  /** Set while restoring after a failed deploy/rollback: what failed, for the final status message. */
+  readonly restore_reason: string;
+  readonly phase: ContainerPhase;
+  readonly phase_started_at: number;
+  /** Tasks ECS created up to this time (ECS's clock) belong to earlier attempts; fast-fail ignores them. */
+  readonly task_baseline_at: number;
+  readonly deployment_attempt: number;
+  readonly force_new_deployment: number;
+  readonly next_op_kind: QueuedOpKind | "";
+  readonly next_release_id: string;
+  readonly next_env_gen: number;
+  readonly next_task_def_id: string;
+  readonly next_actor_id: string;
+  readonly next_actor_type: string;
+  /** Bumped on every change to the next-op slot; consuming it is conditional on this. */
+  readonly next_gen: number;
+  readonly serving_task_def_id: string;
+  readonly serving_release_id: string;
+  readonly applied_op_gen: number;
+  readonly env_gen: number;
+  readonly synced_env_gen: number;
+  /** A config change at or below this generation failed to start; only a newer change is tried again. */
+  readonly failed_env_gen: number;
+  readonly access_point_id: string;
+  readonly discovery_service_arn: string;
+  readonly service_arn: string;
+  readonly state: ContainerState;
+  readonly restarting_since: number;
+  readonly capacity_reserved: number;
+  readonly maintenance_hold: number;
+  readonly lease_owner: string;
+  readonly lease_until: number;
+  readonly attempts: number;
+  /** Next reconcile pass due (epoch ms); in `failed`, the backoff. */
+  readonly retry_at: number;
+  readonly last_error: string;
+  readonly diagnostics_json: string;
+  readonly log_tail: string;
+  readonly updated_at: number;
+}
+
+/** One registered (or about to be registered) task definition revision; its token is baked into the sidecar. */
+export interface ContainerTaskDefRecord {
+  readonly id: string;
+  readonly app_id: string;
+  readonly release_id: string;
+  readonly env_gen: number;
+  readonly shim_version: string;
+  readonly token: string;
+  /** Null until RegisterTaskDefinition returned. */
+  readonly arn: string | null;
+  readonly created_at: string;
+}
+
+const NUMERIC = new Set([
+  "target_env_gen",
+  "desired_count",
+  "op_gen",
+  "op_started_at",
+  "phase_started_at",
+  "task_baseline_at",
+  "deployment_attempt",
+  "force_new_deployment",
+  "next_env_gen",
+  "next_gen",
+  "applied_op_gen",
+  "env_gen",
+  "synced_env_gen",
+  "failed_env_gen",
+  "restarting_since",
+  "capacity_reserved",
+  "maintenance_hold",
+  "lease_until",
+  "attempts",
+  "retry_at",
+  "updated_at",
+]);
+
+function mapRow(row: Record<string, unknown>): ContainerServiceRecord {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(row)) out[k] = NUMERIC.has(k) ? Number(v ?? 0) : String(v ?? "");
+  return out as unknown as ContainerServiceRecord;
+}
+
+function mapTaskDef(row: Record<string, unknown>): ContainerTaskDefRecord {
+  return {
+    id: String(row["id"]),
+    app_id: String(row["app_id"]),
+    release_id: String(row["release_id"]),
+    env_gen: Number(row["env_gen"]),
+    shim_version: String(row["shim_version"]),
+    token: String(row["token"]),
+    arn: row["arn"] ? String(row["arn"]) : null,
+    created_at: String(row["created_at"]),
+  };
+}
+
+export type ContainerServicePatch = Partial<Omit<ContainerServiceRecord, "app_id">>;
+
+/** Preconditions of a conditional write: the lease holder, and the op / next-op generations it acted on. */
+export interface ContainerWriteGuard {
+  readonly owner?: string;
+  readonly now?: number;
+  readonly opGen?: number;
+  readonly nextGen?: number;
+}
+
+export interface CapacityLimits {
+  readonly perEnvironment: number;
+  readonly perOwner: number;
+}
+
+export class ContainerServices {
+  constructor(private readonly db: DbAdapter) {}
+
+  async ensure(appId: string, q: DbQueries = this.db): Promise<void> {
+    await q.run("INSERT INTO container_services (app_id) VALUES (?) ON CONFLICT (app_id) DO NOTHING", appId);
+  }
+
+  async get(appId: string, q: DbQueries = this.db): Promise<ContainerServiceRecord | null> {
+    const row = await q.get<Record<string, unknown>>("SELECT * FROM container_services WHERE app_id = ?", appId);
+    return row ? mapRow(row) : null;
+  }
+
+  /**
+   * Writes `patch` if every guard holds (lease held by `owner` and live at `now`, op/next generations unchanged).
+   * Returns whether it did.
+   */
+  async patch(
+    q: DbQueries,
+    appId: string,
+    patch: ContainerServicePatch,
+    guard: ContainerWriteGuard = {},
+  ): Promise<boolean> {
+    const entries = Object.entries({ ...patch, updated_at: Date.now() });
+    const where: string[] = ["app_id = ?"];
+    const args: unknown[] = [appId];
+    if (guard.owner !== undefined) {
+      where.push("lease_owner = ?", "lease_until >= ?");
+      args.push(guard.owner, guard.now ?? Date.now());
+    }
+    if (guard.opGen !== undefined) {
+      where.push("op_gen = ?");
+      args.push(guard.opGen);
+    }
+    if (guard.nextGen !== undefined) {
+      where.push("next_gen = ?");
+      args.push(guard.nextGen);
+    }
+    const { changes } = await q.run(
+      `UPDATE container_services SET ${entries.map(([k]) => `${k} = ?`).join(", ")} WHERE ${where.join(" AND ")}`,
+      ...entries.map(([, v]) => v),
+      ...args,
+    );
+    return changes === 1;
+  }
+
+  /**
+   * Queues an op to run once the current one settles. Deploys, rollbacks, resumes and restores replace whatever is
+   * queued (latest wins); a config change only fills an empty slot (or refreshes a queued config): the others
+   * register a fresh revision with the current environment anyway.
+   */
+  async queue(
+    q: DbQueries,
+    appId: string,
+    op: {
+      readonly kind: QueuedOpKind;
+      readonly releaseId: string;
+      readonly actorId: string;
+      readonly actorType: string;
+    },
+  ): Promise<boolean> {
+    const { changes } = await q.run(
+      `UPDATE container_services SET next_op_kind = ?, next_release_id = ?, next_env_gen = 0, next_task_def_id = '',
+         next_actor_id = ?, next_actor_type = ?, next_gen = next_gen + 1, retry_at = 0, updated_at = ?
+       WHERE app_id = ?${op.kind === "config" ? " AND next_op_kind IN ('', 'config')" : ""}`,
+      op.kind,
+      op.releaseId,
+      op.actorId,
+      op.actorType,
+      Date.now(),
+      appId,
+    );
+    return changes === 1;
+  }
+
+  /**
+   * Stops the app now (quarantine, delete, leaving the container tier): pre-empts the current op (its completion is
+   * conditional on `op_gen`) and drops what was queued.
+   */
+  async preemptStop(q: DbQueries, appId: string, actor: { readonly id: string; readonly type: string }): Promise<void> {
+    const now = Date.now();
+    await q.run(
+      `UPDATE container_services SET desired_count = 0, op_gen = op_gen + 1, op_kind = 'stop', op_actor_id = ?,
+         op_actor_type = ?, phase = 'stopping', phase_started_at = ?, force_new_deployment = 0, restore_reason = '',
+         next_op_kind = '', next_release_id = '', next_env_gen = 0, next_task_def_id = '', next_actor_id = '',
+         next_actor_type = '', next_gen = next_gen + 1, state = 'stopped', attempts = 0, retry_at = 0, updated_at = ?
+       WHERE app_id = ?`,
+      actor.id,
+      actor.type,
+      now,
+      now,
+      appId,
+    );
+  }
+
+  /**
+   * Operator maintenance hold: the reconciler stops the app once the current op settles and starts nothing while it
+   * is set (its capacity stays reserved). Clearing it starts the active release again unless an op is queued.
+   */
+  async setHold(appId: string, on: boolean): Promise<boolean> {
+    const { changes } = await this.db.run(
+      on
+        ? "UPDATE container_services SET maintenance_hold = 1, retry_at = 0, updated_at = ? WHERE app_id = ?"
+        : `UPDATE container_services SET maintenance_hold = 0, retry_at = 0, updated_at = ?,
+             next_op_kind = CASE WHEN next_op_kind = '' THEN 'restore' ELSE next_op_kind END,
+             next_gen = next_gen + 1
+           WHERE app_id = ?`,
+      Date.now(),
+      appId,
+    );
+    return changes === 1;
+  }
+
+  /** Records a runtime config/secrets change; a no-op for apps that never ran in a container. */
+  async bumpEnvGeneration(appId: string): Promise<void> {
+    await this.db.run(
+      "UPDATE container_services SET env_gen = env_gen + 1, retry_at = 0, updated_at = ? WHERE app_id = ?",
+      Date.now(),
+      appId,
+    );
+  }
+
+  async acquireLease(appId: string, owner: string, now: number, leaseMs: number): Promise<boolean> {
+    const { changes } = await this.db.run(
+      "UPDATE container_services SET lease_owner = ?, lease_until = ? WHERE app_id = ? AND lease_until < ?",
+      owner,
+      now + leaseMs,
+      appId,
+      now,
+    );
+    return changes === 1;
+  }
+
+  async renewLease(appId: string, owner: string, until: number): Promise<boolean> {
+    const { changes } = await this.db.run(
+      "UPDATE container_services SET lease_until = ? WHERE app_id = ? AND lease_owner = ?",
+      until,
+      appId,
+      owner,
+    );
+    return changes === 1;
+  }
+
+  async releaseLease(appId: string, owner: string): Promise<void> {
+    await this.db.run(
+      "UPDATE container_services SET lease_owner = '', lease_until = 0 WHERE app_id = ? AND lease_owner = ?",
+      appId,
+      owner,
+    );
+  }
+
+  async holdsLease(appId: string, owner: string, now: number): Promise<boolean> {
+    const row = await this.db.get<{ app_id: string }>(
+      "SELECT app_id FROM container_services WHERE app_id = ? AND lease_owner = ? AND lease_until >= ?",
+      appId,
+      owner,
+      now,
+    );
+    return row !== null;
+  }
+
+  /** Apps whose service needs a reconcile pass now (and nobody else is on it). */
+  async due(now: number): Promise<string[]> {
+    const rows = await this.db.all<{ app_id: string }>(
+      "SELECT app_id FROM container_services WHERE retry_at <= ? AND lease_until < ? ORDER BY retry_at",
+      now,
+      now,
+    );
+    return rows.map((r) => r.app_id);
+  }
+
+  /**
+   * Reserves a capacity slot for the app unless it holds one: under the environment's `runtime_capacity` row lock,
+   * counts reserved slots in the environment and of the app's owner. False when a cap is reached.
+   */
+  async reserveCapacity(
+    appId: string,
+    envId: string,
+    ownerEmail: string,
+    limits: CapacityLimits,
+  ): Promise<{ readonly reserved: boolean; readonly reason?: "environment" | "owner" }> {
+    await this.ensure(appId);
+    await this.db.run("INSERT INTO runtime_capacity (env_id) VALUES (?) ON CONFLICT (env_id) DO NOTHING", envId);
+    return this.db.transaction(async (tx) => {
+      // Serializes reservations in this environment (a row lock on Postgres, the write lock on SQLite).
+      await tx.run("UPDATE runtime_capacity SET version = version + 1 WHERE env_id = ?", envId);
+      const own = await tx.get<{ capacity_reserved: number | string }>(
+        "SELECT capacity_reserved FROM container_services WHERE app_id = ?",
+        appId,
+      );
+      if (Number(own?.capacity_reserved) === 1) return { reserved: true };
+      const counts = await tx.get<{ env_count: number | string; owner_count: number | string }>(
+        `SELECT COUNT(*) AS env_count,
+                COALESCE(SUM(CASE WHEN a.owner_email = ? THEN 1 ELSE 0 END), 0) AS owner_count
+         FROM container_services c JOIN apps a ON a.id = c.app_id
+         WHERE c.capacity_reserved = 1 AND a.env_id = ?`,
+        ownerEmail,
+        envId,
+      );
+      if (Number(counts?.env_count ?? 0) >= limits.perEnvironment) return { reserved: false, reason: "environment" };
+      if (Number(counts?.owner_count ?? 0) >= limits.perOwner) return { reserved: false, reason: "owner" };
+      await tx.run(
+        "UPDATE container_services SET capacity_reserved = 1, updated_at = ? WHERE app_id = ?",
+        Date.now(),
+        appId,
+      );
+      return { reserved: true };
+    });
+  }
+
+  async createTaskDef(
+    q: DbQueries,
+    input: {
+      readonly appId: string;
+      readonly releaseId: string;
+      readonly envGen: number;
+      readonly shimVersion: string;
+    },
+  ): Promise<ContainerTaskDefRecord> {
+    const record: ContainerTaskDefRecord = {
+      id: makeId("ctd"),
+      app_id: input.appId,
+      release_id: input.releaseId,
+      env_gen: input.envGen,
+      shim_version: input.shimVersion,
+      // No dots: the IAP sends "<app_id>.<token>".
+      token: randomBytes(18).toString("base64url").replace(/[-_]/g, "x"),
+      arn: null,
+      created_at: new Date().toISOString(),
+    };
+    await q.run(
+      `INSERT INTO container_task_defs (id, app_id, release_id, env_gen, shim_version, token, arn, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, NULL, ?)`,
+      record.id,
+      record.app_id,
+      record.release_id,
+      record.env_gen,
+      record.shim_version,
+      record.token,
+      record.created_at,
+    );
+    return record;
+  }
+
+  async getTaskDef(id: string, q: DbQueries = this.db): Promise<ContainerTaskDefRecord | null> {
+    if (!id) return null;
+    const row = await q.get<Record<string, unknown>>("SELECT * FROM container_task_defs WHERE id = ?", id);
+    return row ? mapTaskDef(row) : null;
+  }
+
+  async setTaskDefArn(id: string, arn: string): Promise<void> {
+    await this.db.run("UPDATE container_task_defs SET arn = ? WHERE id = ? AND arn IS NULL", arn, id);
+  }
+
+  /** In-flight builds (queued, building or deploying) of the app's container releases. */
+  async hasBuildInFlight(appId: string, q: DbQueries = this.db): Promise<boolean> {
+    const row = await q.get<{ n: number | string }>(
+      `SELECT COUNT(*) AS n FROM release_builds b JOIN releases r ON r.id = b.release_id
+       WHERE b.app_id = ? AND r.runtime_tier = 'container' AND b.status IN ('queued', 'building', 'deploying')`,
+      appId,
+    );
+    return Number(row?.n ?? 0) > 0;
+  }
+}

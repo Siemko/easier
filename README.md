@@ -137,8 +137,8 @@ revoked and the generation is kept, so re-enabling later needs a **higher** gene
 ### Server apps on AWS Lambda
 
 With `DynamicRuntime=lambda` on the control-plane stack, stateless server apps are built by the data plane's
-CodeBuild project and run on Lambda (`apps/control-plane/src/lambda-runtime.ts`); apps using SQLite are refused (422)
-until the ECS runtime exists. A deploy answers 202 while the release builds; the previous release keeps serving. Each
+CodeBuild project and run on Lambda (`apps/control-plane/src/lambda-runtime.ts`); apps using SQLite run on ECS with
+`ContainerRuntime=ecs` (next section) and are refused (422) otherwise. A deploy answers 202 while the release builds; the previous release keeps serving. Each
 rollout publishes an immutable Lambda version and the IAP invokes exactly the version ARN in the app's route, so
 nothing served changes until the activation transaction commits (which also writes the IAP sync events). Rollbacks to
 a server release switch to its version instantly; config/secret changes publish a new version.
@@ -163,15 +163,17 @@ Images live in three ECR repositories of the data plane:
 
 Every app image is wrapped by the runtime shim (`services/runtime-shim`), which starts the app and redacts the values
 of the variables listed in `EASIER_REDACT_KEYS` (set by the control plane to the app's secret keys) from its logs.
-The builder copies the shim from `<runtime-shim repo>:runtime-shim-<RuntimeShimVersion>`, which must be published
-before builds run, and again whenever the shim changes (bump `RuntimeShimVersion`; tags are immutable):
+The builder copies the shim from `<runtime-shim repo>:runtime-shim-<version>`, which must be published before builds
+run, and again whenever the shim changes (bump the version; tags are immutable). The version is the control-plane
+stack's `RuntimeShimVersion` (passed to every build and recorded on it) or, when that is empty, the data-plane stack's
+`RuntimeShimVersion`:
 
 ```bash
 REGISTRY=378529104742.dkr.ecr.eu-west-1.amazonaws.com
 SHIM=$REGISTRY/easier-hosted-dev/runtime-shim
 PLATFORM=$REGISTRY/easier-hosted-dev/platform
 aws ecr get-login-password --profile private --region eu-west-1 | docker login --username AWS --password-stdin "$REGISTRY"
-docker buildx build --platform linux/arm64 -t "$SHIM:runtime-shim-0.1.0" --push services/runtime-shim
+docker buildx build --platform linux/arm64 -t "$SHIM:runtime-shim-0.2.0" --push services/runtime-shim
 docker buildx build --platform linux/arm64 -f apps/control-plane/Dockerfile -t "$PLATFORM:cp-<tag>" --push .
 docker buildx build --platform linux/arm64 -f services/iap/Dockerfile -t "$PLATFORM:iap-<tag>" --push services/iap
 ```
@@ -210,6 +212,79 @@ Follow-ups (known gaps):
 - Builds share one CodeBuild project and role. Build containers can't reach the credentials endpoints, but a build
   that escaped its container could read other apps' source archives under `_staging/builds/` and push to the apps
   repository; isolate per build (per-build session policy or project).
+
+### SQLite apps on ECS Fargate + EFS
+
+Design: `docs/design/4b-ecs-efs.md` (4b.1, always on). With `ContainerRuntime=ecs` on the control-plane stack, server
+apps using SQLite are built like Lambda apps and run as one ECS Fargate task each (0.25 vCPU / 0.5 GB, public subnet,
+ingress only from the IAP on 8088), with `/data` on the app's own EFS access point (`/app-data/<app_id>`, uid/gid 1000,
+IAM + TLS). The app gets `EASIER_DATA_DIR=/data`, `EASIER_DB_PATH=/data/app.db` and listens on `PORT=8080` as before.
+`apps/control-plane/src/container-runtime.ts` converges each app's service from `container_services`:
+
+- every change (deploy, config/secret change, rollback, restore, resume) registers a fresh task definition revision
+  and goes stop → confirmed STOPPED → start, so the app is down for one cold start (the IAP shows an auto-refreshing
+  "Updating" page, 503). A deploy or rollback goes live (becomes the app's active release) only once its task is
+  healthy; one that fails to start restores the previous release with a fresh revision, and the status says
+  "Deploy of release #N failed. Restored release #M; the app was unavailable from t1 to t2", with the raw ECS
+  diagnostics and the app's redacted log tail for editors;
+- the task's proxy sidecar (`runtime-shim proxy`) only serves requests the IAP addressed to the revision the route
+  advertises (`X-Easier-Target: <app_id>.<serving_token>`); the shim takes the writer lock `/data/.easier/writer.lock`
+  before starting the app (defence in depth against two tasks writing at once; its watchdog kills the app when
+  heartbeats stall for `EASIER_CONTAINER_WRITER_LOCK_STALL`, default 30 s);
+- one op at a time per app: ops arriving meanwhile queue (the latest deploy/rollback/resume wins; a config change only
+  fills an empty slot); quarantine, delete and a static deploy stop the task at once;
+- caps: 25 apps with persistent storage per environment and 3 per owner (409 `container_capacity_reached`); a slot is
+  reserved before the first boot and released once the task is confirmed STOPPED at desired 0.
+
+SQLite's default rollback journal is supported; WAL is not (4b.1). Migrations must be backward-compatible: a failed
+deploy or a rollback runs the previous release against a possibly newer schema.
+
+Enabling it (after the IAP stopped using EFS, i.e. EFS `ClientConnections` = 0):
+
+1. Publish `runtime-shim-0.2.0` (above) and the control-plane and IAP images with container support.
+2. Update the data-plane stack (EFS policy without Allow, backups, Cloud Map namespace `easier-<env>.internal`, the
+   shared task execution role, env-role permissions, SG port 8088, `IapImageUri` with the new IAP). Check that a mount
+   without an access point, or through another app's, is denied, and do the restore drill below once.
+3. Update the control-plane stack with `RuntimeShimVersion=0.2.0`, `ContainerRuntime=ecs`,
+   `ContainerRuntimeAllowlist` (owner emails or `*`; empty is refused) and the data plane's outputs
+   `AppComputeSecurityGroupId`, `AppServiceNamespaceId`, `EfsFileSystemId`. The control plane refuses to start with
+   `ContainerRuntime=ecs` unless the shim version is at least 0.2.0; releases built with an older shim can't be
+   deployed to or rolled back on ECS ("redeploy to rebuild").
+
+#### Maintenance hold and restoring an app's data
+
+`scripts/ops/container-hold.ts` sets an app's maintenance hold directly in the control plane's database (there is no
+admin API): the app is stopped once its current op settles, keeps its capacity slot, and deploys wait until the hold
+is cleared. It refuses apps that aren't container apps and records `app.maintenance_hold.on|off` in the app's audit
+log. In production, run it as a one-off task of the control plane's task definition (it has `DATABASE_URL` and can
+reach the database):
+
+```bash
+hold() {  # hold <app id or slug> --on|--off|--status
+  aws ecs run-task --profile private --region eu-west-1 --cluster easier-hosted-dev --launch-type FARGATE \
+    --task-definition easier-hosted-dev-cp \
+    --network-configuration "awsvpcConfiguration={subnets=[subnet-0a6971c6e8d872095],securityGroups=[<CpTaskSecurityGroup id>],assignPublicIp=ENABLED}" \
+    --overrides "{\"containerOverrides\":[{\"name\":\"control-plane\",\"command\":[\"bun\",\"scripts/ops/container-hold.ts\",\"--app\",\"$1\",\"$2\",\"--operator\",\"$(git config user.email)\"]}]}"
+}  # output: the control plane's log group, stream cp/control-plane/<task id>
+```
+
+Restoring an app's data from AWS Backup (daily, kept 35 days):
+
+1. `hold <app> --on`, then `hold <app> --status` until it reports `(confirmed STOPPED)`.
+2. Start a partial restore of `/app-data/<app_id>` from the file system's recovery point into the same file system
+   (`aws backup list-recovery-points-by-resource --resource-arn <file system ARN>`, then `aws backup
+   start-restore-job` with `newFileSystem=false` and `ItemsToRestore=["/app-data/<app_id>"]`); it lands under
+   `/aws-backup-restore_<timestamp>/`.
+3. Create a temporary ops access point and run a one-off task in `AppComputeSecurityGroup` (public subnet) whose role
+   may `ClientMount`/`ClientWrite` only through that access point. In it: move `/app-data/<app_id>` aside, copy the
+   restored tree into place, and run `sqlite3 app.db 'PRAGMA integrity_check'`. Whether the access point needs uid 0
+   (and `ClientRootAccess` for the ops role only) is decided by the restore drill; app roles never get it.
+4. Delete the ops access point (and its role and task definition), `hold <app> --off`, and check the app.
+
+Follow-ups (known gaps): apps never sleep yet (4b.2, every container app costs ≈ $11/month); secrets are task
+definition environment variables (readable with `ecs:DescribeTaskDefinition` in the account, 4 KB in total); deleting
+an app leaves its ECS service (at 0), task definitions, access point and data, task role, Cloud Map service and log
+group behind; a live SQLite backup is crash-consistent at best.
 
 ---
 

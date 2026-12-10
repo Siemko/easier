@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { SAMPLE_PROTOTYPE_HTML, formatAppUrl, waitForBuild, type BuildState } from "./apps.ts";
+import { SAMPLE_PROTOTYPE_HTML, containerBanner, formatAppUrl, waitForBuild, type BuildState } from "./apps.ts";
 
 describe("@easier/web", () => {
   test("formats app URLs cleanly", () => {
@@ -37,5 +37,27 @@ describe("@easier/web", () => {
       message: "build failed: BUILD phase failed",
     });
     expect((await poll([null]).outcome).ok).toBe(false);
+  });
+
+  test("container apps: the banner says what the task is doing and why it failed", () => {
+    expect(containerBanner(null)).toBeNull();
+    expect(containerBanner({ kind: "container", state: "running" })).toBeNull();
+    expect(containerBanner({ kind: "container", state: "updating" })?.text).toStartWith("Updating");
+    expect(
+      containerBanner({ kind: "container", state: "failed", last_error: "The app failed to start: boom" }),
+    ).toEqual({
+      tone: "err",
+      text: "The app is unavailable: The app failed to start: boom",
+    });
+    expect(
+      containerBanner({
+        kind: "container",
+        state: "running",
+        last_error: "Deploy of release #2 failed. Restored release #1",
+      }),
+    ).toEqual({ tone: "info", text: "Deploy of release #2 failed. Restored release #1" });
+    expect(containerBanner({ kind: "container", state: "stopped", maintenance_hold: true })?.text).toStartWith(
+      "Under maintenance",
+    );
   });
 });
