@@ -6,6 +6,7 @@ import { ConnectorsView } from "./ConnectorsView.tsx";
 import { EnvironmentsView } from "./EnvironmentsView.tsx";
 import { encodeFile, type DeployFiles } from "./files.ts";
 import { LandingPage } from "./LandingPage.tsx";
+import { closeOnEscape } from "./modal.ts";
 import {
   SAMPLE_FULLSTACK_SQLITE_SERVER,
   SAMPLE_PROTOTYPE_HTML,
@@ -55,6 +56,8 @@ export function App() {
   const [inviteRole, setInviteRole] = createSignal<"user" | "editor">("user");
 
   const [agentToken, setAgentToken] = createSignal<{ kind: "cli" | "agent"; token: string } | null>(null);
+  closeOnEscape(sharingApp, () => setSharingApp(null));
+  closeOnEscape(agentToken, () => setAgentToken(null));
 
   const logout = () => {
     setToken("");

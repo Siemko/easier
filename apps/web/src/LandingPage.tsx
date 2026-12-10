@@ -1,4 +1,5 @@
 import { createSignal, Show } from "solid-js";
+import { closeOnEscape } from "./modal.ts";
 
 const OPENCODE_CONFIG = `{
   "mcp": {
@@ -38,6 +39,7 @@ export function LandingPage(props: {
   readonly magicLinkPreview: string;
 }) {
   const [showAuthModal, setShowAuthModal] = createSignal(false);
+  closeOnEscape(showAuthModal, () => setShowAuthModal(false));
   const [mcpTab, setMcpTab] = createSignal<"opencode" | "claude" | "cli">("opencode");
   const [copied, setCopied] = createSignal(false);
   const [installOs, setInstallOs] = createSignal<"unix" | "win">("unix");
