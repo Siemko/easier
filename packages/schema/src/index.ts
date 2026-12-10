@@ -111,8 +111,27 @@ export const IapRouteRecord = Schema.Struct({
   spa_fallback: Schema.Boolean,
   state: AppState,
   owner_email: Schema.String,
+  lambda_arn: Schema.optional(Schema.String),
+  webhooks: Schema.optional(Schema.Array(WebhookRule)),
+  crons: Schema.optional(Schema.Array(CronRule)),
 });
 export type IapRouteRecord = typeof IapRouteRecord.Type;
+
+export const IapConnectorRecord = Schema.Struct({
+  name: Schema.String,
+  owner_user_id: Schema.String,
+  env_id: Schema.String,
+  kind: Schema.Literal("http-proxy"),
+  target_base_url: Schema.String,
+  allowed_methods: Schema.Array(Schema.String),
+  allowed_path_prefixes: Schema.Array(Schema.String),
+  auth_header_name: Schema.String,
+  auth_header_prefix: Schema.String,
+  docs: Schema.String,
+  revoked: Schema.Boolean,
+  created_at: Schema.String,
+});
+export type IapConnectorRecord = typeof IapConnectorRecord.Type;
 
 export const IapAclRecord = Schema.Struct({
   app_id: Schema.String,
@@ -127,6 +146,7 @@ export const IapSnapshot = Schema.Struct({
   env_id: Schema.String,
   routes: Schema.Array(IapRouteRecord),
   acls: Schema.Array(IapAclRecord),
+  connectors: Schema.optional(Schema.Array(IapConnectorRecord)),
   revoked_users: Schema.Record({ key: Schema.String, value: Schema.Number }),
 });
 export type IapSnapshot = typeof IapSnapshot.Type;
@@ -153,6 +173,10 @@ export const IapSyncEvent = Schema.Union(
     type: Schema.Literal("user.revoked"),
     user_id: Schema.String,
     min_session_ver: Schema.Number,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("connector.upsert"),
+    connector: IapConnectorRecord,
   }),
 );
 export type IapSyncEvent = typeof IapSyncEvent.Type;

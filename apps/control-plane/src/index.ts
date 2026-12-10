@@ -19,6 +19,7 @@ if (import.meta.main) {
     databaseUrl: process.env["DATABASE_URL"],
     storageDir: join(devDir, "storage"),
     appDomain,
+    defaultEnvId: process.env["EASIER_DEFAULT_ENV_ID"] ?? "local",
   });
   await store.waitReady();
   const sse = new IapSseHub();

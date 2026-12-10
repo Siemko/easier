@@ -1,5 +1,6 @@
 import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
-import { CONTROL_PLANE_URL, formatAppUrl, type AppSummary } from "./apps.ts";
+import { apiFetch, apiRequest, describeError } from "./api.ts";
+import { formatAppUrl, type AppSummary } from "./apps.ts";
 
 interface ReleaseItem {
   readonly id: string;
@@ -47,7 +48,6 @@ interface CronItem {
 
 export function AppDetail(props: {
   readonly app: AppSummary;
-  readonly token: string;
   readonly onClose: () => void;
   readonly onShare: () => void;
   readonly onMutated: (msg: string) => Promise<void>;
@@ -65,44 +65,43 @@ export function AppDetail(props: {
   const [secretVal, setSecretVal] = createSignal("");
   const [renameSlug, setRenameSlug] = createSignal("");
   const [localMsg, setLocalMsg] = createSignal("");
+  const [localErr, setLocalErr] = createSignal("");
 
-  const authedFetch = (path: string, init?: RequestInit) =>
-    fetch(`${CONTROL_PLANE_URL}${path}`, {
-      ...init,
-      headers: {
-        Authorization: `Bearer ${props.token}`,
-        "Content-Type": "application/json",
-        ...(init?.headers as Record<string, string> | undefined),
-      },
-    });
+  const ok = (msg: string) => {
+    setLocalErr("");
+    setLocalMsg(msg);
+  };
+
+  const fail = (prefix: string, err: unknown) => {
+    setLocalMsg("");
+    setLocalErr(`${prefix}: ${describeError(err)}`);
+  };
 
   const loadWorkspace = async () => {
     const id = props.app.id;
-    const [statusRes, logsRes, dbRes] = await Promise.all([
-      authedFetch(`/v1/apps/${id}/status`),
-      authedFetch(`/v1/apps/${id}/logs?limit=60`),
-      authedFetch(`/v1/apps/${id}/db`),
-    ]);
-    if (statusRes.ok) {
-      const s = (await statusRes.json()) as {
+    const [statusRes, logsRes, dbRes] = await Promise.allSettled([
+      apiRequest<{
         releases: ReleaseItem[];
         env_schema: { entries: EnvEntry[] };
         webhooks?: WebhookItem[];
         crons?: CronItem[];
-      };
+      }>(`/v1/apps/${id}/status`),
+      apiRequest<{ logs: LogItem[] }>(`/v1/apps/${id}/logs?limit=60`),
+      apiRequest<{ initialized: boolean; tables: DbTableInfo[] }>(`/v1/apps/${id}/db`),
+    ]);
+    if (statusRes.status === "fulfilled") {
+      const s = statusRes.value;
       setReleases(s.releases ?? []);
       setEnvEntries(s.env_schema?.entries ?? []);
       setWebhooks(s.webhooks ?? []);
       setCrons(s.crons ?? []);
     }
-    if (logsRes.ok) {
-      const l = (await logsRes.json()) as { logs: LogItem[] };
-      setLogs(l.logs ?? []);
+    if (logsRes.status === "fulfilled") {
+      setLogs(logsRes.value.logs ?? []);
     }
-    if (dbRes.ok) {
-      const d = (await dbRes.json()) as { initialized: boolean; tables: DbTableInfo[] };
-      setDbInitialized(d.initialized);
-      setDbTables(d.tables ?? []);
+    if (dbRes.status === "fulfilled") {
+      setDbInitialized(dbRes.value.initialized);
+      setDbTables(dbRes.value.tables ?? []);
     }
   };
 
@@ -121,27 +120,29 @@ export function AppDetail(props: {
   const handleRename = async () => {
     const next = renameSlug().trim();
     if (!next || next === props.app.slug) return;
-    const res = await authedFetch(`/v1/apps/${props.app.id}`, {
-      method: "PATCH",
-      body: JSON.stringify({ slug: next }),
-    });
-    if (res.ok) {
-      setLocalMsg(`Renamed to ${next} (IAP route updated live)`);
+    try {
+      await apiRequest(`/v1/apps/${props.app.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ slug: next }),
+      });
+      ok(`Renamed to ${next} (IAP route updated live)`);
       await props.onMutated(`Renamed app to ${next}`);
-    } else {
-      setLocalMsg(`Rename failed: ${await res.text()}`);
+    } catch (err) {
+      fail("Rename failed", err);
     }
   };
 
   const rollbackTo = async (releaseId: string, seqNum: number) => {
-    const res = await authedFetch(`/v1/apps/${props.app.id}/rollback`, {
-      method: "POST",
-      body: JSON.stringify({ release_id: releaseId }),
-    });
-    if (res.ok) {
-      setLocalMsg(`Rolled back ${props.app.slug} to release #${seqNum}`);
+    try {
+      await apiRequest(`/v1/apps/${props.app.id}/rollback`, {
+        method: "POST",
+        body: JSON.stringify({ release_id: releaseId }),
+      });
+      ok(`Rolled back ${props.app.slug} to release #${seqNum}`);
       await loadWorkspace();
       await props.onMutated(`Rolled back ${props.app.slug} to release #${seqNum}`);
+    } catch (err) {
+      fail("Rollback failed", err);
     }
   };
 
@@ -149,22 +150,28 @@ export function AppDetail(props: {
     const k = secretKey().trim();
     const v = secretVal();
     if (!k || !v) return;
-    const res = await authedFetch(`/v1/apps/${props.app.id}/secrets`, {
-      method: "POST",
-      body: JSON.stringify({ secrets: { [k]: v } }),
-    });
-    if (res.ok) {
+    try {
+      await apiRequest(`/v1/apps/${props.app.id}/secrets`, {
+        method: "POST",
+        body: JSON.stringify({ secrets: { [k]: v } }),
+      });
       setSecretKey("");
       setSecretVal("");
-      setLocalMsg(`Saved ${k} to Data Plane secrets (auto-redacted in logs)`);
+      ok(`Saved ${k} to Data Plane secrets (auto-redacted in logs)`);
       await loadWorkspace();
+    } catch (err) {
+      fail(`Could not save ${k}`, err);
     }
   };
 
   const downloadSqlite = async () => {
-    const res = await authedFetch(`/v1/apps/${props.app.id}/db/download`);
-    if (!res.ok) return;
-    const blob = await res.blob();
+    let blob: Blob;
+    try {
+      blob = await (await apiFetch(`/v1/apps/${props.app.id}/db/download`)).blob();
+    } catch (err) {
+      fail("Download failed", err);
+      return;
+    }
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
@@ -174,15 +181,15 @@ export function AppDetail(props: {
   };
 
   const runCronNow = async (name: string) => {
-    const res = await authedFetch(`/v1/apps/${props.app.id}/crons/${encodeURIComponent(name)}/run`, {
-      method: "POST",
-    });
-    const data = (await res.json()) as { status?: number; duration_ms?: number; error?: string };
-    setLocalMsg(
-      res.ok
-        ? `Cron '${name}' ran -> HTTP ${data.status} (${data.duration_ms}ms)`
-        : `Cron '${name}' failed: ${data.error ?? res.status}`,
-    );
+    try {
+      const data = await apiRequest<{ status?: number; duration_ms?: number }>(
+        `/v1/apps/${props.app.id}/crons/${encodeURIComponent(name)}/run`,
+        { method: "POST" },
+      );
+      ok(`Cron '${name}' ran -> HTTP ${data.status} (${data.duration_ms}ms)`);
+    } catch (err) {
+      fail(`Cron '${name}' failed`, err);
+    }
     await loadWorkspace();
   };
 
@@ -251,6 +258,11 @@ export function AppDetail(props: {
       <Show when={localMsg()}>
         <div style={{ background: "#0b2e26", border: "1px solid #10b981", color: "#a7f3d0", padding: "0.55rem 0.85rem", "border-radius": "8px", "margin-bottom": "0.85rem", "font-size": "0.85rem" }}>
           {localMsg()}
+        </div>
+      </Show>
+      <Show when={localErr()}>
+        <div class="banner banner-err" style={{ "margin-bottom": "0.85rem" }}>
+          {localErr()}
         </div>
       </Show>
 

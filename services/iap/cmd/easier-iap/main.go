@@ -2,20 +2,23 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
-	awsconfig "github.com/aws/aws-sdk-go-v2/config"
-	"github.com/aws/aws-sdk-go-v2/service/lambda"
-	"github.com/aws/aws-sdk-go-v2/service/s3"
 	iapcrypto "github.com/Siemko/easier/services/iap/internal/crypto"
 	"github.com/Siemko/easier/services/iap/internal/proxy"
 	"github.com/Siemko/easier/services/iap/internal/state"
 	iapsync "github.com/Siemko/easier/services/iap/internal/sync"
+	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/lambda"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
 
 func envOr(key, fallback string) string {
@@ -85,13 +88,15 @@ func main() {
 		log.Fatal(err)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	syncCtx, cancelSync := context.WithCancel(ctx)
+	defer cancelSync()
 	if cpURL != "" && cpURL != "none" {
 		if !devMode && !strings.HasPrefix(cpURL, "https://") {
 			log.Fatalf("FATAL: CONTROL_PLANE_URL must use https:// in production (got %q)", cpURL)
 		}
-		go iapsync.RunLoop(ctx, cpURL, envID, dpToken, st)
+		go iapsync.RunLoop(syncCtx, cpURL, envID, dpToken, st)
 	}
 
 	srv := proxy.NewServer(proxy.Config{
@@ -115,7 +120,29 @@ func main() {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	log.Printf("easier-iap listening on :%s (env=%s, secure_cookies=%v, local_runtime=%v)", port, envID, secureCookies, allowLocalRuntime)
-	if err := httpSrv.ListenAndServe(); err != nil {
-		log.Fatal(err)
+
+	serveErr := make(chan error, 1)
+	go func() {
+		serveErr <- httpSrv.ListenAndServe()
+	}()
+
+	select {
+	case err := <-serveErr:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			srv.Close()
+			log.Fatal(err)
+		}
+	case <-ctx.Done():
+		log.Printf("easier-iap shutting down")
+		stop()
+		shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancelShutdown()
+		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+			log.Printf("http shutdown: %v", err)
+		}
 	}
+
+	cancelSync()
+	srv.Close()
+	log.Printf("easier-iap stopped")
 }

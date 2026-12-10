@@ -11,6 +11,11 @@ export interface MailSendResult {
   readonly devPreviewUrl?: string;
 }
 
+let sesClient: SESv2Client | null = null;
+
+const escapeHtml = (s: string) =>
+  s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
+
 export async function sendMagicLinkEmail(msg: MagicLinkEmail): Promise<MailSendResult> {
   const provider = process.env["EASIER_EMAIL_PROVIDER"];
   const resendKey = process.env["RESEND_API_KEY"];
@@ -18,10 +23,10 @@ export async function sendMagicLinkEmail(msg: MagicLinkEmail): Promise<MailSendR
   const subject = msg.appSlug ? `Sign in to ${msg.appSlug} on Easier` : "Sign in to Easier";
   const html = `
     <div style="font-family:system-ui,sans-serif;max-width:480px;margin:0 auto;padding:24px;">
-      <h2 style="margin:0 0 12px;">Sign in to ${msg.appSlug ?? "Easier"}</h2>
+      <h2 style="margin:0 0 12px;">Sign in to ${escapeHtml(msg.appSlug ?? "Easier")}</h2>
       <p style="color:#4b5563;line-height:1.5;">Click the button below to finish signing in. This link expires in 10 minutes and can only be used once.</p>
       <p style="margin:24px 0;">
-        <a href="${msg.magicUrl}" style="display:inline-block;background:#3b82f6;color:#fff;text-decoration:none;padding:12px 20px;border-radius:8px;font-weight:600;">
+        <a href="${escapeHtml(msg.magicUrl)}" style="display:inline-block;background:#3b82f6;color:#fff;text-decoration:none;padding:12px 20px;border-radius:8px;font-weight:600;">
           Sign in now
         </a>
       </p>
@@ -30,9 +35,8 @@ export async function sendMagicLinkEmail(msg: MagicLinkEmail): Promise<MailSendR
   `;
 
   if (provider === "ses") {
-    const region = process.env["AWS_REGION"] ?? "eu-west-1";
-    const ses = new SESv2Client({ region });
-    await ses.send(
+    sesClient ??= new SESv2Client({ region: process.env["AWS_REGION"] ?? "eu-west-1" });
+    await sesClient.send(
       new SendEmailCommand({
         FromEmailAddress: fromEmail,
         Destination: { ToAddresses: [msg.to] },
@@ -65,6 +69,9 @@ export async function sendMagicLinkEmail(msg: MagicLinkEmail): Promise<MailSendR
     return { provider: "resend" };
   }
 
+  if (process.env["NODE_ENV"] === "production") {
+    throw new Error("No email provider configured (set EASIER_EMAIL_PROVIDER=ses or RESEND_API_KEY)");
+  }
   console.log(`\n[easier-auth] Magic Link for ${msg.to}${msg.appSlug ? ` (${msg.appSlug})` : ""}:\n  ${msg.magicUrl}\n`);
   return {
     provider: "console",

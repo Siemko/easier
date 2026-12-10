@@ -3,24 +3,63 @@ import { basename, join, relative, resolve } from "node:path";
 
 const IGNORED_NAMES = new Set([".git", "node_modules", ".turbo", ".easier-dev", ".DS_Store"]);
 
+export const DEFAULT_API_URL = "https://api.easier.sh";
+const DEFAULT_DEV_EMAIL = "alice@acme.com";
+
+export type DeployFileContent = string | { readonly encoding: "base64"; readonly content: string };
+
+const utf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+export function encodeFileContent(bytes: Uint8Array): DeployFileContent {
+  if (!bytes.includes(0)) {
+    try {
+      return utf8Decoder.decode(bytes);
+    } catch {}
+  }
+  return { encoding: "base64", content: Buffer.from(bytes).toString("base64") };
+}
+
+export function isLocalApiUrl(apiUrl: string): boolean {
+  try {
+    const host = new URL(apiUrl).hostname;
+    return host === "localhost" || host === "127.0.0.1" || host === "[::1]" || host.endsWith(".localhost");
+  } catch {
+    return false;
+  }
+}
+
 export interface EasierMcpClientOptions {
   readonly apiUrl: string;
-  readonly agentEmail: string;
   readonly agentToken?: string;
+  /** Email used for dev-only login when no token is given; only allowed against a local Control Plane. */
+  readonly devEmail?: string;
   readonly fetchImpl?: typeof fetch;
+}
+
+export function mcpClientOptionsFromEnv(env: Record<string, string | undefined> = process.env): EasierMcpClientOptions {
+  return {
+    apiUrl: env["EASIER_API_URL"] || DEFAULT_API_URL,
+    agentToken: env["EASIER_AGENT_TOKEN"] || env["EASIER_TOKEN"] || undefined,
+    devEmail: env["EASIER_DEV_EMAIL"] || env["EASIER_AGENT_EMAIL"] || DEFAULT_DEV_EMAIL,
+  };
 }
 
 export class EasierMcpClient {
   private readonly apiUrl: string;
-  private readonly agentEmail: string;
+  private readonly devEmail: string;
   private readonly doFetch: typeof fetch;
   private token: string | null;
 
   constructor(options: EasierMcpClientOptions) {
     this.apiUrl = options.apiUrl.replace(/\/$/, "");
-    this.agentEmail = options.agentEmail;
+    this.devEmail = options.devEmail ?? DEFAULT_DEV_EMAIL;
     this.token = options.agentToken ?? null;
     this.doFetch = options.fetchImpl ?? fetch;
+    if (!this.token && !isLocalApiUrl(this.apiUrl)) {
+      throw new Error(
+        `EASIER_AGENT_TOKEN is required for ${this.apiUrl}. Sign in at https://www.easier.sh, create a CLI / agent token in the dashboard, and set EASIER_AGENT_TOKEN in your MCP server config.`,
+      );
+    }
   }
 
   private async ensureAgentToken(): Promise<string> {
@@ -29,7 +68,7 @@ export class EasierMcpClient {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        email: this.agentEmail,
+        email: this.devEmail,
         actor_type: "agent",
       }),
     });
@@ -68,7 +107,7 @@ export class EasierMcpClient {
 
 export function collectDeployableFiles(targetPath: string): {
   readonly defaultName: string;
-  readonly files: Record<string, string>;
+  readonly files: Record<string, DeployFileContent>;
 } {
   const abs = resolve(targetPath);
   if (!existsSync(abs)) {
@@ -78,11 +117,11 @@ export function collectDeployableFiles(targetPath: string): {
   if (stat.isFile()) {
     return {
       defaultName: basename(abs).replace(/\.[^.]+$/, ""),
-      files: { "index.html": readFileSync(abs, "utf8") },
+      files: { "index.html": encodeFileContent(readFileSync(abs)) },
     };
   }
 
-  const files: Record<string, string> = {};
+  const files: Record<string, DeployFileContent> = {};
   const walk = (dir: string) => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       if (IGNORED_NAMES.has(entry.name)) continue;
@@ -94,7 +133,7 @@ export function collectDeployableFiles(targetPath: string): {
         walk(full);
       } else if (entry.isFile()) {
         const rel = relative(abs, full).replaceAll("\\", "/");
-        files[rel] = readFileSync(full, "utf8");
+        files[rel] = encodeFileContent(readFileSync(full));
       }
     }
   };

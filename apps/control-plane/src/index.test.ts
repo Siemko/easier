@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createControlPlaneHandler, ControlPlaneStore, IapSseHub } from "./index.ts";
@@ -25,6 +25,27 @@ function makeTestHarness() {
     cleanup: () => rmSync(dir, { recursive: true, force: true }),
   };
 }
+
+async function loginAs(handle: (req: Request) => Promise<Response>, email: string): Promise<string> {
+  const res = await handle(
+    new Request("http://localhost:4000/v1/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email }),
+    }),
+  );
+  return ((await res.json()) as { token: string }).token;
+}
+
+function api(token: string, method: string, path: string, body?: unknown): Request {
+  return new Request(`http://localhost:4000${path}`, {
+    method,
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+}
+
+const PNG_BYTES = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff, 0xfe, 0x80]);
 
 describe("@easier/control-plane", () => {
   test("full deploy -> share -> auth exchange -> quarantine lifecycle", async () => {
@@ -199,5 +220,246 @@ describe("@easier/control-plane", () => {
     } finally {
       cleanup();
     }
+  });
+
+  test("binary files survive deploy byte-for-byte", async () => {
+    const { store, handle, cleanup } = makeTestHarness();
+    try {
+      const token = await loginAs(handle, "alice@acme.com");
+      const created = await handle(api(token, "POST", "/v1/apps", { name: "pics" }));
+      const { app } = (await created.json()) as { app: { id: string } };
+      const res = await handle(
+        api(token, "POST", `/v1/apps/${app.id}/deploy`, {
+          files: {
+            "index.html": "<img src=logo.png>",
+            "logo.png": { encoding: "base64", content: Buffer.from(PNG_BYTES).toString("base64") },
+          },
+        }),
+      );
+      expect(res.status).toBe(200);
+      const { release } = (await res.json()) as { release: { id: string; runtime_tier: string } };
+      expect(release.runtime_tier).toBe("static");
+      const onDisk = readFileSync(join(store.storageDir, "apps", app.id, "static", release.id, "logo.png"));
+      expect(new Uint8Array(onDisk)).toEqual(PNG_BYTES);
+
+      const bad = await handle(
+        api(token, "POST", `/v1/apps/${app.id}/deploy`, { files: { "a.bin": { encoding: "hex", content: "00" } } }),
+      );
+      expect(bad.status).toBe(400);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("rollback steps back one release at a time and restores the release's runtime tier", async () => {
+    const { handle, cleanup } = makeTestHarness();
+    try {
+      const token = await loginAs(handle, "alice@acme.com");
+      const created = await handle(api(token, "POST", "/v1/apps", { name: "tiers" }));
+      const { app } = (await created.json()) as { app: { id: string } };
+      const deploy = async (files: Record<string, string>) => {
+        const res = await handle(api(token, "POST", `/v1/apps/${app.id}/deploy`, { files }));
+        expect(res.status).toBe(200);
+        return ((await res.json()) as { release: { id: string } }).release.id;
+      };
+      const r1 = await deploy({ "index.html": "v1" });
+      const r2 = await deploy({ "server.ts": "Bun.serve({ port: Number(process.env.PORT), fetch: () => new Response('v2') })" });
+      await deploy({ "index.html": "v3" });
+
+      const rb1 = await handle(api(token, "POST", `/v1/apps/${app.id}/rollback`, {}));
+      const body1 = (await rb1.json()) as { app: { active_release_id: string; runtime_tier: string } };
+      expect(body1.app.active_release_id).toBe(r2);
+      expect(body1.app.runtime_tier).toBe("serverless");
+
+      const rb2 = await handle(api(token, "POST", `/v1/apps/${app.id}/rollback`, {}));
+      const body2 = (await rb2.json()) as { app: { active_release_id: string; runtime_tier: string } };
+      expect(body2.app.active_release_id).toBe(r1);
+      expect(body2.app.runtime_tier).toBe("static");
+
+      const rb3 = await handle(api(token, "POST", `/v1/apps/${app.id}/rollback`, {}));
+      expect(rb3.status).toBe(400);
+      expect(((await rb3.json()) as { error: string }).error).toBe("no_previous_release");
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("invalid easier.toml is rejected before anything is published", async () => {
+    const { handle, cleanup } = makeTestHarness();
+    try {
+      const token = await loginAs(handle, "alice@acme.com");
+      const created = await handle(api(token, "POST", "/v1/apps", { name: "manifest" }));
+      const { app } = (await created.json()) as { app: { id: string } };
+      const res = await handle(
+        api(token, "POST", `/v1/apps/${app.id}/deploy`, {
+          files: { "index.html": "x", "easier.toml": 'runtime = "quantum"' },
+        }),
+      );
+      expect(res.status).toBe(422);
+      expect(((await res.json()) as { error: string }).error).toBe("invalid_manifest");
+      const status = await handle(api(token, "GET", `/v1/apps/${app.id}/status`));
+      expect(((await status.json()) as { releases: unknown[] }).releases).toHaveLength(0);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("dynamic releases are refused in production when no server runtime is configured", async () => {
+    const { store, sse, handle, cleanup } = makeTestHarness();
+    const prev = process.env["NODE_ENV"];
+    try {
+      const token = await loginAs(handle, "alice@acme.com");
+      const created = await handle(api(token, "POST", "/v1/apps", { name: "dyn" }));
+      const { app } = (await created.json()) as { app: { id: string } };
+      process.env["NODE_ENV"] = "production";
+      const prodHandle = createControlPlaneHandler(store, sse, { iapPort: 8080, webOrigin: "http://localhost:3000" });
+      const res = await prodHandle(api(token, "POST", `/v1/apps/${app.id}/deploy`, { files: { "server.ts": "x" } }));
+      expect(res.status).toBe(422);
+      expect(((await res.json()) as { error: string }).error).toBe("dynamic_runtime_unavailable");
+    } finally {
+      process.env["NODE_ENV"] = prev;
+      cleanup();
+    }
+  });
+
+  test("auth codes and approvals are single-use under concurrency", async () => {
+    const { store, handle, cleanup } = makeTestHarness();
+    try {
+      const alice = await store.upsertUser("alice@acme.com");
+      const bob = await store.upsertUser("bob@acme.com");
+      const { app } = await store.createOrGetApp(alice, "single-use");
+
+      const code = await store.createAuthCode(app.id, alice.id);
+      const results = await Promise.all([store.consumeAuthCode(code, app.id), store.consumeAuthCode(code, app.id)]);
+      expect(results.filter(Boolean)).toHaveLength(1);
+
+      const apr = await store.createAccessRequest(app, bob);
+      const token = await store.createToken(alice.id, "human");
+      const decide = () => handle(api(token, "POST", `/v1/approvals/${apr.id}/decide`, { decision: "approved" }));
+      const statuses = (await Promise.all([decide(), decide()])).map((r) => r.status).sort();
+      expect(statuses).toEqual([200, 409]);
+
+      const bogus = await handle(api(token, "POST", `/v1/approvals/${apr.id}/decide`, { decision: "maybe" }));
+      expect(bogus.status).toBe(400);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("CLI tokens are human-typed; agent tokens cannot mint either kind", async () => {
+    const { handle, cleanup } = makeTestHarness();
+    try {
+      const human = await loginAs(handle, "alice@acme.com");
+      const cli = await handle(api(human, "POST", "/v1/auth/cli-tokens"));
+      expect(cli.status).toBe(201);
+      const { token: cliToken } = (await cli.json()) as { token: string };
+      const me = (await (await handle(api(cliToken, "GET", "/v1/me"))).json()) as { actor_type: string };
+      expect(me.actor_type).toBe("human");
+
+      const agent = (await (await handle(api(human, "POST", "/v1/auth/agent-tokens"))).json()) as { token: string };
+      expect((await handle(api(agent.token, "POST", "/v1/auth/cli-tokens"))).status).toBe(403);
+      expect((await handle(api(agent.token, "POST", "/v1/auth/agent-tokens"))).status).toBe(403);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("discarded releases are removed and never become rollback targets", async () => {
+    const { store, cleanup } = makeTestHarness();
+    try {
+      const alice = await store.upsertUser("alice@acme.com");
+      const { app } = await store.createOrGetApp(alice, "discard");
+      const files = { "index.html": new TextEncoder().encode("v") };
+      const r1 = await store.createRelease(app, alice, files, { actorType: "human" });
+      const active = await store.activateRelease(app, r1, alice, "human", "deployed");
+      const broken = await store.createRelease(active, alice, files, { actorType: "human" });
+      await store.discardRelease(broken);
+      expect(await store.getRelease(app.id, broken.id)).toBeNull();
+      await store.discardRelease(r1); // active releases are never discarded
+      expect(await store.getRelease(app.id, r1.id)).not.toBeNull();
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("rollback skips unpublished releases and resolves legacy release tiers from artifacts", async () => {
+    const { store, cleanup } = makeTestHarness();
+    try {
+      const alice = await store.upsertUser("alice@acme.com");
+      const { app } = await store.createOrGetApp(alice, "legacy-rb");
+      const html = { "index.html": new TextEncoder().encode("v") };
+      const r1 = await store.createRelease(app, alice, html, { actorType: "human" });
+      let current = await store.activateRelease(app, r1, alice, "human", "deployed");
+      const unpublished = await store.createRelease(current, alice, html, { actorType: "human" }); // e.g. crash mid-upload
+      const r3 = await store.createRelease(current, alice, html, { actorType: "human" });
+      current = await store.activateRelease(current, r3, alice, "human", "deployed");
+
+      const back = await store.rollbackRelease(current, alice, "human");
+      expect(back.release.id).toBe(r1.id);
+      await expect(store.rollbackRelease(back.app, alice, "human", unpublished.id)).rejects.toMatchObject({
+        code: "release_not_published",
+      });
+
+      // Simulate a pre-metadata release: tier unknown in the DB, artifacts under static/.
+      await store.db.run("UPDATE releases SET runtime_tier = NULL, db_engine = NULL WHERE id = ?", r3.id);
+      const legacy = await store.rollbackRelease(back.app, alice, "human", r3.id);
+      expect(legacy.app.runtime_tier).toBe("static");
+      expect(legacy.app.active_release_id).toBe(r3.id);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("index.html + index.js is a static site, not a server", async () => {
+    const { isDynamicRelease } = await import("./store.ts");
+    const enc = (s: string) => new TextEncoder().encode(s);
+    expect(isDynamicRelease({ "index.html": enc("<script src=index.js>"), "index.js": enc("1") })).toBe(false);
+    expect(isDynamicRelease({ "index.js": enc("Bun.serve({})") })).toBe(true);
+    expect(isDynamicRelease({ "index.html": enc("x"), "server.ts": enc("x") })).toBe(true);
+  });
+
+  test("malformed input yields 4xx JSON instead of crashing", async () => {
+    const { handle, cleanup } = makeTestHarness();
+    try {
+      const res = await handle(
+        new Request("http://localhost:4000/v1/me", { headers: { cookie: "easier_cp_sess=%E0%A4%A" } }),
+      );
+      expect(res.status).toBe(401);
+      const form = await handle(
+        new Request("http://localhost:4000/auth/authorize", {
+          method: "POST",
+          headers: { "Content-Type": "multipart/form-data; boundary=nope" },
+          body: "garbage",
+        }),
+      );
+      expect(form.status).toBe(400);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("SSE subscribers registered during snapshot load still receive concurrent broadcasts", async () => {
+    const sse = new IapSseHub();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const res = sse.subscribe("env-a", async () => {
+      await gate;
+      return { env_id: "env-a", routes: [], acls: [], revoked_users: {} };
+    });
+    const reader = res.body!.getReader();
+    await Bun.sleep(0);
+    sse.broadcast({ type: "route.delete", app_id: "app_1" }, "env-a");
+    sse.broadcast({ type: "route.delete", app_id: "app_other" }, "env-b");
+    release();
+    const decoder = new TextDecoder();
+    let text = "";
+    while (!text.includes("route.delete")) {
+      const { value } = await reader.read();
+      text += decoder.decode(value);
+    }
+    await reader.cancel();
+    expect(text.indexOf("event: snapshot")).toBeLessThan(text.indexOf("event: route.delete"));
+    expect(text).toContain("app_1");
+    expect(text).not.toContain("app_other");
   });
 });

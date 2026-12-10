@@ -3,27 +3,40 @@
   "ui": "tui",
   "tasks": {
     "build": {
-      "dependsOn": ["^build"],
+      "dependsOn": [
+        "^build"
+      ],
       "outputs": []
     },
     "@easier/web#build": {
-      "dependsOn": ["^build"],
-      "outputs": ["dist/**"]
+      "dependsOn": [
+        "^build"
+      ],
+      "outputs": [
+        "dist/**"
+      ],
+      "env": [
+        "VITE_*"
+      ]
     },
     "@easier/iap#build": {
-      "dependsOn": ["^build"],
-      "outputs": ["bin/**"]
+      "dependsOn": [
+        "^build"
+      ],
+      "outputs": [
+        "bin/**"
+      ]
     },
     "@easier/runtime-shim#build": {
-      "dependsOn": ["^build"],
-      "outputs": ["bin/**"]
+      "dependsOn": [
+        "^build"
+      ],
+      "outputs": [
+        "bin/**"
+      ]
     },
-    "typecheck": {
-      "dependsOn": ["^build"]
-    },
-    "test": {
-      "dependsOn": ["^build"]
-    },
+    "typecheck": {},
+    "test": {},
     "dev": {
       "cache": false,
       "persistent": true

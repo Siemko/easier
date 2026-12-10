@@ -1,17 +1,27 @@
 #!/usr/bin/env node
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { EasierMcpClient } from "./client.ts";
+import { EasierMcpClient, mcpClientOptionsFromEnv } from "./client.ts";
 import { createEasierMcpServer } from "./server.ts";
 
-export { EasierMcpClient, collectDeployableFiles } from "./client.ts";
+export {
+  DEFAULT_API_URL,
+  EasierMcpClient,
+  collectDeployableFiles,
+  encodeFileContent,
+  isLocalApiUrl,
+  mcpClientOptionsFromEnv,
+  type DeployFileContent,
+} from "./client.ts";
 export { EASIER_MCP_TOOLS, createEasierMcpServer } from "./server.ts";
 
 if (import.meta.main) {
-  const client = new EasierMcpClient({
-    apiUrl: process.env["EASIER_API_URL"] ?? "http://localhost:4000",
-    agentEmail: process.env["EASIER_AGENT_EMAIL"] ?? "alice@acme.com",
-    agentToken: process.env["EASIER_AGENT_TOKEN"],
-  });
+  let client: EasierMcpClient;
+  try {
+    client = new EasierMcpClient(mcpClientOptionsFromEnv());
+  } catch (err) {
+    console.error(`easier-mcp: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  }
 
   const server = createEasierMcpServer(client);
   const transport = new StdioServerTransport();

@@ -3,11 +3,16 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSy
 import { homedir } from "node:os";
 import { basename, join, relative, resolve } from "node:path";
 import { scanTextForSecrets } from "@easier/varlock-bridge";
+import pkg from "../package.json" with { type: "json" };
 
-export const CLI_VERSION = "0.1.0-dev";
+export const CLI_VERSION: string = pkg.version;
+export const DEFAULT_API_URL = "https://api.easier.sh";
+const DASHBOARD_URL = "https://www.easier.sh";
 
 export interface CliConfig {
   readonly apiUrl: string;
+  /** When true, `apiUrl` wins over the URL saved at login (e.g. EASIER_API_URL was set). */
+  readonly apiUrlExplicit?: boolean;
   readonly configDir: string;
   readonly fetchImpl?: typeof fetch;
 }
@@ -18,13 +23,27 @@ interface SavedCredentials {
   readonly email: string;
 }
 
+export type DeployFileContent = string | { readonly encoding: "base64"; readonly content: string };
+
 const IGNORED_NAMES = new Set([".git", "node_modules", ".turbo", ".easier-dev", ".DS_Store"]);
+const utf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 export function defaultCliConfig(): CliConfig {
+  const envApiUrl = process.env["EASIER_API_URL"];
   return {
-    apiUrl: (process.env["EASIER_API_URL"] ?? "http://localhost:4000").replace(/\/$/, ""),
+    apiUrl: (envApiUrl || DEFAULT_API_URL).replace(/\/$/, ""),
+    apiUrlExplicit: Boolean(envApiUrl),
     configDir: process.env["EASIER_CONFIG_DIR"] ?? join(homedir(), ".config", "easier"),
   };
+}
+
+export function encodeFileContent(bytes: Uint8Array): DeployFileContent {
+  if (!bytes.includes(0)) {
+    try {
+      return utf8Decoder.decode(bytes);
+    } catch {}
+  }
+  return { encoding: "base64", content: Buffer.from(bytes).toString("base64") };
 }
 
 function credPath(cfg: CliConfig): string {
@@ -46,13 +65,13 @@ function saveCreds(cfg: CliConfig, creds: SavedCredentials): void {
   writeFileSync(credPath(cfg), JSON.stringify(creds, null, 2), { mode: 0o600 });
 }
 
-export function collectStaticFiles(rootDir: string): Record<string, string> {
-  const files: Record<string, string> = {};
+export function collectStaticFiles(rootDir: string): Record<string, DeployFileContent> {
+  const files: Record<string, DeployFileContent> = {};
   const absRoot = resolve(rootDir);
   const stat = statSync(absRoot);
 
   if (stat.isFile()) {
-    files["index.html"] = readFileSync(absRoot, "utf8");
+    files["index.html"] = encodeFileContent(readFileSync(absRoot));
     return files;
   }
 
@@ -67,7 +86,7 @@ export function collectStaticFiles(rootDir: string): Record<string, string> {
         walk(full);
       } else if (entry.isFile()) {
         const rel = relative(absRoot, full).replaceAll("\\", "/");
-        files[rel] = readFileSync(full, "utf8");
+        files[rel] = encodeFileContent(readFileSync(full));
       }
     }
   };
@@ -80,7 +99,8 @@ export function formatHelp(): string {
     `easier v${CLI_VERSION} — Deploy and share Small Software on AWS like a Google Doc`,
     "",
     "Commands:",
-    "  easier login --email <email> [--name <name>]       Sign in to Control Plane",
+    "  easier login --token <token>                       Sign in with a token from the dashboard (or EASIER_TOKEN)",
+    "  easier login --email <email> [--name <name>]       Dev-only sign in (local Control Plane)",
     "  easier deploy [dir|file] [--name <slug>]           Varlock scan + deploy static app (Private by default)",
     "  easier apps                                        List your apps and shared apps",
     "  easier share <app> <email> [--role user|editor]    Share app with a colleague",
@@ -93,10 +113,24 @@ export function formatHelp(): string {
   ].join("\n");
 }
 
+const LOGIN_USAGE = [
+  "Usage: easier login --token <token>        (create a token in the dashboard at https://www.easier.sh)",
+  "       easier login --email alice@acme.com [--name 'Alice']   (local dev Control Plane only)",
+].join("\n");
+
 function flagValue(args: readonly string[], flag: string): string | undefined {
   const idx = args.indexOf(flag);
   if (idx >= 0 && idx + 1 < args.length) return args[idx + 1];
   return undefined;
+}
+
+function parseErrorCode(text: string): string | undefined {
+  try {
+    const body = JSON.parse(text) as { error?: unknown };
+    return typeof body.error === "string" ? body.error : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 export async function runCli(
@@ -119,10 +153,30 @@ export async function runCli(
   }
 
   if (cmd === "login") {
-    const email = flagValue(rest, "--email") ?? rest[0];
+    const tokenFlag = rest.includes("--token");
+    const emailArg = flagValue(rest, "--email") ?? rest.find((a) => a.includes("@") && !a.startsWith("--"));
+    const token = tokenFlag ? flagValue(rest, "--token") : emailArg ? undefined : process.env["EASIER_TOKEN"];
+
+    if (tokenFlag || token) {
+      if (!token) return { exitCode: 1, output: LOGIN_USAGE };
+      const res = await doFetch(`${cfg.apiUrl}/v1/me`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) {
+        return {
+          exitCode: 1,
+          output: `Token rejected by ${cfg.apiUrl} (${res.status}). Create a new one in the dashboard at ${DASHBOARD_URL}.`,
+        };
+      }
+      const me = (await res.json()) as { user: { email: string }; actor_type: string };
+      saveCreds(cfg, { apiUrl: cfg.apiUrl, token, email: me.user.email });
+      return { exitCode: 0, output: `Signed in as ${me.user.email} (${me.actor_type} token) on ${cfg.apiUrl}` };
+    }
+
+    const email = emailArg;
     const displayName = flagValue(rest, "--name");
     if (!email || !email.includes("@")) {
-      return { exitCode: 1, output: "Usage: easier login --email alice@acme.com [--name 'Alice']" };
+      return { exitCode: 1, output: LOGIN_USAGE };
     }
     const res = await doFetch(`${cfg.apiUrl}/v1/auth/login`, {
       method: "POST",
@@ -130,7 +184,19 @@ export async function runCli(
       body: JSON.stringify({ email, display_name: displayName }),
     });
     if (!res.ok) {
-      return { exitCode: 1, output: `Login failed (${res.status}): ${await res.text()}` };
+      const text = await res.text();
+      if (res.status === 403 && parseErrorCode(text) === "dev_auth_disabled") {
+        return {
+          exitCode: 1,
+          output: [
+            `Email sign-in is disabled on ${cfg.apiUrl} (dev-only). To sign in:`,
+            `1. Sign in at ${DASHBOARD_URL}`,
+            "2. Create a token in the dashboard (CLI token)",
+            "3. Run: easier login --token <token>",
+          ].join("\n"),
+        };
+      }
+      return { exitCode: 1, output: `Login failed (${res.status}): ${text}` };
     }
     const data = (await res.json()) as { token: string; user: { email: string; display_name: string } };
     saveCreds(cfg, { apiUrl: cfg.apiUrl, token: data.token, email: data.user.email });
@@ -139,15 +205,16 @@ export async function runCli(
 
   const creds = loadCreds(cfg);
   if (!creds) {
-    return { exitCode: 1, output: "Not signed in. Run: easier login --email alice@acme.com" };
+    return { exitCode: 1, output: `Not signed in. Create a token at ${DASHBOARD_URL}, then run: easier login --token <token>` };
   }
+  const apiUrl = cfg.apiUrlExplicit ? cfg.apiUrl : (creds.apiUrl || cfg.apiUrl).replace(/\/$/, "");
   const authHeaders = {
     Authorization: `Bearer ${creds.token}`,
     "Content-Type": "application/json",
   };
 
   if (cmd === "apps") {
-    const res = await doFetch(`${cfg.apiUrl}/v1/apps`, { headers: authHeaders });
+    const res = await doFetch(`${apiUrl}/v1/apps`, { headers: authHeaders });
     if (!res.ok) return { exitCode: 1, output: `Failed to list apps (${res.status})` };
     const data = (await res.json()) as {
       apps: Array<{ slug: string; url: string; visibility: string; state: string; role: string }>;
@@ -177,6 +244,7 @@ export async function runCli(
     // Local Varlock secret leak scan before upload (RFC-003 §3)
     const leakLines: string[] = [];
     for (const [rel, content] of Object.entries(files)) {
+      if (typeof content !== "string") continue;
       for (const f of scanTextForSecrets(content)) {
         leakLines.push(`  - ${rel}:${f.line} (${f.pattern})`);
       }
@@ -189,7 +257,7 @@ export async function runCli(
     }
 
     const appName = nameFlag ?? basename(absTarget).replace(/\.[^.]+$/, "");
-    const createRes = await doFetch(`${cfg.apiUrl}/v1/apps`, {
+    const createRes = await doFetch(`${apiUrl}/v1/apps`, {
       method: "POST",
       headers: authHeaders,
       body: JSON.stringify({ name: appName }),
@@ -199,7 +267,7 @@ export async function runCli(
     }
     const { app } = (await createRes.json()) as { app: { id: string; slug: string; url: string; visibility: string } };
 
-    const depRes = await doFetch(`${cfg.apiUrl}/v1/apps/${app.id}/deploy-static`, {
+    const depRes = await doFetch(`${apiUrl}/v1/apps/${app.id}/deploy-static`, {
       method: "POST",
       headers: authHeaders,
       body: JSON.stringify({ files }),
@@ -239,7 +307,7 @@ export async function runCli(
       body["grant"] = { email, role };
     }
 
-    const res = await doFetch(`${cfg.apiUrl}/v1/apps/${encodeURIComponent(appSlug)}/shares`, {
+    const res = await doFetch(`${apiUrl}/v1/apps/${encodeURIComponent(appSlug)}/shares`, {
       method: "PUT",
       headers: authHeaders,
       body: JSON.stringify(body),
@@ -255,7 +323,7 @@ export async function runCli(
   if (cmd === "unshare") {
     const [appSlug, email] = rest;
     if (!appSlug || !email) return { exitCode: 1, output: "Usage: easier unshare <app> <email>" };
-    const res = await doFetch(`${cfg.apiUrl}/v1/apps/${encodeURIComponent(appSlug)}/shares`, {
+    const res = await doFetch(`${apiUrl}/v1/apps/${encodeURIComponent(appSlug)}/shares`, {
       method: "PUT",
       headers: authHeaders,
       body: JSON.stringify({ remove_email: email }),
@@ -267,7 +335,7 @@ export async function runCli(
   if (cmd === "logs") {
     const appSlug = rest[0];
     if (!appSlug) return { exitCode: 1, output: "Usage: easier logs <app>" };
-    const res = await doFetch(`${cfg.apiUrl}/v1/apps/${encodeURIComponent(appSlug)}/logs`, {
+    const res = await doFetch(`${apiUrl}/v1/apps/${encodeURIComponent(appSlug)}/logs`, {
       headers: authHeaders,
     });
     if (!res.ok) return { exitCode: 1, output: `Failed to fetch logs (${res.status}): ${await res.text()}` };
@@ -292,7 +360,7 @@ export async function runCli(
     const eq = kv.indexOf("=");
     const key = kv.slice(0, eq).trim();
     const val = kv.slice(eq + 1);
-    const res = await doFetch(`${cfg.apiUrl}/v1/apps/${encodeURIComponent(appSlug)}/secrets`, {
+    const res = await doFetch(`${apiUrl}/v1/apps/${encodeURIComponent(appSlug)}/secrets`, {
       method: "POST",
       headers: authHeaders,
       body: JSON.stringify({ secrets: { [key]: val } }),
@@ -304,7 +372,7 @@ export async function runCli(
   if (cmd === "quarantine" || cmd === "resume") {
     const appSlug = rest[0];
     if (!appSlug) return { exitCode: 1, output: `Usage: easier ${cmd} <app>` };
-    const res = await doFetch(`${cfg.apiUrl}/v1/apps/${encodeURIComponent(appSlug)}/${cmd}`, {
+    const res = await doFetch(`${apiUrl}/v1/apps/${encodeURIComponent(appSlug)}/${cmd}`, {
       method: "POST",
       headers: authHeaders,
     });

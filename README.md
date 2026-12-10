@@ -70,21 +70,26 @@ bun run dev          # Start control-plane (:4000), Go IAP (:8080), and Solid we
 ```
 
 ### Connecting `easier-mcp` to OpenCode / Claude Code
-While `bun run dev` is running, register the stdio MCP server in your agent config:
+Create an agent token in the dashboard (**Agent token**), then register the stdio MCP server in your agent config:
 
 ```json
 {
   "mcp": {
     "easier": {
       "type": "local",
-      "command": ["bun", "/Users/guzik/Developer/private/easier/apps/mcp/src/index.ts"],
+      "command": ["bunx", "easier-sh-mcp"],
       "environment": {
-        "EASIER_API_URL": "http://localhost:4000",
-        "EASIER_AGENT_EMAIL": "alice@acme.com"
+        "EASIER_AGENT_TOKEN": "eas_…"
       }
     }
   }
 }
+```
+
+For local development (`bun run dev`), point it at the local control plane instead; it signs in with the dev login as `EASIER_DEV_EMAIL` (default `alice@acme.com`):
+
+```json
+"environment": { "EASIER_API_URL": "http://localhost:4000" }
 ```
 
 ---

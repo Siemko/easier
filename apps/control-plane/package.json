@@ -20,7 +20,6 @@
     "@aws-sdk/client-s3": "^3.780.0",
     "@aws-sdk/client-sesv2": "^3.780.0",
     "@easier/aws-reconciler": "workspace:*",
-    "@easier/db": "workspace:*",
     "@easier/schema": "workspace:*",
     "@easier/varlock-bridge": "workspace:*",
     "effect": "^3.14.0"

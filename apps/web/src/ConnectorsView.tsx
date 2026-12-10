@@ -1,5 +1,5 @@
 import { createEffect, createSignal, For, Show } from "solid-js";
-import { CONTROL_PLANE_URL } from "./apps.ts";
+import { apiRequest, describeError } from "./api.ts";
 
 interface ConnectorItem {
   readonly name: string;
@@ -12,7 +12,9 @@ interface ConnectorItem {
   readonly revoked: boolean;
 }
 
-export function ConnectorsView(props: { readonly token: string; readonly onNotify: (msg: string) => void }) {
+type IntegrationRequest = { id: string; name: string; category: string; notes: string; requested_by_email: string };
+
+export function ConnectorsView(props: { readonly onNotify: (msg: string) => void }) {
   const [connectors, setConnectors] = createSignal<readonly ConnectorItem[]>([]);
   const [name, setName] = createSignal("github-ro");
   const [targetUrl, setTargetUrl] = createSignal("https://api.github.com");
@@ -23,40 +25,32 @@ export function ConnectorsView(props: { readonly token: string; readonly onNotif
   const [reqName, setReqName] = createSignal("");
   const [reqCategory, setReqCategory] = createSignal("runtime");
   const [reqNotes, setReqNotes] = createSignal("");
-  const [requests, setRequests] = createSignal<Array<{ id: string; name: string; category: string; notes: string; requested_by_email: string }>>([]);
-
-  const api = (path: string, init?: RequestInit) =>
-    fetch(`${CONTROL_PLANE_URL}${path}`, {
-      ...init,
-      headers: {
-        Authorization: `Bearer ${props.token}`,
-        "Content-Type": "application/json",
-      },
-    });
+  const [requests, setRequests] = createSignal<IntegrationRequest[]>([]);
+  const [errMsg, setErrMsg] = createSignal("");
 
   const load = async () => {
-    const [res, reqRes] = await Promise.all([api("/v1/connectors"), api("/v1/integration-requests")]);
-    if (res.ok) {
-      const data = (await res.json()) as { connectors: ConnectorItem[] };
-      setConnectors(data.connectors ?? []);
-    }
-    if (reqRes.ok) {
-      const rData = (await reqRes.json()) as { requests: Array<{ id: string; name: string; category: string; notes: string; requested_by_email: string }> };
-      setRequests(rData.requests ?? []);
-    }
+    const [res, reqRes] = await Promise.allSettled([
+      apiRequest<{ connectors: ConnectorItem[] }>("/v1/connectors"),
+      apiRequest<{ requests: IntegrationRequest[] }>("/v1/integration-requests"),
+    ]);
+    if (res.status === "fulfilled") setConnectors(res.value.connectors ?? []);
+    if (reqRes.status === "fulfilled") setRequests(reqRes.value.requests ?? []);
   };
 
   const submitRequest = async () => {
     if (!reqName().trim()) return;
-    const res = await api("/v1/integration-requests", {
-      method: "POST",
-      body: JSON.stringify({ name: reqName().trim(), category: reqCategory(), notes: reqNotes().trim() }),
-    });
-    if (res.ok) {
+    setErrMsg("");
+    try {
+      await apiRequest("/v1/integration-requests", {
+        method: "POST",
+        body: JSON.stringify({ name: reqName().trim(), category: reqCategory(), notes: reqNotes().trim() }),
+      });
       setReqName("");
       setReqNotes("");
       props.onNotify("Integration request submitted!");
       await load();
+    } catch (err) {
+      setErrMsg(`Integration request failed: ${describeError(err)}`);
     }
   };
 
@@ -66,35 +60,45 @@ export function ConnectorsView(props: { readonly token: string; readonly onNotif
 
   const createConnector = async () => {
     if (!name().trim() || !targetUrl().trim()) return;
-    const res = await api("/v1/connectors", {
-      method: "POST",
-      body: JSON.stringify({
-        name: name().trim(),
-        target_base_url: targetUrl().trim(),
-        allowed_methods: methods().split(",").map((s) => s.trim().toUpperCase()).filter(Boolean),
-        allowed_path_prefixes: paths().split(",").map((s) => s.trim()).filter(Boolean),
-        secret_value: secretVal() || undefined,
-        docs: docs().trim(),
-      }),
-    });
-    if (res.ok) {
+    setErrMsg("");
+    try {
+      await apiRequest("/v1/connectors", {
+        method: "POST",
+        body: JSON.stringify({
+          name: name().trim(),
+          target_base_url: targetUrl().trim(),
+          allowed_methods: methods().split(",").map((s) => s.trim().toUpperCase()).filter(Boolean),
+          allowed_path_prefixes: paths().split(",").map((s) => s.trim()).filter(Boolean),
+          secret_value: secretVal() || undefined,
+          docs: docs().trim(),
+        }),
+      });
       setSecretVal("");
       props.onNotify(`Saved Managed Connector "${name().trim()}" (synced to Go IAP)`);
       await load();
+    } catch (err) {
+      setErrMsg(`Failed to save connector: ${describeError(err)}`);
     }
   };
 
   const toggleRevoke = async (con: ConnectorItem) => {
     const action = con.revoked ? "enable" : "revoke";
-    const res = await api(`/v1/connectors/${encodeURIComponent(con.name)}/${action}`, { method: "POST" });
-    if (res.ok) {
+    setErrMsg("");
+    try {
+      await apiRequest(`/v1/connectors/${encodeURIComponent(con.name)}/${action}`, { method: "POST" });
       props.onNotify(`Connector "${con.name}" ${con.revoked ? "re-enabled" : "revoked immediately"}`);
       await load();
+    } catch (err) {
+      setErrMsg(`Failed to ${action} "${con.name}": ${describeError(err)}`);
     }
   };
 
   return (
     <div style={{ display: "grid", gap: "1.25rem" }}>
+      <Show when={errMsg()}>
+        <div class="banner banner-err">{errMsg()}</div>
+      </Show>
+
       <div class="card">
         <h3 style={{ margin: "0 0 0.35rem", "font-size": "1.05rem" }}>Register Managed HTTP Connector</h3>
         <p style={{ margin: "0 0 1rem", color: "var(--text-muted)", "font-size": "0.86rem" }}>

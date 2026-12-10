@@ -1,5 +1,5 @@
 import { createEffect, createSignal, For, Show } from "solid-js";
-import { CONTROL_PLANE_URL } from "./apps.ts";
+import { apiRequest, describeError } from "./api.ts";
 
 interface EnvironmentItem {
   readonly id: string;
@@ -16,7 +16,7 @@ interface EnvironmentItem {
   readonly cfn_launch_url?: string;
 }
 
-export function EnvironmentsView(props: { readonly token: string; readonly onNotify: (msg: string) => void }) {
+export function EnvironmentsView(props: { readonly onNotify: (msg: string) => void }) {
   const [envs, setEnvs] = createSignal<readonly EnvironmentItem[]>([]);
   const [slug, setSlug] = createSignal("acme-internal");
   const [region, setRegion] = createSignal("eu-west-1");
@@ -26,21 +26,11 @@ export function EnvironmentsView(props: { readonly token: string; readonly onNot
   const [verifyBucket, setVerifyBucket] = createSignal<Record<string, string>>({});
   const [errMsg, setErrMsg] = createSignal("");
 
-  const api = (path: string, init?: RequestInit) =>
-    fetch(`${CONTROL_PLANE_URL}${path}`, {
-      ...init,
-      headers: {
-        Authorization: `Bearer ${props.token}`,
-        "Content-Type": "application/json",
-      },
-    });
-
   const load = async () => {
-    const res = await api("/v1/environments");
-    if (res.ok) {
-      const data = (await res.json()) as { environments: EnvironmentItem[] };
+    try {
+      const data = await apiRequest<{ environments: EnvironmentItem[] }>("/v1/environments");
       setEnvs(data.environments ?? []);
-    }
+    } catch {}
   };
 
   createEffect(() => {
@@ -50,20 +40,20 @@ export function EnvironmentsView(props: { readonly token: string; readonly onNot
   const createByoc = async () => {
     setErrMsg("");
     if (!slug().trim() || !domain().trim()) return;
-    const res = await api("/v1/environments", {
-      method: "POST",
-      body: JSON.stringify({
-        slug: slug().trim(),
-        aws_region: region(),
-        app_domain: domain().trim(),
-        default_runtime: runtime(),
-      }),
-    });
-    if (res.ok) {
+    try {
+      await apiRequest("/v1/environments", {
+        method: "POST",
+        body: JSON.stringify({
+          slug: slug().trim(),
+          aws_region: region(),
+          app_domain: domain().trim(),
+          default_runtime: runtime(),
+        }),
+      });
       props.onNotify(`Created BYOC Environment "${slug().trim()}". Launch the CloudFormation stack below, then verify STS AssumeRole.`);
       await load();
-    } else {
-      setErrMsg(`Failed to create environment: ${await res.text()}`);
+    } catch (err) {
+      setErrMsg(`Failed to create environment: ${describeError(err)}`);
     }
   };
 
@@ -75,23 +65,31 @@ export function EnvironmentsView(props: { readonly token: string; readonly onNot
       setErrMsg("Paste the RoleArn output from your CloudFormation stack first.");
       return;
     }
-    const res = await api(`/v1/environments/${encodeURIComponent(env.id)}/verify`, {
-      method: "POST",
-      body: JSON.stringify({ role_arn: roleArn, data_bucket: dataBucket }),
-    });
-    const data = (await res.json()) as { verified?: boolean; assumed_role_arn?: string; message?: string };
-    if (res.ok && data.verified) {
+    try {
+      const data = await apiRequest<{ verified?: boolean; assumed_role_arn?: string; message?: string }>(
+        `/v1/environments/${encodeURIComponent(env.id)}/verify`,
+        { method: "POST", body: JSON.stringify({ role_arn: roleArn, data_bucket: dataBucket }) },
+      );
+      if (!data.verified) {
+        setErrMsg(`STS AssumeRole verification failed: ${data.message ?? "not verified"}`);
+        return;
+      }
       props.onNotify(`Verified AWS BYOC Environment "${env.slug}" via STS AssumeRole (${data.assumed_role_arn ?? roleArn})`);
       await load();
-    } else {
-      setErrMsg(`STS AssumeRole verification failed: ${data.message ?? res.status}`);
+    } catch (err) {
+      setErrMsg(`STS AssumeRole verification failed: ${describeError(err)}`);
     }
   };
 
   const deleteEnv = async (env: EnvironmentItem) => {
-    await api(`/v1/environments/${encodeURIComponent(env.id)}`, { method: "DELETE" });
-    props.onNotify(`Disconnected BYOC Environment "${env.slug}"`);
-    await load();
+    setErrMsg("");
+    try {
+      await apiRequest(`/v1/environments/${encodeURIComponent(env.id)}`, { method: "DELETE" });
+      props.onNotify(`Disconnected BYOC Environment "${env.slug}"`);
+      await load();
+    } catch (err) {
+      setErrMsg(`Failed to disconnect "${env.slug}": ${describeError(err)}`);
+    }
   };
 
   return (

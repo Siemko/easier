@@ -7,11 +7,51 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  build-binaries:
+  validate:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify tag matches apps/cli/package.json version
+        if: github.ref_type == 'tag'
+        run: |
+          PKG_VERSION="$(jq -r .version apps/cli/package.json)"
+          if [ "${GITHUB_REF_NAME}" != "v${PKG_VERSION}" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match apps/cli/package.json version ${PKG_VERSION}. Bump the version or push tag v${PKG_VERSION}."
+            exit 1
+          fi
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.5"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: services/iap/go.mod
+          cache-dependency-path: |
+            services/iap/go.sum
+            services/runtime-shim/go.mod
+
+      - run: bun install --frozen-lockfile
+
+      - run: bun run typecheck
+
+      - run: bun run test
+
+  build-binaries:
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
@@ -29,13 +69,31 @@ jobs:
           bun build apps/cli/src/index.ts --compile --target=bun-linux-x64 --outfile=release-assets/easier-linux-x64
           bun build apps/cli/src/index.ts --compile --target=bun-windows-x64 --outfile=release-assets/easier-windows-x64.exe
 
-      - name: Bundle npm-ready CLI & MCP ESM artifacts
+      - name: Smoke-test linux-x64 binary version
         run: |
-          bun --filter easier-sh bundle
-          bun --filter easier-sh-mcp bundle
+          EXPECTED="easier v$(jq -r .version apps/cli/package.json)"
+          ACTUAL="$(./release-assets/easier-linux-x64 version)"
+          if [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "::error::Binary reports '$ACTUAL', expected '$EXPECTED'"
+            exit 1
+          fi
+
+      - name: Generate SHA256SUMS
+        working-directory: release-assets
+        run: |
+          sha256sum easier-* > SHA256SUMS
+          cat SHA256SUMS
 
       - name: Publish GitHub Release
+        if: github.ref_type == 'tag'
         uses: softprops/action-gh-release@v2
         with:
           files: release-assets/*
           generate_release_notes: true
+
+      - name: Upload build artifacts (manual runs)
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: easier-cli-binaries
+          path: release-assets/*

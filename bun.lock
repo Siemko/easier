@@ -30,7 +30,6 @@
         "@aws-sdk/client-s3": "^3.780.0",
         "@aws-sdk/client-sesv2": "^3.780.0",
         "@easier/aws-reconciler": "workspace:*",
-        "@easier/db": "workspace:*",
         "@easier/schema": "workspace:*",
         "@easier/varlock-bridge": "workspace:*",
         "effect": "^3.14.0",
@@ -92,18 +91,6 @@
         "@aws-sdk/client-s3": "^3.780.0",
         "@aws-sdk/client-sts": "^3.780.0",
         "@aws-sdk/credential-providers": "^3.780.0",
-        "@easier/schema": "workspace:*",
-        "effect": "^3.14.0",
-      },
-      "devDependencies": {
-        "@types/bun": "^1.2.0",
-        "typescript": "^5.8.2",
-      },
-    },
-    "packages/db": {
-      "name": "@easier/db",
-      "version": "0.0.1",
-      "dependencies": {
         "@easier/schema": "workspace:*",
         "effect": "^3.14.0",
       },
@@ -231,8 +218,6 @@
     "@easier/aws-reconciler": ["@easier/aws-reconciler@workspace:packages/aws-reconciler"],
 
     "@easier/control-plane": ["@easier/control-plane@workspace:apps/control-plane"],
-
-    "@easier/db": ["@easier/db@workspace:packages/db"],
 
     "@easier/iap": ["@easier/iap@workspace:services/iap"],
 

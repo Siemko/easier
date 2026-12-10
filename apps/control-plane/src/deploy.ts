@@ -1,0 +1,183 @@
+import { existsSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
+import { EasierManifest } from "@easier/schema";
+import { parseEnvSchema, scanTextForSecrets } from "@easier/varlock-bridge";
+import { Either, ParseResult, Schema } from "effect";
+import { fileText, mimeFor, type DeployFiles } from "./files.ts";
+import { runCommand } from "./process.ts";
+import type { IapSseHub } from "./sse.ts";
+import {
+  DomainError,
+  isDynamicRelease,
+  type AppRecord,
+  type ControlPlaneStore,
+  type ReleaseRecord,
+  type UserRecord,
+} from "./store.ts";
+
+const CLONE_TIMEOUT_MS = 60_000;
+const INSTALL_TIMEOUT_MS = 180_000;
+const BUILD_TIMEOUT_MS = 300_000;
+
+const decodeManifest = Schema.decodeUnknownEither(EasierManifest);
+
+export function parseManifest(files: DeployFiles): EasierManifest | undefined {
+  const raw = files["easier.toml"];
+  if (!raw) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = Bun.TOML.parse(fileText(raw) ?? "");
+  } catch (err) {
+    throw new DomainError("invalid_manifest", 422, `easier.toml is not valid TOML: ${(err as Error).message}`);
+  }
+  const decoded = decodeManifest(parsed);
+  if (Either.isLeft(decoded)) {
+    throw new DomainError(
+      "invalid_manifest",
+      422,
+      `easier.toml failed validation:\n${ParseResult.TreeFormatter.formatErrorSync(decoded.left)}`,
+    );
+  }
+  return decoded.right;
+}
+
+export function scanFilesForSecrets(files: DeployFiles): void {
+  const findings: Array<{ file: string; pattern: string; line: number }> = [];
+  for (const [file, bytes] of Object.entries(files)) {
+    const text = fileText(bytes);
+    if (text === null) continue;
+    for (const f of scanTextForSecrets(text)) findings.push({ file, pattern: f.pattern, line: f.line });
+  }
+  if (findings.length > 0) {
+    throw new DomainError(
+      "secret_leak_detected",
+      422,
+      "Hardcoded secret detected by Varlock scan. Move secrets to environment variables instead.",
+      { findings },
+    );
+  }
+}
+
+/** Shallow-clones a public repo into `destDir` without blocking the event loop. */
+export async function cloneRepo(repoUrl: string, destDir: string, branch?: string): Promise<void> {
+  if (branch && !/^[A-Za-z0-9._/-]+$/.test(branch)) {
+    throw new DomainError("invalid_branch", 400);
+  }
+  const args = ["git", "clone", "--depth", "1"];
+  if (branch) args.push("--branch", branch);
+  args.push("--", repoUrl, destDir);
+  const res = await runCommand(args, {
+    timeoutMs: CLONE_TIMEOUT_MS,
+    env: { PATH: process.env["PATH"] ?? "/usr/bin:/bin", HOME: tmpdir(), GIT_TERMINAL_PROMPT: "0" },
+  });
+  if (res.exitCode !== 0) {
+    throw new DomainError("git_clone_failed", 400, res.timedOut ? "git clone timed out" : res.stderr.slice(0, 400));
+  }
+}
+
+/**
+ * Runs `bun install && bun run build` for repos with a build script (dev only; production uses
+ * isolated CodeBuild) and returns the directory to publish.
+ */
+export async function buildProjectIfNeeded(repoDir: string): Promise<string> {
+  const pkgPath = join(repoDir, "package.json");
+  if (!existsSync(pkgPath)) return repoDir;
+  let pkg: { scripts?: Record<string, string> };
+  try {
+    pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as { scripts?: Record<string, string> };
+  } catch {
+    return repoDir;
+  }
+  if (!pkg.scripts?.["build"]) return repoDir;
+
+  // Never run untrusted builds inside the production Control Plane.
+  if (process.env["EASIER_ALLOW_INPROCESS_BUILD"] !== "true") {
+    throw new DomainError(
+      "build_failed",
+      422,
+      "In-process builds are disabled in production for security. Use isolated CodeBuild or upload prebuilt dist/.",
+    );
+  }
+
+  // Zero-secret build env: never expose Control Plane secrets to user builds.
+  const env = { PATH: process.env["PATH"] ?? "/usr/local/bin:/usr/bin:/bin", HOME: repoDir, NODE_ENV: "production", CI: "true" };
+  const install = await runCommand(["bun", "install"], { cwd: repoDir, env, timeoutMs: INSTALL_TIMEOUT_MS });
+  if (install.exitCode !== 0) {
+    throw new DomainError("build_failed", 422, `bun install failed:\n${install.stderr.slice(-1200)}`);
+  }
+  const build = await runCommand(["bun", "run", "build"], { cwd: repoDir, env, timeoutMs: BUILD_TIMEOUT_MS });
+  if (build.exitCode !== 0) {
+    throw new DomainError("build_failed", 422, `bun run build failed:\n${(build.stderr || build.stdout).slice(-1200)}`);
+  }
+  for (const candidate of ["dist", "build", "out", ".output/public", "public"]) {
+    const full = join(repoDir, candidate);
+    if (existsSync(join(full, "index.html"))) return full;
+  }
+  return repoDir;
+}
+
+export interface DeployPipeline {
+  publish(
+    app: AppRecord,
+    actor: UserRecord,
+    actorType: "human" | "agent" | "git",
+    files: DeployFiles,
+  ): Promise<{ readonly app: AppRecord; readonly release: ReleaseRecord }>;
+}
+
+export function createDeployPipeline(store: ControlPlaneStore, sse: IapSseHub): DeployPipeline {
+  const s3Bucket = process.env["EASIER_S3_BUCKET"] ?? "";
+  const s3 = s3Bucket ? new S3Client({ region: process.env["AWS_REGION"] ?? "eu-west-1" }) : null;
+  const dynamicRuntimeEnabled =
+    process.env["EASIER_DYNAMIC_RUNTIME"] === "true" || process.env["NODE_ENV"] !== "production";
+
+  const uploadRelease = async (appId: string, release: ReleaseRecord, files: DeployFiles) => {
+    if (!s3) return;
+    const prefix = release.runtime_tier === "static" ? "static" : "releases";
+    for (const [path, bytes] of Object.entries(files)) {
+      await s3.send(
+        new PutObjectCommand({
+          Bucket: s3Bucket,
+          Key: `apps/${appId}/${prefix}/${release.id}/${path}`,
+          Body: bytes,
+          ContentType: mimeFor(path),
+        }),
+      );
+    }
+  };
+
+  return {
+    async publish(app, actor, actorType, files) {
+      scanFilesForSecrets(files);
+      const manifest = parseManifest(files);
+      if (isDynamicRelease(files) && !dynamicRuntimeEnabled) {
+        throw new DomainError(
+          "dynamic_runtime_unavailable",
+          422,
+          "This environment only serves static releases (no server runtime is configured). Remove server entrypoints (server.ts, index.ts, server.js, index.js, app.py) or deploy prebuilt static files.",
+        );
+      }
+      const envSchemaFile = files[".env.schema"];
+      const envSchemaText = envSchemaFile ? fileText(envSchemaFile) : null;
+      const parsedEnvSchema = envSchemaText ? parseEnvSchema(envSchemaText) : undefined;
+
+      // Stage → upload → activate: the app never points at a release whose artifacts are missing.
+      const release = await store.createRelease(app, actor, files, { actorType, parsedEnvSchema, manifest });
+      let updated: AppRecord;
+      try {
+        await uploadRelease(app.id, release, files);
+        updated = await store.activateRelease(app, release, actor, actorType, "deployed");
+      } catch (err) {
+        // Never leave a half-published release behind as a rollback target.
+        await store.discardRelease(release).catch((cleanupErr) => console.error("[deploy] discard failed:", cleanupErr));
+        throw err;
+      }
+
+      sse.broadcast({ type: "route.upsert", route: store.buildRouteRecord(updated) }, updated.env_id);
+      sse.broadcast({ type: "acl.upsert", acl: await store.buildAclRecord(updated) }, updated.env_id);
+      return { app: updated, release };
+    },
+  };
+}

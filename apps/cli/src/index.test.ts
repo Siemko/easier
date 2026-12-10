@@ -2,7 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runCli } from "./index.ts";
+import pkg from "../package.json" with { type: "json" };
+import { CLI_VERSION, DEFAULT_API_URL, collectStaticFiles, encodeFileContent, runCli } from "./index.ts";
 
 describe("@easier/cli", () => {
   test("prints help output cleanly", async () => {
@@ -51,5 +52,93 @@ describe("@easier/cli", () => {
       rmSync(dir, { recursive: true, force: true });
       void appDir;
     }
+  });
+
+  test("collects text files as strings and binary files as base64", () => {
+    const dir = mkdtempSync(join(tmpdir(), "easier-cli-files-"));
+    try {
+      const png = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff, 0xfe, 0x80]);
+      writeFileSync(join(dir, "index.html"), "<h1>Zażółć 🚀</h1>");
+      writeFileSync(join(dir, "logo.png"), png);
+
+      const files = collectStaticFiles(dir);
+      expect(files["index.html"]).toBe("<h1>Zażółć 🚀</h1>");
+      const encoded = files["logo.png"];
+      expect(encoded).toEqual({ encoding: "base64", content: Buffer.from(png).toString("base64") });
+      if (typeof encoded === "string" || !encoded) throw new Error("expected base64 payload");
+      expect(new Uint8Array(Buffer.from(encoded.content, "base64"))).toEqual(png);
+
+      expect(encodeFileContent(Uint8Array.from([0xc3, 0x28]))).toEqual({ encoding: "base64", content: "wyg=" });
+      expect(encodeFileContent(Uint8Array.from([0x61, 0x00, 0x62]))).toEqual({ encoding: "base64", content: "YQBi" });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("login --token validates via /v1/me and later commands use the saved API URL", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "easier-cli-token-"));
+    const calls: string[] = [];
+    try {
+      const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        calls.push(url);
+        const auth = new Headers(init?.headers).get("authorization");
+        if (auth !== "Bearer eas_agent") return Response.json({ error: "unauthorized" }, { status: 401 });
+        if (url === "https://cp.example.test/v1/me") {
+          return Response.json({ user: { email: "alice@acme.com" }, actor_type: "agent" });
+        }
+        if (url === "https://cp.example.test/v1/apps") return Response.json({ apps: [] });
+        throw new Error(`Unexpected network call: ${url}`);
+      }) as typeof fetch;
+
+      const login = await runCli(["login", "--token", "eas_agent"], {
+        apiUrl: "https://cp.example.test",
+        configDir: dir,
+        fetchImpl: mockFetch,
+      });
+      expect(login.exitCode).toBe(0);
+      expect(login.output).toContain("alice@acme.com");
+
+      const apps = await runCli(["apps"], { apiUrl: DEFAULT_API_URL, configDir: dir, fetchImpl: mockFetch });
+      expect(apps.exitCode).toBe(0);
+      expect(calls).toEqual(["https://cp.example.test/v1/me", "https://cp.example.test/v1/apps"]);
+
+      const bad = await runCli(["login", "--token", "nope"], {
+        apiUrl: "https://cp.example.test",
+        configDir: join(dir, "other"),
+        fetchImpl: mockFetch,
+      });
+      expect(bad.exitCode).toBe(1);
+      expect(bad.output).toContain("401");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("email login against production explains the token flow", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "easier-cli-prod-"));
+    try {
+      const mockFetch = (async () =>
+        Response.json(
+          { error: "dev_auth_disabled", message: "Use /v1/auth/magic-link/request in production." },
+          { status: 403 },
+        )) as unknown as typeof fetch;
+      const res = await runCli(["login", "--email", "alice@acme.com"], {
+        apiUrl: DEFAULT_API_URL,
+        configDir: dir,
+        fetchImpl: mockFetch,
+      });
+      expect(res.exitCode).toBe(1);
+      expect(res.output).toContain("https://www.easier.sh");
+      expect(res.output).toContain("easier login --token <token>");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("version comes from package.json", async () => {
+    const res = await runCli(["version"]);
+    expect(res.output).toBe(`easier v${pkg.version}`);
+    expect(CLI_VERSION).toBe(pkg.version);
   });
 });

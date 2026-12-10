@@ -1,11 +1,20 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ControlPlaneStore, IapSseHub, createControlPlaneHandler } from "@easier/control-plane";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { EASIER_MCP_TOOLS, EasierMcpClient, createEasierMcpServer } from "./index.ts";
+import {
+  DEFAULT_API_URL,
+  EASIER_MCP_TOOLS,
+  EasierMcpClient,
+  collectDeployableFiles,
+  createEasierMcpServer,
+  encodeFileContent,
+  isLocalApiUrl,
+  mcpClientOptionsFromEnv,
+} from "./index.ts";
 
 async function setupMcpIntegration() {
   process.env["EASIER_DEV_AUTH"] = "true";
@@ -29,7 +38,7 @@ async function setupMcpIntegration() {
 
   const mcpApiClient = new EasierMcpClient({
     apiUrl: "http://localhost:4000",
-    agentEmail: "alice@acme.com",
+    devEmail: "alice@acme.com",
     fetchImpl: inProcessFetch,
   });
 
@@ -54,6 +63,47 @@ function parseToolText(result: Awaited<ReturnType<Client["callTool"]>>): Record<
   const content = result.content as Array<{ type: string; text?: string }>;
   return JSON.parse(content[0]?.text ?? "{}") as Record<string, unknown>;
 }
+
+describe("@easier/mcp config", () => {
+  test("defaults to production and requires an agent token there", () => {
+    const opts = mcpClientOptionsFromEnv({});
+    expect(opts.apiUrl).toBe(DEFAULT_API_URL);
+    expect(opts.agentToken).toBeUndefined();
+    expect(() => new EasierMcpClient(opts)).toThrow(/EASIER_AGENT_TOKEN/);
+
+    const withToken = mcpClientOptionsFromEnv({ EASIER_AGENT_TOKEN: "eas_agent" });
+    expect(withToken.agentToken).toBe("eas_agent");
+    expect(() => new EasierMcpClient(withToken)).not.toThrow();
+    expect(mcpClientOptionsFromEnv({ EASIER_TOKEN: "eas_cli" }).agentToken).toBe("eas_cli");
+  });
+
+  test("allows dev login only against a local Control Plane", () => {
+    expect(isLocalApiUrl("http://localhost:4000")).toBe(true);
+    expect(isLocalApiUrl("http://127.0.0.1:4000")).toBe(true);
+    expect(isLocalApiUrl("https://api.easier.sh")).toBe(false);
+    expect(isLocalApiUrl("https://localhost.evil.example")).toBe(false);
+
+    const local = mcpClientOptionsFromEnv({ EASIER_API_URL: "http://127.0.0.1:4000", EASIER_DEV_EMAIL: "bob@acme.com" });
+    expect(local.devEmail).toBe("bob@acme.com");
+    expect(() => new EasierMcpClient(local)).not.toThrow();
+  });
+
+  test("encodes binary files as base64 and keeps text files as strings", () => {
+    const dir = mkdtempSync(join(tmpdir(), "easier-mcp-files-"));
+    try {
+      const png = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff, 0xfe, 0x80]);
+      writeFileSync(join(dir, "index.html"), "<h1>Héllo</h1>");
+      writeFileSync(join(dir, "logo.png"), png);
+
+      const { files } = collectDeployableFiles(dir);
+      expect(files["index.html"]).toBe("<h1>Héllo</h1>");
+      expect(files["logo.png"]).toEqual({ encoding: "base64", content: Buffer.from(png).toString("base64") });
+      expect(encodeFileContent(new TextEncoder().encode("plain"))).toBe("plain");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
 
 describe("@easier/mcp", () => {
   test("lists all 9 RFC-004 tools over live MCP transport", async () => {

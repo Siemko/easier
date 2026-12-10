@@ -13,32 +13,58 @@ import (
 	"github.com/Siemko/easier/services/iap/internal/state"
 )
 
+const (
+	initialBackoff = 500 * time.Millisecond
+	maxBackoff     = 5 * time.Second
+)
+
 func RunLoop(ctx context.Context, controlPlaneURL, envID, bearerToken string, store *state.Store) {
-	backoff := 500 * time.Millisecond
-	for {
+	connect := func(ctx context.Context) (bool, error) {
+		return streamOnce(ctx, controlPlaneURL, envID, bearerToken, store)
+	}
+	runLoop(ctx, connect, sleepCtx)
+}
+
+// runLoop reconnects with exponential backoff, resetting the backoff whenever
+// the previous attempt managed to establish a stream.
+func runLoop(ctx context.Context, connect func(context.Context) (bool, error), wait func(context.Context, time.Duration) bool) {
+	backoff := initialBackoff
+	for ctx.Err() == nil {
+		connected, err := connect(ctx)
+		if connected {
+			backoff = initialBackoff
+		}
 		if ctx.Err() != nil {
 			return
 		}
-		err := streamOnce(ctx, controlPlaneURL, envID, bearerToken, store)
-		if err != nil && ctx.Err() == nil {
+		if err != nil {
 			log.Printf("[iap-sse] stream disconnected (%v), reconnecting in %v", err, backoff)
 		}
-		select {
-		case <-ctx.Done():
+		if !wait(ctx, backoff) {
 			return
-		case <-time.After(backoff):
-			if backoff < 5*time.Second {
-				backoff *= 2
-			}
 		}
+		backoff = min(backoff*2, maxBackoff)
 	}
 }
 
-func streamOnce(ctx context.Context, controlPlaneURL, envID, bearerToken string, store *state.Store) error {
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+// streamOnce consumes one SSE connection. connected reports whether the
+// control plane accepted the stream (HTTP 200), regardless of how it ended.
+func streamOnce(ctx context.Context, controlPlaneURL, envID, bearerToken string, store *state.Store) (connected bool, err error) {
 	endpoint := fmt.Sprintf("%s/v1/dataplane/environments/%s/stream", strings.TrimRight(controlPlaneURL, "/"), envID)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return err
+		return false, err
 	}
 	req.Header.Set("Accept", "text/event-stream")
 	if bearerToken != "" {
@@ -47,12 +73,12 @@ func streamOnce(ctx context.Context, controlPlaneURL, envID, bearerToken string,
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("unexpected status %d", resp.StatusCode)
+		return false, fmt.Errorf("unexpected status %d", resp.StatusCode)
 	}
 	log.Printf("[iap-sse] connected to %s", endpoint)
 
@@ -92,5 +118,5 @@ func streamOnce(ctx context.Context, controlPlaneURL, envID, bearerToken string,
 		}
 	}
 	flush()
-	return scanner.Err()
+	return true, scanner.Err()
 }

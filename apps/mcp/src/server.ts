@@ -1,7 +1,7 @@
 import { scanTextForSecrets } from "@easier/varlock-bridge";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { collectDeployableFiles, type EasierMcpClient } from "./client.ts";
+import { collectDeployableFiles, type DeployFileContent, type EasierMcpClient } from "./client.ts";
 
 export interface McpToolSpec {
   readonly name: string;
@@ -115,13 +115,18 @@ export function createEasierMcpServer(client: EasierMcpClient): McpServer {
         name: z.string().optional().describe("App slug/name (inferred from dir if omitted)"),
         dir: z.string().optional().describe("Local directory or single .html file path to deploy"),
         files: z
-          .record(z.string(), z.string())
+          .record(
+            z.string(),
+            z.union([z.string(), z.object({ encoding: z.literal("base64"), content: z.string() })]),
+          )
           .optional()
-          .describe("Inline map of relative file paths to UTF-8 file contents (e.g. { 'index.html': '<h1>Hi</h1>' })"),
+          .describe(
+            "Inline map of relative file paths to UTF-8 text contents, or { encoding: 'base64', content } for binary files (e.g. { 'index.html': '<h1>Hi</h1>' })",
+          ),
       },
     },
     async ({ name, dir, files: inlineFiles }) => {
-      let files: Record<string, string> = {};
+      let files: Record<string, DeployFileContent> = {};
       let resolvedName = name;
 
       try {
@@ -142,6 +147,7 @@ export function createEasierMcpServer(client: EasierMcpClient): McpServer {
       // Local Varlock secret leak scan before bytes leave the agent host (RFC-003 §3)
       const findings: Array<{ file: string; pattern: string; line: number }> = [];
       for (const [relPath, content] of Object.entries(files)) {
+        if (typeof content !== "string") continue;
         for (const f of scanTextForSecrets(content)) {
           findings.push({ file: relPath, pattern: f.pattern, line: f.line });
         }

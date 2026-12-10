@@ -75,7 +75,10 @@ export class PostgresAdapter implements DbAdapter {
   }
 
   async run(statement: string, ...params: unknown[]): Promise<{ readonly changes: number }> {
-    const res = (await this.sql.unsafe(toPgPlaceholders(statement), params)) as { count?: number; length?: number };
-    return { changes: res.count ?? res.length ?? 1 };
+    const res = (await this.sql.unsafe(toPgPlaceholders(statement), params)) as {
+      count?: number | null;
+      affectedRows?: number | null;
+    };
+    return { changes: res.count ?? res.affectedRows ?? 0 };
   }
 }

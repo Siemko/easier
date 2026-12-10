@@ -153,57 +153,75 @@ func (s *Store) ApplySnapshot(snap Snapshot) {
 	s.ptr.Store(next)
 }
 
+// ApplyEvent decodes a control-plane sync event and applies it atomically.
+// Unknown event types are ignored.
 func (s *Store) ApplyEvent(eventType string, raw json.RawMessage) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	next := s.ptr.Load().clone()
-
-	switch eventType {
-	case "snapshot":
+	if eventType == "snapshot" {
 		var snap Snapshot
 		if err := json.Unmarshal(raw, &snap); err != nil {
 			return err
 		}
-		s.mu.Unlock()
 		s.ApplySnapshot(snap)
-		s.mu.Lock()
 		return nil
+	}
 
+	mutate, err := decodeEvent(eventType, raw)
+	if err != nil || mutate == nil {
+		return err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := s.ptr.Load().clone()
+	mutate(next)
+	s.ptr.Store(next)
+	return nil
+}
+
+// decodeEvent parses an incremental event payload and returns the mutation to
+// apply to a cloned EnvState, or nil for unknown event types.
+func decodeEvent(eventType string, raw json.RawMessage) (func(*EnvState), error) {
+	switch eventType {
 	case "route.upsert":
 		var payload struct {
 			Route RouteRecord `json:"route"`
 		}
 		if err := json.Unmarshal(raw, &payload); err != nil {
-			return err
+			return nil, err
 		}
-		if prev, ok := next.RoutesByID[payload.Route.AppID]; ok {
-			delete(next.RoutesByHost, strings.ToLower(prev.Hostname))
-		}
-		next.RoutesByHost[strings.ToLower(payload.Route.Hostname)] = payload.Route
-		next.RoutesByID[payload.Route.AppID] = payload.Route
+		return func(next *EnvState) {
+			if prev, ok := next.RoutesByID[payload.Route.AppID]; ok {
+				delete(next.RoutesByHost, strings.ToLower(prev.Hostname))
+			}
+			next.RoutesByHost[strings.ToLower(payload.Route.Hostname)] = payload.Route
+			next.RoutesByID[payload.Route.AppID] = payload.Route
+		}, nil
 
 	case "route.delete":
 		var payload struct {
 			AppID string `json:"app_id"`
 		}
 		if err := json.Unmarshal(raw, &payload); err != nil {
-			return err
+			return nil, err
 		}
-		if prev, ok := next.RoutesByID[payload.AppID]; ok {
-			delete(next.RoutesByHost, strings.ToLower(prev.Hostname))
-			delete(next.RoutesByID, payload.AppID)
-			delete(next.ACLsByApp, payload.AppID)
-		}
+		return func(next *EnvState) {
+			if prev, ok := next.RoutesByID[payload.AppID]; ok {
+				delete(next.RoutesByHost, strings.ToLower(prev.Hostname))
+				delete(next.RoutesByID, payload.AppID)
+				delete(next.ACLsByApp, payload.AppID)
+			}
+		}, nil
 
 	case "acl.upsert":
 		var payload struct {
 			ACL ACLRecord `json:"acl"`
 		}
 		if err := json.Unmarshal(raw, &payload); err != nil {
-			return err
+			return nil, err
 		}
-		next.ACLsByApp[payload.ACL.AppID] = payload.ACL
+		return func(next *EnvState) {
+			next.ACLsByApp[payload.ACL.AppID] = payload.ACL
+		}, nil
 
 	case "app.state":
 		var payload struct {
@@ -211,13 +229,15 @@ func (s *Store) ApplyEvent(eventType string, raw json.RawMessage) error {
 			State string `json:"state"`
 		}
 		if err := json.Unmarshal(raw, &payload); err != nil {
-			return err
+			return nil, err
 		}
-		if r, ok := next.RoutesByID[payload.AppID]; ok {
-			r.State = payload.State
-			next.RoutesByID[payload.AppID] = r
-			next.RoutesByHost[strings.ToLower(r.Hostname)] = r
-		}
+		return func(next *EnvState) {
+			if r, ok := next.RoutesByID[payload.AppID]; ok {
+				r.State = payload.State
+				next.RoutesByID[payload.AppID] = r
+				next.RoutesByHost[strings.ToLower(r.Hostname)] = r
+			}
+		}, nil
 
 	case "user.revoked":
 		var payload struct {
@@ -225,22 +245,24 @@ func (s *Store) ApplyEvent(eventType string, raw json.RawMessage) error {
 			MinSessionVer int64  `json:"min_session_ver"`
 		}
 		if err := json.Unmarshal(raw, &payload); err != nil {
-			return err
+			return nil, err
 		}
-		next.RevokedUsers[payload.UserID] = payload.MinSessionVer
+		return func(next *EnvState) {
+			next.RevokedUsers[payload.UserID] = payload.MinSessionVer
+		}, nil
 
 	case "connector.upsert":
 		var payload struct {
 			Connector ConnectorRecord `json:"connector"`
 		}
 		if err := json.Unmarshal(raw, &payload); err != nil {
-			return err
+			return nil, err
 		}
-		next.Connectors[payload.Connector.Name] = payload.Connector
+		return func(next *EnvState) {
+			next.Connectors[payload.Connector.Name] = payload.Connector
+		}, nil
 	}
-
-	s.ptr.Store(next)
-	return nil
+	return nil, nil
 }
 
 func (s *Store) ConnectorByName(name string) (ConnectorRecord, bool) {

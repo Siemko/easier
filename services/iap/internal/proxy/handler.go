@@ -24,10 +24,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/aws/aws-sdk-go-v2/service/s3"
 	iapcrypto "github.com/Siemko/easier/services/iap/internal/crypto"
 	iapruntime "github.com/Siemko/easier/services/iap/internal/runtime"
 	"github.com/Siemko/easier/services/iap/internal/state"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
 
 type Config struct {
@@ -58,27 +58,58 @@ func StripUntrustedEasierHeaders(h http.Header) {
 }
 
 type Server struct {
-	cfg     Config
-	store   *state.Store
-	keyring *iapcrypto.Keyring
-	runtime *iapruntime.Manager
+	cfg                Config
+	store              *state.Store
+	keyring            *iapcrypto.Keyring
+	runtime            *iapruntime.Manager
+	connectorTransport *http.Transport
 }
 
+// NewServer builds the IAP handler. An empty CronSecret or ConnectorSecret
+// disables the corresponding gate (all requests rejected); main.go is
+// responsible for supplying dev defaults.
 func NewServer(cfg Config, store *state.Store, keyring *iapcrypto.Keyring) *Server {
 	if cfg.EnvID == "" {
 		cfg.EnvID = "local"
-	}
-	if cfg.CronSecret == "" {
-		cfg.CronSecret = "dev-local-cron-secret"
 	}
 	if cfg.HTTPClient == nil {
 		cfg.HTTPClient = &http.Client{Timeout: 5 * time.Second}
 	}
 	return &Server{
-		cfg:     cfg,
-		store:   store,
-		keyring: keyring,
-		runtime: iapruntime.NewManager(cfg.StorageDir, cfg.S3Bucket, cfg.S3Client),
+		cfg:                cfg,
+		store:              store,
+		keyring:            keyring,
+		runtime:            iapruntime.NewManager(cfg.StorageDir, cfg.S3Bucket, cfg.S3Client),
+		connectorTransport: newConnectorTransport(cfg.AllowPrivateProxy),
+	}
+}
+
+// Close stops all locally managed app processes and releases idle upstream
+// connections. Call it after the HTTP server has shut down.
+func (s *Server) Close() {
+	s.runtime.StopAll()
+	s.connectorTransport.CloseIdleConnections()
+}
+
+// newConnectorTransport returns the shared transport for the connector proxy.
+// Unless private targets are allowed, every dial goes through safeDialContext,
+// which validates the resolved IP at connect time. Because only DialContext is
+// overridden, TLS verification still uses the original URL hostname.
+func newConnectorTransport(allowPrivate bool) *http.Transport {
+	dial := (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+	if !allowPrivate {
+		dial = safeDialContext
+	}
+	return &http.Transport{
+		Proxy:                 nil,
+		DialContext:           dial,
+		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
+		ForceAttemptHTTP2:     true,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		IdleConnTimeout:       90 * time.Second,
+		MaxIdleConnsPerHost:   16,
 	}
 }
 
@@ -396,7 +427,7 @@ func (s *Server) verifyWebhook(r *http.Request, appID string, rule state.Webhook
 
 func (s *Server) verifyCronSignature(raw, appID, path string) bool {
 	// Format: t=<unix>,v1=<hex(hmac-sha256(cronSecret, t + ":" + appID + ":" + path))>
-	if raw == "" {
+	if raw == "" || s.cfg.CronSecret == "" {
 		return false
 	}
 	var tsStr, sigHex string
@@ -563,19 +594,9 @@ func (s *Server) handleConnectorProxy(w http.ResponseWriter, r *http.Request, co
 		return
 	}
 
-	var transport http.RoundTripper = http.DefaultTransport
-	if !s.cfg.AllowPrivateProxy {
-		transport = &http.Transport{
-			DialContext: safeDialContext,
-			TLSClientConfig: &tls.Config{
-				ServerName: target.Hostname(),
-				MinVersion: tls.VersionTLS12,
-			},
-		}
-	}
-
+	// ReverseProxy never follows upstream redirects; they are relayed to the caller.
 	rp := &httputil.ReverseProxy{
-		Transport: transport,
+		Transport: s.connectorTransport,
 		Director: func(req *http.Request) {
 			req.URL.Scheme = target.Scheme
 			req.URL.Host = target.Host
@@ -584,7 +605,8 @@ func (s *Server) handleConnectorProxy(w http.ResponseWriter, r *http.Request, co
 			// Strip sensitive client/proxy headers before forwarding to third parties
 			req.Header.Del("Authorization")
 			req.Header.Del("Cookie")
-			req.Header.Del("X-Forwarded-For")
+			// A nil value (rather than Del) stops ReverseProxy re-adding the client IP.
+			req.Header["X-Forwarded-For"] = nil
 			req.Header.Del("X-Forwarded-Host")
 			req.Header.Del("X-Forwarded-Proto")
 			if secret, ok := s.readConnectorSecret(name); ok {
@@ -713,7 +735,7 @@ func (s *Server) serveStaticRelease(w http.ResponseWriter, r *http.Request, rout
 	if route.ActiveReleaseID == "" {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
-		_, _ = fmt.Fprintf(w, "<h1>%s</h1><p>App created. Deploy your first release with <code>easier deploy</code>.</p>", route.Slug)
+		_, _ = fmt.Fprintf(w, "<h1>%s</h1><p>App created. Deploy your first release with <code>easier deploy</code>.</p>", html.EscapeString(route.Slug))
 		return
 	}
 

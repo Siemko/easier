@@ -7,7 +7,7 @@ const OPENCODE_CONFIG = `{
       "command": ["npx", "-y", "easier-sh-mcp"],
       "environment": {
         "EASIER_API_URL": "https://api.easier.sh",
-        "EASIER_AGENT_EMAIL": "you@company.com"
+        "EASIER_AGENT_TOKEN": "<token from dashboard>"
       }
     }
   }
@@ -15,7 +15,7 @@ const OPENCODE_CONFIG = `{
 
 const CLAUDE_CONFIG = `claude mcp add easier \\
   -e EASIER_API_URL=https://api.easier.sh \\
-  -e EASIER_AGENT_EMAIL=you@company.com \\
+  -e EASIER_AGENT_TOKEN=<token-from-dashboard> \\
   -- npx -y easier-sh-mcp`;
 
 const CLI_SNIPPET = `# macOS / Linux
@@ -25,7 +25,7 @@ curl -fsSL https://easier.sh/install.sh | sh
 irm https://easier.sh/install.ps1 | iex
 
 # Deploy & share like a Google Doc
-easier login --email you@company.com
+easier login --token <token-from-dashboard>
 easier deploy ./sprint-board
 easier share sprint-board alice@company.com`;
 

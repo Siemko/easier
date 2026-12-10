@@ -1,11 +1,12 @@
 import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
 import type { Visibility } from "@easier/schema";
+import { ApiError, apiRequest, configureApi, describeError } from "./api.ts";
 import { AppDetail } from "./AppDetail.tsx";
 import { ConnectorsView } from "./ConnectorsView.tsx";
 import { EnvironmentsView } from "./EnvironmentsView.tsx";
+import { encodeFile, type DeployFiles } from "./files.ts";
 import { LandingPage } from "./LandingPage.tsx";
 import {
-  CONTROL_PLANE_URL,
   SAMPLE_FULLSTACK_SQLITE_SERVER,
   SAMPLE_PROTOTYPE_HTML,
   formatAppUrl,
@@ -50,35 +51,34 @@ export function App() {
   const [inviteEmail, setInviteEmail] = createSignal("");
   const [inviteRole, setInviteRole] = createSignal<"user" | "editor">("user");
 
-  const api = async (path: string, init?: RequestInit) => {
-    const headers: Record<string, string> = {
-      "Content-Type": "application/json",
-      ...(token() ? { Authorization: `Bearer ${token()}` } : {}),
-    };
-    return fetch(`${CONTROL_PLANE_URL}${path}`, {
-      ...init,
-      headers: { ...headers, ...(init?.headers as Record<string, string> | undefined) },
-    });
+  const [agentToken, setAgentToken] = createSignal<{ kind: "cli" | "agent"; token: string } | null>(null);
+
+  const logout = () => {
+    setToken("");
+    localStorage.removeItem("easier_dev_token");
+    setUser(null);
+  };
+  configureApi({ getToken: token, onUnauthorized: logout });
+
+  const fail = (err: unknown, prefix?: string) => {
+    setStatusMsg("");
+    setErrorMsg(prefix ? `${prefix}: ${describeError(err)}` : describeError(err));
   };
 
+  const succeed = (msg: string) => {
+    setErrorMsg("");
+    setStatusMsg(msg);
+  };
+
+  let refreshFailed = false;
   const refreshAll = async () => {
     if (!token()) return;
-    setErrorMsg("");
     try {
-      const [meRes, appsRes, aprRes] = await Promise.all([
-        api("/v1/me"),
-        api("/v1/apps"),
-        api("/v1/approvals"),
+      const [meData, appsData, aprData] = await Promise.all([
+        apiRequest<{ user: UserSummary }>("/v1/me"),
+        apiRequest<{ apps: AppSummary[] }>("/v1/apps"),
+        apiRequest<{ approvals: ApprovalSummary[] }>("/v1/approvals"),
       ]);
-      if (meRes.status === 401) {
-        setToken("");
-        localStorage.removeItem("easier_dev_token");
-        setUser(null);
-        return;
-      }
-      const meData = (await meRes.json()) as { user: UserSummary };
-      const appsData = (await appsRes.json()) as { apps: AppSummary[] };
-      const aprData = (await aprRes.json()) as { approvals: ApprovalSummary[] };
       setUser(meData.user);
       setApps(appsData.apps);
       setApprovals(aprData.approvals);
@@ -91,8 +91,14 @@ export function App() {
       if (activeDetail) {
         setSelectedApp(appsData.apps.find((a) => a.id === activeDetail.id) ?? null);
       }
-    } catch {
-      setErrorMsg(`Cannot reach Control Plane at ${CONTROL_PLANE_URL}. Run \`bun run dev\`.`);
+      if (refreshFailed) {
+        refreshFailed = false;
+        setErrorMsg("");
+      }
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) return;
+      refreshFailed = true;
+      setErrorMsg(describeError(err));
     }
   };
 
@@ -126,73 +132,52 @@ export function App() {
     setErrorMsg("");
     setMagicLinkPreview("");
     try {
-      const res = await fetch(`${CONTROL_PLANE_URL}/v1/auth/magic-link/request`, {
+      const data = await apiRequest<{ message?: string; dev_preview_url?: string }>("/v1/auth/magic-link/request", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ email }),
       });
-      const data = (await res.json()) as { message?: string; error?: string; dev_preview_url?: string };
-      if (!res.ok) {
-        setErrorMsg(data.message ?? data.error ?? "Failed to send magic link.");
-        return;
-      }
       setStatusMsg(data.message ?? `Magic link sent to ${email}`);
       if (data.dev_preview_url) {
         setMagicLinkPreview(data.dev_preview_url);
       }
-    } catch {
-      setErrorMsg(`Control Plane not reachable at ${CONTROL_PLANE_URL}`);
+    } catch (err) {
+      fail(err);
     }
   };
 
   const signIn = async (email: string) => {
-    setErrorMsg("");
     try {
-      const res = await fetch(`${CONTROL_PLANE_URL}/v1/auth/login`, {
+      const data = await apiRequest<{ token: string; user: UserSummary }>("/v1/auth/login", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ email }),
       });
-      if (!res.ok) {
-        setErrorMsg("Sign-in failed.");
-        return;
-      }
-      const data = (await res.json()) as { token: string; user: UserSummary };
       localStorage.setItem("easier_dev_token", data.token);
       setToken(data.token);
       setUser(data.user);
       setSelectedApp(null);
-      setStatusMsg(`Signed in as ${data.user.email}`);
-    } catch {
-      setErrorMsg(`Control Plane not reachable at ${CONTROL_PLANE_URL}`);
+      succeed(`Signed in as ${data.user.email}`);
+    } catch (err) {
+      fail(err, "Sign-in failed");
     }
   };
 
-  const deployFiles = async (slug: string, files: Record<string, string>) => {
-    setErrorMsg("");
-    setStatusMsg(`Deploying ${slug}...`);
-    const createRes = await api("/v1/apps", {
-      method: "POST",
-      body: JSON.stringify({ name: slug }),
-    });
-    if (!createRes.ok) {
-      setErrorMsg(`Create app failed: ${await createRes.text()}`);
-      return;
+  const createApp = (slug: string) =>
+    apiRequest<{ app: AppSummary }>("/v1/apps", { method: "POST", body: JSON.stringify({ name: slug }) });
+
+  const deployFiles = async (slug: string, files: DeployFiles) => {
+    succeed(`Deploying ${slug}...`);
+    try {
+      const { app } = await createApp(slug);
+      await apiRequest(`/v1/apps/${app.id}/deploy`, {
+        method: "POST",
+        body: JSON.stringify({ files }),
+      });
+      succeed(`Live (Private): ${formatAppUrl(app)}`);
+      setSection("my-apps");
+      await refreshAll();
+    } catch (err) {
+      fail(err, "Deploy failed");
     }
-    const { app } = (await createRes.json()) as { app: AppSummary };
-    const depRes = await api(`/v1/apps/${app.id}/deploy`, {
-      method: "POST",
-      body: JSON.stringify({ files }),
-    });
-    if (!depRes.ok) {
-      const body = await depRes.text();
-      setErrorMsg(`Deploy blocked (${depRes.status}): ${body}`);
-      setStatusMsg("");
-      return;
-    }
-    setStatusMsg(`Live (Private): ${formatAppUrl(app)}`);
-    setSection("my-apps");
-    await refreshAll();
   };
 
   const handleFileList = async (fileList: FileList | null) => {
@@ -202,36 +187,25 @@ export function App() {
     if (fileList.length === 1 && fileList[0]!.name.toLowerCase().endsWith(".zip")) {
       const zipFile = fileList[0]!;
       const slug = newSlug() || zipFile.name.replace(/\.zip$/i, "");
-      setErrorMsg("");
-      setStatusMsg(`Uploading ${zipFile.name}...`);
-      const createRes = await api("/v1/apps", { method: "POST", body: JSON.stringify({ name: slug }) });
-      if (!createRes.ok) {
-        setErrorMsg(`Create app failed: ${await createRes.text()}`);
-        return;
+      succeed(`Uploading ${zipFile.name}...`);
+      try {
+        const { app } = await createApp(slug);
+        await apiRequest(`/v1/apps/${app.id}/deploy-zip`, {
+          method: "POST",
+          headers: { "Content-Type": "application/zip" },
+          body: await zipFile.arrayBuffer(),
+        });
+        succeed(`Live (Private): ${formatAppUrl(app)}`);
+        setSection("my-apps");
+        await refreshAll();
+      } catch (err) {
+        fail(err, "Zip deploy failed");
       }
-      const { app } = (await createRes.json()) as { app: AppSummary };
-      const buf = await zipFile.arrayBuffer();
-      const depRes = await fetch(`${CONTROL_PLANE_URL}/v1/apps/${app.id}/deploy-zip`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${token()}`,
-          "Content-Type": "application/zip",
-        },
-        body: buf,
-      });
-      if (!depRes.ok) {
-        setErrorMsg(`Zip deploy failed (${depRes.status}): ${await depRes.text()}`);
-        setStatusMsg("");
-        return;
-      }
-      setStatusMsg(`Live (Private): ${formatAppUrl(app)}`);
-      setSection("my-apps");
-      await refreshAll();
       return;
     }
 
     // 2. Folder upload (webkitdirectory) or multi-file drop
-    const files: Record<string, string> = {};
+    const files: DeployFiles = {};
     const skipSegs = new Set([".git", "node_modules", ".turbo", ".easier-dev", ".venv"]);
     for (const file of Array.from(fileList)) {
       const relRaw = (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
@@ -240,7 +214,7 @@ export function App() {
       if (file.name === ".env" || file.name.startsWith(".env.local") || file.name.endsWith(".local")) continue;
       const relPath = parts.length > 1 ? parts.slice(1).join("/") : file.name;
       const key = fileList.length === 1 && file.name.endsWith(".html") ? "index.html" : relPath;
-      files[key] = await file.text();
+      files[key] = await encodeFile(file);
     }
     await deployFiles(newSlug() || "my-prototype", files);
   };
@@ -250,81 +224,114 @@ export function App() {
     if (!repoUrl) return;
     const inferredSlug = repoUrl.replace(/\/$/, "").split("/").pop()?.replace(/\.git$/, "") || "github-app";
     const slug = newSlug() === "team-kpi-pulse" ? inferredSlug : newSlug();
-    setErrorMsg("");
-    setStatusMsg(`Cloning & deploying ${repoUrl}...`);
-    const createRes = await api("/v1/apps", { method: "POST", body: JSON.stringify({ name: slug }) });
-    if (!createRes.ok) {
-      setErrorMsg(`Create app failed: ${await createRes.text()}`);
-      return;
+    succeed(`Cloning & deploying ${repoUrl}...`);
+    try {
+      const { app } = await createApp(slug);
+      await apiRequest(`/v1/apps/${app.id}/deploy-github`, {
+        method: "POST",
+        body: JSON.stringify({ repo_url: repoUrl }),
+      });
+      setGithubUrl("");
+      succeed(`Live from GitHub (Private): ${formatAppUrl(app)}`);
+      await refreshAll();
+    } catch (err) {
+      fail(err, "GitHub deploy failed");
     }
-    const { app } = (await createRes.json()) as { app: AppSummary };
-    const depRes = await api(`/v1/apps/${app.id}/deploy-github`, {
-      method: "POST",
-      body: JSON.stringify({ repo_url: repoUrl }),
-    });
-    if (!depRes.ok) {
-      setErrorMsg(`GitHub deploy failed (${depRes.status}): ${await depRes.text()}`);
-      setStatusMsg("");
-      return;
-    }
-    setGithubUrl("");
-    setStatusMsg(`Live from GitHub (Private): ${formatAppUrl(app)}`);
-    await refreshAll();
   };
 
+  const updateShares = (app: AppSummary, body: Record<string, unknown>) =>
+    apiRequest<{ status?: string }>(`/v1/apps/${app.id}/shares`, { method: "PUT", body: JSON.stringify(body) });
+
   const updateVisibility = async (app: AppSummary, visibility: Visibility) => {
-    await api(`/v1/apps/${app.id}/shares`, {
-      method: "PUT",
-      body: JSON.stringify({ visibility }),
-    });
-    setStatusMsg(`Updated ${app.slug} access to ${visibility}`);
+    try {
+      const res = await updateShares(app, { visibility });
+      succeed(
+        res.status === "approval_required"
+          ? `Approval requested to change ${app.slug} access to ${visibility}`
+          : `Updated ${app.slug} access to ${visibility}`,
+      );
+    } catch (err) {
+      fail(err, `Could not change ${app.slug} access`);
+    }
     await refreshAll();
   };
 
   const addGrant = async (app: AppSummary) => {
     const email = inviteEmail().trim();
     if (!email) return;
-    await api(`/v1/apps/${app.id}/shares`, {
-      method: "PUT",
-      body: JSON.stringify({ grant: { email, role: inviteRole() } }),
-    });
-    setInviteEmail("");
-    setStatusMsg(`Shared ${app.slug} with ${email} (${inviteRole()})`);
-    await refreshAll();
+    try {
+      const res = await updateShares(app, { grant: { email, role: inviteRole() } });
+      setInviteEmail("");
+      succeed(
+        res.status === "approval_required"
+          ? `Approval requested to share ${app.slug} with ${email}`
+          : `Shared ${app.slug} with ${email} (${inviteRole()})`,
+      );
+      await refreshAll();
+    } catch (err) {
+      fail(err, `Could not share ${app.slug}`);
+    }
   };
 
   const removeGrant = async (app: AppSummary, email: string) => {
-    await api(`/v1/apps/${app.id}/shares`, {
-      method: "PUT",
-      body: JSON.stringify({ remove_email: email }),
-    });
-    setStatusMsg(`Revoked ${email} from ${app.slug} (IAP synced)`);
-    await refreshAll();
+    try {
+      await updateShares(app, { remove_email: email });
+      succeed(`Revoked ${email} from ${app.slug} (IAP synced)`);
+      await refreshAll();
+    } catch (err) {
+      fail(err, `Could not revoke ${email}`);
+    }
   };
 
   const toggleQuarantine = async (app: AppSummary) => {
     const action = app.state === "quarantined" ? "resume" : "quarantine";
-    await api(`/v1/apps/${app.id}/${action}`, { method: "POST" });
-    setStatusMsg(`${app.slug} is now ${action === "quarantine" ? "quarantined" : "active"}`);
-    await refreshAll();
+    try {
+      await apiRequest(`/v1/apps/${app.id}/${action}`, { method: "POST" });
+      succeed(`${app.slug} is now ${action === "quarantine" ? "quarantined" : "active"}`);
+      await refreshAll();
+    } catch (err) {
+      fail(err, `Could not ${action} ${app.slug}`);
+    }
   };
 
   const deleteApp = async (app: AppSummary) => {
-    const res = await api(`/v1/apps/${app.id}`, { method: "DELETE" });
-    if (res.ok) {
+    try {
+      await apiRequest(`/v1/apps/${app.id}`, { method: "DELETE" });
       if (selectedApp()?.id === app.id) setSelectedApp(null);
-      setStatusMsg(`Deleted ${app.slug} (removed from Go IAP)`);
+      succeed(`Deleted ${app.slug} (removed from Go IAP)`);
       await refreshAll();
+    } catch (err) {
+      fail(err, `Could not delete ${app.slug}`);
     }
   };
 
   const decideApproval = async (apr: ApprovalSummary, decision: "approved" | "denied", role: "user" | "editor" = "user") => {
-    await api(`/v1/approvals/${apr.id}/decide`, {
-      method: "POST",
-      body: JSON.stringify({ decision, role }),
-    });
-    setStatusMsg(`${decision === "approved" ? "Approved" : "Denied"} ${apr.action_kind} for ${apr.app_slug}`);
-    await refreshAll();
+    try {
+      await apiRequest(`/v1/approvals/${apr.id}/decide`, {
+        method: "POST",
+        body: JSON.stringify({ decision, role }),
+      });
+      succeed(`${decision === "approved" ? "Approved" : "Denied"} ${apr.action_kind} for ${apr.app_slug}`);
+      await refreshAll();
+    } catch (err) {
+      fail(err, "Approval failed");
+    }
+  };
+
+  const createToken = async (kind: "cli" | "agent") => {
+    try {
+      const data = await apiRequest<{ token: string }>(kind === "cli" ? "/v1/auth/cli-tokens" : "/v1/auth/agent-tokens", {
+        method: "POST",
+      });
+      setAgentToken({ kind, token: data.token });
+    } catch (err) {
+      fail(err, "Could not create token");
+    }
+  };
+
+  const copyText = (text: string, label: string) => {
+    void navigator.clipboard?.writeText(text);
+    succeed(`Copied ${label}`);
   };
 
   return (
@@ -387,13 +394,23 @@ export function App() {
                   <div style={{ "font-size": "0.74rem", color: "var(--text-dim)" }}>@{u().org_domain}</div>
                 </div>
               </div>
-              <button
-                class="btn btn-ghost"
-                style={{ width: "100%", "font-size": "0.78rem" }}
-                onClick={() => void signIn(u().email === "alice@acme.com" ? "bob@acme.com" : "alice@acme.com")}
-              >
-                Switch to {u().email === "alice@acme.com" ? "bob@acme.com" : "alice@acme.com"}
-              </button>
+              <Show when={import.meta.env.DEV}>
+                <button
+                  class="btn btn-ghost"
+                  style={{ width: "100%", "font-size": "0.78rem" }}
+                  onClick={() => void signIn(u().email === "alice@acme.com" ? "bob@acme.com" : "alice@acme.com")}
+                >
+                  Switch to {u().email === "alice@acme.com" ? "bob@acme.com" : "alice@acme.com"}
+                </button>
+              </Show>
+              <div style={{ display: "flex", gap: "0.4rem" }}>
+                <button class="btn btn-ghost" style={{ flex: 1, "font-size": "0.78rem" }} onClick={() => void createToken("cli")}>
+                  CLI token
+                </button>
+                <button class="btn btn-ghost" style={{ flex: 1, "font-size": "0.78rem" }} onClick={() => void createToken("agent")}>
+                  Agent token
+                </button>
+              </div>
             </div>
           </aside>
 
@@ -487,11 +504,11 @@ export function App() {
             </Show>
 
             <Show when={section() === "connectors"}>
-              <ConnectorsView token={token()} onNotify={(m) => setStatusMsg(m)} />
+              <ConnectorsView onNotify={succeed} />
             </Show>
 
             <Show when={section() === "environments"}>
-              <EnvironmentsView token={token()} onNotify={(m) => setStatusMsg(m)} />
+              <EnvironmentsView onNotify={succeed} />
             </Show>
 
             <Show when={section() === "my-apps" || section() === "shared"}>
@@ -569,11 +586,10 @@ export function App() {
                 {(app) => (
                   <AppDetail
                     app={app()}
-                    token={token()}
                     onClose={() => setSelectedApp(null)}
                     onShare={() => setSharingApp(app())}
                     onMutated={async (msg) => {
-                      setStatusMsg(msg);
+                      succeed(msg);
                       await refreshAll();
                     }}
                   />
@@ -716,14 +732,58 @@ export function App() {
                   <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center" }}>
                     <button
                       class="btn btn-ghost"
-                      onClick={() => {
-                        void navigator.clipboard?.writeText(formatAppUrl(app()));
-                        setStatusMsg(`Copied ${formatAppUrl(app())}`);
-                      }}
+                      onClick={() => copyText(formatAppUrl(app()), formatAppUrl(app()))}
                     >
                       Copy link
                     </button>
                     <button class="btn btn-primary" onClick={() => setSharingApp(null)}>
+                      Done
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </Show>
+
+          <Show when={agentToken()}>
+            {(tok) => (
+              <div class="modal-backdrop" onClick={(e) => { if (e.target === e.currentTarget) setAgentToken(null); }}>
+                <div class="modal">
+                  <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center", "margin-bottom": "0.75rem" }}>
+                    <h2 style={{ margin: 0, "font-size": "1.18rem" }}>{tok().kind === "cli" ? "CLI token" : "Agent token"}</h2>
+                    <button class="btn btn-ghost" style={{ padding: "0.25rem 0.55rem" }} onClick={() => setAgentToken(null)}>
+                      ✕
+                    </button>
+                  </div>
+                  <p style={{ margin: "0 0 0.85rem", color: "var(--text-muted)", "font-size": "0.85rem" }}>
+                    {tok().kind === "cli" ? (
+                      <>Shown only once. Acts as you in the <code>easier</code> CLI — keep it private.</>
+                    ) : (
+                      <>
+                        Shown only once. Use as <code>EASIER_AGENT_TOKEN</code> for <code>easier-sh-mcp</code>. Agents can deploy, but sharing
+                        changes need your approval and they can't set secrets or delete apps.
+                      </>
+                    )}
+                  </p>
+                  <div style={{ display: "grid", gap: "0.5rem", "margin-bottom": "1.25rem" }}>
+                    <For
+                      each={[
+                        tok().token,
+                        tok().kind === "cli" ? `easier login --token ${tok().token}` : `EASIER_AGENT_TOKEN=${tok().token}`,
+                      ]}
+                    >
+                      {(text, i) => (
+                        <div style={{ display: "flex", gap: "0.5rem" }}>
+                          <input class="input" style={{ flex: 1, "font-family": "ui-monospace, monospace", "font-size": "0.8rem" }} value={text} readOnly onFocus={(e) => e.currentTarget.select()} />
+                          <button class="btn btn-ghost" onClick={() => copyText(text, i() === 0 ? "token" : tok().kind === "cli" ? "login command" : "env line")}>
+                            Copy
+                          </button>
+                        </div>
+                      )}
+                    </For>
+                  </div>
+                  <div style={{ display: "flex", "justify-content": "flex-end" }}>
+                    <button class="btn btn-primary" onClick={() => setAgentToken(null)}>
                       Done
                     </button>
                   </div>
