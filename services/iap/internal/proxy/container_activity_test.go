@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bufio"
+	"context"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -44,18 +45,22 @@ func TestContainerRequestsAreActivityButEasierPathsAreNot(t *testing.T) {
 	if snap := tracker.Snapshot(); len(snap) != 0 {
 		t.Fatalf("an /__easier/ path counted: %+v", snap)
 	}
-	// An anonymous visitor of a public app: activity, but not authenticated.
-	if got := send(srv, http.MethodGet, "/", nil); got.Code != http.StatusOK {
+	// An anonymous visitor of a public app: activity, but not authenticated; a page load and an API call.
+	if got := send(srv, http.MethodGet, "/", http.Header{"Accept": {"text/html"}}); got.Code != http.StatusOK {
 		t.Fatalf("GET / answered %d", got.Code)
 	}
+	if got := send(srv, http.MethodPost, "/api", nil); got.Code != http.StatusOK {
+		t.Fatalf("POST /api answered %d", got.Code)
+	}
 	a, ok := tracker.Snapshot()["app_c"]
-	if !ok || a.InFlight != 0 || a.MsSinceLastAuthenticatedRequest != nil {
-		t.Fatalf("after an anonymous request: %+v (listed %v)", a, ok)
+	if !ok || a.InFlight != 0 || a.MsSinceLastAuthenticatedRequest != nil ||
+		a.Requests[activity.Browser] != 1 || a.Requests[activity.API] != 1 {
+		t.Fatalf("after anonymous requests: %+v (listed %v)", a, ok)
 	}
 	// Cron, webhook and session requests reach dispatchApp as authenticated.
 	route, _ := srv.store.RouteForHost("c-app.localhost")
 	rec := httptest.NewRecorder()
-	srv.dispatchApp(rec, httptest.NewRequest(http.MethodPost, "http://c-app.localhost/cron", nil), route, true)
+	srv.dispatchApp(rec, httptest.NewRequest(http.MethodPost, "http://c-app.localhost/cron", nil), route, activity.Cron, true)
 	if a := tracker.Snapshot()["app_c"]; a.MsSinceLastAuthenticatedRequest == nil {
 		t.Fatalf("after an authenticated request: %+v", a)
 	}
@@ -65,7 +70,7 @@ func TestPagesOfAContainerAppThatIsntServingStillCountAsRequests(t *testing.T) {
 	srv, tracker := trackedContainerServer(t, "127.0.0.1:1")
 	route, _ := srv.store.RouteForHost("c-app.localhost")
 	route.ContainerState = "updating"
-	srv.dispatchApp(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "http://c-app.localhost/", nil), route, false)
+	srv.dispatchApp(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "http://c-app.localhost/", nil), route, activity.API, false)
 	if _, ok := tracker.Snapshot()["app_c"]; !ok {
 		t.Fatal("a request to an updating app is still someone using it")
 	}
@@ -102,6 +107,16 @@ func TestUpgradedConnectionsAreInFlightUntilClosed(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	if a := tracker.Snapshot()["app_c"]; a.InFlight != 1 {
 		t.Fatalf("open WebSocket: %+v", a)
+	}
+	// The HTTP server's Shutdown doesn't wait for hijacked connections: the WebSocket is still in flight after it.
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	iap.Config.SetKeepAlivesEnabled(false)
+	if err := iap.Config.Shutdown(shutdownCtx); err != nil {
+		t.Fatalf("shutdown: %v", err)
+	}
+	if n := tracker.InFlight(); n != 1 {
+		t.Fatalf("in flight after Shutdown: %d", n)
 	}
 	_ = conn.Close()
 	<-closed

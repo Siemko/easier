@@ -3,6 +3,7 @@ package activity
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -23,7 +24,7 @@ func newTestTracker() (*Tracker, *clock) {
 
 func TestTrackerCountsRequestsInFlightUntilTheyEnd(t *testing.T) {
 	tr, c := newTestTracker()
-	done := tr.Begin("app_a", false)
+	done := tr.Begin("app_a", API, false)
 	c.t = c.t.Add(90 * time.Second)
 	got := tr.Snapshot()["app_a"]
 	if got.InFlight != 1 || got.MsSinceLastRequest != 90_000 || got.MsSinceLastAuthenticatedRequest != nil {
@@ -41,9 +42,9 @@ func TestTrackerCountsRequestsInFlightUntilTheyEnd(t *testing.T) {
 
 func TestTrackerReportsAuthenticatedRequestsSeparately(t *testing.T) {
 	tr, c := newTestTracker()
-	tr.Begin("app_a", true)()
+	tr.Begin("app_a", API, true)()
 	c.t = c.t.Add(time.Minute)
-	tr.Begin("app_a", false)()
+	tr.Begin("app_a", API, false)()
 	c.t = c.t.Add(time.Minute)
 	got := tr.Snapshot()["app_a"]
 	if got.MsSinceLastRequest != 60_000 || got.MsSinceLastAuthenticatedRequest == nil ||
@@ -54,10 +55,10 @@ func TestTrackerReportsAuthenticatedRequestsSeparately(t *testing.T) {
 
 func TestSnapshotListsAppsOfTheLastTwoIdleWindowsOrInFlight(t *testing.T) {
 	tr, c := newTestTracker()
-	tr.Begin("old", true)()
-	tr.Begin("open", false) // e.g. a WebSocket open for hours
+	tr.Begin("old", Cron, true)()
+	tr.Begin("open", API, false) // e.g. a WebSocket open for hours
 	c.t = c.t.Add(Window - time.Second)
-	tr.Begin("recent", false)()
+	tr.Begin("recent", Browser, false)()
 	if got := tr.Snapshot(); len(got) != 3 {
 		t.Fatalf("within the window: %+v", got)
 	}
@@ -89,7 +90,7 @@ func TestReporterSendsAfterRegistrationWithMonotonicSeqAndSaysBye(t *testing.T) 
 	}))
 	defer cp.Close()
 	tr := NewTracker()
-	tr.Begin("app_a", true)()
+	tr.Begin("app_a", API, true)()
 	r := &Reporter{ControlPlaneURL: cp.URL + "/", EnvID: "env_1", Token: "tok", TaskARN: "arn:aws:ecs:eu-west-1:1:task/c/abc", Tracker: tr}
 	registered := make(chan struct{})
 	ctx, cancel := context.WithCancel(context.Background())
@@ -146,6 +147,99 @@ func TestReporterReportsRejections(t *testing.T) {
 	r := &Reporter{ControlPlaneURL: cp.URL, EnvID: "e", TaskARN: "arn", Tracker: NewTracker()}
 	if err := r.Send(context.Background(), false); err == nil {
 		t.Fatal("a 409 must be an error")
+	}
+}
+
+func TestRequestClassesAreCountedPerReportPeriodWithTheFirstRequest(t *testing.T) {
+	tr, c := newTestTracker()
+	tr.Begin("app_a", Webhook, true)()
+	c.t = c.t.Add(time.Second)
+	tr.Begin("app_a", Browser, false)()
+	tr.Begin("app_a", Browser, false)()
+	c.t = c.t.Add(time.Second)
+	got := tr.Snapshot()["app_a"]
+	if got.Requests[Webhook] != 1 || got.Requests[Browser] != 2 || got.FirstRequest == nil ||
+		*got.FirstRequest != (FirstRequest{Class: Webhook, MsSince: 2_000}) {
+		t.Fatalf("first period: %+v first=%+v", got, got.FirstRequest)
+	}
+	// A new period: no requests since.
+	if again := tr.Snapshot()["app_a"]; again.Requests != nil || again.FirstRequest != nil {
+		t.Fatalf("second period: %+v", again)
+	}
+	// An undelivered report's counts go back into the period.
+	tr.Begin("app_a", API, false)()
+	undelivered := tr.Snapshot()
+	c.t = c.t.Add(time.Second)
+	tr.Begin("app_a", Cron, true)()
+	tr.Requeue(undelivered)
+	got = tr.Snapshot()["app_a"]
+	if got.Requests[API] != 1 || got.Requests[Cron] != 1 || got.FirstRequest.Class != API {
+		t.Fatalf("after a requeue: %+v first=%+v", got, got.FirstRequest)
+	}
+}
+
+func TestClassOf(t *testing.T) {
+	for _, tc := range []struct {
+		method, accept string
+		want           Class
+	}{
+		{http.MethodGet, "text/html,application/xhtml+xml", Browser},
+		{http.MethodHead, "text/html", Browser},
+		{http.MethodGet, "application/json", API},
+		{http.MethodPost, "text/html", API},
+	} {
+		r := httptest.NewRequest(tc.method, "/", nil)
+		r.Header.Set("Accept", tc.accept)
+		if got := ClassOf(r); got != tc.want {
+			t.Errorf("%s %s: %s, want %s", tc.method, tc.accept, got, tc.want)
+		}
+	}
+}
+
+func TestWaitIdleWaitsForRequestsInFlight(t *testing.T) {
+	tr := NewTracker()
+	done := tr.Begin("app_a", API, false)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if tr.WaitIdle(ctx) || tr.InFlight() != 1 {
+		t.Fatal("idle with a request in flight")
+	}
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		done()
+	}()
+	if !tr.WaitIdle(context.Background()) || tr.InFlight() != 0 {
+		t.Fatal("not idle after the request ended")
+	}
+}
+
+func TestNotRegisteredTriggersARegistrationAndCountsAreKept(t *testing.T) {
+	answer := `{"error":"not_registered"}`
+	cp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(answer))
+	}))
+	defer cp.Close()
+	tr := NewTracker()
+	tr.Begin("app_a", Browser, false)()
+	calls := 0
+	r := &Reporter{ControlPlaneURL: cp.URL, EnvID: "e", TaskARN: "arn", Tracker: tr, OnNotRegistered: func() { calls++ }}
+	r.sendLogged(context.Background())
+	var rejected *RejectedError
+	if err := r.Send(context.Background(), false); !errors.As(err, &rejected) || rejected.Code != "not_registered" {
+		t.Fatalf("error: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("OnNotRegistered ran %d times", calls)
+	}
+	if got := tr.Snapshot()["app_a"].Requests[Browser]; got != 1 {
+		t.Fatalf("undelivered counts: %d", got)
+	}
+	answer = `{"error":"retired"}`
+	r.sendLogged(context.Background())
+	if calls != 1 {
+		t.Fatal("a retired IAP doesn't re-register")
 	}
 }
 

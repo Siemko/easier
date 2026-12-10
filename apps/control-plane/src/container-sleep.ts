@@ -32,7 +32,14 @@ const TICK_MS = 30_000;
 
 /** Why an app doesn't sleep (stored as `sleep_blocked_by`). */
 export type SleepBlocker =
-  "op_in_progress" | "queued_op" | "hold" | "no_reporters" | "stale_report" | "in_flight" | "recent_request";
+  | "op_in_progress"
+  | "queued_op"
+  | "hold"
+  | "no_reporters"
+  | "unverified_member"
+  | "stale_report"
+  | "in_flight"
+  | "recent_request";
 
 export interface SleepVerdict {
   readonly blocker: SleepBlocker | null;
@@ -75,13 +82,15 @@ export function sleepVerdict(input: {
           ? "hold"
           : members.length === 0
             ? "no_reporters"
-            : members.some((m) => m.last_report_at < now - REPORT_FRESH_MS)
-              ? "stale_report"
-              : activity.some((a) => a.app_id === row.app_id && a.in_flight > 0)
-                ? "in_flight"
-                : window.dueAt > now
-                  ? "recent_request"
-                  : null;
+            : members.some((m) => !m.verified)
+              ? "unverified_member"
+              : members.some((m) => m.last_report_at < now - REPORT_FRESH_MS)
+                ? "stale_report"
+                : activity.some((a) => a.app_id === row.app_id && a.in_flight > 0)
+                  ? "in_flight"
+                  : window.dueAt > now
+                    ? "recent_request"
+                    : null;
   return { blocker, ...window };
 }
 
@@ -120,6 +129,8 @@ export class ContainerSleep {
     private readonly aws: ContainerSleepAws,
     readonly mode: ContainerSleepMode,
     private readonly envId: string,
+    /** The environment's AWS account (the data plane's). */
+    private readonly accountId: string,
     private readonly now: () => number = Date.now,
     private readonly log: (line: string) => void = (line) => console.info(line),
   ) {}
@@ -133,6 +144,51 @@ export class ContainerSleep {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
     await this.ticking;
+  }
+
+  /**
+   * Registers an IAP task of `envId` as a member. Until per-environment data-plane tokens, the shared token doesn't say
+   * which environment an IAP belongs to, so the registration is checked; but serving never depends on AWS answering:
+   * - its ARN must name this environment's account and cluster `easier-<env>` (deterministic: `rejected`);
+   * - ECS must describe it as a running task of the IAP service (`service:easier-<env>-iap`). A conclusive "no"
+   *   (another service's task, STOPPED, unknown to ECS) is `rejected`; a failed lookup registers it `unverified`: it
+   *   blocks sleeps until a later check verifies it (see checkMembers).
+   * `skipped` when sleep is disabled (no membership) or the environment isn't this control plane's container one.
+   */
+  async registerIap(envId: string, taskArn: string): Promise<"ok" | "unverified" | "rejected" | "skipped"> {
+    if (this.mode === "disabled" || envId !== this.envId) return "skipped";
+    const m = /^arn:aws[a-z-]*:ecs:[a-z0-9-]+:(\d{12}):task\/([^/]+)\/[A-Za-z0-9]+$/.exec(taskArn);
+    if (!m || m[1] !== this.accountId || m[2] !== `easier-${envId}`) return "rejected";
+    const found = await this.lookupIap(taskArn);
+    if (found.kind === "not_iap") return "rejected";
+    if (found.kind === "inconclusive") {
+      console.warn(`[container-sleep] can't verify IAP task ${taskArn} (${found.error}); registered unverified`);
+    }
+    await this.store.iapActivity.register(envId, taskArn, this.now(), found.kind === "inconclusive" ? found.error : "");
+    return found.kind === "iap" ? "ok" : "unverified";
+  }
+
+  /** What ECS says about a member's task; any failure to ask is inconclusive. */
+  private async lookupIap(
+    taskArn: string,
+  ): Promise<
+    | { readonly kind: "iap" }
+    | { readonly kind: "not_iap"; readonly reason: string }
+    | { readonly kind: "inconclusive"; readonly error: string }
+  > {
+    try {
+      const { tasks, missing } = await this.aws.describeTasks([taskArn]);
+      if (missing.includes(taskArn)) return { kind: "not_iap", reason: "ECS no longer knows its task" };
+      const task = tasks.find((t) => t.taskArn === taskArn);
+      if (!task) return { kind: "inconclusive", error: "ECS didn't describe the task" };
+      if (task.lastStatus === "STOPPED") return { kind: "not_iap", reason: "ECS reports its task STOPPED" };
+      if (task.group !== `service:easier-${this.envId}-iap`) {
+        return { kind: "not_iap", reason: `its task belongs to ${task.group || "no service"}, not the IAP service` };
+      }
+      return { kind: "iap" };
+    } catch (err) {
+      return { kind: "inconclusive", error: (err as Error).message };
+    }
   }
 
   /** One evaluation pass (not overlapping another). */
@@ -174,7 +230,7 @@ export class ContainerSleep {
       short_idle_since: row.short_idle_since,
     };
     const next = { ...before };
-    let wake: { readonly at: number; readonly by: string } | null = null;
+    let wake: { readonly at: number; readonly by: string; readonly cls: string } | null = null;
     let slept: { readonly windowMs: number } | null = null;
     let detail = "";
 
@@ -185,7 +241,11 @@ export class ContainerSleep {
     } else {
       if (row.slept_at && row.last_request_at > row.slept_at) {
         const by = row.last_authenticated_request_at > row.slept_at ? "authenticated_request" : "request";
-        wake = { at: row.last_request_at, by };
+        // The class of the first request after the would-be sleep (from the members' latest reports; '' if unknown).
+        const first = activity
+          .filter((a) => a.app_id === row.app_id && a.first_request_at > row.slept_at)
+          .sort((a, b) => a.first_request_at - b.first_request_at)[0];
+        wake = { at: row.last_request_at, by, cls: first?.first_request_class ?? "" };
         next.slept_at = 0;
         detail = `a request ${Math.round((row.last_request_at - row.slept_at) / 1000)} s after`;
       } else if (
@@ -194,7 +254,7 @@ export class ContainerSleep {
         row.phase_started_at > row.slept_at &&
         STARTING_OPS.has(row.op_kind)
       ) {
-        wake = { at: row.phase_started_at, by: `op:${row.op_kind}` };
+        wake = { at: row.phase_started_at, by: `op:${row.op_kind}`, cls: "" };
         next.slept_at = 0;
         next.short_idle_since = row.phase_started_at;
         detail = `a ${row.op_kind} started it; 10-minute window until a request`;
@@ -235,9 +295,11 @@ export class ContainerSleep {
       }
       if (wake) {
         await tx.run(
-          "UPDATE container_sleep_shadow SET woke_at = ?, woke_by = ? WHERE app_id = ? AND slept_at = ? AND woke_at = 0",
+          `UPDATE container_sleep_shadow SET woke_at = ?, woke_by = ?, woke_class = ?
+           WHERE app_id = ? AND slept_at = ? AND woke_at = 0`,
           wake.at,
           wake.by,
+          wake.cls,
           row.app_id,
           row.slept_at,
         );
@@ -252,33 +314,35 @@ export class ContainerSleep {
     }
   }
 
-  /** Asks ECS about members silent for over 2 minutes (at most once a minute each); retires those that stopped. */
+  /**
+   * Asks ECS (at most once a minute each) about members silent for over 2 minutes and members not verified yet:
+   * those that stopped, or turn out not to be IAP tasks of this environment, are retired; an unverified one ECS now
+   * confirms is verified. A failed lookup is inconclusive: the member stays, and keeps blocking sleeps.
+   */
   private async checkMembers(): Promise<void> {
     const now = this.now();
     for (const member of await this.store.iapActivity.members(this.envId)) {
-      const heard = Math.max(member.last_report_at, member.registered_at);
-      if (heard >= now - REPORT_FRESH_MS || member.checked_at > now - MEMBER_CHECK_EVERY_MS) continue;
+      const silent = Math.max(member.last_report_at, member.registered_at) < now - REPORT_FRESH_MS;
+      if ((!silent && member.verified) || member.checked_at > now - MEMBER_CHECK_EVERY_MS) continue;
       if (!(await this.store.iapActivity.claimCheck(member, now))) continue;
       const id = member.task_arn.slice(member.task_arn.lastIndexOf("/") + 1);
-      let reason = "";
-      try {
-        const { tasks, missing } = await this.aws.describeTasks([member.task_arn]);
-        const task = tasks.find((t) => t.taskArn === member.task_arn);
-        if (missing.includes(member.task_arn)) reason = "ECS no longer knows its task";
-        else if (task?.lastStatus === "STOPPED") reason = "ECS reports its task STOPPED";
-        else if (!task) throw new Error("ECS didn't describe the task");
-        this.inconclusive.delete(member.task_arn);
-      } catch (err) {
-        // Inconclusive (throttling, access denied, a timeout): the member stays, and keeps blocking sleeps.
+      const found = await this.lookupIap(member.task_arn);
+      if (found.kind === "inconclusive") {
+        if (!member.verified) await this.store.iapActivity.setVerifyError(member.task_arn, found.error);
         if (!this.inconclusive.has(member.task_arn)) {
           this.inconclusive.add(member.task_arn);
-          this.log(`[container-sleep] IAP ${id}: silent, and ECS lookup failed (${(err as Error).message}); kept`);
+          const what = member.verified ? "silent" : "not verified yet";
+          this.log(`[container-sleep] IAP ${id}: ${what}, and ECS lookup failed (${found.error}); kept`);
         }
         continue;
       }
-      if (!reason) continue;
-      if (await this.store.iapActivity.retire(member.task_arn, reason, now)) {
-        this.log(`[container-sleep] IAP ${id}: retired (${reason})`);
+      this.inconclusive.delete(member.task_arn);
+      if (found.kind === "not_iap") {
+        if (await this.store.iapActivity.retire(member.task_arn, found.reason, now)) {
+          this.log(`[container-sleep] IAP ${id}: retired (${found.reason})`);
+        }
+      } else if (!member.verified && (await this.store.iapActivity.markVerified(member.task_arn))) {
+        this.log(`[container-sleep] IAP ${id}: verified (a running task of the IAP service)`);
       }
     }
   }

@@ -75,6 +75,41 @@ func TestStreamOnceSendsTheTaskARNAndSignalsAcceptedStreams(t *testing.T) {
 	}
 }
 
+func TestReconnectEndsTheStreamSoTheNextConnectionRegistersAgain(t *testing.T) {
+	var mu gosync.Mutex
+	connections := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		connections++
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done() // a long-lived stream
+	}))
+	defer srv.Close()
+	reconnect := make(chan struct{}, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go RunLoop(ctx, srv.URL, "env_1", "", state.NewStore(), Options{TaskARN: "arn", Reconnect: reconnect})
+	count := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return connections
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for count() < 1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	reconnect <- struct{}{}
+	for count() < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if count() != 2 {
+		t.Fatalf("connections: %d", count())
+	}
+}
+
 func TestStreamOnceReportsNotConnectedOnBadStatus(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "nope", http.StatusUnauthorized)

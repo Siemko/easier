@@ -348,6 +348,20 @@ export async function migrate(db: DbAdapter, options: { readonly defaultEnvId: s
     );
     CREATE INDEX IF NOT EXISTS container_sleep_shadow_app_idx ON container_sleep_shadow (app_id, slept_at);
   `);
+  // A `bye` with requests still in flight (the member stays until ECS reports its task STOPPED); reports from a retired
+  // member (a live IAP outside the membership); requests by class since the member's previous report, and the first
+  // of them; the class of the request that ended a would-be sleep.
+  await ensureColumn(db, "iap_members", "bye_at", "BIGINT NOT NULL DEFAULT 0");
+  // 0 while ECS couldn't confirm the member is an IAP task (its lookup failed); it blocks sleeps until verified.
+  await ensureColumn(db, "iap_members", "verified", "INTEGER NOT NULL DEFAULT 1");
+  await ensureColumn(db, "iap_members", "verify_error", "TEXT NOT NULL DEFAULT ''");
+  await ensureColumn(db, "iap_members", "retired_reports", "BIGINT NOT NULL DEFAULT 0");
+  await ensureColumn(db, "iap_members", "last_retired_report_at", "BIGINT NOT NULL DEFAULT 0");
+  for (const col of ["requests_browser", "requests_api", "requests_webhook", "requests_cron", "first_request_at"]) {
+    await ensureColumn(db, "iap_activity", col, "BIGINT NOT NULL DEFAULT 0");
+  }
+  await ensureColumn(db, "iap_activity", "first_request_class", "TEXT NOT NULL DEFAULT ''");
+  await ensureColumn(db, "container_sleep_shadow", "woke_class", "TEXT NOT NULL DEFAULT ''");
   // The last request (any, and authenticated) the IAPs reported, only ever moving forward; the pending confirmation of
   // a sleep decision; what blocks sleep; since when the app is asleep (in shadow mode: would be); and, after an op
   // started a (would-be) sleeping app, that op's completion (the 10-minute window applies until a request).

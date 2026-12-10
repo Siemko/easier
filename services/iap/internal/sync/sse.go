@@ -25,11 +25,25 @@ type Options struct {
 	TaskARN string
 	// OnConnected runs each time the control plane accepted the stream (so it registered the IAP).
 	OnConnected func()
+	// Reconnect ends the current stream, so the next connection registers the IAP again.
+	Reconnect <-chan struct{}
 }
 
 func RunLoop(ctx context.Context, controlPlaneURL, envID, bearerToken string, store *state.Store, opts Options) {
 	connect := func(ctx context.Context) (bool, error) {
-		return streamOnce(ctx, controlPlaneURL, envID, bearerToken, store, opts)
+		conn, cancel := context.WithCancel(ctx)
+		defer cancel()
+		if opts.Reconnect != nil {
+			go func() {
+				select {
+				case <-opts.Reconnect:
+					log.Printf("[iap-sse] reconnecting to register again")
+					cancel()
+				case <-conn.Done():
+				}
+			}()
+		}
+		return streamOnce(conn, controlPlaneURL, envID, bearerToken, store, opts)
 	}
 	runLoop(ctx, connect, sleepCtx)
 }

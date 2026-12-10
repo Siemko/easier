@@ -414,27 +414,57 @@ start/stop safety rules are unchanged throughout.
 
 ### 6.4 IAP membership and activity reports
 
-**Membership** (who must report before anything sleeps):
+**Membership** (who must report before anything sleeps; it exists only while `ContainerSleep` isn't `disabled`):
 - An IAP **registers** when it connects to the CP's stream, with its ECS task ARN (from the task metadata endpoint
-  `ECS_CONTAINER_METADATA_URI_V4`, sent as `X-Easier-Iap-Task`), before it receives routes or serves anything. An IAP
-  outside ECS (local development) neither registers nor reports.
-- It is **retired** only after a `bye` (graceful shutdown), or when ECS reports its task STOPPED (or no longer
-  knows it: `MISSING`). The CP checks members that have been silent for over 2 minutes with `DescribeTasks`, at most
-  once a minute. A lookup that fails (throttling, access denied, a timeout) is **inconclusive**: the member is never
-  retired on it and keeps blocking sleeps (`stale_report`).
+  `ECS_CONTAINER_METADATA_URI_V4`, sent as `X-Easier-Iap-Task`), before it receives routes or serves anything.
+  - In production the header is **required**: the stream answers 400 without a valid one. The IAP **fails closed**:
+    in production or on ECS, it exits if 5 metadata lookups fail. Only local development streams without (and
+    neither registers nor reports).
+  - **Verified**, because until per-environment data-plane tokens (item 7) the shared token doesn't say which
+    environment an IAP belongs to. **Serving never depends on AWS answering**: only deterministic mismatches and
+    conclusive answers refuse the stream (no routes).
+    - **Deterministic**: the ARN's cluster must be `easier-<env>` of the stream's path, in every mode, and its
+      account the environment's (403). A missing or malformed header in production gets 400.
+    - **Conclusive** "not an IAP task of this environment": `DescribeTasks` shows another service's task (e.g. an
+      app task), a STOPPED task, or `MISSING` (403).
+    - **Inconclusive** (the lookup is denied, throttled or times out): the stream is served, and the IAP registers
+      **unverified**, with the error. An unverified member blocks every sleep of its environment
+      (`sleep_blocked_by = unverified_member`). The CP re-checks it in the background, at most once a minute, until
+      ECS confirms a running task of the IAP service (`service:easier-<env>-iap`: verified), or shows it stopped or
+      not an IAP task (retired).
+
+    Reports and `bye` count only for a member of the same environment (409 `not_registered` otherwise).
+  - A report answered 409 `not_registered` makes the IAP reconnect its stream, which registers it again.
+- It is **retired** only by ECS, a drained `bye`, or an operator:
+  - ECS reports its task STOPPED, no longer knows it (`MISSING`), or shows it isn't an IAP task of the environment.
+    The CP checks members that have been silent for over 2 minutes, and unverified ones, with `DescribeTasks`, at most
+    once a minute each. A lookup that fails (throttling, access denied, a
+    timeout) is **inconclusive**: the member is never retired on it and keeps blocking sleeps (`stale_report`).
+  - A `bye` (graceful shutdown) retires it only when it reports **nothing in flight**. The IAP waits up to 12 s after
+    its HTTP server's `Shutdown` for upgraded connections, which `Shutdown` doesn't wait for. A `bye` with requests
+    still in flight leaves the member (`bye_at` set, blocking sleeps) until ECS reports the task STOPPED.
+  - An operator retires a ghost member with `scripts/ops/iap-retire.ts`: one whose task is gone, but a forgotten task
+    is denied by the tag condition instead of answering `MISSING`. The tool refuses a member that reported in the last
+    2 minutes, and records `iap.member.retired` in the audit log under `env:<env>`.
 - A silent IAP whose task still runs **blocks every sleep** (`sleep_blocked_by = stale_report`). No members, or no
-  fresh reports, never authorize a sleep.
+  fresh reports, never authorize a sleep. Members are never deleted for being silent; retired ones are pruned a day
+  after.
+- **A retired member that still reports** gets 409 `retired`, is logged at warn on both sides every time, and is
+  counted (`retired_reports`, `last_retired_report_at`). Step 3 must treat it as blocking.
 - IAM (data-plane stack): a **separate** env-role statement, `ecs:DescribeTasks` only (no `StopTask`), on
   `task/easier-<env>/*`, with `ArnEquals ecs:cluster` and `aws:ResourceTag/easier:component = iap`. The app-task
-  statement (`DescribeTasks` + `StopTask`, tag `easier-app-id`) is not widened. The IAP service tags its tasks:
-  `Tags` with `easier:component=iap`, `PropagateTags: SERVICE`, `EnableECSManagedTags: true`, all updated in place.
-  Tasks get the tag when they are replaced, i.e. with the IAP deploy of rollout step 1.
+  statement (`DescribeTasks` + `StopTask`, tag `easier-app-id`) is not widened; an app task it describes fails the
+  group check. The IAP service tags its tasks: `Tags` with `easier:component=iap`, `PropagateTags: SERVICE`,
+  `EnableECSManagedTags: true`, all updated in place. Tasks get the tag when they are replaced, i.e. with the IAP
+  deploy of rollout step 1.
 
-**Reports**: `POST /v1/dataplane/environments/:env/activity` (data-plane token), sent at IAP startup, then every 60
-s, and once more with `bye: true` on graceful shutdown:
+**Reports**: `POST /v1/dataplane/environments/:env/activity` (data-plane token), sent once the stream was accepted,
+then every 60 s, and once more with `bye: true` on graceful shutdown. While sleep is disabled they are acknowledged
+(204) and dropped.
 
 ```
-{task_arn, seq, bye, apps: {app_id: {ms_since_last_request, ms_since_last_authenticated_request, in_flight}}}
+{task_arn, seq, bye, apps: {app_id: {ms_since_last_request, ms_since_last_authenticated_request, in_flight,
+                                     requests: {browser, api, webhook, cron}, first_request: {class, ms_since}}}}
 ```
 
 - **Cumulative snapshot**: it lists every app with a request in the last two idle windows (120 minutes) or anything
@@ -445,12 +475,19 @@ s, and once more with `bye: true` on graceful shutdown:
   a verified webhook signature or a signed cron. It feeds `container_services.last_authenticated_request_at`, which
   the anonymous-slot share (§6.2) needs.
 - `in_flight` counts open requests, including upgraded connections (WebSocket) and streams until they close.
+- `requests` counts requests by class **since the previous report**:
+  - `browser`: GET or HEAD with `Accept: text/html`;
+  - `api`: any other request;
+  - `webhook` and `cron`: those gates.
+
+  `first_request` is the first of them. An undelivered report's counts are carried into the next one. The request
+  that ends a would-be sleep gets its class recorded (`woke_class`).
 - `seq` is monotonic per IAP; the CP rejects a report with `seq` ≤ the stored one.
-- `/__easier/status` polls (§6.7) are not activity.
-- Storage, both carrying `env_id`: `iap_members(task_arn, env_id, registered_at, last_seq, last_report_at,
-  retired_at, …)` and `iap_activity(task_arn, app_id, env_id, received_at, last_request_at,
-  last_authenticated_request_at, in_flight)`, one row per app of the member's latest report. Rows of retired IAPs are
-  pruned. Reports live in the database, so a CP restart loses nothing.
+- `/__easier/*` paths (the status polls of §6.7 included) are not activity.
+- Storage, both carrying `env_id`: `iap_members` (registration, `last_seq`, `last_report_at`, `bye_at`, retirement,
+  reports after retirement) and `iap_activity`. `iap_activity` keeps one row per app of the member's latest report:
+  last request times, in flight, requests by class, first request. Reports live in the database, so a CP restart
+  loses nothing.
 
 ### 6.5 Sleep rule and confirmation
 
@@ -642,18 +679,47 @@ Sleeping costs only EFS storage (≈ $0.33/GB-month, backups ≈ $0.06/GB-month)
    - decision logging with `ContainerSleep = shadow`, for **2–3 days**. Nothing sleeps. The success signal is the
      share of would-be sleeps followed by a request within 10 minutes, each of which would have cost a cold start.
 
-   As built: `ContainerSleep` (control-plane stack) → `EASIER_CONTAINER_SLEEP=disabled|shadow`; registration through
-   `X-Easier-Iap-Task` on the stream request; each would-be sleep is a `container_sleep_shadow` row (`slept_at`,
-   `woke_at`, `woke_by` = `request`, `authenticated_request` or `op:<kind>`). The signal:
+   As built: `ContainerSleep` (control-plane stack) → `EASIER_CONTAINER_SLEEP=disabled|shadow`. Registration goes
+   through `X-Easier-Iap-Task` on the stream request. Each would-be sleep is a `container_sleep_shadow` row:
+   - `slept_at` and `woke_at`;
+   - `woke_by`: `request`, `authenticated_request` or `op:<kind>`;
+   - `woke_class`: `browser`, `api`, `webhook`, `cron`, or `''` when unknown.
+
+   Review queries (Postgres; times are epoch ms):
 
    ```sql
+   -- The success signal: would-be sleeps followed by a request within 10 minutes (each would have cost a cold start).
    SELECT count(*) AS would_sleep,
           sum(CASE WHEN woke_by LIKE '%request' AND woke_at - slept_at <= 600000 THEN 1 ELSE 0 END) AS woken_within_10_min
    FROM container_sleep_shadow;
+
+   -- Would-be sleeps per app and day.
+   SELECT app_id, to_timestamp(slept_at / 1000)::date AS day, count(*) AS sleeps
+   FROM container_sleep_shadow GROUP BY 1, 2 ORDER BY 2, 3 DESC;
+
+   -- Share of app-hours asleep since the shadow started (open sleeps count until now).
+   SELECT sum(COALESCE(NULLIF(woke_at, 0), extract(epoch FROM now()) * 1000) - slept_at) / 3600000.0 AS asleep_hours,
+          (SELECT count(*) FROM container_services) * (extract(epoch FROM now()) * 1000 - min(slept_at)) / 3600000.0
+            AS app_hours
+   FROM container_sleep_shadow;
+
+   -- Median asleep duration (closed sleeps), in minutes.
+   SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY (woke_at - slept_at) / 60000.0) AS median_min
+   FROM container_sleep_shadow WHERE woke_at > 0;
+
+   -- What ends would-be sleeps.
+   SELECT woke_by, woke_class, count(*) FROM container_sleep_shadow WHERE woke_at > 0 GROUP BY 1, 2 ORDER BY 3 DESC;
+
+   -- Live IAPs outside the membership (they would block sleep in step 3).
+   SELECT env_id, task_arn, retired_reason, retired_reports, last_retired_report_at
+   FROM iap_members WHERE retired_reports > 0;
    ```
 2. **Wake path**: route states, the wake endpoint with its limits, the Starting and failed pages, the failed-wake
    retry and cooldown, `container-wake.ts`, and "Run Now"'s wake → wait → POST. Inert until a route says `asleep`.
 3. **Sleep**: the `sleep` op with confirmation, `ContainerSleep=enabled` for the smoke account first, then everyone.
+   Before any sleep, membership is cross-checked against ECS: every RUNNING task of the IAP service
+   (`ListTasks --service-name easier-<env>-iap`) must be a fresh member, and a retired member that still reports
+   blocks too. An IAP that serves without reporting must never let an app sleep.
 4. **`always_on`** (API, owner only).
 
 **Canary additions**:

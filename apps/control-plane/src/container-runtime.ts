@@ -237,6 +237,8 @@ export interface ContainerRuntimeSettings {
   readonly capacity: CapacityLimits;
   readonly writerLock?: ContainerRuntimeConfig["writerLock"];
   readonly sleep?: ContainerSleepMode;
+  /** The environment's AWS account (IAP registrations must name it). */
+  readonly accountId?: string;
 }
 
 export interface ContainerRuntimeOptions {
@@ -393,7 +395,15 @@ export class ContainerRuntime {
     this.log = options.log ?? ((line) => console.info(line));
     this.fastPollLimit = options.fastPollLimit ?? FAST_POLL_LIMIT;
     this.random = options.random ?? Math.random;
-    this.sleep = new ContainerSleep(store, aws, config.sleep ?? "disabled", config.envId, this.now, this.log);
+    this.sleep = new ContainerSleep(
+      store,
+      aws,
+      config.sleep ?? "disabled",
+      config.envId,
+      config.accountId ?? "",
+      this.now,
+      this.log,
+    );
   }
 
   private info(appId: string, message: string): void {

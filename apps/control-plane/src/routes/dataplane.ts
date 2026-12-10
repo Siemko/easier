@@ -1,12 +1,45 @@
 import { readJson } from "../http/body.ts";
 import type { AppContext, AppRouter } from "../http/context.ts";
 import { jsonResponse } from "../http/respond.ts";
-import type { ActivityReport } from "../store/index.ts";
+import { REQUEST_CLASSES, type ActivityLine, type ActivityReport, type RequestClass } from "../store/index.ts";
 
 const TASK_ARN = /^arn:aws[a-z-]*:ecs:[a-z0-9-]+:\d{12}:task\/[A-Za-z0-9_-]{1,255}\/[A-Za-z0-9]{1,64}$/;
 const MAX_REPORTED_APPS = 10_000;
 
 const isCount = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+const isRequestClass = (v: unknown): v is RequestClass => REQUEST_CLASSES.includes(v as RequestClass);
+
+/** One app's line of a report, or null when malformed. */
+function parseLine(raw: unknown): ActivityLine | null {
+  const line = raw as Record<string, unknown> | null;
+  if (!line || typeof line !== "object" || !isCount(line["ms_since_last_request"]) || !isCount(line["in_flight"])) {
+    return null;
+  }
+  const auth = line["ms_since_last_authenticated_request"];
+  if (auth !== undefined && auth !== null && !isCount(auth)) return null;
+  const requests: Partial<Record<RequestClass, number>> = {};
+  const rawRequests = line["requests"];
+  if (rawRequests !== undefined && rawRequests !== null) {
+    if (typeof rawRequests !== "object" || Array.isArray(rawRequests)) return null;
+    for (const [cls, n] of Object.entries(rawRequests)) {
+      if (!isRequestClass(cls) || !isCount(n)) return null;
+      requests[cls] = n;
+    }
+  }
+  const first = line["first_request"] as Record<string, unknown> | null | undefined;
+  if (first !== undefined && first !== null && (!isRequestClass(first["class"]) || !isCount(first["ms_since"]))) {
+    return null;
+  }
+  return {
+    ms_since_last_request: line["ms_since_last_request"],
+    in_flight: line["in_flight"],
+    ...(isCount(auth) ? { ms_since_last_authenticated_request: auth } : {}),
+    requests,
+    ...(first
+      ? { first_request: { class: first["class"] as RequestClass, ms_since: first["ms_since"] as number } }
+      : {}),
+  };
+}
 
 /** A report as the IAP sends it (see services/iap/internal/activity), or null when malformed. */
 function parseReport(body: unknown): ActivityReport | null {
@@ -17,17 +50,11 @@ function parseReport(body: unknown): ActivityReport | null {
   if (typeof apps !== "object" || Array.isArray(apps)) return null;
   const entries = Object.entries(apps as Record<string, unknown>);
   if (entries.length > MAX_REPORTED_APPS) return null;
-  const out: Record<string, ActivityReport["apps"][string]> = {};
+  const out: Record<string, ActivityLine> = {};
   for (const [appId, raw] of entries) {
-    const line = raw as Record<string, unknown> | null;
-    const auth = line?.["ms_since_last_authenticated_request"];
-    if (!line || !isCount(line["ms_since_last_request"]) || !isCount(line["in_flight"])) return null;
-    if (auth !== undefined && auth !== null && !isCount(auth)) return null;
-    out[appId] = {
-      ms_since_last_request: line["ms_since_last_request"],
-      in_flight: line["in_flight"],
-      ...(isCount(auth) ? { ms_since_last_authenticated_request: auth } : {}),
-    };
+    const line = parseLine(raw);
+    if (!line) return null;
+    out[appId] = line;
   }
   return { task_arn: b["task_arn"], seq: b["seq"], bye: b["bye"] === true, apps: out };
 }
@@ -35,25 +62,46 @@ function parseReport(body: unknown): ActivityReport | null {
 /** IAP-facing endpoints, authenticated with EASIER_DATAPLANE_TOKEN. */
 export function registerDataPlaneRoutes(router: AppRouter, { store, sse, containerRuntime }: AppContext): void {
   const now = () => containerRuntime?.now() ?? Date.now();
+  const production = () => process.env["NODE_ENV"] === "production";
+  /** Membership exists only while sleep is evaluated (see ContainerSleep.registerIap). */
+  const membership = () => containerRuntime !== undefined && containerRuntime.sleep.mode !== "disabled";
 
   router.get("/v1/dataplane/environments/:envId/stream", "dataplane", async ({ req, url, params }) => {
     const envId = params["envId"]!;
     const snapshotOnly = url.searchParams.get("oneshot") === "1";
     // An IAP on ECS registers as a member (its activity reports count for sleep decisions) before it gets any route.
-    const task = req.headers.get("x-easier-iap-task");
-    if (task) {
-      if (TASK_ARN.test(task)) await store.iapActivity.register(envId, task, now());
-      else console.warn(`[dataplane] ignoring a malformed X-Easier-Iap-Task: ${task.slice(0, 200)}`);
+    // In production every IAP runs on ECS and must say which task it is; local development runs without.
+    const task = req.headers.get("x-easier-iap-task") ?? "";
+    if (!TASK_ARN.test(task)) {
+      if (production()) return jsonResponse({ error: task ? "invalid_iap_task" : "iap_task_required" }, 400);
+      if (task) console.warn(`[dataplane] ignoring a malformed X-Easier-Iap-Task: ${task.slice(0, 200)}`);
+    } else if (task.split("/")[1] !== `easier-${envId}`) {
+      // The shared token says nothing about the environment: an IAP may only stream (and register) as its own.
+      console.warn(`[dataplane] refused the stream of ${task}: its cluster isn't easier-${envId}`);
+      return jsonResponse({ error: "iap_task_rejected" }, 403);
+    } else if (membership()) {
+      // Serving never waits on AWS: an inconclusive lookup registers the IAP unverified (it blocks sleeps) and streams.
+      const verdict = await containerRuntime!.sleep.registerIap(envId, task);
+      if (verdict === "rejected") {
+        console.warn(`[dataplane] refused the stream of ${task}: not an IAP task of environment ${envId}`);
+        return jsonResponse({ error: "iap_task_rejected" }, 403);
+      }
     }
     return sse.subscribe(envId, () => store.dataplane.snapshot(envId), !snapshotOnly);
   });
 
   // Activity reports of the environment's IAPs (docs/design/4b-ecs-efs.md §6.4): a cumulative snapshot every minute,
-  // and a last one with `bye` on graceful shutdown.
+  // and a last one with `bye` on graceful shutdown. Acknowledged but dropped while sleep is disabled (no membership).
   router.post("/v1/dataplane/environments/:envId/activity", "dataplane", async ({ req, params }) => {
     const report = parseReport(await readJson<Record<string, unknown>>(req, 2 * 1024 * 1024));
     if (!report) return jsonResponse({ error: "invalid_report" }, 400);
-    const outcome = await store.iapActivity.report(params["envId"]!, report, now());
+    if (!membership()) return new Response(null, { status: 204 });
+    const envId = params["envId"]!;
+    const outcome = await store.iapActivity.report(envId, report, now());
+    if (outcome === "retired") {
+      // A live IAP outside the membership: its traffic doesn't count for sleep decisions.
+      console.warn(`[dataplane] WARNING: retired IAP ${report.task_arn} (environment ${envId}) still reports`);
+    }
     return outcome === "ok" ? new Response(null, { status: 204 }) : jsonResponse({ error: outcome }, 409);
   });
 

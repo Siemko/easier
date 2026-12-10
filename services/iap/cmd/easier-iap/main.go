@@ -45,17 +45,22 @@ func requireSecret(name, devDefault string, devMode bool) string {
 	return val
 }
 
-// ecsTaskARN is this task's ARN from the ECS task metadata endpoint ("" outside ECS), retried briefly at startup.
-func ecsTaskARN(ctx context.Context) string {
+// ecsTaskARN is this task's ARN from the ECS task metadata endpoint, retried briefly at startup. Outside ECS (no
+// ECS_CONTAINER_METADATA_URI_V4) it is "" in development; in production, and on ECS, the IAP must register with the
+// control plane (whose sleep decisions count its traffic), so it exits rather than serve unregistered.
+func ecsTaskARN(ctx context.Context, devMode bool) string {
 	client := &http.Client{Timeout: 2 * time.Second}
+	onECS := os.Getenv("ECS_CONTAINER_METADATA_URI_V4") != ""
 	for attempt := 1; ; attempt++ {
 		arn, err := activity.TaskARN(ctx, client)
+		if err == nil && arn == "" && !onECS && !devMode {
+			err = errors.New("ECS_CONTAINER_METADATA_URI_V4 is not set (production IAPs run on ECS)")
+		}
 		if err == nil {
 			return arn
 		}
 		if attempt == 5 || ctx.Err() != nil {
-			log.Printf("easier-iap: no ECS task ARN (%v); not reporting activity, so no container app will sleep", err)
-			return ""
+			log.Fatalf("FATAL: no ECS task ARN, so this IAP can't register with the control plane: %v", err)
 		}
 		time.Sleep(time.Duration(attempt) * time.Second)
 	}
@@ -127,11 +132,24 @@ func main() {
 		}
 		opts := iapsync.Options{}
 		// On ECS, this IAP registers with the control plane and reports activity (for container apps' sleep).
-		if arn := ecsTaskARN(ctx); arn != "" {
+		if arn := ecsTaskARN(ctx, devMode); arn != "" {
 			registered := make(chan struct{})
+			reconnect := make(chan struct{}, 1)
 			var once sync.Once
-			opts = iapsync.Options{TaskARN: arn, OnConnected: func() { once.Do(func() { close(registered) }) }}
-			reporter = &activity.Reporter{ControlPlaneURL: cpURL, EnvID: envID, Token: dpToken, TaskARN: arn, Tracker: tracker}
+			opts = iapsync.Options{
+				TaskARN:     arn,
+				OnConnected: func() { once.Do(func() { close(registered) }) },
+				Reconnect:   reconnect,
+			}
+			reporter = &activity.Reporter{
+				ControlPlaneURL: cpURL, EnvID: envID, Token: dpToken, TaskARN: arn, Tracker: tracker,
+				OnNotRegistered: func() {
+					select {
+					case reconnect <- struct{}{}:
+					default:
+					}
+				},
+			}
 			go reporter.Run(syncCtx, registered, activity.Interval)
 			log.Printf("easier-iap reporting activity as %s", arn)
 		}
@@ -182,6 +200,14 @@ func main() {
 			log.Printf("http shutdown: %v", err)
 		}
 		if reporter != nil {
+			// Shutdown doesn't wait for hijacked connections (WebSockets): give them a while to close, within ECS's
+			// stop timeout. The bye carries what is still in flight; with anything left, the control plane keeps this
+			// IAP a member (blocking sleeps) until ECS reports the task STOPPED.
+			drainCtx, cancelDrain := context.WithTimeout(context.Background(), 12*time.Second)
+			if !tracker.WaitIdle(drainCtx) {
+				log.Printf("easier-iap: %d request(s) still in flight at shutdown", tracker.InFlight())
+			}
+			cancelDrain()
 			byeCtx, cancelBye := context.WithTimeout(context.Background(), 3*time.Second)
 			if err := reporter.Bye(byeCtx); err != nil {
 				log.Printf("activity bye: %v", err)

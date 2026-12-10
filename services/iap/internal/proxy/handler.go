@@ -212,7 +212,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r.Header.Set("X-Easier-App-Id", route.AppID)
 		r.Header.Set("X-Easier-Actor-Type", "cron")
 		r.Header.Set("X-Easier-Cron-Name", cronRule.Name)
-		s.dispatchApp(w, r, route, true)
+		s.dispatchApp(w, r, route, activity.Cron, true)
 		return
 	}
 
@@ -228,7 +228,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		r.Header.Set("X-Easier-App-Id", route.AppID)
 		r.Header.Set("X-Easier-Actor-Type", "webhook")
-		s.dispatchApp(w, r, route, true)
+		s.dispatchApp(w, r, route, activity.Webhook, true)
 		return
 	}
 
@@ -306,15 +306,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.dispatchApp(w, r, route, authedValid)
+	s.dispatchApp(w, r, route, activity.ClassOf(r), authedValid)
 }
 
 // dispatchApp serves a request that passed the IAP's checks; authenticated: with a session, a verified webhook
 // signature or a signed cron (not an anonymous visitor of a public app).
-func (s *Server) dispatchApp(w http.ResponseWriter, r *http.Request, route state.RouteRecord, authenticated bool) {
+func (s *Server) dispatchApp(w http.ResponseWriter, r *http.Request, route state.RouteRecord, class activity.Class, authenticated bool) {
 	if route.RuntimeTier == "container" {
 		if s.cfg.Activity != nil && !strings.HasPrefix(path.Clean("/"+r.URL.Path), "/__easier/") {
-			defer s.cfg.Activity.Begin(route.AppID, authenticated)()
+			defer s.cfg.Activity.Begin(route.AppID, class, authenticated)()
 		}
 		s.dispatchContainer(w, r, route)
 		return

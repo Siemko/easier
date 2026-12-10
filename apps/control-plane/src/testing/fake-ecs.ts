@@ -315,6 +315,7 @@ export class FakeEcs implements ContainerAws {
       stopCode: t.stopCode,
       stoppedReason: t.stoppedReason,
       startedBy: t.startedBy,
+      group: `service:${serviceName}`,
       createdAt: t.createdAt,
       stoppedAt: t.stoppedAt,
       containers: [
@@ -347,6 +348,8 @@ export class FakeEcs implements ContainerAws {
 
   /** IAP tasks by ARN, with their lastStatus (absent: MISSING), for the membership checks. */
   readonly iapTasks = new Map<string, string>();
+  /** Their ECS group, when not the IAP service's (`service:easier-test-env-iap`). */
+  readonly iapTaskGroups = new Map<string, string>();
   /** DescribeTasks fails with this (e.g. throttling): an inconclusive answer. */
   describeTasksError: Error | null = null;
   readonly describedTasks: string[] = [];
@@ -373,6 +376,7 @@ export class FakeEcs implements ContainerAws {
         stopCode: "",
         stoppedReason: "",
         startedBy: "ecs-svc/iap",
+        group: this.iapTaskGroups.get(arn) ?? "service:easier-test-env-iap",
         createdAt: 0,
         stoppedAt: 0,
         containers: [],
@@ -674,6 +678,7 @@ export async function containerHarness(options: HarnessOptions) {
     shimRepositoryUri: SHIM_REPO,
     capacity: { perEnvironment: options.perEnvironment ?? 25, perOwner: options.perOwner ?? 3 },
     sleep: options.sleep,
+    accountId: "123456789012",
   };
   /** The runtime's info log (phase transitions, ECS writes). */
   const logs: string[] = [];

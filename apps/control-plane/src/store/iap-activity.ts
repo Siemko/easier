@@ -8,12 +8,26 @@ export interface IapMemberRecord {
   readonly last_seq: number;
   /** 0 until its first report. */
   readonly last_report_at: number;
+  /** When it said `bye` (0: never). With requests still in flight it stays a member until ECS reports it STOPPED. */
+  readonly bye_at: number;
   /** 0 while it is a member. */
   readonly retired_at: number;
   readonly retired_reason: string;
-  /** When the control plane last asked ECS whether this silent member's task still runs. */
+  /** When the control plane last asked ECS about this member (silent, or not verified yet). */
   readonly checked_at: number;
+  /**
+   * 1 once ECS confirmed it's a running task of the environment's IAP service; 0 while its lookup failed
+   * (`verify_error`). An unverified member blocks every sleep of its environment.
+   */
+  readonly verified: number;
+  readonly verify_error: string;
+  /** Reports it sent after it was retired, and the last one's time: a live IAP outside the membership. */
+  readonly retired_reports: number;
+  readonly last_retired_report_at: number;
 }
+
+export const REQUEST_CLASSES = ["browser", "api", "webhook", "cron"] as const;
+export type RequestClass = (typeof REQUEST_CLASSES)[number];
 
 /** One app's line of a member's latest report. */
 export interface IapActivityRecord {
@@ -24,6 +38,14 @@ export interface IapActivityRecord {
   readonly last_request_at: number;
   readonly last_authenticated_request_at: number;
   readonly in_flight: number;
+  /** Requests by class since the member's previous report. */
+  readonly requests_browser: number;
+  readonly requests_api: number;
+  readonly requests_webhook: number;
+  readonly requests_cron: number;
+  /** The first of those requests (0 and '' when there was none). */
+  readonly first_request_at: number;
+  readonly first_request_class: RequestClass | "";
 }
 
 /** A report as the IAP sends it: a cumulative snapshot of the apps with a request in the last 120 minutes. */
@@ -31,46 +53,62 @@ export interface ActivityReport {
   readonly task_arn: string;
   readonly seq: number;
   readonly bye: boolean;
-  readonly apps: Readonly<
-    Record<
-      string,
-      {
-        readonly ms_since_last_request: number;
-        readonly ms_since_last_authenticated_request?: number;
-        readonly in_flight: number;
-      }
-    >
-  >;
+  readonly apps: Readonly<Record<string, ActivityLine>>;
+}
+
+export interface ActivityLine {
+  readonly ms_since_last_request: number;
+  readonly ms_since_last_authenticated_request?: number;
+  readonly in_flight: number;
+  /** Since the previous report. */
+  readonly requests?: Readonly<Partial<Record<RequestClass, number>>>;
+  readonly first_request?: { readonly class: RequestClass; readonly ms_since: number };
 }
 
 export type ReportOutcome = "ok" | "not_registered" | "retired" | "stale_seq";
 
-/** How long a retired member, or one silent this long, is kept before it is deleted. */
+/** How long a retired member is kept before it is deleted. Members are never deleted for being silent. */
 const RETIRED_KEEP_MS = 24 * 3600_000;
-const SILENT_KEEP_MS = 7 * 24 * 3600_000;
+
+const NUMERIC_MEMBER = [
+  "registered_at",
+  "last_seq",
+  "last_report_at",
+  "bye_at",
+  "retired_at",
+  "checked_at",
+  "retired_reports",
+  "last_retired_report_at",
+  "verified",
+] as const;
 
 function mapMember(r: Record<string, unknown>): IapMemberRecord {
-  return {
+  const out: Record<string, unknown> = {
     task_arn: String(r["task_arn"]),
     env_id: String(r["env_id"]),
-    registered_at: Number(r["registered_at"] ?? 0),
-    last_seq: Number(r["last_seq"] ?? 0),
-    last_report_at: Number(r["last_report_at"] ?? 0),
-    retired_at: Number(r["retired_at"] ?? 0),
     retired_reason: String(r["retired_reason"] ?? ""),
-    checked_at: Number(r["checked_at"] ?? 0),
+    verify_error: String(r["verify_error"] ?? ""),
   };
+  for (const k of NUMERIC_MEMBER) out[k] = Number(r[k] ?? 0);
+  return out as unknown as IapMemberRecord;
 }
 
 function mapActivity(r: Record<string, unknown>): IapActivityRecord {
+  const n = (k: string) => Number(r[k] ?? 0);
   return {
     task_arn: String(r["task_arn"]),
     app_id: String(r["app_id"]),
     env_id: String(r["env_id"]),
-    received_at: Number(r["received_at"] ?? 0),
-    last_request_at: Number(r["last_request_at"] ?? 0),
-    last_authenticated_request_at: Number(r["last_authenticated_request_at"] ?? 0),
-    in_flight: Number(r["in_flight"] ?? 0),
+    received_at: n("received_at"),
+    last_request_at: n("last_request_at"),
+    last_authenticated_request_at: n("last_authenticated_request_at"),
+    in_flight: n("in_flight"),
+    requests_browser: n("requests_browser"),
+    requests_api: n("requests_api"),
+    requests_webhook: n("requests_webhook"),
+    requests_cron: n("requests_cron"),
+    first_request_at: n("first_request_at"),
+    first_request_class: String(r["first_request_class"] ?? "") as RequestClass | "",
   };
 }
 
@@ -79,18 +117,27 @@ export class IapActivity {
   constructor(private readonly db: DbAdapter) {}
 
   /**
-   * Registers the IAP task (on its stream connection, before it gets any route). A retired member stays retired: it
-   * said `bye` or ECS reported its task STOPPED, and it doesn't come back.
+   * Registers the IAP task (on its stream connection, before it gets any route). `verifyError` is set when ECS couldn't
+   * confirm it's an IAP task of this environment (the lookup failed): it registers unverified. A retired member stays
+   * retired: it said `bye`, or ECS (or an operator) ended it.
    */
-  async register(envId: string, taskArn: string, now: number): Promise<void> {
+  async register(envId: string, taskArn: string, now: number, verifyError = ""): Promise<void> {
     await this.db.run(
-      `INSERT INTO iap_members (task_arn, env_id, registered_at) VALUES (?, ?, ?)
+      `INSERT INTO iap_members (task_arn, env_id, registered_at, verified, verify_error) VALUES (?, ?, ?, ?, ?)
        ON CONFLICT (task_arn) DO NOTHING`,
       taskArn,
       envId,
       now,
+      verifyError ? 0 : 1,
+      verifyError,
     );
-    await this.prune(now);
+    if (verifyError) await this.setVerifyError(taskArn, verifyError);
+    else await this.markVerified(taskArn);
+    try {
+      await this.prune(now);
+    } catch (err) {
+      console.error("[iap-activity] pruning retired IAP members failed:", err);
+    }
   }
 
   async member(taskArn: string, q: DbQueries = this.db): Promise<IapMemberRecord | null> {
@@ -118,8 +165,10 @@ export class IapActivity {
   }
 
   /**
-   * Applies a report from a registered member with a newer `seq`: its lines replace the previous ones (for the
-   * environment's container apps only), and each app's last request times move forward. A `bye` retires the member.
+   * Applies a report from a registered member of `envId` with a newer `seq`: its lines replace the previous ones (for
+   * the environment's container apps only), and each app's last request times move forward. A `bye` retires the
+   * member only when it reports nothing in flight; otherwise it stays (blocking sleeps) until ECS reports its task
+   * STOPPED. A report from a retired member is counted on it (a live IAP outside the membership).
    */
   async report(envId: string, report: ActivityReport, now: number): Promise<ReportOutcome> {
     return this.db.transaction(async (tx) => {
@@ -135,7 +184,14 @@ export class IapActivity {
       if (changes !== 1) {
         const member = await this.member(report.task_arn, tx);
         if (!member || member.env_id !== envId) return "not_registered";
-        return member.retired_at ? "retired" : "stale_seq";
+        if (!member.retired_at) return "stale_seq";
+        await tx.run(
+          `UPDATE iap_members SET retired_reports = retired_reports + 1, last_retired_report_at = ?
+           WHERE task_arn = ?`,
+          now,
+          report.task_arn,
+        );
+        return "retired";
       }
       const containerApps = new Set(
         (
@@ -145,17 +201,19 @@ export class IapActivity {
           )
         ).map((r) => r.app_id),
       );
+      const drained = Object.values(report.apps).every((line) => line.in_flight === 0);
       await tx.run("DELETE FROM iap_activity WHERE task_arn = ?", report.task_arn);
       for (const [appId, line] of Object.entries(report.apps)) {
         if (!containerApps.has(appId)) continue;
         const lastRequest = now - line.ms_since_last_request;
         const lastAuth =
           line.ms_since_last_authenticated_request === undefined ? 0 : now - line.ms_since_last_authenticated_request;
-        if (!report.bye) {
+        if (!report.bye || !drained) {
           await tx.run(
             `INSERT INTO iap_activity
-               (task_arn, app_id, env_id, received_at, last_request_at, last_authenticated_request_at, in_flight)
-             VALUES (?, ?, ?, ?, ?, ?, ?)`,
+               (task_arn, app_id, env_id, received_at, last_request_at, last_authenticated_request_at, in_flight,
+                requests_browser, requests_api, requests_webhook, requests_cron, first_request_at, first_request_class)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             report.task_arn,
             appId,
             envId,
@@ -163,6 +221,9 @@ export class IapActivity {
             lastRequest,
             lastAuth,
             line.in_flight,
+            ...REQUEST_CLASSES.map((c) => line.requests?.[c] ?? 0),
+            line.first_request ? now - line.first_request.ms_since : 0,
+            line.first_request?.class ?? "",
           );
         }
         await tx.run(
@@ -178,12 +239,32 @@ export class IapActivity {
           appId,
         );
       }
-      if (report.bye) await this.retireIn(tx, report.task_arn, "bye", now);
+      if (report.bye) {
+        if (drained) await this.retireIn(tx, report.task_arn, "bye", now);
+        else await tx.run("UPDATE iap_members SET bye_at = ? WHERE task_arn = ?", now, report.task_arn);
+      }
       return "ok";
     });
   }
 
-  /** Claims the ECS check of a silent member (one control-plane task at a time, at most once per `everyMs`). */
+  async markVerified(taskArn: string): Promise<boolean> {
+    const { changes } = await this.db.run(
+      "UPDATE iap_members SET verified = 1, verify_error = '' WHERE task_arn = ? AND verified = 0",
+      taskArn,
+    );
+    return changes === 1;
+  }
+
+  /** Records why an unverified member's lookup failed (a verified member stays verified). */
+  async setVerifyError(taskArn: string, error: string): Promise<void> {
+    await this.db.run(
+      "UPDATE iap_members SET verify_error = ? WHERE task_arn = ? AND verified = 0",
+      error.slice(0, 500),
+      taskArn,
+    );
+  }
+
+  /** Claims the ECS check of a member (one control-plane task at a time). */
   async claimCheck(member: IapMemberRecord, now: number): Promise<boolean> {
     const { changes } = await this.db.run(
       "UPDATE iap_members SET checked_at = ? WHERE task_arn = ? AND checked_at = ? AND retired_at = 0",
@@ -209,17 +290,15 @@ export class IapActivity {
     return changes === 1;
   }
 
-  /** Deletes members retired a day ago, and any silent for a week (with their report lines). */
+  /**
+   * Deletes members retired over a day ago (by `bye`, ECS, or an operator), with their report lines. A member is never
+   * deleted for being silent: only ECS (or an operator) ends a membership.
+   */
   async prune(now: number): Promise<void> {
     await this.db.transaction(async (tx) => {
-      const stale = `(retired_at > 0 AND retired_at < ?)
-        OR (CASE WHEN last_report_at > registered_at THEN last_report_at ELSE registered_at END) < ?`;
-      const args = [now - RETIRED_KEEP_MS, now - SILENT_KEEP_MS];
-      await tx.run(
-        `DELETE FROM iap_activity WHERE task_arn IN (SELECT task_arn FROM iap_members WHERE ${stale})`,
-        ...args,
-      );
-      await tx.run(`DELETE FROM iap_members WHERE ${stale}`, ...args);
+      const retired = "SELECT task_arn FROM iap_members WHERE retired_at > 0 AND retired_at < ?";
+      await tx.run(`DELETE FROM iap_activity WHERE task_arn IN (${retired})`, now - RETIRED_KEEP_MS);
+      await tx.run("DELETE FROM iap_members WHERE retired_at > 0 AND retired_at < ?", now - RETIRED_KEEP_MS);
     });
   }
 }

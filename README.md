@@ -296,6 +296,14 @@ hold() {  # hold <app id or slug> --on|--off|--status
 }  # output: the control plane's log group, stream cp/control-plane/<task id>
 ```
 
+**Ghost IAP member** (sleep, shadow mode or later). Apps stay `sleep_blocked_by=stale_report`, and the control plane
+logs `IAP <task id>: silent, and ECS lookup failed (…AccessDenied…); kept` for an IAP task that is gone. ECS forgets
+stopped tasks after about an hour, and `DescribeTasks` on a forgotten task is denied by the tag condition instead of
+answering MISSING, so the member is never retired. Check that the IAP service no longer runs it (`aws ecs list-tasks
+--service-name easier-<env>-iap`), then run `scripts/ops/iap-retire.ts --task <arn> --retire --operator <email>
+--reason "<why>"` the same way as `hold` above. It refuses a member that reported in the last 2 minutes, and records
+`iap.member.retired` in the audit log under `env:<env>`.
+
 Restoring an app's data from AWS Backup (daily, kept 35 days):
 
 1. `hold <app> --on`, then `hold <app> --status` until it reports `(confirmed STOPPED)`.

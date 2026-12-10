@@ -540,6 +540,8 @@ export interface TaskObservation {
   readonly stoppedReason: string;
   /** The service deployment that started the task (`ecs-svc/...`). */
   readonly startedBy: string;
+  /** `service:<name>` for a service's task. */
+  readonly group: string;
   readonly createdAt: number;
   readonly stoppedAt: number;
   readonly containers: readonly {
@@ -561,6 +563,7 @@ function mapTask(t: any): TaskObservation {
     stopCode: t.stopCode ?? "",
     stoppedReason: t.stoppedReason ?? "",
     startedBy: t.startedBy ?? "",
+    group: t.group ?? "",
     createdAt: t.createdAt ? new Date(t.createdAt).getTime() : 0,
     stoppedAt: t.stoppedAt ? new Date(t.stoppedAt).getTime() : 0,
     containers: (t.containers ?? []).map((c: any) => ({
