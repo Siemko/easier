@@ -209,7 +209,7 @@ describe("@easier/mcp", () => {
 
       // 6. Human logs in and approves the escalation -> app immediately widens to 'org'!
       const alice = await store.users.upsert("alice@acme.com");
-      const humanToken = await store.sessions.createToken(alice.id, "human");
+      const humanToken = (await store.sessions.createToken(alice.id, "cli")).token;
       const approveRes = await handle(
         new Request(`http://localhost:4000/v1/approvals/${widenData.approval_id}/decide`, {
           method: "POST",

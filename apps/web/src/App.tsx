@@ -2,6 +2,7 @@ import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "so
 import type { Visibility } from "@easier/schema";
 import { ApiError, apiRequest, configureApi, describeError } from "./api.ts";
 import { AppDetail } from "./AppDetail.tsx";
+import { takeLegacyTokens } from "./auth.ts";
 import { ConnectorsView } from "./ConnectorsView.tsx";
 import { EnvironmentsView } from "./EnvironmentsView.tsx";
 import { encodeFile, type DeployFiles } from "./files.ts";
@@ -24,17 +25,13 @@ function initials(email: string): string {
 }
 
 export function App() {
-  const urlParams = new URLSearchParams(window.location.search);
-  const callbackToken = urlParams.get("token");
-  if (callbackToken) {
-    localStorage.setItem("easier_dev_token", callbackToken);
-    urlParams.delete("token");
-    const clean = urlParams.toString();
-    window.history.replaceState({}, "", `${window.location.pathname}${clean ? `?${clean}` : ""}`);
-  }
+  // Never keep a token in the URL or in storage: the session is the API's HttpOnly cookie.
+  const legacyTokens = takeLegacyTokens(window.location.href, window.localStorage, (url) =>
+    window.history.replaceState(window.history.state, "", url),
+  );
 
-  const [token, setToken] = createSignal<string>(localStorage.getItem("easier_dev_token") ?? "");
   const [user, setUser] = createSignal<UserSummary | null>(null);
+  const signedIn = createMemo(() => user() !== null);
   const [loginEmail, setLoginEmail] = createSignal("alice@acme.com");
   const [magicLinkPreview, setMagicLinkPreview] = createSignal<string>("");
   const [apps, setApps] = createSignal<readonly AppSummary[]>([]);
@@ -55,16 +52,22 @@ export function App() {
   const [inviteEmail, setInviteEmail] = createSignal("");
   const [inviteRole, setInviteRole] = createSignal<"user" | "editor">("user");
 
-  const [agentToken, setAgentToken] = createSignal<{ kind: "cli" | "agent"; token: string } | null>(null);
+  const [agentToken, setAgentToken] = createSignal<{
+    kind: "cli" | "agent";
+    token: string;
+    expires_at: string | null;
+  } | null>(null);
+  const [agentDays, setAgentDays] = createSignal(90);
   closeOnEscape(sharingApp, () => setSharingApp(null));
   closeOnEscape(agentToken, () => setAgentToken(null));
 
-  const logout = () => {
-    setToken("");
-    localStorage.removeItem("easier_dev_token");
+  const signedOut = () => {
     setUser(null);
+    setApps([]);
+    setApprovals([]);
+    setSelectedApp(null);
   };
-  configureApi({ getToken: token, onUnauthorized: logout });
+  configureApi({ onUnauthorized: signedOut });
 
   const fail = (err: unknown, prefix?: string) => {
     setStatusMsg("");
@@ -78,7 +81,7 @@ export function App() {
 
   let refreshFailed = false;
   const refreshAll = async () => {
-    if (!token()) return;
+    if (!signedIn()) return;
     try {
       const [meData, appsData, aprData] = await Promise.all([
         apiRequest<{ user: UserSummary }>("/v1/me"),
@@ -108,8 +111,22 @@ export function App() {
     }
   };
 
+  // Restores the session from the cookie, after trading any legacy token for a cookie session (which revokes it).
+  void (async () => {
+    for (const legacy of legacyTokens) {
+      await apiRequest("/v1/auth/session", { method: "POST", headers: { Authorization: `Bearer ${legacy}` } }).catch(
+        () => {},
+      );
+    }
+    try {
+      setUser((await apiRequest<{ user: UserSummary }>("/v1/me")).user);
+    } catch {
+      // Not signed in (401) or the Control Plane is unreachable: show the landing page.
+    }
+  })();
+
   createEffect(() => {
-    if (!token()) return;
+    if (!signedIn()) return;
     void refreshAll();
     const timer = setInterval(() => {
       if (document.visibilityState === "visible") {
@@ -153,12 +170,11 @@ export function App() {
 
   const signIn = async (email: string) => {
     try {
-      const data = await apiRequest<{ token: string; user: UserSummary }>("/v1/auth/login", {
+      // Dev-only: the response sets the session cookie (its token field is for the CLI and agents).
+      const data = await apiRequest<{ user: UserSummary }>("/v1/auth/login", {
         method: "POST",
         body: JSON.stringify({ email }),
       });
-      localStorage.setItem("easier_dev_token", data.token);
-      setToken(data.token);
       setUser(data.user);
       setSelectedApp(null);
       succeed(`Signed in as ${data.user.email}`);
@@ -350,12 +366,39 @@ export function App() {
 
   const createToken = async (kind: "cli" | "agent") => {
     try {
-      const data = await apiRequest<{ token: string }>(kind === "cli" ? "/v1/auth/cli-tokens" : "/v1/auth/agent-tokens", {
-        method: "POST",
-      });
-      setAgentToken({ kind, token: data.token });
+      const data = await apiRequest<{ token: string; expires_at: string | null }>(
+        kind === "cli" ? "/v1/auth/cli-tokens" : "/v1/auth/agent-tokens",
+        { method: "POST", body: kind === "agent" ? JSON.stringify({ expires_in_days: agentDays() }) : undefined },
+      );
+      setAgentToken({ kind, token: data.token, expires_at: data.expires_at });
     } catch (err) {
       fail(err, "Could not create token");
+    }
+  };
+
+  const signOut = async () => {
+    await apiRequest("/v1/auth/logout", { method: "POST" }).catch(() => {});
+    signedOut();
+  };
+
+  const signOutEverywhere = async () => {
+    if (!window.confirm("Sign out of every browser and revoke every CLI token? Agent tokens keep working.")) return;
+    try {
+      await apiRequest("/v1/auth/logout-all", { method: "POST" });
+      signedOut();
+      succeed("Signed out everywhere.");
+    } catch (err) {
+      fail(err, "Could not sign out everywhere");
+    }
+  };
+
+  const revokeAgentTokens = async () => {
+    if (!window.confirm("Revoke every agent token? Agents using them (MCP, CI) will need a new one.")) return;
+    try {
+      const data = await apiRequest<{ revoked: number }>("/v1/auth/agent-tokens/revoke-all", { method: "POST" });
+      succeed(`Revoked ${data.revoked} agent token${data.revoked === 1 ? "" : "s"}.`);
+    } catch (err) {
+      fail(err, "Could not revoke agent tokens");
     }
   };
 
@@ -440,7 +483,30 @@ export function App() {
                 <button class="btn btn-ghost" style={{ flex: 1, "font-size": "0.78rem" }} onClick={() => void createToken("agent")}>
                   Agent token
                 </button>
+                <select
+                  class="select"
+                  style={{ "font-size": "0.74rem" }}
+                  title="Agent token lifetime"
+                  value={agentDays()}
+                  onChange={(e) => setAgentDays(Number(e.currentTarget.value))}
+                >
+                  <option value="7">7d</option>
+                  <option value="30">30d</option>
+                  <option value="90">90d</option>
+                  <option value="365">1y</option>
+                </select>
               </div>
+              <div style={{ display: "flex", gap: "0.4rem" }}>
+                <button class="btn btn-ghost" style={{ flex: 1, "font-size": "0.78rem" }} onClick={() => void signOut()}>
+                  Sign out
+                </button>
+                <button class="btn btn-ghost" style={{ flex: 1, "font-size": "0.78rem" }} onClick={() => void signOutEverywhere()}>
+                  Sign out everywhere
+                </button>
+              </div>
+              <button class="btn btn-ghost" style={{ width: "100%", "font-size": "0.78rem" }} onClick={() => void revokeAgentTokens()}>
+                Revoke all agent tokens
+              </button>
             </div>
           </aside>
 
@@ -787,11 +853,15 @@ export function App() {
                   </div>
                   <p style={{ margin: "0 0 0.85rem", color: "var(--text-muted)", "font-size": "0.85rem" }}>
                     {tok().kind === "cli" ? (
-                      <>Shown only once. Acts as you in the <code>easier</code> CLI — keep it private.</>
+                      <>
+                        Shown only once. Acts as you in the <code>easier</code> CLI — keep it private. Expires after 90 days
+                        without use.
+                      </>
                     ) : (
                       <>
                         Shown only once. Use as <code>EASIER_AGENT_TOKEN</code> for <code>easier-sh-mcp</code>. Agents can deploy, but sharing
                         changes need your approval and they can't set secrets or delete apps.
+                        {tok().expires_at ? ` Expires ${new Date(tok().expires_at!).toLocaleDateString()}.` : ""}
                       </>
                     )}
                   </p>

@@ -1,4 +1,5 @@
 import type { DbAdapter } from "./adapter.ts";
+import { migrateTokens } from "./migrate-tokens.ts";
 
 async function ensureColumn(db: DbAdapter, table: string, col: string, ddl: string): Promise<void> {
   if (db.kind === "postgres") {
@@ -23,14 +24,14 @@ export async function migrate(db: DbAdapter, options: { readonly defaultEnvId: s
     );
 
     CREATE TABLE IF NOT EXISTS tokens (
-      token TEXT PRIMARY KEY,
+      token_hash TEXT PRIMARY KEY,
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       actor_type TEXT NOT NULL DEFAULT 'human',
       created_at TEXT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS auth_codes (
-      code TEXT PRIMARY KEY,
+      code_hash TEXT PRIMARY KEY,
       app_id TEXT NOT NULL,
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       expires_at BIGINT NOT NULL
@@ -406,6 +407,8 @@ export async function migrate(db: DbAdapter, options: { readonly defaultEnvId: s
   // 1 for tokens provisioned from configuration (service accounts), see Sessions.ensureServiceToken.
   await ensureColumn(db, "tokens", "service", "INTEGER NOT NULL DEFAULT 0");
   await ensureColumn(db, "tokens", "service_generation", "BIGINT NOT NULL DEFAULT 0");
+  // Tokens and auth codes hashed at rest, with a kind, an expiry and the session version they belong to.
+  await migrateTokens(db);
   await ensureColumn(db, "apps", "env_schema_json", "TEXT");
   await ensureColumn(db, "apps", "env_config_json", "TEXT NOT NULL DEFAULT '{}'");
   await ensureColumn(db, "apps", "env_keys_set_json", "TEXT NOT NULL DEFAULT '[]'");

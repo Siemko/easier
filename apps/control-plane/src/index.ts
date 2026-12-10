@@ -62,6 +62,13 @@ if (import.meta.main) {
   containerRuntime?.start();
   const handler = createControlPlaneHandler(store, sse, { iapPort, webOrigin }, lambdaRuntime, containerRuntime);
 
+  // Expired tokens, magic links and auth codes are deleted hourly (every task runs it; the deletes are idempotent).
+  const cleanupAuth = () =>
+    store.sessions.cleanupExpired().catch((err) => console.error("[auth] cleanup of expired tokens failed:", err));
+  void cleanupAuth();
+  const authCleanupTimer = setInterval(() => void cleanupAuth(), 60 * 60 * 1000);
+  authCleanupTimer.unref();
+
   const server = Bun.serve({
     port,
     fetch: handler,
@@ -77,6 +84,7 @@ if (import.meta.main) {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`easier control-plane received ${signal}, shutting down`);
+    clearInterval(authCleanupTimer);
     try {
       // Every step is time-bounded so the task exits well within ECS's stop timeout (30s by default).
       // 1. Close IAP streams first so they reconnect right away, to a task that is not draining.

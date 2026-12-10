@@ -1,3 +1,5 @@
+import { SESSION_TTL_MS } from "../store/tokens.ts";
+
 export function jsonResponse(data: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
   return new Response(JSON.stringify(data), {
     status,
@@ -13,6 +15,10 @@ export function htmlResponse(html: string, status = 200, extraHeaders?: Record<s
       "X-Content-Type-Options": "nosniff",
       "X-Frame-Options": "DENY",
       "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'",
+      // Auth pages may carry a one-time sign-in token (the magic link's URL, the confirmation form): never cache
+      // them, and never send their URL as a Referer.
+      "Cache-Control": "no-store",
+      "Referrer-Policy": "no-referrer",
       ...extraHeaders,
     },
   });
@@ -46,8 +52,13 @@ export function parseCookies(req: Request): Record<string, string> {
 
 export const SESSION_COOKIE = "easier_cp_sess";
 
+/**
+ * The dashboard's session: HttpOnly on the API origin, so scripts (and URLs) never see it. Lives as long as the
+ * session's sliding TTL; requests that renew the session re-set it (see `Session.refreshCookie`).
+ */
 export function sessionCookie(token: string, secure: boolean): string {
-  return `${SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=${secure ? "Strict; Secure" : "Lax"}`;
+  const maxAge = Math.floor(SESSION_TTL_MS / 1000);
+  return `${SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/; Max-Age=${maxAge}; HttpOnly; SameSite=${secure ? "Strict; Secure" : "Lax"}`;
 }
 
 export function clearSessionCookie(secure: boolean): string {

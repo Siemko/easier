@@ -143,7 +143,7 @@ describe("@easier/control-plane", () => {
       const bob = await store.users.upsert("bob@acme.com");
       const { app } = await store.apps.createOrGet(alice, "finance-tool");
       const apr = await store.approvals.createAccessRequest(app, bob);
-      const agentToken = await store.sessions.createToken(alice.id, "agent");
+      const agentToken = (await store.sessions.createToken(alice.id, "agent")).token;
 
       const res = await handle(
         new Request(`http://localhost:4000/v1/approvals/${apr.id}/decide`, {
@@ -337,7 +337,7 @@ describe("@easier/control-plane", () => {
       expect(results.filter(Boolean)).toHaveLength(1);
 
       const apr = await store.approvals.createAccessRequest(app, bob);
-      const token = await store.sessions.createToken(alice.id, "human");
+      const token = (await store.sessions.createToken(alice.id, "cli")).token;
       const decide = () => handle(api(token, "POST", `/v1/approvals/${apr.id}/decide`, { decision: "approved" }));
       const statuses = (await Promise.all([decide(), decide()])).map((r) => r.status).sort();
       expect(statuses).toEqual([200, 409]);

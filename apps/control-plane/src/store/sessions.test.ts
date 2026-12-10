@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ControlPlaneStore } from "./index.ts";
+import { hashSecret } from "./tokens.ts";
 
 let dir: string;
 let store: ControlPlaneStore;
@@ -21,8 +22,19 @@ const ROTATED = `eas_${"cd".repeat(24)}`;
 const EMAIL = "svc@svc.invalid";
 const tok = (n: number) => `eas_${n.toString(16).padStart(2, "0").repeat(24)}`;
 
+/** The user's stored token hashes, mapped back to the test's raw tokens where known (the database only has hashes). */
+const KNOWN = [TOKEN, ROTATED, ...Array.from({ length: 256 }, (_, i) => tok(i))];
 const tokensOf = async (userId: string) =>
-  (await store.db.all<{ token: string }>("SELECT token FROM tokens WHERE user_id = ?", userId)).map((r) => r.token);
+  (await store.db.all<{ token_hash: string }>("SELECT token_hash FROM tokens WHERE user_id = ?", userId)).map(
+    (r) => KNOWN.find((t) => hashSecret(t) === r.token_hash) ?? r.token_hash,
+  );
+const insertToken = (raw: string, userId: string) =>
+  store.db.run(
+    "INSERT INTO tokens (token_hash, user_id, actor_type, kind, created_at) VALUES (?, ?, 'human', 'cli', ?)",
+    hashSecret(raw),
+    userId,
+    new Date().toISOString(),
+  );
 const userId = async () => (await store.users.getByEmail(EMAIL))!.id;
 
 describe("Sessions.ensureServiceToken", () => {
@@ -39,7 +51,7 @@ describe("Sessions.ensureServiceToken", () => {
 
   test("rotation (higher generation) revokes the old token and anything minted", async () => {
     const { user } = await store.sessions.ensureServiceToken(EMAIL, TOKEN, "agent", 1);
-    const minted = await store.sessions.createToken(user.id, "human");
+    const minted = (await store.sessions.createToken(user.id, "cli")).token;
     await store.sessions.ensureServiceToken(EMAIL, ROTATED, "agent", 2);
     expect(await tokensOf(user.id)).toEqual([ROTATED]);
     expect(await store.sessions.resolveToken(TOKEN)).toBeNull();
@@ -126,24 +138,14 @@ describe("Sessions.ensureServiceToken", () => {
 
   test("an existing token of the account is set to the requested actor type", async () => {
     const user = await store.users.upsert(EMAIL);
-    await store.db.run(
-      "INSERT INTO tokens (token, user_id, actor_type, created_at) VALUES (?, ?, 'human', ?)",
-      TOKEN,
-      user.id,
-      new Date().toISOString(),
-    );
+    await insertToken(TOKEN, user.id);
     await store.sessions.ensureServiceToken(EMAIL, TOKEN, "agent", 1);
     expect((await store.sessions.resolveToken(TOKEN))?.actorType).toBe("agent");
   });
 
   test("refuses a token that belongs to another user, without echoing it", async () => {
     const other = await store.users.upsert("alice@acme.com");
-    await store.db.run(
-      "INSERT INTO tokens (token, user_id, actor_type, created_at) VALUES (?, ?, 'human', ?)",
-      TOKEN,
-      other.id,
-      new Date().toISOString(),
-    );
+    await insertToken(TOKEN, other.id);
     const err = await store.sessions.ensureServiceToken(EMAIL, TOKEN, "agent", 1).catch((e: Error) => e);
     expect(err).toBeInstanceOf(Error);
     expect((err as Error).message).not.toContain(TOKEN);
@@ -166,11 +168,11 @@ describe("Sessions.ensureServiceToken", () => {
   test("revokeAllForUser removes every token of that user only", async () => {
     const user = await store.users.upsert(EMAIL);
     const other = await store.users.upsert("alice@acme.com");
-    await store.sessions.createToken(user.id, "human");
+    await store.sessions.createToken(user.id, "cli");
     await store.sessions.createToken(user.id, "agent");
-    const keep = await store.sessions.createToken(other.id, "human");
+    const keep = await store.sessions.createToken(other.id, "cli");
     expect(await store.sessions.revokeAllForUser(user.id)).toBe(2);
     expect(await tokensOf(user.id)).toEqual([]);
-    expect(await tokensOf(other.id)).toEqual([keep]);
+    expect(await tokensOf(other.id)).toEqual([hashSecret(keep.token)]);
   });
 });

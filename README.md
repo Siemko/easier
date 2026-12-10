@@ -92,6 +92,37 @@ For local development (`bun run dev`), point it at the local control plane inste
 "environment": { "EASIER_API_URL": "http://localhost:4000" }
 ```
 
+### Sign-in, tokens and sign-out
+
+- **Dashboard.** The magic link opens a confirmation page on the API (`/auth/magic`; the GET never consumes the
+  link, so mail scanners can't burn it); its POST consumes the single-use, 10-minute link and sets the session as an
+  `HttpOnly` cookie on the API origin, then redirects to the dashboard with **no token in the URL**. The dashboard
+  (`www.easier.sh`) and the API (`api.easier.sh`) are the same site, so its credentialed requests carry the cookie;
+  it never sees a token. Keep them same-site (`VITE_API_URL`) or the dashboard can't sign in. Cookie-authenticated
+  mutations must come from an allowed `Origin`.
+- **Tokens at rest.** Only the SHA-256 of every token (browser session, CLI, agent, service) and of every magic link
+  and IAP auth code is stored, plus a 12-character display prefix (`eas_1a2b3c4d`) that identifies a token
+  (`GET /v1/auth/tokens`, `DELETE /v1/auth/tokens/<prefix>`). Tokens are shown once, at creation, and never logged.
+- **Lifetimes.** Browser sessions: 30 days, renewed on use. CLI tokens: 90 days, renewed on use. Agent tokens: an
+  expiry chosen at creation (`POST /v1/auth/agent-tokens {"expires_in_days": N}`, default 90, at most 365; the
+  dashboard has a 7d/30d/90d/1y picker), not renewed. An expired token gets `401 {"error":"token_expired"}` with a
+  message saying which kind expired; expired rows are deleted 30 days later (hourly cleanup, with spent magic links
+  and auth codes). The smoke service account's token has no expiry: it is rotated by bumping its `generation`
+  (see [Production smoke test](#production-smoke-test)), lives only in Secrets Manager, and a TTL would just make the
+  smoke test fail silently when nobody rotates it.
+- **Sign out.** `POST /v1/auth/logout` (dashboard **Sign out**, `easier logout`) revokes the token used.
+  `POST /v1/auth/logout-all` (dashboard **Sign out everywhere**, `easier logout --all`) bumps the user's
+  `session_ver`: every browser session and CLI token is revoked, and the IAPs drop the user's app sessions (the
+  `user.revoked` event, and the snapshot on reconnect). Agent tokens are separate credentials of unattended agents
+  (MCP, CI) and keep working unless asked: `{"agent_tokens": true}` / `easier logout --all --agent-tokens`, or
+  **Revoke all agent tokens** (`POST /v1/auth/agent-tokens/revoke-all`). Only humans can sign out everywhere.
+- **Upgrading.** On startup the control plane hashes existing plaintext tokens and auth codes in place (SQLite and
+  Postgres, in one transaction under a table lock). Nobody is signed out: existing human tokens become CLI tokens
+  and agent tokens get 90 days, both counted from the migration; the smoke token keeps working. A dashboard still
+  holding a token from the old `?token=` redirect strips it from the URL and `localStorage`, trades it for a cookie
+  session (`POST /v1/auth/session`) and the exposed token is revoked. During the rolling deploy, requests reaching a
+  task still on the old version fail (500) until it drains: the old code looks tokens up in plaintext.
+
 ---
 
 ## Operations

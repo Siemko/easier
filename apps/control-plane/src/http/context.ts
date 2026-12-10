@@ -1,12 +1,28 @@
-import { timingSafeEqual } from "node:crypto";
 import type { AclGrant } from "@easier/schema";
 import type { ContainerRuntime } from "../container-runtime.ts";
 import { createDeployPipeline, type DeployPipeline } from "../deploy.ts";
 import type { LambdaRuntime } from "../lambda-runtime.ts";
 import type { IapSseHub } from "../sse.ts";
 import type { AppRecord, ControlPlaneStore, UserRecord } from "../store/index.ts";
+import type { AuthResult } from "../store/sessions.ts";
+import { secretsEqual, type TokenKind } from "../store/tokens.ts";
 import { clearSessionCookie, jsonResponse, parseCookies, SESSION_COOKIE, sessionCookie } from "./respond.ts";
 import type { Router } from "./router.ts";
+
+const EXPIRED_MESSAGES: Record<TokenKind, string> = {
+  session: "Your session expired. Sign in again.",
+  cli: "This CLI token expired. Create a new one in the dashboard and run `easier login --token <token>`.",
+  agent: "This agent token expired. Create a new agent token in the dashboard and update EASIER_AGENT_TOKEN.",
+  service: "This service token expired.",
+};
+
+function authFailure(result: Extract<AuthResult, { ok: false }>): AuthFailure {
+  if (result.error === "token_expired") {
+    const when = result.expiresAt ? ` (expired ${new Date(result.expiresAt).toISOString()})` : "";
+    return { error: "token_expired", message: `${EXPIRED_MESSAGES[result.kind ?? "cli"]}${when}` };
+  }
+  return { error: "unauthorized", message: "Invalid or revoked credentials. Sign in again." };
+}
 
 export interface ControlPlaneConfig {
   readonly iapPort: number;
@@ -15,7 +31,18 @@ export interface ControlPlaneConfig {
   readonly runNowTimeoutMs?: number;
 }
 
-export type Session = { readonly user: UserRecord; readonly actorType: "human" | "agent" };
+export type Session = {
+  readonly user: UserRecord;
+  readonly actorType: "human" | "agent";
+  readonly tokenKind: TokenKind;
+  /** Identifies the token the request used (sign out revokes it); never the token itself. */
+  readonly tokenHash: string;
+  /** A `Set-Cookie` refreshing the session cookie's lifetime, when this request renewed a cookie session. */
+  readonly refreshCookie?: string;
+};
+
+/** Why a request carrying credentials was not authenticated: an API error code and a message for people. */
+export type AuthFailure = { readonly error: "unauthorized" | "token_expired"; readonly message: string };
 
 export type AppRouter = Router<Session>;
 
@@ -52,7 +79,9 @@ export interface AppContext {
   appPayload(app: AppRecord): Promise<AppPayload>;
   /** Pushes the app's route and ACL to its environment's IAPs. */
   broadcastApp(app: AppRecord): Promise<void>;
-  /** Bearer token first, then the session cookie. */
+  /** Bearer token first, then the session cookie. `null`: no credentials; a failure says why they were rejected. */
+  authenticate(req: Request): Promise<{ readonly session: Session } | { readonly failure: AuthFailure } | null>;
+  /** `authenticate`, for callers that only need the session. */
   resolveSession(req: Request): Promise<Session | null>;
   verifyDataPlaneBearer(req: Request): boolean;
   isDevAuthEnabled(): boolean;
@@ -68,6 +97,25 @@ export function createAppContext(
   const isProduction = process.env["NODE_ENV"] === "production";
   const appUrl = (hostname: string) =>
     hostname.endsWith(".localhost") ? `http://${hostname}:${config.iapPort}` : `https://${hostname}`;
+
+  const authenticate: AppContext["authenticate"] = async (req) => {
+    const authHeader = req.headers.get("authorization");
+    const fromCookie = !authHeader?.startsWith("Bearer ");
+    const raw = fromCookie ? parseCookies(req)[SESSION_COOKIE] : authHeader!.slice("Bearer ".length).trim();
+    if (!raw) return null;
+    const result = await store.sessions.authenticate(raw);
+    if (!result.ok) return { failure: authFailure(result) };
+    const { user, actorType, kind, tokenHash, renewed } = result.token;
+    return {
+      session: {
+        user,
+        actorType,
+        tokenKind: kind,
+        tokenHash,
+        ...(fromCookie && renewed ? { refreshCookie: sessionCookie(raw, isProduction) } : {}),
+      },
+    };
+  };
 
   return {
     store,
@@ -119,13 +167,11 @@ export function createAppContext(
       sse.broadcast({ type: "acl.upsert", acl: await store.dataplane.aclRecord(app) }, app.env_id);
     },
 
+    authenticate,
+
     async resolveSession(req) {
-      const authHeader = req.headers.get("authorization");
-      if (authHeader?.startsWith("Bearer ")) {
-        return store.sessions.resolveToken(authHeader.slice("Bearer ".length).trim());
-      }
-      const cookieToken = parseCookies(req)[SESSION_COOKIE];
-      return cookieToken ? store.sessions.resolveToken(cookieToken) : null;
+      const result = await authenticate(req);
+      return result && "session" in result ? result.session : null;
     },
 
     verifyDataPlaneBearer(req) {
@@ -133,9 +179,7 @@ export function createAppContext(
       if (!expected) return process.env["NODE_ENV"] !== "production";
       const auth = req.headers.get("authorization") ?? "";
       if (!auth.startsWith("Bearer ")) return false;
-      const got = auth.slice("Bearer ".length).trim();
-      if (got.length !== expected.length) return false;
-      return timingSafeEqual(Buffer.from(got), Buffer.from(expected));
+      return secretsEqual(auth.slice("Bearer ".length).trim(), expected);
     },
 
     isDevAuthEnabled: () => process.env["EASIER_DEV_AUTH"] === "true" && process.env["NODE_ENV"] !== "production",

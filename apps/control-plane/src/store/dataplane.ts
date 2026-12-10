@@ -93,6 +93,14 @@ export class DataPlane {
     };
   }
 
+  /** Every environment IAPs may stream (any with apps, and every registered one). */
+  async envIds(q: DbQueries = this.db): Promise<string[]> {
+    const rows = await q.all<{ env_id: string }>(
+      "SELECT DISTINCT env_id FROM apps UNION SELECT id AS env_id FROM environments",
+    );
+    return rows.map((r) => r.env_id);
+  }
+
   private toAclRecord(app: AppRecord, grants: IapAclRecord["grants"]): IapAclRecord {
     return {
       app_id: app.id,

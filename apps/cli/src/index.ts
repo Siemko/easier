@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join, relative, resolve } from "node:path";
 import { scanTextForSecrets } from "@easier/varlock-bridge";
@@ -70,6 +70,23 @@ function saveCreds(cfg: CliConfig, creds: SavedCredentials): void {
   writeFileSync(credPath(cfg), JSON.stringify(creds, null, 2), { mode: 0o600 });
 }
 
+function forgetCreds(cfg: CliConfig): void {
+  rmSync(credPath(cfg), { force: true });
+}
+
+/** A request the Control Plane refused for the credentials (401): expired, revoked or unknown. */
+class UnauthorizedError extends Error {}
+
+/** The server's message for a 401 (e.g. "This CLI token expired…"), else a generic one. */
+async function unauthorizedMessage(res: Response): Promise<string> {
+  const text = await res.text().catch(() => "");
+  try {
+    const body = JSON.parse(text) as { message?: unknown };
+    if (typeof body.message === "string" && body.message) return body.message;
+  } catch {}
+  return "Your credentials were rejected (expired or revoked).";
+}
+
 export function collectStaticFiles(rootDir: string): Record<string, DeployFileContent> {
   const files: Record<string, DeployFileContent> = {};
   const absRoot = resolve(rootDir);
@@ -106,6 +123,7 @@ export function formatHelp(): string {
     "Commands:",
     "  easier login --token <token>                       Sign in with a token from the dashboard (or EASIER_TOKEN)",
     "  easier login --email <email> [--name <name>]       Dev-only sign in (local Control Plane)",
+    "  easier logout [--all [--agent-tokens]]             Sign out (--all: every browser session and CLI token)",
     "  easier deploy [dir|file] [--name <slug>]           Varlock scan + deploy (static, or a server app) (Private by default)",
     "  easier apps                                        List your apps and shared apps",
     "  easier share <app> <email> [--role user|editor]    Share app with a colleague",
@@ -271,9 +289,10 @@ export async function runCli(
         headers: { Authorization: `Bearer ${token}` },
       });
       if (!res.ok) {
+        const reason = res.status === 401 ? ` ${await unauthorizedMessage(res)}` : "";
         return {
           exitCode: 1,
-          output: `Token rejected by ${cfg.apiUrl} (${res.status}). Create a new one in the dashboard at ${DASHBOARD_URL}.`,
+          output: `Token rejected by ${cfg.apiUrl} (${res.status}).${reason} Create a new one in the dashboard at ${DASHBOARD_URL}.`,
         };
       }
       const me = (await res.json()) as { user: { email: string }; actor_type: string };
@@ -289,7 +308,7 @@ export async function runCli(
     const res = await doFetch(`${cfg.apiUrl}/v1/auth/login`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ email, display_name: displayName }),
+      body: JSON.stringify({ email, display_name: displayName, client: "cli" }),
     });
     if (!res.ok) {
       const text = await res.text();
@@ -313,13 +332,62 @@ export async function runCli(
 
   const creds = loadCreds(cfg);
   if (!creds) {
+    if (cmd === "logout") return { exitCode: 0, output: "Not signed in." };
     return { exitCode: 1, output: `Not signed in. Create a token at ${DASHBOARD_URL}, then run: easier login --token <token>` };
   }
+  try {
+    return await runAuthenticated(cmd, rest, cfg, creds);
+  } catch (err) {
+    if (!(err instanceof UnauthorizedError)) throw err;
+    return {
+      exitCode: 1,
+      output: `${err.message}\nSign in again: create a CLI token at ${DASHBOARD_URL}, then run: easier login --token <token>`,
+    };
+  }
+}
+
+async function runAuthenticated(
+  cmd: string,
+  rest: readonly string[],
+  cfg: CliConfig,
+  creds: SavedCredentials,
+): Promise<{ readonly exitCode: number; readonly output: string }> {
+  const rawFetch = cfg.fetchImpl ?? fetch;
+  // Every authenticated call: a 401 ends the command with the server's reason (expired, revoked…).
+  const doFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const res = await rawFetch(input, init);
+    if (res.status === 401) throw new UnauthorizedError(await unauthorizedMessage(res));
+    return res;
+  }) as typeof fetch;
   const apiUrl = cfg.apiUrlExplicit ? cfg.apiUrl : (creds.apiUrl || cfg.apiUrl).replace(/\/$/, "");
   const authHeaders = {
     Authorization: `Bearer ${creds.token}`,
     "Content-Type": "application/json",
   };
+
+  if (cmd === "logout") {
+    if (rest.includes("--all")) {
+      const res = await doFetch(`${apiUrl}/v1/auth/logout-all`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ agent_tokens: rest.includes("--agent-tokens") }),
+      });
+      if (!res.ok) return { exitCode: 1, output: `Sign out everywhere failed (${res.status}): ${await res.text()}` };
+      forgetCreds(cfg);
+      const { revoked } = (await res.json()) as { revoked: number };
+      return {
+        exitCode: 0,
+        output: `Signed out everywhere: revoked ${revoked} session${revoked === 1 ? "" : "s"} and token${revoked === 1 ? "" : "s"}${rest.includes("--agent-tokens") ? " (agent tokens included)" : "; agent tokens keep working"}.`,
+      };
+    }
+    // Revoke this CLI token server-side; forget it locally either way.
+    const res = await rawFetch(`${apiUrl}/v1/auth/logout`, { method: "POST", headers: authHeaders }).catch(() => null);
+    forgetCreds(cfg);
+    return {
+      exitCode: 0,
+      output: res?.ok ? `Signed out ${creds.email} (token revoked)` : `Signed out ${creds.email} (local credentials removed)`,
+    };
+  }
 
   if (cmd === "apps") {
     const res = await doFetch(`${apiUrl}/v1/apps`, { headers: authHeaders });

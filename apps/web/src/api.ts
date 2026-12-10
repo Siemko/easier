@@ -14,11 +14,10 @@ export class ApiError extends Error {
   }
 }
 
-let getToken: () => string = () => "";
 let unauthorizedHandler: () => void = () => {};
 
-export function configureApi(options: { readonly getToken: () => string; readonly onUnauthorized: () => void }): void {
-  getToken = options.getToken;
+/** The session is the API's HttpOnly cookie (sent with every request); the dashboard never handles a token. */
+export function configureApi(options: { readonly onUnauthorized: () => void }): void {
   unauthorizedHandler = options.onUnauthorized;
 }
 
@@ -48,13 +47,11 @@ export function toApiError(status: number, body: unknown): ApiError {
 
 /** Authenticated fetch against the Control Plane; throws ApiError on non-2xx responses. */
 export async function apiFetch(path: string, init: RequestInit = {}): Promise<Response> {
-  const token = getToken();
   const res = await fetch(`${CONTROL_PLANE_URL}${path}`, {
-    credentials: "include",
     ...init,
+    credentials: "include",
     headers: {
       "Content-Type": "application/json",
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...(init.headers as Record<string, string> | undefined),
     },
   });

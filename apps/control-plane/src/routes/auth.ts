@@ -6,11 +6,22 @@ import {
 } from "../auth-pages.ts";
 import { optionalString, readForm, readJson } from "../http/body.ts";
 import type { AppContext, AppRouter } from "../http/context.ts";
-import { htmlResponse, jsonResponse } from "../http/respond.ts";
+import { htmlResponse, jsonResponse, parseCookies, SESSION_COOKIE } from "../http/respond.ts";
 import { sendMagicLinkEmail } from "../mailer.ts";
 import type { AppRecord, UserRecord } from "../store/index.ts";
+import type { IssuedToken } from "../store/sessions.ts";
+import { AGENT_TOKEN_MAX_DAYS, agentTokenDays, hashSecret } from "../store/tokens.ts";
 
 const LINK_EXPIRED_HTML = "<h1>Link expired or already used</h1><p>Please request a new magic sign-in link.</p>";
+
+/** A minted token as the API returns it (the only time the raw token is ever shown). */
+const tokenPayload = (issued: IssuedToken) => ({
+  token: issued.token,
+  prefix: issued.prefix,
+  kind: issued.kind,
+  actor_type: issued.actor_type,
+  expires_at: issued.expires_at ? new Date(issued.expires_at).toISOString() : null,
+});
 
 export function registerAuthRoutes(router: AppRouter, ctx: AppContext): void {
   const { store, config } = ctx;
@@ -67,7 +78,7 @@ export function registerAuthRoutes(router: AppRouter, ctx: AppContext): void {
     }
 
     const user = await store.users.upsert(email);
-    const cpToken = await store.sessions.createToken(user.id, "human");
+    const cpToken = (await store.sessions.createToken(user.id, "session")).token;
     const role = await store.apps.roleOf(app, user);
     if (!role) return requestAccessPage(app, user, { "Set-Cookie": ctx.sessionCookie(cpToken) });
     const code = await store.sessions.createAuthCode(app.id, user.id);
@@ -91,7 +102,9 @@ export function registerAuthRoutes(router: AppRouter, ctx: AppContext): void {
     );
   });
 
-  router.get("/auth/logout", "public", ({ url }) => {
+  router.get("/auth/logout", "public", async ({ req, url }) => {
+    const cookieToken = parseCookies(req)[SESSION_COOKIE];
+    if (cookieToken) await store.sessions.revokeToken(hashSecret(cookieToken));
     const appId = url.searchParams.get("app") ?? "";
     const redirect = appId ? `/auth/authorize?app=${encodeURIComponent(appId)}` : "/";
     return new Response(null, {
@@ -142,7 +155,7 @@ export function registerAuthRoutes(router: AppRouter, ctx: AppContext): void {
     const consumed = rawToken ? await store.sessions.consumeMagicLink(rawToken) : null;
     if (!consumed) return htmlResponse(LINK_EXPIRED_HTML, 401);
     const user = await store.users.upsert(consumed.email);
-    const cpToken = await store.sessions.createToken(user.id, "human");
+    const cpToken = (await store.sessions.createToken(user.id, "session")).token;
 
     if (consumed.app_id) {
       const app = await store.apps.getById(consumed.app_id);
@@ -153,12 +166,11 @@ export function registerAuthRoutes(router: AppRouter, ctx: AppContext): void {
       return ctx.issueCallbackRedirect(app.hostname, code, consumed.return_to, cpToken);
     }
 
+    // The session travels only in the HttpOnly cookie on this (API) origin, which the dashboard (same site) sends
+    // with its credentialed requests: never in a URL.
     return new Response(null, {
       status: 302,
-      headers: {
-        Location: `${config.webOrigin}/?token=${encodeURIComponent(cpToken)}`,
-        "Set-Cookie": ctx.sessionCookie(cpToken),
-      },
+      headers: { Location: `${config.webOrigin}/`, "Set-Cookie": ctx.sessionCookie(cpToken) },
     });
   });
 
@@ -170,29 +182,101 @@ export function registerAuthRoutes(router: AppRouter, ctx: AppContext): void {
         403,
       );
     }
-    const body = await readJson<{ email: string; display_name: string; actor_type: "human" | "agent" }>(req);
+    const body = await readJson<{
+      email: string;
+      display_name: string;
+      actor_type: "human" | "agent";
+      client: string;
+    }>(req);
     if (typeof body?.email !== "string" || !body.email.includes("@")) {
       return jsonResponse({ error: "valid email required" }, 400);
     }
-    const actorType = body.actor_type === "agent" ? "agent" : "human";
+    // The dashboard gets a browser session (cookie only); the CLI asks for a CLI token, agents for an agent token.
+    const kind = body.actor_type === "agent" ? "agent" : body.client === "cli" ? "cli" : "session";
     const user = await store.users.upsert(body.email, optionalString(body.display_name));
-    const token = await store.sessions.createToken(user.id, actorType);
-    return jsonResponse({ token, user, actor_type: actorType }, 200, { "Set-Cookie": ctx.sessionCookie(token) });
+    const issued = await store.sessions.createToken(user.id, kind);
+    return jsonResponse({ ...tokenPayload(issued), user }, 200, { "Set-Cookie": ctx.sessionCookie(issued.token) });
   });
 
-  router.get("/v1/me", "session", ({ session }) => jsonResponse({ user: session.user, actor_type: session.actorType }));
+  router.get("/v1/me", "session", ({ session }) =>
+    jsonResponse({ user: session.user, actor_type: session.actorType, token_kind: session.tokenKind }),
+  );
 
   // Human-only: mint a human-typed token for the CLI (human-only actions such as `easier env set` need it)
   router.post("/v1/auth/cli-tokens", "session", async ({ session }) => {
     if (session.actorType === "agent") return jsonResponse({ error: "agents_cannot_mint_tokens" }, 403);
-    const cliToken = await store.sessions.createToken(session.user.id, "human");
-    return jsonResponse({ token: cliToken, actor_type: "human" }, 201);
+    return jsonResponse(tokenPayload(await store.sessions.createToken(session.user.id, "cli")), 201);
   });
 
-  // Human-only endpoint to mint scoped agent tokens (C1)
-  router.post("/v1/auth/agent-tokens", "session", async ({ session }) => {
+  // Human-only endpoint to mint scoped agent tokens (C1), living `expires_in_days` (default 90, at most 365)
+  router.post("/v1/auth/agent-tokens", "session", async ({ req, session }) => {
     if (session.actorType === "agent") return jsonResponse({ error: "agents_cannot_mint_tokens" }, 403);
-    const agentToken = await store.sessions.createToken(session.user.id, "agent");
-    return jsonResponse({ token: agentToken, actor_type: "agent" }, 201);
+    const days = agentTokenDays((await readJson<{ expires_in_days: number }>(req))?.expires_in_days);
+    if (days === null) {
+      return jsonResponse(
+        {
+          error: "invalid_expiry",
+          message: `expires_in_days must be a whole number of days between 1 and ${AGENT_TOKEN_MAX_DAYS}`,
+        },
+        400,
+      );
+    }
+    const issued = await store.sessions.createToken(session.user.id, "agent", { agentDays: days });
+    return jsonResponse(tokenPayload(issued), 201);
+  });
+
+  // The user's tokens, identified by their non-secret prefix.
+  router.get("/v1/auth/tokens", "session", async ({ session }) => {
+    const tokens = await store.sessions.listTokens(session.user.id);
+    const iso = (ms: number) => (ms ? new Date(ms).toISOString() : null);
+    return jsonResponse({
+      tokens: tokens.map((t) => ({ ...t, expires_at: iso(t.expires_at), last_used_at: iso(t.last_used_at) })),
+    });
+  });
+
+  router.delete("/v1/auth/tokens/:prefix", "session", async ({ params, session }) => {
+    if (session.actorType === "agent") return jsonResponse({ error: "agents_cannot_revoke_tokens" }, 403);
+    const revoked = await store.sessions.revokeByPrefix(session.user.id, params["prefix"]!);
+    return revoked ? jsonResponse({ revoked }) : jsonResponse({ error: "token_not_found" }, 404);
+  });
+
+  // Sign out: revokes the token this request used (the cookie's session, or the CLI's bearer token).
+  router.post("/v1/auth/logout", "session", async ({ session }) => {
+    await store.sessions.revokeToken(session.tokenHash);
+    return jsonResponse({ ok: true }, 200, { "Set-Cookie": ctx.clearSessionCookie() });
+  });
+
+  // Sign out everywhere: every browser session and CLI token of the user, and their app sessions at the IAPs (via
+  // session_ver). Agent tokens are separate credentials of unattended agents: revoked only on request.
+  router.post("/v1/auth/logout-all", "session", async ({ req, session }) => {
+    if (session.actorType === "agent") return jsonResponse({ error: "agents_cannot_sign_out_users" }, 403);
+    const body = await readJson<{ agent_tokens: boolean }>(req);
+    const { sessionVer, revoked } = await store.sessions.signOutEverywhere(session.user.id, {
+      agentTokens: body?.agent_tokens === true,
+      publish: async (tx, minVer) => {
+        const event = { type: "user.revoked", user_id: session.user.id, min_session_ver: minVer } as const;
+        for (const envId of await store.dataplane.envIds(tx)) await ctx.sse.publishInTx(tx, event, envId);
+      },
+    });
+    return jsonResponse({ ok: true, revoked, session_ver: sessionVer }, 200, {
+      "Set-Cookie": ctx.clearSessionCookie(),
+    });
+  });
+
+  router.post("/v1/auth/agent-tokens/revoke-all", "session", async ({ session }) => {
+    if (session.actorType === "agent") return jsonResponse({ error: "agents_cannot_revoke_tokens" }, 403);
+    return jsonResponse({ ok: true, revoked: await store.sessions.revokeAgentTokens(session.user.id) });
+  });
+
+  // Moves a dashboard still holding a token from the old `?token=` handoff (bearer, from localStorage) onto a cookie
+  // session: mints a browser session in the HttpOnly cookie and revokes the bearer token, which was exposed.
+  router.post("/v1/auth/session", "session", async ({ req, session }) => {
+    if (session.actorType === "agent" || session.tokenKind === "service") {
+      return jsonResponse({ error: "human_session_required" }, 403);
+    }
+    if (!(req.headers.get("authorization") ?? "").startsWith("Bearer ")) return jsonResponse({ ok: true });
+    const issued = await store.sessions.createToken(session.user.id, "session");
+    await store.sessions.revokeToken(session.tokenHash);
+    return jsonResponse({ ok: true }, 200, { "Set-Cookie": ctx.sessionCookie(issued.token) });
   });
 }
