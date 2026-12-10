@@ -44,10 +44,14 @@ if (import.meta.main) {
     shuttingDown = true;
     console.log(`easier control-plane received ${signal}, shutting down`);
     try {
-      // Closing the IAP streams first makes them reconnect right away, to a task that is not draining.
-      await sse.stop();
+      // Every step is time-bounded so the task exits well within ECS's stop timeout (30s by default).
+      // 1. Close IAP streams first so they reconnect right away, to a task that is not draining.
+      await sse.stop(2_000);
+      // 2. Let in-flight requests finish.
       const drained = await Promise.race([server.stop().then(() => true), Bun.sleep(10_000).then(() => false)]);
       if (!drained) await server.stop(true);
+      // 3. Requests that finished during the drain may still have sync events queued.
+      await sse.flush(5_000);
     } catch (err) {
       console.error("[shutdown] error while stopping:", err);
     } finally {

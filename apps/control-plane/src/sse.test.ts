@@ -97,35 +97,43 @@ describe("OutboxCursor", () => {
   const row = (seq: number): OutboxRow => ({ seq, env_id: "e", event_json: "{}" });
   const seqs = (rows: readonly OutboxRow[]) => rows.map((r) => r.seq);
 
-  test("delivers rows committed out of order once, and remembers gaps until they fill", () => {
+  test("in-order rows are delivered; a gap that fills later is reported as late, never replayed", () => {
     const cursor = new OutboxCursor(0, 2_000);
-    expect(seqs(cursor.accept([row(1), row(3)], 0))).toEqual([1, 3]);
+    const first = cursor.accept([row(1), row(3)], 0);
+    expect(seqs(first.inOrder)).toEqual([1, 3]);
     expect(cursor.position).toBe(3);
     expect(cursor.pendingGaps()).toEqual([2]);
-    expect(seqs(cursor.accept([], 1_000))).toEqual([]);
-    expect(cursor.pendingGaps()).toEqual([2]);
+    expect(seqs(cursor.accept([], 1_000).inOrder)).toEqual([]);
     // Re-read of the gap plus new rows, including a duplicate of something already delivered.
-    expect(seqs(cursor.accept([row(4), row(2), row(3)], 1_500))).toEqual([2, 4]);
+    const second = cursor.accept([row(4), row(2), row(3)], 1_500);
+    expect(seqs(second.inOrder)).toEqual([4]);
+    expect(seqs(second.late)).toEqual([2]);
     expect(cursor.pendingGaps()).toEqual([]);
-    expect(seqs(cursor.accept([row(2), row(4)], 1_600))).toEqual([]);
+    const third = cursor.accept([row(2), row(4)], 1_600);
+    expect([...third.inOrder, ...third.late]).toEqual([]);
   });
 
-  test("gives up on a gap only after the grace period", () => {
+  test("gaps expire only after the grace period, and are reported", () => {
     const cursor = new OutboxCursor(10, 2_000);
-    expect(seqs(cursor.accept([row(13)], 5_000))).toEqual([13]);
+    cursor.accept([row(13)], 5_000);
     expect(cursor.pendingGaps().sort()).toEqual([11, 12]);
-    expect(seqs(cursor.accept([row(12)], 6_999))).toEqual([12]);
-    expect(cursor.pendingGaps()).toEqual([11]);
-    cursor.accept([], 7_000);
+    expect(seqs(cursor.accept([row(12)], 6_999).late)).toEqual([12]);
+    expect(cursor.accept([], 7_000).expired).toBe(1);
     expect(cursor.pendingGaps()).toEqual([]);
-    expect(seqs(cursor.accept([row(11)], 7_100))).toEqual([]);
+    const after = cursor.accept([row(11)], 7_100);
+    expect([...after.inOrder, ...after.late]).toEqual([]);
   });
 
-  test("bounds the number of tracked gaps after a large sequence jump", () => {
-    const cursor = new OutboxCursor(0, 2_000);
-    cursor.accept([row(1_000_000)], 0);
-    expect(cursor.pendingGaps()).toHaveLength(1_000);
-    expect(Math.min(...cursor.pendingGaps())).toBe(999_000);
+  test("the gap total is bounded across jumps; overflowing it asks for a full resync", () => {
+    const cursor = new OutboxCursor(0, 60_000, 10);
+    expect(cursor.accept([row(7)], 0).overflow).toBe(false);
+    expect(cursor.pendingGaps()).toHaveLength(6);
+    // 6 tracked + 5 new = 11 > 10.
+    const jump = cursor.accept([row(13)], 1);
+    expect(jump.overflow).toBe(true);
+    expect(cursor.pendingGaps()).toEqual([]);
+    expect(cursor.position).toBe(13);
+    expect(cursor.accept([row(1_000_000)], 2).overflow).toBe(true);
   });
 });
 
@@ -166,9 +174,7 @@ describe("IapSseHub outbox", () => {
     await sub.until((f) => f.length === 1);
 
     const n = 60;
-    await Promise.all(
-      Array.from({ length: n }, (_, i) => (i % 2 ? hubA : hubB).broadcast(del(`app_${i}`), "env-a")),
-    );
+    await Promise.all(Array.from({ length: n }, (_, i) => (i % 2 ? hubA : hubB).broadcast(del(`app_${i}`), "env-a")));
     while (await hubA.poll());
     await sub.until((f) => f.length === n + 1);
 
@@ -178,17 +184,22 @@ describe("IapSseHub outbox", () => {
     const expected = Array.from({ length: n }, (_, i) => `app_${i}`);
     expect(new Set(sub.events().map((f) => f.data.app_id))).toEqual(new Set(expected));
     // Each process inserts its own events in call order.
-    const fromB = sub.events().map((f) => Number(f.data.app_id!.slice(4))).filter((i) => i % 2 === 0);
+    const fromB = sub
+      .events()
+      .map((f) => Number(f.data.app_id!.slice(4)))
+      .filter((i) => i % 2 === 0);
     expect(fromB).toEqual([...fromB].sort((a, b) => a - b));
     await sub.cancel();
   });
 
-  test("a lower seq that becomes visible after a higher one is still delivered", async () => {
+  test("a lower seq that becomes visible after a higher one forces a resync instead of a stale replay", async () => {
     const store = await openStore(tempDir());
     const h = hub(store.db, { gapGraceMs: 60_000 });
     await h.poll();
     const sub = sseReader(h.subscribe("env-a", emptySnapshot("env-a")));
+    const other = sseReader(h.subscribe("env-b", emptySnapshot("env-b")));
     await sub.until((f) => f.length === 1);
+    await other.until((f) => f.length === 1);
 
     const insert = (seq: number, appId: string) =>
       store.db.run(
@@ -203,14 +214,78 @@ describe("IapSseHub outbox", () => {
     await h.poll();
     await insert(4, "four");
     await h.poll();
-    await h.poll();
-    await sub.until((f) => f.length === 4);
+    await sub.end();
     expect(sub.events().map((f) => [f.id, f.data.app_id])).toEqual([
       [3, "three"],
       [5, "five"],
-      [4, "four"],
     ]);
-    await sub.cancel();
+    // Only the affected env resyncs.
+    expect(h.subscriberCount()).toBe(1);
+    await other.cancel();
+  });
+
+  test("an expired gap resyncs every stream", async () => {
+    const store = await openStore(tempDir());
+    const h = hub(store.db, { gapGraceMs: 0 });
+    await h.poll();
+    const sub = sseReader(h.subscribe("env-a", emptySnapshot("env-a")));
+    await sub.until((f) => f.length === 1);
+    await store.db.run(
+      "INSERT INTO iap_events (seq, env_id, event_json, created_at) VALUES (?, ?, ?, ?)",
+      9,
+      "env-b",
+      JSON.stringify(del("x")),
+      Date.now(),
+    );
+    await h.poll();
+    await h.poll();
+    await sub.end();
+  });
+
+  test("a poller stall resyncs every stream once polling recovers", async () => {
+    const store = await openStore(tempDir());
+    const h = hub(store.db, { stallResyncMs: 50 });
+    await h.poll();
+    const sub = sseReader(h.subscribe("env-a", emptySnapshot("env-a")));
+    await sub.until((f) => f.length === 1);
+    await h.poll();
+    await Bun.sleep(80);
+    await h.poll();
+    await sub.end();
+  });
+
+  test("a publish that keeps failing resyncs the env everywhere once the database recovers", async () => {
+    const dir = tempDir();
+    const [storeA, storeB] = [await openStore(dir), await openStore(dir)];
+    const hubA = hub(storeA.db);
+    const hubB = hub(storeB.db, { publishAttempts: 2, publishBackoffMs: 0 });
+    await hubA.poll();
+    await hubB.poll();
+    const remote = sseReader(hubA.subscribe("env-a", emptySnapshot("env-a")));
+    const local = sseReader(hubB.subscribe("env-a", emptySnapshot("env-a")));
+    await remote.until((f) => f.length === 1);
+    await local.until((f) => f.length === 1);
+
+    const errors: unknown[] = [];
+    const original = console.error;
+    console.error = (...args: unknown[]) => void errors.push(args);
+    try {
+      await storeA.db.exec("ALTER TABLE iap_events RENAME TO iap_events_offline");
+      await hubB.broadcast(del("lost"), "env-a");
+      // The publishing process's own streams resync immediately.
+      await local.end();
+      await storeA.db.exec("ALTER TABLE iap_events_offline RENAME TO iap_events");
+    } finally {
+      console.error = original;
+    }
+    expect(errors).toHaveLength(1);
+
+    // Once writes work again a resync marker reaches the other process, whose stream then resyncs too.
+    await hubB.poll();
+    await hubB.flush();
+    await hubA.poll();
+    await remote.end();
+    expect(remote.events()).toEqual([]);
   });
 
   test("starts from the end of the outbox", async () => {
@@ -229,7 +304,12 @@ describe("IapSseHub outbox", () => {
   test("pruning deletes only rows past the retention period", async () => {
     const store = await openStore(tempDir());
     const now = Date.now();
-    const ages = [["ancient", 2 * 3_600_000], ["stale", 3_600_001], ["recent", 60_000], ["fresh", 0]] as const;
+    const ages = [
+      ["ancient", 2 * 3_600_000],
+      ["stale", 3_600_001],
+      ["recent", 60_000],
+      ["fresh", 0],
+    ] as const;
     for (const [appId, age] of ages) {
       await store.db.run(
         "INSERT INTO iap_events (env_id, event_json, created_at) VALUES (?, ?, ?)",
@@ -286,10 +366,30 @@ describe("IapSseHub outbox", () => {
     expect(h.subscriberCount()).toBe(0);
   });
 
+  test("stop() is bounded even if the database hangs", async () => {
+    const store = await openStore(tempDir());
+    const hanging: DbAdapter = {
+      kind: store.db.kind,
+      exec: (sql) => store.db.exec(sql),
+      get: (sql, ...params) => store.db.get(sql, ...params),
+      all: () => new Promise(() => {}),
+      run: (sql, ...params) => store.db.run(sql, ...params),
+    };
+    const h = new IapSseHub(hanging);
+    await h.poll(); // positions the cursor (uses get)
+    const sub = sseReader(h.subscribe("env-a", emptySnapshot("env-a")));
+    await sub.until((f) => f.length === 1);
+    void h.poll(); // never settles
+    const started = Date.now();
+    await h.stop(50);
+    expect(Date.now() - started).toBeLessThan(1_000);
+    await sub.end();
+  });
+
   test("a failed publish is logged, not thrown", async () => {
     const store = await openStore(tempDir());
     await store.db.exec("DROP TABLE iap_events");
-    const h = hub(store.db);
+    const h = hub(store.db, { publishAttempts: 2, publishBackoffMs: 0 });
     const errors: unknown[] = [];
     const original = console.error;
     console.error = (...args: unknown[]) => void errors.push(args);
@@ -299,6 +399,20 @@ describe("IapSseHub outbox", () => {
       console.error = original;
     }
     expect(errors).toHaveLength(1);
+  });
+
+  test("the cursor starts at the sequence even when pruning emptied the table", async () => {
+    const store = await openStore(tempDir());
+    const h = hub(store.db);
+    for (let i = 0; i < 5; i++) await h.broadcast(del(`old_${i}`), "env-a");
+    await store.db.run("DELETE FROM iap_events");
+    await h.poll();
+    const sub = sseReader(h.subscribe("env-a", emptySnapshot("env-a")));
+    await h.broadcast(del("new"), "env-a");
+    await h.poll();
+    await sub.until((f) => f.length === 2);
+    expect(sub.events()[0]!.id).toBe(6);
+    await sub.cancel();
   });
 });
 
@@ -325,7 +439,8 @@ describe.skipIf(!databaseUrl)("IapSseHub outbox on Postgres", () => {
     expect(envA.events().map((f) => f.data.app_id)).toEqual(Array.from({ length: 20 }, (_, i) => `app_${i}`));
     expect(envB.events().map((f) => f.data.app_id)).toEqual(["other"]);
 
-    // A transaction holds a lower seq uncommitted while a higher one commits and is delivered first.
+    // A transaction holds a lower seq uncommitted while a higher one commits and is delivered first; when the lower
+    // one becomes visible the env's streams resync rather than replaying the older event.
     const sql = new SQL(databaseUrl!);
     cleanups.push(() => sql.close());
     let inserted!: () => void;
@@ -346,13 +461,22 @@ describe.skipIf(!databaseUrl)("IapSseHub outbox on Postgres", () => {
     await envA.until((f) => f.length === 22);
     commit();
     await tx;
-    await envA.until((f) => f.length === 23);
-    const [fast, slow] = envA.events().slice(-2);
-    expect([fast!.data.app_id, slow!.data.app_id]).toEqual(["fast", "slow"]);
-    expect(slow!.id).toBeLessThan(fast!.id!);
+    await envA.end();
+    expect(envA.events().map((f) => f.data.app_id)).not.toContain("slow");
+    expect(envA.events().at(-1)!.data.app_id).toBe("fast");
+
+    // A fresh hub positions itself from the sequence, not MAX(seq), after the table is emptied.
+    await storeA.db.run("DELETE FROM iap_events");
+    const fresh = hub(storeA.db);
+    await fresh.poll();
+    const sub = sseReader(fresh.subscribe("pg-env-a", emptySnapshot("pg-env-a")));
+    await fresh.broadcast(del("after-prune"), "pg-env-a");
+    await fresh.poll();
+    await sub.until((f) => f.length === 2);
+    expect(sub.events()[0]!.id).toBeGreaterThan(22);
+    await sub.cancel();
 
     await hubA.stop();
-    await envA.end();
     await envB.end();
   });
 });

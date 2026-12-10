@@ -88,7 +88,9 @@ Resources:
       DBSubnetGroupDescription: !Sub "Easier Control Plane Postgres subnets (${EnvId})"
       SubnetIds: !Ref PrivateSubnets
 
-  # Aurora PostgreSQL 16 Serverless v2 with MinCapacity = 0 ACU (scales to zero when idle!)
+  # Aurora PostgreSQL 16 Serverless v2 with MinCapacity = 0 ACU. It only auto-pauses while no control-plane task
+  # is running: running tasks keep pooled connections open and poll the IAP sync outbox (iap_events), so a live
+  # deployment sits at the 0.5 ACU floor. That is the price of delivering sync events across tasks.
   ControlPlaneDbCluster:
     Type: AWS::RDS::DBCluster
     Properties:
