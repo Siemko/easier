@@ -1,4 +1,4 @@
-import { readJson } from "../http/body.ts";
+import { optionalString, optionalStringArray, readJson } from "../http/body.ts";
 import type { AppContext, AppRouter } from "../http/context.ts";
 import { jsonResponse } from "../http/respond.ts";
 import type { ConnectorRecord } from "../store/index.ts";
@@ -48,7 +48,12 @@ export function registerConnectorRoutes(router: AppRouter, { store, sse, config 
       docs: string;
       secret_value: string;
     }>(req);
-    if (!body?.name || typeof body.target_base_url !== "string" || !body.target_base_url) {
+    if (
+      typeof body?.name !== "string" ||
+      !body.name ||
+      typeof body.target_base_url !== "string" ||
+      !body.target_base_url
+    ) {
       return jsonResponse({ error: "name and target_base_url required" }, 400);
     }
     const targetError = connectorTargetError(body.target_base_url);
@@ -58,12 +63,12 @@ export function registerConnectorRoutes(router: AppRouter, { store, sse, config 
       name: body.name,
       owner_user_id: session.user.id,
       target_base_url: body.target_base_url,
-      allowed_methods: body.allowed_methods,
-      allowed_path_prefixes: body.allowed_path_prefixes,
-      auth_header_name: body.auth_header_name,
-      auth_header_prefix: body.auth_header_prefix,
-      docs: body.docs,
-      secret_value: body.secret_value,
+      allowed_methods: optionalStringArray(body.allowed_methods),
+      allowed_path_prefixes: optionalStringArray(body.allowed_path_prefixes),
+      auth_header_name: optionalString(body.auth_header_name),
+      auth_header_prefix: optionalString(body.auth_header_prefix),
+      docs: optionalString(body.docs),
+      secret_value: optionalString(body.secret_value),
     });
     sse.broadcast({ type: "connector.upsert", connector }, connector.env_id);
     return jsonResponse({ connector: withProxyUrl(connector) }, 201);

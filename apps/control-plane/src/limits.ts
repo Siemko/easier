@@ -7,8 +7,8 @@ export const LIMITS = {
   jsonBodyBytes: 1 * MiB,
   /** HTML form posts (auth pages). */
   formBodyBytes: 64 * KiB,
-  /** GitHub webhook payloads. */
-  webhookBodyBytes: 5 * MiB,
+  /** GitHub webhook payloads (GitHub caps deliveries at 25MB). */
+  webhookBodyBytes: 25 * MiB,
   /** JSON deploy request (files map, base64 inflates binaries by ~33%). */
   deployBodyBytes: 25 * MiB,
   /** Zip archive upload. */

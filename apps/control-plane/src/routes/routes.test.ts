@@ -45,6 +45,52 @@ async function errorCode(res: Response): Promise<string> {
   return ((await res.json()) as { error: string }).error;
 }
 
+describe("review regressions", () => {
+  test("HEAD never reaches GET handlers with side effects (SSE stream, auth code minting)", async () => {
+    const stream = await handle(new Request(`${BASE}/v1/dataplane/environments/local/stream`, { method: "HEAD" }));
+    expect(stream.status).toBe(405);
+    const authorize = await handle(new Request(`${BASE}/auth/authorize?app=${appId}`, { method: "HEAD" }));
+    expect(authorize.status).toBe(405);
+  });
+
+  test("oversized HTML form posts are rejected with 413", async () => {
+    const res = await handle(
+      new Request(`${BASE}/auth/authorize`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: `email=a%40b.c&app=${appId}&return_to=${"x".repeat(LIMITS.formBodyBytes)}`,
+      }),
+    );
+    expect(res.status).toBe(413);
+  });
+
+  test("an encoded slash in a path parameter stays inside that parameter", async () => {
+    const res = await handle(api("GET", `/v1/apps/${encodeURIComponent(`${appId}/x`)}/status`));
+    expect(res.status).toBe(404);
+    expect(await errorCode(res)).toBe("app_not_found");
+  });
+
+  test("non-string JSON fields are rejected with 400 instead of crashing", async () => {
+    const cases: Array<[string, string, unknown, boolean]> = [
+      ["POST", "/v1/apps", { slug: 42 }, true],
+      ["POST", "/v1/connectors", { name: ["x"], target_base_url: "https://example.com" }, true],
+      ["POST", "/v1/environments", { slug: {}, app_domain: "x.example.com" }, true],
+      ["POST", "/v1/integration-requests", { name: "Stripe", category: 5, notes: [] }, false],
+    ];
+    for (const [method, path, body, expect400] of cases) {
+      const res = await handle(api(method, path, body));
+      expect(res.status).toBe(expect400 ? 400 : 201);
+    }
+    const magic = await handle(
+      new Request(`${BASE}/v1/auth/magic-link/request`, {
+        method: "POST",
+        body: JSON.stringify({ email: "bob@acme.com", app_id: 7, return_to: { a: 1 } }),
+      }),
+    );
+    expect(magic.status).toBe(200);
+  });
+});
+
 describe("routing and auth", () => {
   test("unknown paths are 404 even without credentials", async () => {
     const res = await handle(new Request(`${BASE}/v1/nope`));

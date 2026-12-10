@@ -2,7 +2,6 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { extname, join, normalize, relative } from "node:path";
 import { DomainError } from "./errors.ts";
 import { formatBytes, LIMITS } from "./limits.ts";
-import { runCommand } from "./process.ts";
 
 /** Wire format: UTF-8 text as a plain string, binary content as base64. */
 export type DeployFileInput = string | { readonly encoding: "base64"; readonly content: string };
@@ -30,6 +29,10 @@ export class ReleaseBudget {
     private readonly maxFiles: number = LIMITS.releaseFiles,
     private readonly maxBytes: number = LIMITS.releaseBytes,
   ) {}
+
+  get remainingBytes(): number {
+    return Math.max(0, this.maxBytes - this.bytes);
+  }
 
   add(fileCount: number, byteLength: number): void {
     this.files += fileCount;
@@ -89,14 +92,38 @@ export function fileText(bytes: Uint8Array): string | null {
 
 const SKIP_DIRS = new Set([".git", "node_modules", "__MACOSX", ".turbo", ".easier-dev", ".venv"]);
 
+function isIgnoredName(name: string): boolean {
+  return (
+    SKIP_DIRS.has(name) ||
+    name === ".DS_Store" ||
+    name === ".env" ||
+    name.startsWith(".env.local") ||
+    name.endsWith(".local")
+  );
+}
+
+/** Whether a release-relative path is excluded from deploys (VCS/tooling dirs, OS junk, local env files). */
+export function isIgnoredPath(relPath: string): boolean {
+  return relPath.split("/").some(isIgnoredName);
+}
+
+/** Unwraps uploads that put everything inside a single top-level folder (e.g. my-app/index.html). */
+export function unwrapSingleRoot(files: Record<string, Uint8Array>): DeployFiles {
+  const keys = Object.keys(files);
+  const firstSegment = keys[0]?.split("/")[0];
+  if (firstSegment && keys.every((k) => k.startsWith(`${firstSegment}/`))) {
+    return Object.fromEntries(Object.entries(files).map(([k, v]) => [k.slice(firstSegment.length + 1), v]));
+  }
+  return files;
+}
+
 /** Reads a directory tree as release files. Sizes are checked before each read, so oversized trees fail fast (413). */
 export function collectDirFiles(rootDir: string): DeployFiles {
   const files: Record<string, Uint8Array> = {};
   const budget = new ReleaseBudget();
   const walk = (dir: string) => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      if (SKIP_DIRS.has(entry.name) || entry.name === ".DS_Store") continue;
-      if (entry.name === ".env" || entry.name.startsWith(".env.local") || entry.name.endsWith(".local")) continue;
+      if (isIgnoredName(entry.name)) continue;
       const full = join(dir, entry.name);
       if (entry.isDirectory()) {
         walk(full);
@@ -107,28 +134,7 @@ export function collectDirFiles(rootDir: string): DeployFiles {
     }
   };
   walk(rootDir);
-
-  // Unwrap archives that put everything inside a single top-level folder (e.g. my-app/index.html).
-  const keys = Object.keys(files);
-  const firstSegment = keys[0]?.split("/")[0];
-  if (firstSegment && keys.every((k) => k.startsWith(`${firstSegment}/`))) {
-    return Object.fromEntries(Object.entries(files).map(([k, v]) => [k.slice(firstSegment.length + 1), v]));
-  }
-  return files;
-}
-
-/**
- * Checks a zip's declared contents against the release limits BEFORE extraction, so a zip bomb never reaches
- * the disk. `collectDirFiles` counts the extracted files again in case the archive's headers lie.
- */
-export async function assertZipWithinLimits(zipPath: string): Promise<void> {
-  const listing = await runCommand(["unzip", "-l", zipPath], { timeoutMs: 15_000 });
-  if (listing.exitCode !== 0) throw new DomainError("invalid_zip_archive", 400);
-  // The listing ends with a summary line: "<total bytes>  <n> file(s)".
-  const summary = listing.stdout.trim().split("\n").at(-1)?.trim() ?? "";
-  const match = summary.match(/^(\d+)\s+(\d+)\s+files?$/);
-  if (!match) throw new DomainError("invalid_zip_archive", 400);
-  new ReleaseBudget().add(Number(match[2]), Number(match[1]));
+  return unwrapSingleRoot(files);
 }
 
 const MIME_TYPES: Record<string, string> = {

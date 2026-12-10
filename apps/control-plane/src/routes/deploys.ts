@@ -1,14 +1,14 @@
 import { createHmac } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildProjectIfNeeded, cloneRepo } from "../deploy.ts";
-import { assertZipWithinLimits, collectDirFiles, decodeDeployFiles } from "../files.ts";
+import { collectDirFiles, decodeDeployFiles } from "../files.ts";
 import { readBody, readJson } from "../http/body.ts";
 import type { AppContext, AppRouter } from "../http/context.ts";
 import { jsonResponse } from "../http/respond.ts";
 import { LIMITS } from "../limits.ts";
-import { runCommand } from "../process.ts";
+import { extractZip } from "../zip.ts";
 
 export function registerDeployRoutes(router: AppRouter, ctx: AppContext): void {
   const { store, sse, deploys } = ctx;
@@ -37,22 +37,10 @@ export function registerDeployRoutes(router: AppRouter, ctx: AppContext): void {
     const bytes = await readBody(req, LIMITS.zipBytes);
     if (bytes.byteLength === 0) return jsonResponse({ error: "empty_zip" }, 400);
 
-    const tmpDir = mkdtempSync(join(tmpdir(), "easier-zip-"));
-    try {
-      const zipPath = join(tmpDir, "upload.zip");
-      const outDir = join(tmpDir, "extracted");
-      writeFileSync(zipPath, bytes);
-      await assertZipWithinLimits(zipPath);
-      const unzip = await runCommand(["unzip", "-q", "-o", zipPath, "-d", outDir], { timeoutMs: 30_000 });
-      if (unzip.exitCode !== 0) return jsonResponse({ error: "invalid_zip_archive" }, 400);
-      const files = collectDirFiles(outDir);
-      if (Object.keys(files).length === 0) return jsonResponse({ error: "no_deployable_files_in_zip" }, 400);
-
-      const { app: updated, release } = await deploys.publish(app, session.user, session.actorType, files);
-      return jsonResponse({ app: await ctx.appPayload(updated), release });
-    } finally {
-      rmSync(tmpDir, { recursive: true, force: true });
-    }
+    const files = extractZip(bytes);
+    if (Object.keys(files).length === 0) return jsonResponse({ error: "no_deployable_files_in_zip" }, 400);
+    const { app: updated, release } = await deploys.publish(app, session.user, session.actorType, files);
+    return jsonResponse({ app: await ctx.appPayload(updated), release });
   });
 
   router.post("/v1/apps/:id/deploy-github", "session", async ({ req, params, session }) => {

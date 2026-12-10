@@ -9,6 +9,9 @@ export type AppWithRole = AppRecord & { readonly role: AppRole; readonly grants:
 
 export type AppGrantRow = AclGrant & { readonly app_id: string };
 
+/** Creation order with a deterministic tiebreak (copied preview ACLs share one timestamp). */
+export const GRANT_ORDER = "created_at ASC, principal_type ASC, principal_id ASC";
+
 /** Groups grant rows by app, preserving row order within each app. */
 export function groupGrantsByApp(rows: readonly AppGrantRow[]): Map<string, AclGrant[]> {
   const byApp = new Map<string, AclGrant[]>();
@@ -40,7 +43,10 @@ export class Apps {
     private readonly options: { readonly appDomain: string; readonly defaultEnvId: string },
   ) {}
 
-  async createOrGet(owner: UserRecord, slugInput: string): Promise<{ readonly app: AppRecord; readonly created: boolean }> {
+  async createOrGet(
+    owner: UserRecord,
+    slugInput: string,
+  ): Promise<{ readonly app: AppRecord; readonly created: boolean }> {
     const slug = slugify(slugInput);
     const existing = await this.getBySlug(slug);
     if (existing) {
@@ -95,9 +101,8 @@ export class Apps {
   }
 
   async listForUser(user: UserRecord): Promise<AppWithRole[]> {
-    // Mirrors roleFromGrants in SQL so only visible apps (and their grants) are loaded.
-    const rows = await this.db.all<Record<string, unknown>>(
-      `SELECT * FROM apps
+    // Mirrors roleFromGrants in SQL so only visible apps (and their grants) are loaded; roleFromGrants still decides.
+    const visibleApps = `SELECT id FROM apps
        WHERE state != 'deleted' AND (
          owner_user_id = ?
          OR visibility = 'public'
@@ -107,15 +112,20 @@ export class Apps {
            WHERE (principal_type = 'user' AND principal_id = ?)
               OR (principal_type = 'invite_email' AND lower(principal_id) = lower(?))
          )
-       )
-       ORDER BY created_at DESC`,
-      user.id,
-      user.org_domain,
-      user.id,
-      user.email,
+       )`;
+    const visibleParams = [user.id, user.org_domain, user.id, user.email];
+    const rows = await this.db.all<Record<string, unknown>>(
+      `SELECT * FROM apps WHERE id IN (${visibleApps}) ORDER BY created_at DESC`,
+      ...visibleParams,
     );
     const apps = rows.map(mapAppRow);
-    const grantsByApp = await this.grantsFor(apps.map((a) => a.id));
+    // A subquery instead of an IN (?, ?, …) list keeps the parameter count constant however many apps are visible.
+    const grantRows = await this.db.all<AppGrantRow>(
+      `SELECT app_id, principal_type, principal_id, role FROM app_acl_grants
+       WHERE app_id IN (${visibleApps}) ORDER BY ${GRANT_ORDER}`,
+      ...visibleParams,
+    );
+    const grantsByApp = groupGrantsByApp(grantRows);
     const result: AppWithRole[] = [];
     for (const app of apps) {
       const grants = grantsByApp.get(app.id) ?? [];
@@ -127,20 +137,9 @@ export class Apps {
 
   async grants(appId: string): Promise<readonly AclGrant[]> {
     return this.db.all<AclGrant>(
-      "SELECT principal_type, principal_id, role FROM app_acl_grants WHERE app_id = ? ORDER BY created_at ASC",
+      `SELECT principal_type, principal_id, role FROM app_acl_grants WHERE app_id = ? ORDER BY ${GRANT_ORDER}`,
       appId,
     );
-  }
-
-  /** Grants of several apps in one query, keyed by app id (each list in creation order). */
-  private async grantsFor(appIds: readonly string[]): Promise<Map<string, AclGrant[]>> {
-    if (appIds.length === 0) return new Map();
-    const rows = await this.db.all<AppGrantRow>(
-      `SELECT app_id, principal_type, principal_id, role FROM app_acl_grants
-       WHERE app_id IN (${appIds.map(() => "?").join(", ")}) ORDER BY created_at ASC`,
-      ...appIds,
-    );
-    return groupGrantsByApp(rows);
   }
 
   async roleOf(app: AppRecord, user: UserRecord): Promise<AppRole | null> {
@@ -208,7 +207,9 @@ export class Apps {
 
   async setState(appId: string, state: AppState, actorEmail = "system", actorType = "admin"): Promise<AppRecord> {
     await this.db.run("UPDATE apps SET state = ?, acl_epoch = acl_epoch + 1 WHERE id = ?", state, appId);
-    await this.audit.record(appId, actorEmail, actorType, "app.state.changed", `App state changed to ${state}`, { state });
+    await this.audit.record(appId, actorEmail, actorType, "app.state.changed", `App state changed to ${state}`, {
+      state,
+    });
     return (await this.getById(appId))!;
   }
 
@@ -242,7 +243,10 @@ export class Apps {
   }
 
   async findByGitRepo(repoUrl: string): Promise<readonly AppRecord[]> {
-    const normalized = repoUrl.trim().replace(/\.git$/, "").replace(/\/$/, "");
+    const normalized = repoUrl
+      .trim()
+      .replace(/\.git$/, "")
+      .replace(/\/$/, "");
     const rows = await this.db.all<Record<string, unknown>>(
       "SELECT * FROM apps WHERE state != 'deleted' AND git_repo_url = ?",
       normalized,
@@ -253,7 +257,11 @@ export class Apps {
   async copyAclToPreview(sourceAppId: string, previewAppId: string): Promise<void> {
     const src = await this.getById(sourceAppId);
     if (!src) return;
-    await this.db.run("UPDATE apps SET visibility = ?, acl_epoch = acl_epoch + 1 WHERE id = ?", src.visibility, previewAppId);
+    await this.db.run(
+      "UPDATE apps SET visibility = ?, acl_epoch = acl_epoch + 1 WHERE id = ?",
+      src.visibility,
+      previewAppId,
+    );
     const grants = await this.grants(sourceAppId);
     const now = new Date().toISOString();
     for (const g of grants) {

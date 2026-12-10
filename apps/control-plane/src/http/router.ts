@@ -46,7 +46,7 @@ function decodeSegment(segment: string): string | null {
 
 /**
  * Minimal method + path router. Patterns are `/`-separated literals and `:name` captures, each matching exactly
- * one segment, so `/v1/apps/:id` and `/v1/apps/:id/status` never overlap and registration order doesn't matter.
+ * one segment. Matching is by specificity, so registration order doesn't matter.
  */
 export class Router<S> {
   private readonly routes: Route<S>[] = [];
@@ -80,18 +80,26 @@ export class Router<S> {
     return this.on("DELETE", pattern, auth, handler);
   }
 
+  /**
+   * Finds the route for `method` + `path`. When several patterns match, the one with the most literal segments
+   * wins (`/v1/apps/new` beats `/v1/apps/:id`). HEAD is not mapped to GET: several GET routes have side effects.
+   */
   match(method: string, path: string): RouteMatch<S> {
     const segments = splitPath(path);
-    const allow: Method[] = [];
+    const allow = new Set<Method>();
+    let best: { route: Route<S>; params: Record<string, string>; literals: number } | null = null;
     for (const route of this.routes) {
       const params = matchSegments(route.segments, segments);
       if (!params) continue;
-      if (route.method === method || (method === "HEAD" && route.method === "GET")) {
-        return { kind: "found", route, params };
+      if (route.method !== method) {
+        allow.add(route.method);
+        continue;
       }
-      allow.push(route.method);
+      const literals = route.segments.filter((s) => !s.startsWith(":")).length;
+      if (!best || literals > best.literals) best = { route, params, literals };
     }
-    return allow.length > 0 ? { kind: "method_not_allowed", allow } : { kind: "not_found" };
+    if (best) return { kind: "found", route: best.route, params: best.params };
+    return allow.size > 0 ? { kind: "method_not_allowed", allow: [...allow] } : { kind: "not_found" };
   }
 }
 

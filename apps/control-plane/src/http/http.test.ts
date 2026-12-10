@@ -32,9 +32,17 @@ describe("Router", () => {
     expect(router.match("PUT", "/v1/apps/x")).toEqual({ kind: "method_not_allowed", allow: ["PATCH", "DELETE"] });
   });
 
-  test("HEAD falls back to GET; malformed escapes don't throw", () => {
-    expect(router.match("HEAD", "/healthz").kind).toBe("found");
+  test("HEAD is not implicitly served by GET routes; malformed escapes don't throw", () => {
+    expect(router.match("HEAD", "/healthz")).toEqual({ kind: "method_not_allowed", allow: ["GET"] });
     expect(router.match("GET", "/v1/apps/%E0%A4%A/status").kind).toBe("not_found");
+  });
+
+  test("the most specific pattern wins regardless of registration order", () => {
+    const r = new Router<string>().get("/v1/apps/:id", "session", ok).get("/v1/apps/new", "public", ok);
+    const m = r.match("GET", "/v1/apps/new");
+    expect(m.kind === "found" && m.route.pattern).toBe("/v1/apps/new");
+    const other = r.match("GET", "/v1/apps/abc");
+    expect(other.kind === "found" && other.params).toEqual({ id: "abc" });
   });
 
   test("rejects duplicate registrations", () => {
@@ -61,7 +69,11 @@ describe("body limits", () => {
   });
 
   test("rejects early on a declared Content-Length over the limit", async () => {
-    const req = new Request("http://x/", { method: "POST", body: "x".repeat(10), headers: { "content-length": "999999" } });
+    const req = new Request("http://x/", {
+      method: "POST",
+      body: "x".repeat(10),
+      headers: { "content-length": "999999" },
+    });
     await expect(readBody(req, 100)).rejects.toMatchObject({ code: "payload_too_large" });
   });
 

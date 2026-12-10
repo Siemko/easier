@@ -1,6 +1,6 @@
 import { AwsReconciler, AwsReconcilerLive } from "@easier/aws-reconciler";
 import { Effect } from "effect";
-import { readJson } from "../http/body.ts";
+import { optionalString, readJson } from "../http/body.ts";
 import type { AppContext, AppRouter } from "../http/context.ts";
 import { jsonResponse } from "../http/respond.ts";
 
@@ -75,12 +75,14 @@ export function registerEnvironmentRoutes(router: AppRouter, { store }: AppConte
   router.post("/v1/environments", "session", async ({ req, session }) => {
     if (session.actorType === "agent") return jsonResponse({ error: "agents_cannot_create_environments" }, 403);
     const body = await readJson<{ slug: string; aws_region: string; app_domain: string; default_runtime: string }>(req);
-    if (!body?.slug || !body.app_domain) return jsonResponse({ error: "slug and app_domain required" }, 400);
+    const slug = optionalString(body?.slug);
+    const appDomain = optionalString(body?.app_domain);
+    if (!slug || !appDomain) return jsonResponse({ error: "slug and app_domain required" }, 400);
     const created = await store.environments.createByoc(session.user.id, {
-      slug: body.slug,
-      aws_region: body.aws_region ?? "eu-west-1",
-      app_domain: body.app_domain,
-      default_runtime: body.default_runtime ?? "auto",
+      slug,
+      aws_region: optionalString(body?.aws_region) ?? "eu-west-1",
+      app_domain: appDomain,
+      default_runtime: optionalString(body?.default_runtime) ?? "auto",
     });
     return jsonResponse({ environment: { ...created, cfn_launch_url: buildCfnQuickLaunchUrl(created) } }, 201);
   });
@@ -93,7 +95,7 @@ export function registerEnvironmentRoutes(router: AppRouter, { store }: AppConte
     if (typeof body?.role_arn !== "string" || !body.role_arn) return jsonResponse({ error: "role_arn required" }, 400);
     const roleArn = body.role_arn.trim();
     const accountMatch = body.role_arn.match(/^arn:aws:iam::(\d{12}):role\//);
-    const accountId = body.aws_account_id?.trim() || accountMatch?.[1] || "";
+    const accountId = optionalString(body.aws_account_id)?.trim() || accountMatch?.[1] || "";
 
     const verifyProgram = Effect.gen(function* () {
       const rec = yield* AwsReconciler;
@@ -109,7 +111,7 @@ export function registerEnvironmentRoutes(router: AppRouter, { store }: AppConte
       const res = await Effect.runPromise(verifyProgram);
       const updated = await store.environments.markVerified(env.id, {
         role_arn: roleArn,
-        data_bucket: body.data_bucket?.trim() ?? "",
+        data_bucket: optionalString(body.data_bucket)?.trim() ?? "",
         aws_account_id: accountId,
       });
       return jsonResponse({ verified: true, assumed_role_arn: res.assumedRoleArn, environment: updated });

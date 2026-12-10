@@ -57,6 +57,16 @@ export async function readJson<T extends object>(
   }
 }
 
+/** `value` if it is a string, else undefined. JSON bodies are untrusted: use this instead of trusting `readJson<T>`. */
+export function optionalString(value: unknown): string | undefined {
+  return typeof value === "string" ? value : undefined;
+}
+
+/** `value` if it is an array of strings, else undefined. */
+export function optionalStringArray(value: unknown): string[] | undefined {
+  return Array.isArray(value) && value.every((v) => typeof v === "string") ? value : undefined;
+}
+
 /** Parses a urlencoded/multipart form; returns null when the body isn't a valid form. Oversized bodies throw 413. */
 export async function readForm(
   req: Request,

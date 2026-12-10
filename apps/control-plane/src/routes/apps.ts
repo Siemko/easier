@@ -1,4 +1,4 @@
-import { readJson } from "../http/body.ts";
+import { optionalString, readJson } from "../http/body.ts";
 import type { AppContext, AppRouter } from "../http/context.ts";
 import { jsonResponse } from "../http/respond.ts";
 
@@ -12,7 +12,7 @@ export function registerAppRoutes(router: AppRouter, ctx: AppContext): void {
 
   router.post("/v1/apps", "session", async ({ req, session }) => {
     const body = await readJson<{ name: string; slug: string }>(req);
-    const slugInput = body?.slug ?? body?.name;
+    const slugInput = optionalString(body?.slug) ?? optionalString(body?.name);
     if (!slugInput) return jsonResponse({ error: "name or slug required" }, 400);
     const { app, created } = await store.apps.createOrGet(session.user, slugInput);
     if (!created && !(await store.apps.canEdit(app, session.user))) {

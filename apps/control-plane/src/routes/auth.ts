@@ -4,7 +4,7 @@ import {
   renderMagicConfirmPage,
   renderRequestAccessPage,
 } from "../auth-pages.ts";
-import { readForm, readJson } from "../http/body.ts";
+import { optionalString, readForm, readJson } from "../http/body.ts";
 import type { AppContext, AppRouter } from "../http/context.ts";
 import { htmlResponse, jsonResponse } from "../http/respond.ts";
 import { sendMagicLinkEmail } from "../mailer.ts";
@@ -106,7 +106,8 @@ export function registerAuthRoutes(router: AppRouter, ctx: AppContext): void {
     const email = typeof body?.email === "string" ? body.email.trim().toLowerCase() : "";
     if (!email || !email.includes("@")) return jsonResponse({ error: "valid_email_required" }, 400);
 
-    const created = await store.sessions.createMagicLink(email, { appId: body?.app_id, returnTo: body?.return_to });
+    const appId = optionalString(body?.app_id);
+    const created = await store.sessions.createMagicLink(email, { appId, returnTo: optionalString(body?.return_to) });
     if ("rateLimited" in created) {
       return jsonResponse(
         { error: "rate_limited", message: "Too many sign-in links requested. Try again in a few minutes." },
@@ -115,7 +116,7 @@ export function registerAuthRoutes(router: AppRouter, ctx: AppContext): void {
     }
 
     const magicUrl = `${ctx.publicCpOrigin()}/auth/magic?token=${encodeURIComponent(created.rawToken)}`;
-    const app = body?.app_id ? await store.apps.getById(body.app_id) : null;
+    const app = appId ? await store.apps.getById(appId) : null;
     const sent = await sendMagicLinkEmail({ to: email, magicUrl, appSlug: app?.slug });
 
     return jsonResponse({
@@ -174,7 +175,7 @@ export function registerAuthRoutes(router: AppRouter, ctx: AppContext): void {
       return jsonResponse({ error: "valid email required" }, 400);
     }
     const actorType = body.actor_type === "agent" ? "agent" : "human";
-    const user = await store.users.upsert(body.email, body.display_name);
+    const user = await store.users.upsert(body.email, optionalString(body.display_name));
     const token = await store.sessions.createToken(user.id, actorType);
     return jsonResponse({ token, user, actor_type: actorType }, 200, { "Set-Cookie": ctx.sessionCookie(token) });
   });

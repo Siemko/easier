@@ -1,4 +1,4 @@
-import { readJson } from "../http/body.ts";
+import { optionalString, readJson } from "../http/body.ts";
 import type { AppContext, AppRouter } from "../http/context.ts";
 import { jsonResponse } from "../http/respond.ts";
 
@@ -13,8 +13,8 @@ export function registerIntegrationRoutes(router: AppRouter, { store }: AppConte
     const created = await store.integrations.create(
       session.user.email,
       body.name,
-      body.category ?? "connector",
-      body.notes ?? "",
+      optionalString(body.category) ?? "connector",
+      optionalString(body.notes) ?? "",
     );
     return jsonResponse({ request: created }, 201);
   });

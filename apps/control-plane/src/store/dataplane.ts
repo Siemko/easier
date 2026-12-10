@@ -43,7 +43,7 @@ export class DataPlane {
       `SELECT g.app_id, g.principal_type, g.principal_id, g.role FROM app_acl_grants g
        JOIN apps a ON a.id = g.app_id
        WHERE a.env_id = ? AND a.state != 'deleted'
-       ORDER BY g.created_at ASC`,
+       ORDER BY g.created_at ASC, g.principal_type ASC, g.principal_id ASC`,
       envId,
     );
     const grantsByApp = groupGrantsByApp(grantRows);
