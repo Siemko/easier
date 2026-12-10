@@ -1,0 +1,941 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Easier operations for one environment: the alerts topic (ECS deployment failures and rollbacks, stack rollbacks,
+  ALB 5xx and no-healthy-target alarms), the GitHub OIDC provider, the CI deploy role, the CloudFormation service role
+  it passes, and the role the smoke tests publish alerts with. Deployed by an admin (README "Deploys and alerts").
+
+Parameters:
+  EnvId:
+    Type: String
+    Default: hosted-dev
+    AllowedPattern: "^[a-z0-9-]{2,24}$"
+    Description: The environment; its stacks are easier-<EnvId> (data plane) and easier-<EnvId>-cp (control plane).
+  AlertEmail:
+    Type: String
+    Default: ""
+    Description: Email subscribed to the alerts topic (SNS sends a confirmation email first). Empty subscribes nobody.
+  CreateGitHubOidcProvider:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      "false" when the account already has the token.actions.githubusercontent.com provider (it can exist only once
+      per account); the roles then trust the existing one.
+  GitHubSubjectPrefix:
+    Type: String
+    Default: "repo:Siemko@9118764/easier@1488773882"
+    AllowedPattern: "^repo:[^:*]+@[0-9]+/[^:*]+@[0-9]+$"
+    Description: >-
+      The repo segment of the repository's immutable OIDC subject (owner and repository IDs):
+      gh api repos/OWNER/REPO/actions/oidc/customization/sub --jq .sub_claim_prefix
+  GitHubRepository:
+    Type: String
+    Default: Siemko/easier
+    AllowedPattern: "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+    Description: OWNER/REPO as it appears in job_workflow_ref.
+  DeployEnvironment:
+    Type: String
+    Default: production
+    Description: GitHub environment of the deploy job.
+  DeployBranch:
+    Type: String
+    Default: main
+    Description: The only branch whose deploy.yml / smoke.yml may assume the roles.
+  ArtifactBucket:
+    Type: String
+    Default: easier-cfn-artifacts-378529104742-euw1
+    Description: Bucket the deploy workflow uploads templates to (prefix templates/).
+  ProtectStatefulResources:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      "true" denies both CloudFormation service roles deleting the Aurora cluster and instance, the data bucket (and
+      changing its lifecycle or policy), EFS, the KMS key, ECR repositories, secrets, the Cloud Map namespace and the
+      VPC. Set "false" for a deliberate change.
+  IapLoadBalancerFullName:
+    Type: String
+    Description: CloudWatch dimension of the IAP ALB, app/easier-<EnvId>-alb/<id> (scripts/deploy/ops-stack.sh).
+  IapTargetGroupFullName:
+    Type: String
+    Description: CloudWatch dimension of the IAP target group, targetgroup/easier-<EnvId>-iap-tg/<id>.
+  CpLoadBalancerFullName:
+    Type: String
+    Description: CloudWatch dimension of the control-plane ALB, app/easier-<EnvId>-cp-alb/<id>.
+  CpTargetGroupFullName:
+    Type: String
+    Description: CloudWatch dimension of the control-plane target group, targetgroup/easier-<EnvId>-cp-tg/<id>.
+  CloudMapHostedZoneId:
+    Type: String
+    AllowedPattern: "^Z[A-Z0-9]+$"
+    Description: >-
+      The private hosted zone of the Cloud Map namespace easier-<EnvId>.internal (scripts/deploy/ops-stack.sh); the
+      service role may change only this zone.
+  IapElb5xxThreshold:
+    Type: Number
+    Default: 5
+    Description: ALB-generated 5xx (502/503/504, the IAP unreachable or failing) per 5 minutes.
+  IapTarget5xxPercent:
+    Type: Number
+    Default: 30
+    Description: >-
+      Share (%) of IAP requests answered 5xx in 5 minutes. Includes server apps' own 5xx passed through.
+  IapTarget5xxMinRequests:
+    Type: Number
+    Default: 100
+    Description: Requests in 5 minutes below which the IAP 5xx share isn't evaluated (a few app errors aren't an outage).
+  Cp5xxThreshold:
+    Type: Number
+    Default: 5
+    Description: Control-plane 5xx (ALB-generated plus the control plane's own) per 5 minutes.
+
+Conditions:
+  HasAlertEmail: !Not [!Equals [!Ref AlertEmail, ""]]
+  CreateOidcProvider: !Equals [!Ref CreateGitHubOidcProvider, "true"]
+  ProtectStateful: !Equals [!Ref ProtectStatefulResources, "true"]
+
+Resources:
+  # ---------------------------------------------------------------- alerts
+  AlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "easier-${EnvId}-alerts"
+      DisplayName: !Sub "Easier ${EnvId}"
+
+  AlertsEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlertEmail
+    Properties:
+      TopicArn: !Ref AlertsTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  # Replaces the default topic policy: same-account IAM principals (the alerts role) publish through their own
+  # policies; the services need this one.
+  AlertsTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics:
+        - !Ref AlertsTopic
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: EventBridgeRules
+            Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref AlertsTopic
+            Condition:
+              ArnEquals:
+                aws:SourceArn:
+                  - !GetAtt EcsDeploymentRule.Arn
+                  - !GetAtt EcsServiceErrorRule.Arn
+                  - !GetAtt StackRollbackRule.Arn
+          - Sid: CloudWatchAlarms
+            Effect: Allow
+            Principal:
+              Service: cloudwatch.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref AlertsTopic
+            Condition:
+              ArnLike:
+                aws:SourceArn: !Sub "arn:aws:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:easier-${EnvId}-*"
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+
+  # Messages carry the event's whole detail object rather than single fields: a path missing from an event (e.g.
+  # `reason` on SERVICE_TASK_START_IMPAIRED) would otherwise be dropped from the text. One quoted line per line.
+
+  # A failed deployment (circuit breaker) and the rollback it starts, for the control plane and the IAP. App services
+  # (easier-<env>-app-*) are the control plane's to report.
+  EcsDeploymentRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub "easier-${EnvId}-ecs-deployments"
+      Description: ECS deployment failures and circuit-breaker rollbacks of the control plane and IAP
+      EventPattern:
+        source: ["aws.ecs"]
+        detail-type: ["ECS Deployment State Change"]
+        resources:
+          - !Sub "arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:service/easier-${EnvId}/easier-${EnvId}-cp"
+          - !Sub "arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:service/easier-${EnvId}/easier-${EnvId}-iap"
+        detail:
+          $or:
+            - eventName: ["SERVICE_DEPLOYMENT_FAILED"]
+            - reason: [{ prefix: "ECS deployment circuit breaker: rolling back" }]
+      Targets:
+        - Id: alerts
+          Arn: !Ref AlertsTopic
+          InputTransformer:
+            InputPathsMap:
+              service: "$.resources[0]"
+              detail: "$.detail"
+              time: "$.time"
+            InputTemplate: !Sub |
+              "[easier] ECS deployment problem on <service> at <time>"
+              "<detail>"
+              "Service events: https://${AWS::Region}.console.aws.amazon.com/ecs/v2/clusters/easier-${EnvId}/services"
+
+  # Tasks that keep failing to start or be placed, deployment or not (e.g. a crash loop after the database or a
+  # secret became unreachable).
+  EcsServiceErrorRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub "easier-${EnvId}-ecs-service-errors"
+      Description: Control plane / IAP tasks failing to start or be placed
+      EventPattern:
+        source: ["aws.ecs"]
+        detail-type: ["ECS Service Action"]
+        resources:
+          - !Sub "arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:service/easier-${EnvId}/easier-${EnvId}-cp"
+          - !Sub "arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:service/easier-${EnvId}/easier-${EnvId}-iap"
+        detail:
+          eventName:
+            - SERVICE_TASK_START_IMPAIRED
+            - SERVICE_TASK_PLACEMENT_FAILURE
+            - SERVICE_TASK_CONFIGURATION_FAILURE
+      Targets:
+        - Id: alerts
+          Arn: !Ref AlertsTopic
+          InputTransformer:
+            InputPathsMap:
+              service: "$.resources[0]"
+              detail: "$.detail"
+              time: "$.time"
+            InputTemplate: !Sub |
+              "[easier] ECS tasks failing on <service> at <time>"
+              "<detail>"
+              "Service events: https://${AWS::Region}.console.aws.amazon.com/ecs/v2/clusters/easier-${EnvId}/services"
+
+  # A stack update that rolled back (CI or manual), a rollback that got stuck, or a stack being deleted.
+  StackRollbackRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub "easier-${EnvId}-stack-rollbacks"
+      Description: Rollbacks and deletions of the data-plane and control-plane stacks
+      EventPattern:
+        source: ["aws.cloudformation"]
+        detail-type: ["CloudFormation Stack Status Change"]
+        detail:
+          stack-id:
+            - prefix: !Sub "arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/easier-${EnvId}/"
+            - prefix: !Sub "arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/easier-${EnvId}-cp/"
+          status-details:
+            status:
+              - UPDATE_ROLLBACK_COMPLETE
+              - UPDATE_ROLLBACK_FAILED
+              - ROLLBACK_COMPLETE
+              - ROLLBACK_FAILED
+              - DELETE_IN_PROGRESS
+      Targets:
+        - Id: alerts
+          Arn: !Ref AlertsTopic
+          InputTransformer:
+            InputPathsMap:
+              stack: "$.detail.stack-id"
+              status: "$.detail.status-details"
+              time: "$.time"
+            InputTemplate: !Sub |
+              "[easier] stack <stack> at <time>"
+              "<status>"
+              "Events: https://${AWS::Region}.console.aws.amazon.com/cloudformation/home?region=${AWS::Region}#/stacks"
+
+  # The IAP answering 502/503/504 itself: no healthy IAP task, or tasks timing out.
+  IapElb5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "easier-${EnvId}-iap-alb-5xx"
+      AlarmDescription: !Sub "[easier] IAP ALB returned >= ${IapElb5xxThreshold} 5xx itself in 5 minutes (IAP down or timing out)"
+      Namespace: AWS/ApplicationELB
+      MetricName: HTTPCode_ELB_5XX_Count
+      Dimensions:
+        - Name: LoadBalancer
+          Value: !Ref IapLoadBalancerFullName
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: !Ref IapElb5xxThreshold
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+      OKActions: [!Ref AlertsTopic]
+
+  # A share, not a count: the IAP passes server apps' own 5xx through, so one busy broken app shouldn't page, and a
+  # quiet period shouldn't either.
+  IapTarget5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "easier-${EnvId}-iap-target-5xx"
+      AlarmDescription: !Sub "[easier] >= ${IapTarget5xxPercent}% of IAP responses were 5xx in 5 minutes (with >= ${IapTarget5xxMinRequests} requests)"
+      Metrics:
+        - Id: share
+          Expression: !Sub "IF(requests >= ${IapTarget5xxMinRequests}, 100 * FILL(errors, 0) / requests, 0)"
+          Label: IAP 5xx share (%)
+          ReturnData: true
+        - Id: errors
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/ApplicationELB
+              MetricName: HTTPCode_Target_5XX_Count
+              Dimensions:
+                - Name: LoadBalancer
+                  Value: !Ref IapLoadBalancerFullName
+            Period: 300
+            Stat: Sum
+        - Id: requests
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/ApplicationELB
+              MetricName: RequestCount
+              Dimensions:
+                - Name: LoadBalancer
+                  Value: !Ref IapLoadBalancerFullName
+            Period: 300
+            Stat: Sum
+      EvaluationPeriods: 1
+      Threshold: !Ref IapTarget5xxPercent
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+      OKActions: [!Ref AlertsTopic]
+
+  # Every control-plane 5xx is ours (it serves only the API), so ALB- and target-generated errors share one alarm.
+  Cp5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "easier-${EnvId}-cp-5xx"
+      AlarmDescription: !Sub "[easier] Control plane returned >= ${Cp5xxThreshold} 5xx (ALB + target) in 5 minutes"
+      Metrics:
+        - Id: total
+          Expression: "FILL(elb, 0) + FILL(target, 0)"
+          Label: Control-plane 5xx
+          ReturnData: true
+        - Id: elb
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/ApplicationELB
+              MetricName: HTTPCode_ELB_5XX_Count
+              Dimensions:
+                - Name: LoadBalancer
+                  Value: !Ref CpLoadBalancerFullName
+            Period: 300
+            Stat: Sum
+        - Id: target
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/ApplicationELB
+              MetricName: HTTPCode_Target_5XX_Count
+              Dimensions:
+                - Name: LoadBalancer
+                  Value: !Ref CpLoadBalancerFullName
+            Period: 300
+            Stat: Sum
+      EvaluationPeriods: 1
+      Threshold: !Ref Cp5xxThreshold
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+      OKActions: [!Ref AlertsTopic]
+
+  # Down without traffic too (5xx alarms need requests). Rolling deployments keep a healthy task, so 3 minutes at 0
+  # is an outage. Missing data (the target group gone or detached) counts as down.
+  IapNoHealthyTargetsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "easier-${EnvId}-iap-no-healthy-targets"
+      AlarmDescription: "[easier] No healthy IAP task behind the ALB for 3 minutes"
+      Namespace: AWS/ApplicationELB
+      MetricName: HealthyHostCount
+      Dimensions:
+        - Name: LoadBalancer
+          Value: !Ref IapLoadBalancerFullName
+        - Name: TargetGroup
+          Value: !Ref IapTargetGroupFullName
+      Statistic: Minimum
+      Period: 60
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref AlertsTopic]
+      OKActions: [!Ref AlertsTopic]
+
+  CpNoHealthyTargetsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "easier-${EnvId}-cp-no-healthy-targets"
+      AlarmDescription: "[easier] No healthy control-plane task behind the ALB for 3 minutes"
+      Namespace: AWS/ApplicationELB
+      MetricName: HealthyHostCount
+      Dimensions:
+        - Name: LoadBalancer
+          Value: !Ref CpLoadBalancerFullName
+        - Name: TargetGroup
+          Value: !Ref CpTargetGroupFullName
+      Statistic: Minimum
+      Period: 60
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref AlertsTopic]
+      OKActions: [!Ref AlertsTopic]
+
+  # ---------------------------------------------------------------- GitHub Actions
+  # Retained: other trust policies in the account may rely on it, and it can exist only once.
+  GitHubOidcProvider:
+    Type: AWS::IAM::OIDCProvider
+    Condition: CreateOidcProvider
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList:
+        - sts.amazonaws.com
+
+  # The CI service role: holds the permissions to change the two stacks' resources. Only CloudFormation can assume it,
+  # and only the deploy role (or an admin) can pass it, so the GitHub-facing role stays narrow. No IAM writes at all:
+  # it can only read and pass the stacks' existing roles (IAM changes go through CfnAdminRole). Retained: once a stack
+  # has used it, CloudFormation needs it for every later operation on that stack, rollbacks included.
+  #
+  # Scoped to the environment's names, tags or IDs wherever the service allows it. Resource "*" remains only for
+  # describe/list calls, EC2 networking (VPC, subnets, routes, security groups, endpoints, ENIs: created resources
+  # have no environment name in their ARN, so this is an explicit action list instead), ECS task-definition
+  # registration, KMS key creation (request tag), EFS creation (request tag), Cloud Map namespace creation (request
+  # tag) and operations, creating Route 53 zones (changes are limited to the Cloud Map zone) and
+  # secretsmanager:GetRandomPassword. That is why the account must hold only Easier.
+  CfnServiceRole:
+    Type: AWS::IAM::Role
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      RoleName: !Sub "easier-${EnvId}-cfn"
+      Description: !Sub "CloudFormation service role for the easier-${EnvId} and easier-${EnvId}-cp stacks"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: cloudformation.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: EasierStackResources
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ReadOnly
+                Effect: Allow
+                Action:
+                  - ec2:Describe*
+                  - elasticloadbalancing:Describe*
+                  - rds:Describe*
+                  - elasticfilesystem:Describe*
+                  - logs:DescribeLogGroups
+                  - kms:ListAliases
+                  - kms:ListKeys
+                  - servicediscovery:GetOperation
+                  - servicediscovery:ListNamespaces
+                  - servicediscovery:ListOperations
+                  - ecs:DescribeTaskDefinition
+                  - ecs:ListTaskDefinitions
+                  - ecs:ListClusters
+                  - secretsmanager:GetRandomPassword
+                Resource: "*"
+              - Sid: Ec2Networking
+                Effect: Allow
+                Action:
+                  - ec2:CreateVpc
+                  - ec2:ModifyVpcAttribute
+                  - ec2:CreateSubnet
+                  - ec2:DeleteSubnet
+                  - ec2:ModifySubnetAttribute
+                  - ec2:CreateInternetGateway
+                  - ec2:DeleteInternetGateway
+                  - ec2:AttachInternetGateway
+                  - ec2:DetachInternetGateway
+                  - ec2:CreateRouteTable
+                  - ec2:DeleteRouteTable
+                  - ec2:CreateRoute
+                  - ec2:DeleteRoute
+                  - ec2:ReplaceRoute
+                  - ec2:AssociateRouteTable
+                  - ec2:DisassociateRouteTable
+                  - ec2:ReplaceRouteTableAssociation
+                  - ec2:CreateSecurityGroup
+                  - ec2:DeleteSecurityGroup
+                  - ec2:AuthorizeSecurityGroupIngress
+                  - ec2:AuthorizeSecurityGroupEgress
+                  - ec2:RevokeSecurityGroupIngress
+                  - ec2:RevokeSecurityGroupEgress
+                  - ec2:ModifySecurityGroupRules
+                  - ec2:UpdateSecurityGroupRuleDescriptionsIngress
+                  - ec2:UpdateSecurityGroupRuleDescriptionsEgress
+                  - ec2:CreateVpcEndpoint
+                  - ec2:DeleteVpcEndpoints
+                  - ec2:ModifyVpcEndpoint
+                  # EFS mount targets are created with the caller's EC2 permissions.
+                  - ec2:CreateNetworkInterface
+                  - ec2:DeleteNetworkInterface
+                  - ec2:ModifyNetworkInterfaceAttribute
+                  - ec2:CreateTags
+                  - ec2:DeleteTags
+                Resource: "*"
+              - Sid: EcsClusterServicesTaskDefinitions
+                Effect: Allow
+                Action: ecs:*
+                Resource:
+                  - !Sub "arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:cluster/easier-${EnvId}"
+                  - !Sub "arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:service/easier-${EnvId}/easier-${EnvId}-cp"
+                  - !Sub "arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:service/easier-${EnvId}/easier-${EnvId}-iap"
+                  - !Sub "arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/easier-${EnvId}-cp:*"
+                  - !Sub "arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/easier-${EnvId}-iap:*"
+              - Sid: EcsTaskDefinitionRegistration
+                Effect: Allow
+                Action:
+                  - ecs:RegisterTaskDefinition
+                  - ecs:DeregisterTaskDefinition
+                Resource: "*"
+              - Sid: LoadBalancers
+                Effect: Allow
+                Action: elasticloadbalancing:*
+                Resource:
+                  - !Sub "arn:aws:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:loadbalancer/app/easier-${EnvId}-*"
+                  - !Sub "arn:aws:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:targetgroup/easier-${EnvId}-*"
+                  - !Sub "arn:aws:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:listener/app/easier-${EnvId}-*"
+                  - !Sub "arn:aws:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:listener-rule/app/easier-${EnvId}-*"
+              - Sid: Database
+                Effect: Allow
+                Action: rds:*
+                Resource:
+                  - !Sub "arn:aws:rds:${AWS::Region}:${AWS::AccountId}:cluster:easier-${EnvId}-cp-pg"
+                  - !Sub "arn:aws:rds:${AWS::Region}:${AWS::AccountId}:db:easier-${EnvId}-cp-pg-1"
+                  # CloudFormation names the subnet group after the stack.
+                  - !Sub "arn:aws:rds:${AWS::Region}:${AWS::AccountId}:subgrp:easier-${EnvId}-cp-*"
+                  - !Sub "arn:aws:rds:${AWS::Region}:${AWS::AccountId}:cluster-pg:default.*"
+                  - !Sub "arn:aws:rds:${AWS::Region}:${AWS::AccountId}:pg:default.*"
+                  - !Sub "arn:aws:rds:${AWS::Region}:${AWS::AccountId}:og:default:*"
+              - Sid: KmsCreateTaggedKey
+                Effect: Allow
+                Action:
+                  - kms:CreateKey
+                  - kms:TagResource
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    aws:RequestTag/easier:env-id: !Ref EnvId
+              # Managing the key, and the data-key calls S3, Secrets Manager and EFS make with the caller's rights.
+              - Sid: KmsEnvironmentKey
+                Effect: Allow
+                Action:
+                  - kms:DescribeKey
+                  - kms:GetKeyPolicy
+                  - kms:PutKeyPolicy
+                  - kms:GetKeyRotationStatus
+                  - kms:EnableKeyRotation
+                  - kms:DisableKeyRotation
+                  - kms:EnableKey
+                  - kms:UpdateKeyDescription
+                  - kms:ListResourceTags
+                  - kms:TagResource
+                  - kms:UntagResource
+                  - kms:CreateAlias
+                  - kms:UpdateAlias
+                  - kms:DeleteAlias
+                  - kms:ScheduleKeyDeletion
+                  - kms:CreateGrant
+                  - kms:Encrypt
+                  - kms:Decrypt
+                  - kms:GenerateDataKey
+                  - kms:GenerateDataKeyWithoutPlaintext
+                Resource: !Sub "arn:aws:kms:${AWS::Region}:${AWS::AccountId}:key/*"
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/easier:env-id: !Ref EnvId
+              - Sid: KmsEnvironmentAlias
+                Effect: Allow
+                Action:
+                  - kms:CreateAlias
+                  - kms:UpdateAlias
+                  - kms:DeleteAlias
+                Resource: !Sub "arn:aws:kms:${AWS::Region}:${AWS::AccountId}:alias/easier-${EnvId}"
+              - Sid: EfsCreateTagged
+                Effect: Allow
+                Action:
+                  - elasticfilesystem:CreateFileSystem
+                  - elasticfilesystem:TagResource
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    aws:RequestTag/easier:env-id: !Ref EnvId
+              - Sid: EfsEnvironmentFileSystem
+                Effect: Allow
+                Action:
+                  - elasticfilesystem:DescribeFileSystems
+                  - elasticfilesystem:UpdateFileSystem
+                  - elasticfilesystem:UpdateFileSystemProtection
+                  - elasticfilesystem:DeleteFileSystem
+                  - elasticfilesystem:DescribeFileSystemPolicy
+                  - elasticfilesystem:PutFileSystemPolicy
+                  - elasticfilesystem:DeleteFileSystemPolicy
+                  - elasticfilesystem:DescribeBackupPolicy
+                  - elasticfilesystem:PutBackupPolicy
+                  - elasticfilesystem:DescribeLifecycleConfiguration
+                  - elasticfilesystem:PutLifecycleConfiguration
+                  - elasticfilesystem:CreateMountTarget
+                  - elasticfilesystem:DeleteMountTarget
+                  - elasticfilesystem:DescribeMountTargets
+                  - elasticfilesystem:DescribeMountTargetSecurityGroups
+                  - elasticfilesystem:ModifyMountTargetSecurityGroups
+                  - elasticfilesystem:ListTagsForResource
+                  - elasticfilesystem:TagResource
+                  - elasticfilesystem:UntagResource
+                Resource: !Sub "arn:aws:elasticfilesystem:${AWS::Region}:${AWS::AccountId}:file-system/*"
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/easier:env-id: !Ref EnvId
+              - Sid: CloudMapCreateTagged
+                Effect: Allow
+                Action:
+                  - servicediscovery:CreatePrivateDnsNamespace
+                  - servicediscovery:TagResource
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    aws:RequestTag/easier:env-id: !Ref EnvId
+              - Sid: CloudMapEnvironmentNamespace
+                Effect: Allow
+                Action:
+                  - servicediscovery:GetNamespace
+                  - servicediscovery:UpdatePrivateDnsNamespace
+                  - servicediscovery:DeleteNamespace
+                Resource: !Sub "arn:aws:servicediscovery:${AWS::Region}:${AWS::AccountId}:namespace/*"
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/easier:env-id: !Ref EnvId
+              # Cloud Map's tag APIs don't support resource-tag conditions (adding tags is limited by CloudMapCreateTagged).
+              - Sid: CloudMapNamespaceTags
+                Effect: Allow
+                Action:
+                  - servicediscovery:ListTagsForResource
+                  - servicediscovery:UntagResource
+                Resource: !Sub "arn:aws:servicediscovery:${AWS::Region}:${AWS::AccountId}:namespace/*"
+              # Cloud Map's private DNS namespace manages a private hosted zone; changes only to that zone.
+              - Sid: CloudMapHostedZoneLookup
+                Effect: Allow
+                Action:
+                  - route53:CreateHostedZone
+                  - route53:ListHostedZonesByName
+                  - route53:GetChange
+                Resource: "*"
+              - Sid: CloudMapHostedZone
+                Effect: Allow
+                Action:
+                  - route53:GetHostedZone
+                  - route53:ListResourceRecordSets
+                  - route53:ChangeResourceRecordSets
+                  - route53:AssociateVPCWithHostedZone
+                  - route53:DisassociateVPCFromHostedZone
+                  - route53:ChangeTagsForResource
+                Resource: !Sub "arn:aws:route53:::hostedzone/${CloudMapHostedZoneId}"
+              - Sid: StackLogGroups
+                Effect: Allow
+                Action: logs:*
+                Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/easier/${EnvId}/*"
+              - Sid: StackRepositories
+                Effect: Allow
+                Action: ecr:*
+                Resource: !Sub "arn:aws:ecr:${AWS::Region}:${AWS::AccountId}:repository/easier-${EnvId}/*"
+              - Sid: StackBuilder
+                Effect: Allow
+                Action: codebuild:*
+                Resource: !Sub "arn:aws:codebuild:${AWS::Region}:${AWS::AccountId}:project/easier-${EnvId}-builder"
+              - Sid: StackDataBucket
+                Effect: Allow
+                Action: s3:*
+                Resource:
+                  - !Sub "arn:aws:s3:::easier-${EnvId}-${AWS::AccountId}-data"
+                  - !Sub "arn:aws:s3:::easier-${EnvId}-${AWS::AccountId}-data/*"
+              - Sid: StackSecrets
+                Effect: Allow
+                Action: secretsmanager:*
+                Resource: !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:easier/${EnvId}/*"
+              # IAM: read and pass the stacks' existing roles, nothing else. Any IAM change (a role, its policies, the
+              # boundary policy) needs an admin deploy with CfnAdminRole; scripts/deploy/cfn-update.ts refuses them.
+              - Sid: StackIamRead
+                Effect: Allow
+                Action:
+                  - iam:GetRole
+                  - iam:GetRolePolicy
+                  - iam:ListRolePolicies
+                  - iam:ListAttachedRolePolicies
+                Resource:
+                  - !Sub "arn:aws:iam::${AWS::AccountId}:role/EasierAppTaskExecRole-${EnvId}"
+                  - !Sub "arn:aws:iam::${AWS::AccountId}:role/EasierCodeBuildRole-${EnvId}"
+                  - !Sub "arn:aws:iam::${AWS::AccountId}:role/EasierIapExecRole-${EnvId}"
+                  - !Sub "arn:aws:iam::${AWS::AccountId}:role/EasierIapTaskRole-${EnvId}"
+                  - !Sub "arn:aws:iam::${AWS::AccountId}:role/EasierControlPlaneRole-${EnvId}"
+                  - !Sub "arn:aws:iam::${AWS::AccountId}:role/EasierCpExecRole-${EnvId}"
+                  - !Sub "arn:aws:iam::${AWS::AccountId}:role/EasierCpTaskRole-${EnvId}"
+              - Sid: StackIamPolicyRead
+                Effect: Allow
+                Action:
+                  - iam:GetPolicy
+                  - iam:GetPolicyVersion
+                Resource:
+                  - !Sub "arn:aws:iam::${AWS::AccountId}:policy/EasierAppPermissionsBoundary-${EnvId}"
+                  - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+              - Sid: PassTaskRoles
+                Effect: Allow
+                Action: iam:PassRole
+                Resource:
+                  - !Sub "arn:aws:iam::${AWS::AccountId}:role/EasierIapExecRole-${EnvId}"
+                  - !Sub "arn:aws:iam::${AWS::AccountId}:role/EasierIapTaskRole-${EnvId}"
+                  - !Sub "arn:aws:iam::${AWS::AccountId}:role/EasierCpExecRole-${EnvId}"
+                  - !Sub "arn:aws:iam::${AWS::AccountId}:role/EasierCpTaskRole-${EnvId}"
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: ecs-tasks.amazonaws.com
+              - Sid: PassBuilderRole
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !Sub "arn:aws:iam::${AWS::AccountId}:role/EasierCodeBuildRole-${EnvId}"
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: codebuild.amazonaws.com
+
+  # For admins only: template changes CfnServiceRole can't make, IAM above all (the stacks' roles and the app
+  # permissions boundary). The deploy role can't pass it; an admin's manual deploy passes it with --role-arn.
+  # Retained like CfnServiceRole: a stack last updated with it keeps using it.
+  CfnAdminRole:
+    Type: AWS::IAM::Role
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      RoleName: !Sub "easier-${EnvId}-cfn-admin"
+      Description: !Sub "Admin-only CloudFormation service role for the easier-${EnvId} stacks (IAM changes)"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: cloudformation.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AdministratorAccess
+
+  # Applies to both service roles, so neither CI nor an admin deploy removes or replaces stateful resources by
+  # accident. Deliberate changes: ProtectStatefulResources=false.
+  CfnStatefulGuard:
+    Type: AWS::IAM::ManagedPolicy
+    Condition: ProtectStateful
+    Properties:
+      ManagedPolicyName: !Sub "easier-${EnvId}-cfn-stateful-guard"
+      Description: !Sub "Keeps the easier-${EnvId} service roles from deleting stateful resources"
+      Roles:
+        - !Ref CfnServiceRole
+        - !Ref CfnAdminRole
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: ProtectStatefulResources
+            Effect: Deny
+            Action:
+              - rds:DeleteDBCluster
+              - rds:DeleteDBInstance
+              - s3:DeleteBucket
+              - s3:PutLifecycleConfiguration
+              - s3:PutBucketPolicy
+              - elasticfilesystem:DeleteFileSystem
+              - kms:ScheduleKeyDeletion
+              - kms:DisableKey
+              - ecr:DeleteRepository
+              - secretsmanager:DeleteSecret
+              - servicediscovery:DeleteNamespace
+              - ec2:DeleteVpc
+            Resource: "*"
+
+  # Assumed only by deploy.yml on DeployBranch, in a job of the DeployEnvironment environment (the repository's OIDC
+  # subject template includes job_workflow_ref; README "Deploys and alerts"). It pushes images, uploads templates and
+  # drives CI-named change sets on exactly the two stacks, always through CfnServiceRole (never CfnAdminRole); it can't
+  # read task definitions (they carry secrets in plain environment variables) or secrets.
+  GitHubDeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "easier-${EnvId}-github-deploy"
+      Description: GitHub Actions Deploy workflow (OIDC)
+      MaxSessionDuration: 7200
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !If
+                - CreateOidcProvider
+                - !Ref GitHubOidcProvider
+                - !Sub "arn:aws:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com"
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: !Sub "${GitHubSubjectPrefix}:environment:${DeployEnvironment}:job_workflow_ref:${GitHubRepository}/.github/workflows/deploy.yml@refs/heads/${DeployBranch}"
+      Policies:
+        - PolicyName: EasierDeploy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: EcrLogin
+                Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Sid: EcrPushPlatformAndShim
+                Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                  - ecr:InitiateLayerUpload
+                  - ecr:UploadLayerPart
+                  - ecr:CompleteLayerUpload
+                  - ecr:PutImage
+                  - ecr:DescribeImages
+                Resource:
+                  - !Sub "arn:aws:ecr:${AWS::Region}:${AWS::AccountId}:repository/easier-${EnvId}/platform"
+                  - !Sub "arn:aws:ecr:${AWS::Region}:${AWS::AccountId}:repository/easier-${EnvId}/runtime-shim"
+              - Sid: Templates
+                Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                Resource: !Sub "arn:aws:s3:::${ArtifactBucket}/templates/*"
+              # Every change set's template comes from the artifact bucket: the commit's templates for a deploy, the
+              # stacks' current ones (GetTemplate, re-uploaded) for a rollback.
+              - Sid: ChangeSetWithUploadedTemplate
+                Effect: Allow
+                Action: cloudformation:CreateChangeSet
+                Resource:
+                  - !Sub "arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/easier-${EnvId}/*"
+                  - !Sub "arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/easier-${EnvId}-cp/*"
+                Condition:
+                  StringEquals:
+                    cloudformation:RoleArn: !GetAtt CfnServiceRole.Arn
+                  StringLike:
+                    cloudformation:TemplateUrl: !Sub "https://${ArtifactBucket}.s3.${AWS::Region}.amazonaws.com/templates/*"
+                    cloudformation:ChangeSetName: "ci-*"
+              - Sid: RunOwnChangeSets
+                Effect: Allow
+                Action:
+                  - cloudformation:ExecuteChangeSet
+                  - cloudformation:DeleteChangeSet
+                Resource:
+                  - !Sub "arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/easier-${EnvId}/*"
+                  - !Sub "arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/easier-${EnvId}-cp/*"
+                Condition:
+                  StringLike:
+                    cloudformation:ChangeSetName: "ci-*"
+              - Sid: StackStatus
+                Effect: Allow
+                Action:
+                  - cloudformation:DescribeChangeSet
+                  - cloudformation:ListChangeSets
+                  - cloudformation:DescribeStacks
+                  - cloudformation:DescribeStackEvents
+                  # A rollback re-deploys the stack's current template (it holds no secrets: NoEcho parameters
+                  # aren't part of it).
+                  - cloudformation:GetTemplate
+                Resource:
+                  - !Sub "arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/easier-${EnvId}/*"
+                  - !Sub "arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/easier-${EnvId}-cp/*"
+              # Parameter names of the new template (no resource-level permissions).
+              - Sid: TemplateSummary
+                Effect: Allow
+                Action: cloudformation:GetTemplateSummary
+                Resource: "*"
+              - Sid: PassServiceRole
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt CfnServiceRole.Arn
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: cloudformation.amazonaws.com
+              # CloudFormation validates the control plane's AWS::EC2::VPC::Id / Subnet::Id parameters as the caller.
+              - Sid: ParameterValidation
+                Effect: Allow
+                Action:
+                  - ec2:DescribeVpcs
+                  - ec2:DescribeSubnets
+                Resource: "*"
+              - Sid: RolloutStatus
+                Effect: Allow
+                Action:
+                  - ecs:DescribeServices
+                Resource:
+                  - !Sub "arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:service/easier-${EnvId}/easier-${EnvId}-cp"
+                  - !Sub "arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:service/easier-${EnvId}/easier-${EnvId}-iap"
+              - Sid: RolloutTasks
+                Effect: Allow
+                Action:
+                  - ecs:ListTasks
+                  - ecs:DescribeTasks
+                Resource: "*"
+                Condition:
+                  ArnEquals:
+                    ecs:cluster: !Sub "arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:cluster/easier-${EnvId}"
+              - Sid: AlarmStateOnFailure
+                Effect: Allow
+                Action: cloudwatch:DescribeAlarms
+                Resource: "*"
+
+  # The scheduled smoke test (smoke.yml) and the deploy's smoke job (deploy.yml, no environment), on DeployBranch:
+  # publish to the alerts topic, nothing else.
+  GitHubAlertsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "easier-${EnvId}-github-alerts"
+      Description: GitHub Actions smoke tests, publish to the alerts topic (OIDC)
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !If
+                - CreateOidcProvider
+                - !Ref GitHubOidcProvider
+                - !Sub "arn:aws:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com"
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub:
+                  - !Sub "${GitHubSubjectPrefix}:ref:refs/heads/${DeployBranch}:job_workflow_ref:${GitHubRepository}/.github/workflows/smoke.yml@refs/heads/${DeployBranch}"
+                  - !Sub "${GitHubSubjectPrefix}:ref:refs/heads/${DeployBranch}:job_workflow_ref:${GitHubRepository}/.github/workflows/deploy.yml@refs/heads/${DeployBranch}"
+      Policies:
+        - PolicyName: PublishAlerts
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref AlertsTopic
+
+Outputs:
+  AlertsTopicArn:
+    Value: !Ref AlertsTopic
+  DeployRoleArn:
+    Value: !GetAtt GitHubDeployRole.Arn
+  AlertsRoleArn:
+    Value: !GetAtt GitHubAlertsRole.Arn
+  CfnServiceRoleArn:
+    Value: !GetAtt CfnServiceRole.Arn
+  CfnAdminRoleArn:
+    Description: For admins' manual deploys that change IAM (pass with --role-arn); CI can't use it.
+    Value: !GetAtt CfnAdminRole.Arn
+  DeploySubject:
+    Description: The only OIDC subject the deploy role accepts.
+    Value: !Sub "${GitHubSubjectPrefix}:environment:${DeployEnvironment}:job_workflow_ref:${GitHubRepository}/.github/workflows/deploy.yml@refs/heads/${DeployBranch}"

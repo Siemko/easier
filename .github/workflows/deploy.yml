@@ -1,0 +1,409 @@
+name: Deploy
+
+# Builds the control-plane and/or IAP images from this commit, then updates the data-plane stack (IAP) and the
+# control-plane stack through change sets that keep every other parameter's previous value, and runs the smoke test.
+# With reuse_images (rollback/redeploy) nothing is built and the stacks keep their current templates (fetched and
+# re-uploaded to the artifact bucket): only the image parameters change. AWS access: OIDC role easier-hosted-dev-github-deploy, which trusts only this file on main, in the
+# `production` environment (infra/ops/easier-ops.yaml, README "Deploys and alerts").
+
+on:
+  workflow_dispatch:
+    inputs:
+      component:
+        description: What to deploy
+        type: choice
+        options: [both, cp, iap]
+        default: both
+      cp_version:
+        description: Control-plane version X.Y.Z (image tag cp-vX.Y.Z); for cp and both
+        type: string
+        default: ""
+      iap_version:
+        description: IAP version X.Y.Z (image tag iap-vX.Y.Z); for iap and both
+        type: string
+        default: ""
+      shim_version:
+        description: Optional runtime shim X.Y.Z, published if missing and set as RuntimeShimVersion on the stacks updated
+        type: string
+        default: ""
+      reuse_images:
+        description: Roll back / redeploy existing images, keeping the stacks' current templates (nothing is built)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production-deploy
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: eu-west-1
+  ACCOUNT_ID: "378529104742"
+  CLUSTER: easier-hosted-dev
+  DP_STACK: easier-hosted-dev
+  CP_STACK: easier-hosted-dev-cp
+  CFN_ROLE: arn:aws:iam::378529104742:role/easier-hosted-dev-cfn
+  ARTIFACT_BUCKET: easier-cfn-artifacts-378529104742-euw1
+  ALERTS_TOPIC: arn:aws:sns:eu-west-1:378529104742:easier-hosted-dev-alerts
+
+jobs:
+  deploy:
+    name: Build and update stacks
+    # Native arm64: the images are linux/arm64, no emulation.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    environment:
+      name: production
+      url: https://api.easier.sh
+    permissions:
+      contents: read
+      actions: read # CI status of the commit
+      id-token: write
+    outputs:
+      cp_image: ${{ steps.plan.outputs.cp_image }}
+      iap_image: ${{ steps.plan.outputs.iap_image }}
+      rollback: ${{ steps.stacks.outputs.rollback }}
+    steps:
+      - name: Plan
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMPONENT: ${{ inputs.component }}
+          CP_VERSION: ${{ inputs.cp_version }}
+          IAP_VERSION: ${{ inputs.iap_version }}
+          SHIM_VERSION: ${{ inputs.shim_version }}
+          REUSE: ${{ inputs.reuse_images }}
+        run: |
+          semver='^[0-9]+\.[0-9]+\.[0-9]+$'
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::Deploys run from main only (this run: $GITHUB_REF)"
+            exit 1
+          fi
+          # A rollback deploys images that already passed through here, with the stacks' current templates; it must
+          # not wait for (or depend on) CI of whatever main is now.
+          if [ "$REUSE" != true ]; then
+            ci="$(gh run list -R "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$GITHUB_SHA" --event push \
+              --json conclusion --jq 'first | .conclusion // ""')"
+            if [ "$ci" != success ]; then
+              echo "::error::CI hasn't passed on ${GITHUB_SHA::12} (latest CI run: ${ci:-none, or still running})"
+              exit 1
+            fi
+          fi
+          registry="$ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com"
+          cp_image=""
+          iap_image=""
+          if [ "$COMPONENT" = cp ] || [ "$COMPONENT" = both ]; then
+            [[ "$CP_VERSION" =~ $semver ]] || { echo "::error::cp_version must be X.Y.Z"; exit 1; }
+            cp_image="$registry/easier-hosted-dev/platform:cp-v$CP_VERSION"
+          fi
+          if [ "$COMPONENT" = iap ] || [ "$COMPONENT" = both ]; then
+            [[ "$IAP_VERSION" =~ $semver ]] || { echo "::error::iap_version must be X.Y.Z"; exit 1; }
+            iap_image="$registry/easier-hosted-dev/platform:iap-v$IAP_VERSION"
+          fi
+          shim_image=""
+          if [ -n "$SHIM_VERSION" ]; then
+            [[ "$SHIM_VERSION" =~ $semver ]] || { echo "::error::shim_version must be X.Y.Z"; exit 1; }
+            shim_image="$registry/easier-hosted-dev/runtime-shim:runtime-shim-$SHIM_VERSION"
+          fi
+          {
+            echo "registry=$registry"
+            echo "cp_image=$cp_image"
+            echo "iap_image=$iap_image"
+            echo "shim_image=$shim_image"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### Deploy ${GITHUB_SHA::12}$([ "$REUSE" = true ] && echo " (existing images, current templates)")"
+            echo "- control plane: ${cp_image:-unchanged}"
+            echo "- IAP: ${iap_image:-unchanged}"
+            echo "- runtime shim: ${SHIM_VERSION:-unchanged}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.4.5"
+
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        id: aws
+        with:
+          role-to-assume: arn:aws:iam::${{ env.ACCOUNT_ID }}:role/easier-hosted-dev-github-deploy
+          role-session-name: deploy-${{ github.run_id }}-${{ github.run_attempt }}
+          role-duration-seconds: 7200
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Show the OIDC subject the role was asked to trust
+        if: failure() && steps.aws.outcome == 'failure'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          # Only the decoded sub and aud are printed, never the token (getIDToken also masks it).
+          script: |
+            const token = await core.getIDToken("sts.amazonaws.com");
+            const { sub, aud } = JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString());
+            core.error(`AssumeRoleWithWebIdentity failed. Token sub: ${sub} | aud: ${aud}. The deploy role trusts exactly the ops stack's DeploySubject output.`);
+
+      # Before building anything: both stacks must be idle, and the images they run now are the rollback target.
+      - name: Check stacks
+        id: stacks
+        env:
+          COMPONENT: ${{ inputs.component }}
+        run: |
+          for s in "$DP_STACK" "$CP_STACK"; do
+            status="$(aws cloudformation describe-stacks --stack-name "$s" --query 'Stacks[0].StackStatus' --output text)"
+            case "$status" in
+              CREATE_COMPLETE | UPDATE_COMPLETE | UPDATE_ROLLBACK_COMPLETE) echo "$s: $status" ;;
+              *) echo "::error::$s is $status; wait for it, or an admin has to fix it first"; exit 1 ;;
+            esac
+          done
+          param() {
+            aws cloudformation describe-stacks --stack-name "$1" \
+              --query "Stacks[0].Parameters[?ParameterKey=='$2'].ParameterValue | [0]" --output text
+          }
+          prev_cp="$(param "$CP_STACK" ControlPlaneImageUri)"
+          prev_iap="$(param "$DP_STACK" IapImageUri)"
+          rollback="component=$COMPONENT cp_version=${prev_cp##*:cp-v} iap_version=${prev_iap##*:iap-v} reuse_images=true"
+          echo "rollback=$rollback" >> "$GITHUB_OUTPUT"
+          echo "- before: control plane ${prev_cp##*:}, IAP ${prev_iap##*:} (rollback: \`$rollback\`)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Log in to ECR
+        env:
+          REGISTRY: ${{ steps.plan.outputs.registry }}
+        run: aws ecr get-login-password | docker login --username AWS --password-stdin "$REGISTRY"
+
+      - name: Build and push images
+        env:
+          CP_IMAGE: ${{ steps.plan.outputs.cp_image }}
+          IAP_IMAGE: ${{ steps.plan.outputs.iap_image }}
+          SHIM_IMAGE: ${{ steps.plan.outputs.shim_image }}
+          REUSE: ${{ inputs.reuse_images }}
+        run: |
+          # 0: the tag exists, 1: it doesn't; anything else (e.g. access denied) stops the deploy.
+          tag_exists() {
+            local uri="$1" repo tag out
+            repo="${uri#*/}"; repo="${repo%:*}"; tag="${uri##*:}"
+            if out="$(aws ecr describe-images --repository-name "$repo" --image-ids "imageTag=$tag" 2>&1 >/dev/null)"; then
+              return 0
+            fi
+            if [[ "$out" == *ImageNotFoundException* ]]; then return 1; fi
+            echo "::error::describe-images $repo:$tag failed: $out"
+            exit 1
+          }
+          build() { # <image uri> <context> [dockerfile]
+            docker buildx build --platform linux/arm64 \
+              --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+              --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+              -f "${3:-$2/Dockerfile}" -t "$1" --push "$2"
+          }
+          # Tags are immutable: a new build needs a new version; reuse_images deploys an existing one as is.
+          publish() { # <image uri> <context> [dockerfile]
+            [ -n "$1" ] || return 0
+            if [ "$REUSE" = true ]; then
+              tag_exists "$1" || { echo "::error::$1 doesn't exist (reuse_images deploys existing images only)"; exit 1; }
+              echo "reusing $1"
+            else
+              if tag_exists "$1"; then
+                echo "::error::$1 already exists and tags are immutable: bump the version, or set reuse_images to redeploy it"
+                exit 1
+              fi
+              build "$@"
+            fi
+          }
+          if [ -n "$SHIM_IMAGE" ]; then
+            if tag_exists "$SHIM_IMAGE"; then
+              echo "runtime shim $SHIM_IMAGE already published"
+            elif [ "$REUSE" = true ]; then
+              echo "::error::$SHIM_IMAGE doesn't exist (reuse_images builds nothing)"
+              exit 1
+            else
+              build "$SHIM_IMAGE" services/runtime-shim
+            fi
+          fi
+          publish "$IAP_IMAGE" services/iap
+          publish "$CP_IMAGE" . apps/control-plane/Dockerfile
+
+      # Every change set takes its template from the artifact bucket: the commit's templates for a deploy, the stacks'
+      # current ones for a rollback (so a rollback changes only the image parameters).
+      - name: Upload templates
+        id: templates
+        env:
+          REUSE: ${{ inputs.reuse_images }}
+        run: |
+          mkdir -p templates
+          if [ "$REUSE" = true ]; then
+            prefix="templates/rollback/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            for pair in "$DP_STACK:easier-dataplane.yaml" "$CP_STACK:easier-control-plane.yaml"; do
+              aws cloudformation get-template --stack-name "${pair%%:*}" --template-stage Original --output json |
+                jq -r '.TemplateBody | if type == "string" then . else tojson end' > "templates/${pair#*:}"
+            done
+          else
+            prefix="templates/ci/$GITHUB_SHA"
+            cp infra/byoc/cloudformation/easier-dataplane.yaml infra/control-plane/easier-control-plane.yaml templates/
+          fi
+          for f in easier-dataplane.yaml easier-control-plane.yaml; do
+            aws s3 cp --only-show-errors "templates/$f" "s3://$ARTIFACT_BUCKET/$prefix/$f"
+          done
+          base="https://$ARTIFACT_BUCKET.s3.$AWS_REGION.amazonaws.com/$prefix"
+          echo "dp_url=$base/easier-dataplane.yaml" >> "$GITHUB_OUTPUT"
+          echo "cp_url=$base/easier-control-plane.yaml" >> "$GITHUB_OUTPUT"
+
+      # Data plane first: the control plane relies on its roles and permissions.
+      - name: Update data-plane stack (IAP)
+        id: update_dp
+        if: steps.plan.outputs.iap_image != ''
+        env:
+          TEMPLATE_URL: ${{ steps.templates.outputs.dp_url }}
+          IAP_IMAGE: ${{ steps.plan.outputs.iap_image }}
+          SHIM_VERSION: ${{ inputs.shim_version }}
+        run: |
+          set -- --template-url "$TEMPLATE_URL" --set "IapImageUri=$IAP_IMAGE"
+          if [ -n "$SHIM_VERSION" ]; then set -- "$@" --set "RuntimeShimVersion=$SHIM_VERSION"; fi
+          bun scripts/deploy/cfn-update.ts --stack "$DP_STACK" --role-arn "$CFN_ROLE" "$@"
+
+      - name: Verify IAP rollout
+        id: verify_iap
+        if: steps.plan.outputs.iap_image != ''
+        env:
+          IAP_IMAGE: ${{ steps.plan.outputs.iap_image }}
+        run: >-
+          bun scripts/deploy/ecs-verify.ts --cluster "$CLUSTER" --service easier-hosted-dev-iap
+          --container easier-iap --image "$IAP_IMAGE"
+
+      - name: Update control-plane stack
+        id: update_cp
+        if: steps.plan.outputs.cp_image != ''
+        env:
+          TEMPLATE_URL: ${{ steps.templates.outputs.cp_url }}
+          CP_IMAGE: ${{ steps.plan.outputs.cp_image }}
+          SHIM_VERSION: ${{ inputs.shim_version }}
+        run: |
+          set -- --template-url "$TEMPLATE_URL" --set "ControlPlaneImageUri=$CP_IMAGE"
+          if [ -n "$SHIM_VERSION" ]; then set -- "$@" --set "RuntimeShimVersion=$SHIM_VERSION"; fi
+          bun scripts/deploy/cfn-update.ts --stack "$CP_STACK" --role-arn "$CFN_ROLE" "$@"
+
+      - name: Verify control-plane rollout
+        id: verify_cp
+        if: steps.plan.outputs.cp_image != ''
+        env:
+          CP_IMAGE: ${{ steps.plan.outputs.cp_image }}
+        run: >-
+          bun scripts/deploy/ecs-verify.ts --cluster "$CLUSTER" --service easier-hosted-dev-cp
+          --container control-plane --image "$CP_IMAGE"
+
+      - name: Where to look
+        if: failure()
+        env:
+          ROLLBACK: ${{ steps.stacks.outputs.rollback }}
+          DP_RESULT: ${{ steps.update_dp.outcome }} / rollout ${{ steps.verify_iap.outcome }}
+          CP_RESULT: ${{ steps.update_cp.outcome }} / rollout ${{ steps.verify_cp.outcome }}
+        run: |
+          set +e
+          running() { # <service> <container>
+            local arns
+            arns="$(aws ecs list-tasks --cluster "$CLUSTER" --service-name "$1" --desired-status RUNNING \
+              --query 'taskArns' --output text)"
+            [ -n "$arns" ] && [ "$arns" != None ] || { echo "no running tasks"; return; }
+            # shellcheck disable=SC2086 # one argument per task ARN
+            aws ecs describe-tasks --cluster "$CLUSTER" --tasks $arns \
+              --query "tasks[].containers[?name=='$2'].image[] | join(', ', @)" --output text
+          }
+          {
+            echo "### Deploy failed"
+            echo "- data-plane stack: ${DP_RESULT} (skipped = not part of this deploy)"
+            echo "- control-plane stack: ${CP_RESULT}"
+            echo "- running now: IAP $(running easier-hosted-dev-iap easier-iap); control plane $(running easier-hosted-dev-cp control-plane)"
+            echo '```'
+            for s in "$DP_STACK" "$CP_STACK"; do
+              aws cloudformation describe-stacks --stack-name "$s" \
+                --query 'Stacks[0].[StackName,StackStatus,StackStatusReason]' --output text
+            done
+            aws ecs describe-services --cluster "$CLUSTER" --services easier-hosted-dev-iap easier-hosted-dev-cp \
+              --query 'services[].deployments[].[taskDefinition,status,rolloutState,rolloutStateReason]' --output text
+            echo "alarms in ALARM:"
+            aws cloudwatch describe-alarms --alarm-name-prefix easier-hosted-dev- --state-value ALARM \
+              --query 'MetricAlarms[].[AlarmName,StateReason]' --output text
+            echo '```'
+            echo "A failed ECS rollout rolls back by itself (circuit breaker), and so does a failed stack update; both"
+            echo "alert the easier-hosted-dev-alerts topic."
+            if [ -n "$ROLLBACK" ]; then
+              read -ra fields <<< "$ROLLBACK"
+              echo
+              echo "To put back the images that ran before this deploy, run Deploy with:"
+              echo '```'
+              echo "gh workflow run deploy.yml $(printf -- '-f %s ' "${fields[@]}")"
+              echo '```'
+            fi
+          } 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+
+  smoke:
+    name: Smoke test
+    needs: deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write # the alerts role, on failure
+    # Shared with smoke.yml: two runs at once overwrite each other's nonce.
+    concurrency:
+      group: production-smoke
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.4.5"
+
+      - name: Smoke test
+        run: |
+          set -o pipefail
+          bun scripts/smoke.ts 2>&1 | tee smoke.log
+        env:
+          EASIER_SMOKE_TOKEN: ${{ secrets.EASIER_SMOKE_TOKEN }}
+
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        id: aws
+        if: failure()
+        with:
+          role-to-assume: arn:aws:iam::${{ env.ACCOUNT_ID }}:role/easier-hosted-dev-github-alerts
+          role-session-name: deploy-smoke-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Show the OIDC subject the role was asked to trust
+        if: failure() && steps.aws.outcome == 'failure'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          # Only the decoded sub and aud are printed, never the token (getIDToken also masks it).
+          script: |
+            const token = await core.getIDToken("sts.amazonaws.com");
+            const { sub, aud } = JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString());
+            core.error(`AssumeRoleWithWebIdentity failed. Token sub: ${sub} | aud: ${aud}`);
+
+      - name: Alert and point at the rollback
+        if: failure()
+        env:
+          CP_IMAGE: ${{ needs.deploy.outputs.cp_image }}
+          IAP_IMAGE: ${{ needs.deploy.outputs.iap_image }}
+          ROLLBACK: ${{ needs.deploy.outputs.rollback }}
+        run: |
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          read -ra fields <<< "$ROLLBACK"
+          rollback="gh workflow run deploy.yml $(printf -- '-f %s ' "${fields[@]}")"
+          {
+            echo "The smoke test failed right after a deploy (${CP_IMAGE##*:} ${IAP_IMAGE##*:}): the stacks updated and the"
+            echo "new tasks run, but production fails end to end. Check the alarms and ECS service events, then roll back:"
+            echo
+            echo "$rollback"
+            echo
+            tail -n 20 smoke.log
+            echo
+            echo "$url"
+          } > message.txt
+          { echo "### Smoke test failed after the deploy"; echo '```'; cat message.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          aws sns publish --topic-arn "$ALERTS_TOPIC" --subject "[easier] smoke test FAILED after a deploy" \
+            --message file://message.txt --output text >/dev/null
