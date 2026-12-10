@@ -46,16 +46,22 @@ export class Sessions {
    * tasks at once. Throws if the token is malformed or already belongs to another user. Never include the token in
    * errors or logs.
    */
-  async ensureServiceToken(email: string, token: string): Promise<UserRecord> {
+  /**
+   * Makes `token` the ONLY valid credential of the service account `email`, with the given actor type: the user is
+   * created if needed and every other token it holds is revoked, so rotating the configured secret (and redeploying)
+   * revokes the previous one. Idempotent and safe for concurrent startups.
+   */
+  async ensureServiceToken(email: string, token: string, actorType: "human" | "agent"): Promise<UserRecord> {
     if (!SERVICE_TOKEN_RE.test(token)) {
       throw new Error("service token must be 'eas_' followed by at least 40 lowercase hex characters");
     }
     const user = await this.users.upsert(email);
     await this.db.run(
-      `INSERT INTO tokens (token, user_id, actor_type, created_at) VALUES (?, ?, 'human', ?)
+      `INSERT INTO tokens (token, user_id, actor_type, created_at) VALUES (?, ?, ?, ?)
        ON CONFLICT (token) DO NOTHING`,
       token,
       user.id,
+      actorType,
       new Date().toISOString(),
     );
     const row = await this.db.get<{ user_id: string; actor_type: string }>(
@@ -65,13 +71,21 @@ export class Sessions {
     if (row?.user_id !== user.id) {
       throw new Error(`service token for ${user.email} is already assigned to another user`);
     }
-    if (row.actor_type !== "human") {
-      await this.db.run("UPDATE tokens SET actor_type = 'human' WHERE token = ?", token);
+    if (row.actor_type !== actorType) {
+      await this.db.run("UPDATE tokens SET actor_type = ? WHERE token = ?", actorType, token);
     }
+    await this.db.run("DELETE FROM tokens WHERE user_id = ? AND token <> ?", user.id, token);
     return user;
   }
 
-  async resolveToken(token: string): Promise<{ readonly user: UserRecord; readonly actorType: "human" | "agent" } | null> {
+  /** Revokes every token of `userId`. */
+  async revokeAllForUser(userId: string): Promise<number> {
+    return (await this.db.run("DELETE FROM tokens WHERE user_id = ?", userId)).changes;
+  }
+
+  async resolveToken(
+    token: string,
+  ): Promise<{ readonly user: UserRecord; readonly actorType: "human" | "agent" } | null> {
     // Runs on every authenticated request: resolve token and user in one round trip.
     const row = await this.db.get<Record<string, unknown> & { token_actor_type: "human" | "agent" }>(
       `SELECT u.*, t.actor_type AS token_actor_type FROM tokens t JOIN users u ON u.id = t.user_id WHERE t.token = ?`,

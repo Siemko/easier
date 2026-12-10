@@ -98,16 +98,17 @@ For local development (`bun run dev`), point it at the local control plane inste
 
 ### Production smoke test
 
-`scripts/smoke.ts` checks production end to end, as the `smoke@easier.sh` service account:
+`scripts/smoke.ts` checks production end to end, as the `smoke@smoke.invalid` service account:
 
-1. `GET https://api.easier.sh/healthz` is ok and at least one IAP is connected (`iap_subscribers >= 1`).
-2. Ensures the public app `easier-smoke` and deploys an `index.html` containing a fresh nonce.
+1. `GET https://api.easier.sh/healthz` is ok (it also reports `iap_subscribers`, informational: the count is per task).
+2. Checks the public app `easier-smoke` and deploys an `index.html` containing a fresh nonce.
 3. Polls `https://easier-smoke.apps.easier.sh/` (up to 90s) until it serves the nonce, proving
-   CP → S3 → sync stream → IAP → static serving.
-4. `GET https://easier-smoke.apps.easier.sh/healthz` (IAP health).
+   CP → S3 → sync stream → IAP → static serving. This is the authoritative check.
+4. `GET https://easier-smoke.apps.easier.sh/healthz` answers as the IAP.
 
-It runs from `.github/workflows/smoke.yml` every 15 minutes, on demand, and after each successful `Deploy` workflow;
-a failed run triggers GitHub's default failure notification. To run it locally:
+It runs from `.github/workflows/smoke.yml` every 30 minutes, on demand, and after each successful `Deploy` workflow;
+a failed run triggers GitHub's default failure notification. A local run at the same time as a CI run can fail
+spuriously (they overwrite each other's nonce). To run it locally:
 
 ```bash
 EASIER_SMOKE_TOKEN=eas_… bun run smoke
@@ -116,9 +117,16 @@ EASIER_API_URL=http://localhost:4000 SMOKE_SKIP_IAP=1 EASIER_SMOKE_TOKEN=eas_…
 ```
 
 The token lives in AWS Secrets Manager (`easier/hosted-dev/smoke-token`, JSON `{"token":"eas_…"}`) and in the
-GitHub Actions secret `EASIER_SMOKE_TOKEN`. The control plane bootstraps it at startup: when `EASIER_SMOKE_TOKEN` is
-set (CloudFormation parameter `SmokeTokenSecretArn` injects it from the secret), it ensures the `smoke@easier.sh`
-user exists and the token is a valid human token for it, and refuses to start if the token belongs to another user.
+GitHub Actions secret `EASIER_SMOKE_TOKEN`. The control plane reconciles the account at startup
+(`apps/control-plane/src/smoke-account.ts`): when `EASIER_SMOKE_TOKEN` is set (CloudFormation parameter
+`SmokeTokenSecretArn` injects it from the secret) the token becomes the account's **only** credential, as an
+**agent** token (it can deploy its own apps but can't mint tokens, write secrets, delete apps or widen sharing), and
+the public `easier-smoke` app is provisioned. The `.invalid` domain can't receive mail (no magic-link sign-in) and
+gives the account an org of its own. The control plane refuses to start if the token or the app slug belongs to
+another user. Without `EASIER_SMOKE_TOKEN` every token of the account is revoked.
+
+To rotate: generate a token (`eas_$(openssl rand -hex 24)`), update the secret and the GitHub secret, then redeploy
+the control plane (ECS injects secrets at task start, so a redeploy is required; the new task revokes the old token).
 
 ---
 

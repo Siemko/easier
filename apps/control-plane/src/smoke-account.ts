@@ -1,0 +1,46 @@
+import type { IapSseHub } from "./sse.ts";
+import type { AppRecord, ControlPlaneStore } from "./store/index.ts";
+
+/**
+ * The production smoke test's service account. `.invalid` can't receive mail (no magic-link sign-in) and gives the
+ * account an org of its own, so it sees no one else's org-visible apps.
+ */
+export const SMOKE_EMAIL = "smoke@smoke.invalid";
+export const SMOKE_APP_SLUG = "easier-smoke";
+
+/**
+ * Reconciles the smoke account with the configured token (`EASIER_SMOKE_TOKEN`):
+ * - set: the token becomes the account's ONLY credential, as an agent (can create/deploy its own apps; can't mint
+ *   tokens, write secrets, delete apps or widen sharing). The public smoke app is provisioned here, so the agent
+ *   never needs approval and nobody else can claim the slug first.
+ * - unset: every token of the account is revoked.
+ */
+export async function syncSmokeAccount(
+  store: ControlPlaneStore,
+  sse: IapSseHub,
+  token: string | undefined,
+): Promise<{ readonly enabled: boolean }> {
+  if (!token) {
+    const existing = await store.users.getByEmail(SMOKE_EMAIL);
+    if (existing) await store.sessions.revokeAllForUser(existing.id);
+    return { enabled: false };
+  }
+
+  const user = await store.sessions.ensureServiceToken(SMOKE_EMAIL, token, "agent");
+  let { app } = await store.apps.createOrGet(user, SMOKE_APP_SLUG);
+  if (app.owner_user_id !== user.id) {
+    throw new Error(`app slug '${SMOKE_APP_SLUG}' is owned by another user`);
+  }
+  let changed = false;
+  if (app.visibility !== "public") {
+    app = await store.apps.updateSharing(app.id, user, { visibility: "public" }, "human");
+    changed = true;
+  }
+  if (changed || !app.active_release_id) await broadcastApp(store, sse, app);
+  return { enabled: true };
+}
+
+async function broadcastApp(store: ControlPlaneStore, sse: IapSseHub, app: AppRecord): Promise<void> {
+  await sse.broadcast({ type: "route.upsert", route: store.dataplane.routeRecord(app) }, app.env_id);
+  await sse.broadcast({ type: "acl.upsert", acl: await store.dataplane.aclRecord(app) }, app.env_id);
+}

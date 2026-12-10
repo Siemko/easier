@@ -2,7 +2,8 @@ name: Production smoke test
 
 on:
   schedule:
-    - cron: "*/15 * * * *"
+    # Every 30 minutes: the repo is private, so Actions minutes count (each run bills at least one).
+    - cron: "*/30 * * * *"
   workflow_dispatch:
   workflow_run:
     workflows: [Deploy]
@@ -22,6 +23,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: oven-sh/setup-bun@v2
         with:

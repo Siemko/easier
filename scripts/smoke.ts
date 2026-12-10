@@ -77,23 +77,20 @@ async function run(): Promise<void> {
     const res = await request(`${API_URL}/healthz`);
     const health = await readJson(res, "GET /healthz");
     if (res.status !== 200 || health["ok"] !== true) fail(`unhealthy: HTTP ${res.status} ${JSON.stringify(health)}`);
+    // Informational only: the count is per control-plane task, so a healthy fleet can report 0 here mid-rollout.
+    // The nonce check below is the authoritative end-to-end signal.
     const subscribers = Number(health["iap_subscribers"] ?? 0);
-    if (!SKIP_IAP && !(subscribers >= 1)) fail(`no IAP connected (iap_subscribers=${subscribers})`);
     const detail = `version=${health["version"]} db=${health["db"]} iap_subscribers=${subscribers}`;
     return { value: undefined, detail };
   });
 
   const app = await step("ensure app", async () => {
     const res = await api("POST", "/v1/apps", { name: APP_NAME }, [200, 201]);
-    const app = res["app"] as { id?: string; slug?: string; url?: string } | undefined;
+    const app = res["app"] as { id?: string; slug?: string; url?: string; visibility?: string } | undefined;
     if (!app?.id || !app.url) fail(`unexpected response: ${JSON.stringify(res)}`);
+    // The control plane provisions the smoke app as public; the agent-typed smoke token can't widen sharing itself.
+    if (app.visibility !== "public") fail(`${app.slug} is not public (visibility=${app.visibility})`);
     return { value: { id: app.id, url: app.url }, detail: `${app.slug} ${res["created"] ? "created" : "exists"}` };
-  });
-
-  await step("make public", async () => {
-    const res = await api("PUT", `/v1/apps/${app.id}/shares`, { visibility: "public" });
-    if (res["status"] !== "applied" || res["visibility"] !== "public") fail(`not applied: ${JSON.stringify(res)}`);
-    return { value: undefined };
   });
 
   const nonce = `${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
@@ -129,7 +126,7 @@ async function run(): Promise<void> {
           headers: { "Cache-Control": "no-cache" },
           signal: AbortSignal.timeout(Math.min(REQUEST_TIMEOUT_MS, Math.max(1, deadline - Date.now()))),
         });
-        // Keep polling through auth redirects: the IAP may not have the public ACL yet right after the shares update.
+        // Keep polling through auth redirects: right after a control-plane restart the IAP may lag the public ACL.
         lastWasAuthRedirect = isAuthRedirect(res);
         const body = await res.text();
         if (res.status === 200 && body.includes(nonce)) {
@@ -151,8 +148,10 @@ async function run(): Promise<void> {
   await step("IAP /healthz", async () => {
     const res = await request(`${appUrl}/healthz`);
     const health = await readJson(res, `GET ${appUrl}/healthz`);
-    if (res.status !== 200 || health["ok"] !== true) fail(`unhealthy: HTTP ${res.status} ${JSON.stringify(health)}`);
-    return { value: undefined, detail: String(health["service"] ?? "") };
+    if (res.status !== 200 || health["ok"] !== true || health["service"] !== "easier-iap") {
+      fail(`unhealthy: HTTP ${res.status} ${JSON.stringify(health)}`);
+    }
+    return { value: undefined, detail: String(health["service"]) };
   });
 }
 

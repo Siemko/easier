@@ -22,6 +22,14 @@ export class Users {
     return mapUserRow(row!);
   }
 
+  async getByEmail(emailRaw: string): Promise<UserRecord | null> {
+    const row = await this.db.get<Record<string, unknown>>(
+      "SELECT * FROM users WHERE email = ?",
+      emailRaw.trim().toLowerCase(),
+    );
+    return row ? mapUserRow(row) : null;
+  }
+
   async getById(id: string): Promise<UserRecord | null> {
     const row = await this.db.get<Record<string, unknown>>("SELECT * FROM users WHERE id = ?", id);
     return row ? mapUserRow(row) : null;

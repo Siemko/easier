@@ -34,9 +34,12 @@ Parameters:
   SmokeTokenSecretArn:
     Type: String
     Default: ""
+    AllowedPattern: '^$|^arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+-[A-Za-z0-9]{6}$'
+    ConstraintDescription: must be empty or a FULL secret ARN (including the 6-character random suffix)
     Description: >-
-      Optional Secrets Manager secret ARN holding {"token":"eas_..."}; bootstraps the smoke@easier.sh
-      service account used by the production smoke test.
+      Optional Secrets Manager secret ARN (full ARN) holding {"token":"eas_..."}; provisions the smoke@smoke.invalid
+      agent service account used by the production smoke test. Unset it to revoke the account's tokens. A secret
+      encrypted with a customer-managed KMS key would also need kms:Decrypt on the execution role.
 
 Conditions:
   HasHttpsCert: !Not [!Equals [!Ref CertificateArn, ""]]

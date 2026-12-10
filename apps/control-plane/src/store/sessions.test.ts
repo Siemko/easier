@@ -17,61 +17,72 @@ afterEach(() => {
 });
 
 const TOKEN = `eas_${"ab".repeat(24)}`;
+const ROTATED = `eas_${"cd".repeat(24)}`;
+const EMAIL = "svc@svc.invalid";
 
-const tokenCount = async () => Number((await store.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM tokens"))!.n);
+const tokensOf = async (userId: string) =>
+  (await store.db.all<{ token: string }>("SELECT token FROM tokens WHERE user_id = ?", userId)).map((r) => r.token);
 
 describe("Sessions.ensureServiceToken", () => {
-  test("creates the user and a human token, and is idempotent", async () => {
-    const first = await store.sessions.ensureServiceToken("smoke@easier.sh", TOKEN);
-    const second = await store.sessions.ensureServiceToken("smoke@easier.sh", TOKEN);
-
-    expect(second.id).toBe(first.id);
-    expect(first.email).toBe("smoke@easier.sh");
-    expect(await tokenCount()).toBe(1);
-    const resolved = await store.sessions.resolveToken(TOKEN);
-    expect(resolved?.user.id).toBe(first.id);
-    expect(resolved?.actorType).toBe("human");
+  test("creates the user and a token of the requested type, idempotently (also concurrently)", async () => {
+    const [a, b] = await Promise.all([
+      store.sessions.ensureServiceToken(EMAIL, TOKEN, "agent"),
+      store.sessions.ensureServiceToken(EMAIL, TOKEN, "agent"),
+    ]);
+    expect(a.id).toBe(b.id);
+    expect(await tokensOf(a.id)).toEqual([TOKEN]);
+    expect(await store.sessions.resolveToken(TOKEN)).toMatchObject({ user: { email: EMAIL }, actorType: "agent" });
   });
 
-  test("reuses an existing user", async () => {
-    const existing = await store.users.upsert("smoke@easier.sh");
-    const user = await store.sessions.ensureServiceToken("smoke@easier.sh", TOKEN);
-    expect(user.id).toBe(existing.id);
+  test("the configured token becomes the only credential: rotation revokes the old one and anything minted", async () => {
+    const user = await store.sessions.ensureServiceToken(EMAIL, TOKEN, "agent");
+    const minted = await store.sessions.createToken(user.id, "human");
+    await store.sessions.ensureServiceToken(EMAIL, ROTATED, "agent");
+    expect(await tokensOf(user.id)).toEqual([ROTATED]);
+    expect(await store.sessions.resolveToken(TOKEN)).toBeNull();
+    expect(await store.sessions.resolveToken(minted)).toBeNull();
   });
 
-  test("upgrades the user's own agent token to human", async () => {
-    const user = await store.users.upsert("smoke@easier.sh");
+  test("an existing token of the account is set to the requested actor type", async () => {
+    const user = await store.users.upsert(EMAIL);
     await store.db.run(
-      "INSERT INTO tokens (token, user_id, actor_type, created_at) VALUES (?, ?, 'agent', ?)",
+      "INSERT INTO tokens (token, user_id, actor_type, created_at) VALUES (?, ?, 'human', ?)",
       TOKEN,
       user.id,
       new Date().toISOString(),
     );
-    await store.sessions.ensureServiceToken("smoke@easier.sh", TOKEN);
-    expect((await store.sessions.resolveToken(TOKEN))?.actorType).toBe("human");
+    await store.sessions.ensureServiceToken(EMAIL, TOKEN, "agent");
+    expect((await store.sessions.resolveToken(TOKEN))?.actorType).toBe("agent");
   });
 
-  test("refuses a token that belongs to another user, without leaking it", async () => {
-    const other = await store.users.upsert("someone@acme.com");
+  test("refuses a token that belongs to another user, without echoing it", async () => {
+    const other = await store.users.upsert("alice@acme.com");
     await store.db.run(
       "INSERT INTO tokens (token, user_id, actor_type, created_at) VALUES (?, ?, 'human', ?)",
       TOKEN,
       other.id,
       new Date().toISOString(),
     );
-
-    const err = await store.sessions.ensureServiceToken("smoke@easier.sh", TOKEN).catch((e: Error) => e);
+    const err = await store.sessions.ensureServiceToken(EMAIL, TOKEN, "agent").catch((e: Error) => e);
     expect(err).toBeInstanceOf(Error);
-    expect((err as Error).message).toContain("another user");
     expect((err as Error).message).not.toContain(TOKEN);
-    expect((await store.sessions.resolveToken(TOKEN))?.user.id).toBe(other.id);
+    expect(await tokensOf(other.id)).toEqual([TOKEN]);
   });
 
   test("rejects malformed tokens", async () => {
-    for (const bad of ["", "eas_short", `tok_${"ab".repeat(24)}`, `eas_${"zz".repeat(24)}`]) {
-      const err = await store.sessions.ensureServiceToken("smoke@easier.sh", bad).catch((e: Error) => e);
-      expect(err).toBeInstanceOf(Error);
+    for (const bad of ["", "eas_short", `xyz_${"ab".repeat(24)}`, `eas_${"AB".repeat(24)}`]) {
+      await expect(store.sessions.ensureServiceToken(EMAIL, bad, "agent")).rejects.toThrow(/eas_/);
     }
-    expect(await tokenCount()).toBe(0);
+  });
+
+  test("revokeAllForUser removes every token of that user only", async () => {
+    const user = await store.users.upsert(EMAIL);
+    const other = await store.users.upsert("alice@acme.com");
+    await store.sessions.createToken(user.id, "human");
+    await store.sessions.createToken(user.id, "agent");
+    const keep = await store.sessions.createToken(other.id, "human");
+    expect(await store.sessions.revokeAllForUser(user.id)).toBe(2);
+    expect(await tokensOf(user.id)).toEqual([]);
+    expect(await tokensOf(other.id)).toEqual([keep]);
   });
 });
