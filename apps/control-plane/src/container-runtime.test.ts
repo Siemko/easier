@@ -58,11 +58,12 @@ describe("ContainerRuntime", () => {
     await h.reconcile();
     const name = await h.serviceName();
     expect(name).toBe(`easier-test-env-app-${(await h.app()).short_id}`);
-    // Revision registered first, service created at 0, then started (nothing was running to stop).
+    // Revision registered first, service created at 0, then a new deployment of it at desired 0 (nothing was running
+    // to stop); the next pass scales that deployment to 1.
     expect(h.ecs.calls).toEqual([
       `Register arn:aws:ecs:eu-west-1:123456789012:task-definition/${name}:1`,
       `CreateService ${name} desired=0`,
-      `UpdateService ${name} td=1 desired=1 force`,
+      `UpdateService ${name} td=1 desired=0 force`,
     ]);
     const row = await h.service();
     expect(row.phase).toBe("starting");
@@ -100,6 +101,29 @@ describe("ContainerRuntime", () => {
     expect(outbox.some((e) => e["type"] === "route.upsert" && e["route"].serving_token === td.token)).toBe(true);
   });
 
+  // Canary on real ECS (December 2026): every op started its task twice or three times.
+  test("a start creates exactly one ECS deployment and starts exactly one task, from it", async () => {
+    const h = await harness();
+    const name = () => h.serviceName();
+    await h.deployLive();
+    expect(h.ecs.deploymentsCreated).toBe(1);
+    expect(h.ecs.tasks.get(await name())!.length).toBe(1);
+    for (const op of ["deploy", "rollback"] as const) {
+      const before = { deployments: h.ecs.deploymentsCreated, tasks: h.ecs.tasks.get(await name())!.length };
+      if (op === "deploy") await h.deployLive();
+      else {
+        const releases = (await h.store.releases.list(h.appId)).filter((r) => r.activated_at);
+        const res = await h.api("POST", `/v1/apps/${h.appId}/rollback`, { release_id: releases.at(-1)!.id });
+        expect(res.status).toBe(202);
+        await h.settle();
+      }
+      expect([op, h.ecs.deploymentsCreated - before.deployments]).toEqual([op, 1]);
+      expect([op, h.ecs.tasks.get(await name())!.length - before.tasks]).toEqual([op, 1]);
+    }
+    expect(h.ecs.abortedPending).toEqual([]);
+    expect((await h.service()).state).toBe("running");
+  });
+
   test("stopping: desired > 0 is scaled to 0 first; the new revision starts only after every task is STOPPED", async () => {
     const h = await harness();
     await h.deployLive();
@@ -118,10 +142,13 @@ describe("ContainerRuntime", () => {
     // The route keeps the serving token; the old release stays active until the new one serves.
     expect(await h.route()).toMatchObject({ container_state: "updating", serving_token: before.route });
 
-    await h.rounds(2);
-    // The old task stopped (two ECS scheduler rounds: STOPPING, then STOPPED), then the start.
-    expect(h.ecs.calls.at(-1)).toBe(`UpdateService ${name} td=2 desired=1 force`);
     await h.settle();
+    // The old task stopped (two ECS scheduler rounds: STOPPING, then STOPPED), then one deployment, then its task.
+    expect(h.ecs.calls.slice(-3)).toEqual([
+      `UpdateService ${name} desired=0`,
+      `UpdateService ${name} td=2 desired=0 force`,
+      `UpdateService ${name} desired=1`,
+    ]);
     expect((await h.app()).active_release_id).toBe(release2);
     const after = await tokens(h);
     expect(after.route).toBe(after.task);
@@ -247,7 +274,8 @@ describe("ContainerRuntime", () => {
     const name = await h.serviceName();
     const release2 = await built(h);
     h.ecs.behaviour.set(release2, "unhealthy");
-    await h.rounds(2);
+    await h.rounds(4);
+    expect((await h.service()).start_scaled).toBe(1);
     const svc = h.ecs.services.get(name)!;
     svc.deployment.rolloutState = "FAILED";
     svc.deployment.reason = "ECS deployment circuit breaker: tasks failed to start.";
@@ -903,8 +931,8 @@ describe("ContainerRuntime", () => {
     expect(row.phase).toBe("starting");
     expect(row.deployment_id).not.toBe("");
 
-    // A stale writer puts the old revision back while the new one starts.
-    h.ecs.applyUpdate({ serviceName: name, taskDefinitionArn: oldArn });
+    // A stale writer puts the old revision back (and scales it up) while the new one starts.
+    h.ecs.applyUpdate({ serviceName: name, taskDefinitionArn: oldArn, desiredCount: 1 });
     h.ecs.advance();
     const before = h.ecs.calls.length;
     // Seen once: maybe ECS's read lag, so nothing happens yet; seen on the next pass too: drift.
@@ -918,6 +946,7 @@ describe("ContainerRuntime", () => {
     row = await h.service();
     expect(row.phase).toBe("stopping");
     expect(h.ecs.calls.slice(before)).toEqual([`UpdateService ${name} desired=0`]);
+    expect(h.logs.some((l) => l.includes("starting → stopping: drift while starting: the service runs"))).toBe(true);
     await h.settle();
     const now = await tokens(h);
     expect(now.route).toBe(now.task);
@@ -953,7 +982,8 @@ describe("ContainerRuntime", () => {
     let row = await h.service();
     expect(row.start_requested_at).toBeGreaterThan(0);
     expect(row.deployment_id).toBe("");
-    // Meanwhile ECS runs the task it was asked for.
+    // The new deployment is at desired 0, but something (e.g. a stale writer) scales it up: ECS runs a task.
+    h.ecs.applyUpdate({ serviceName: name, desiredCount: 1 });
     h.ecs.advance();
     h.ecs.advance();
     expect(h.ecs.running(name)).toHaveLength(1);
@@ -1167,31 +1197,91 @@ describe("ContainerRuntime", () => {
     expect((await h.service()).capacity_reserved).toBe(0);
   });
 
-  test("health-check failure stops count for fast-fail, with a hint about $PORT", async () => {
+  // Canary on real ECS: a wrong-port release took two health-check failures (and the 10-minute ceiling) to fail.
+  test("the first health-check failure stop fails the start, with a hint about $PORT", async () => {
     const h = await harness();
     await h.deployLive();
     const name = await h.serviceName();
     const release2 = await built(h);
     h.ecs.behaviour.set(release2, "unhealthy");
-    await h.rounds(3);
+    await h.rounds(4);
     const row = await h.service();
-    expect(row.phase).toBe("starting");
+    expect([row.phase, row.start_scaled]).toEqual(["starting", 1]);
     const target = (await h.store.containerServices.getTaskDef(row.target_task_def_id))!.arn!;
-    for (let i = 0; i < 2; i++) {
-      h.ecs.addTask(name, {
-        taskDefinitionArn: target,
-        lastStatus: "STOPPED",
-        desiredStatus: "STOPPED",
-        healthStatus: "UNHEALTHY",
-        stopCode: "ServiceSchedulerInitiated",
-        stoppedReason: "Task failed container health checks",
-      });
-    }
+    // As on ECS: the task's own health reads UNKNOWN once stopped; the app container's reads UNHEALTHY.
+    h.ecs.addTask(name, {
+      taskDefinitionArn: target,
+      startedBy: row.deployment_id,
+      lastStatus: "STOPPING",
+      desiredStatus: "STOPPED",
+      healthStatus: "UNKNOWN",
+      appHealth: "UNHEALTHY",
+      stopCode: "ServiceSchedulerInitiated",
+      stoppedReason: "Task failed container health checks",
+    });
     h.clock.now += 5_000;
     await h.reconcile();
-    expect((await h.store.builds.get(release2))!.error).toContain(
-      "failed its health checks twice while starting; the app must listen on $PORT (8080)",
+    expect((await h.store.builds.get(release2))!.error).toBe(
+      "The release failed to start: The app failed its health checks; the app must listen on $PORT (8080)",
     );
+  });
+
+  test("a release that doesn't listen on $PORT fails at its first health-check failure and is restored", async () => {
+    const h = await harness();
+    const release1 = await h.deployLive();
+    const name = await h.serviceName();
+    const deployments = h.ecs.deploymentsCreated;
+    const release2 = await built(h);
+    h.ecs.behaviour.set(release2, "health-check-failure");
+    const started = h.clock.now;
+    await h.settle();
+    expect((await h.store.builds.get(release2))!.error).toContain("failed its health checks");
+    const row = await h.service();
+    expect([row.state, row.serving_release_id]).toEqual(["running", release1]);
+    // One deployment for the failed start, one for the restore; no pending task replaced; well within the window.
+    expect(h.ecs.deploymentsCreated - deployments).toBe(2);
+    expect(h.ecs.abortedPending).toEqual([]);
+    expect(h.clock.now - started).toBeLessThan(5 * 60_000);
+    expect(name).toContain("easier-test-env-app-");
+  });
+
+  test("every phase transition and ECS write is logged", async () => {
+    const h = await harness();
+    await h.deployLive();
+    const lines = h.logs.join("\n");
+    expect(lines).toMatch(/RegisterTaskDefinition → :1 \(deploy of rel_/);
+    expect(lines).toMatch(
+      /UpdateService td=:1 desired=0 force=true → deployment ecs-svc\/\d+ \(start deploy: new deployment/,
+    );
+    expect(lines).toMatch(/UpdateService desired=1 → deployment ecs-svc\/\d+ \(start deploy: scale deployment ecs-svc/);
+    expect(lines).toContain("deploy op idle → stopping");
+    expect(lines).toContain("deploy op stopping → starting");
+    expect(lines).toMatch(/deploy op starting → steady \[updating → running\]/);
+  });
+
+  test("the same op queued again keeps the revision already registered for it", async () => {
+    const h = await harness();
+    await h.deployLive();
+    h.ecs.failNext.set("ensureService", 1);
+    const name = await h.serviceName();
+    h.ecs.services.delete(name); // so ensureService runs (and fails once) after the registration
+    h.ecs.tasks.delete(name);
+    const release2 = await built(h);
+    await h.reconcile();
+    const first = (await h.service()).next_task_def_id;
+    expect(first).not.toBe("");
+    // Queued again (e.g. re-derived from its build): same op, same revision.
+    await h.store.containerServices.queue(h.store.db, h.appId, {
+      kind: "deploy",
+      releaseId: release2,
+      actorId: "system",
+      actorType: "system",
+    });
+    expect((await h.service()).next_task_def_id).toBe(first);
+    h.clock.now += 20_000;
+    await h.settle();
+    expect(registrations(h)).toHaveLength(2);
+    expect((await h.service()).serving_task_def_id).toBe(first);
   });
 
   test("the task size follows resources.memory (valid Fargate combinations)", async () => {

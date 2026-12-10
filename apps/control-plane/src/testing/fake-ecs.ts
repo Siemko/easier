@@ -15,7 +15,15 @@ import { IapSseHub } from "../sse.ts";
 import { ControlPlaneStore } from "../store/index.ts";
 
 /** How a task of a given revision behaves once ECS launched it. */
-export type TaskBehaviour = "healthy" | "crash" | "pull-error" | "init-error" | "unhealthy";
+export type TaskBehaviour =
+  | "healthy"
+  | "crash"
+  | "pull-error"
+  | "init-error"
+  /** Runs but never gets a health verdict ECS acts on (stays UNHEALTHY). */
+  | "unhealthy"
+  /** As on ECS when the app doesn't listen on $PORT: stopped for failed container health checks. */
+  | "health-check-failure";
 
 interface FakeTask {
   taskArn: string;
@@ -30,6 +38,8 @@ interface FakeTask {
   stoppedAt: number;
   exitCode: number | null;
   containerReason: string;
+  /** The app container's health (the task's own may say UNKNOWN when ECS stops it). */
+  appHealth?: string;
   /** Launched in the current advance() round: it starts on the next one. */
   fresh: boolean;
   /** Never finishes stopping on its own (a slow shutdown); StopTask ends it. */
@@ -37,26 +47,42 @@ interface FakeTask {
   stopRequested: boolean;
 }
 
-interface FakeService {
-  serviceName: string;
-  desiredCount: number;
+interface FakeDeployment {
+  id: string;
   taskDefinition: string;
-  deployment: {
-    id: string;
-    taskDefinition: string;
-    rolloutState: string;
-    reason: string;
-    createdAt: number;
-    updatedAt: number;
-    failures: number;
-  };
-  events: Array<{ at: number; message: string }>;
+  status: "PRIMARY" | "ACTIVE";
+  rolloutState: string;
+  reason: string;
+  createdAt: number;
+  updatedAt: number;
+  failures: number;
+  /** Tasks this (previous) deployment launches on the next round although a newer one took over (see applyUpdate). */
+  strays: number;
+}
+
+class FakeService {
+  desiredCount = 0;
+  /** Newest first; [0] is the PRIMARY deployment. */
+  readonly deployments: FakeDeployment[] = [];
+  readonly events: Array<{ at: number; message: string }> = [];
+
+  constructor(readonly serviceName: string) {}
+
+  get deployment(): FakeDeployment {
+    return this.deployments[0]!;
+  }
+
+  get taskDefinition(): string {
+    return this.deployment.taskDefinition;
+  }
 }
 
 /**
- * A small model of ECS for one cluster: services with one PRIMARY deployment, tasks moving PENDING → RUNNING or
- * failing, scale-downs going through STOPPING. Nothing happens until the test calls `advance()`. Every write goes
- * through the caller's fence, like the real reconciler.
+ * A model of ECS for one cluster, with its deployment semantics as observed on real ECS: UpdateService creates a new
+ * PRIMARY deployment when the task definition changes or a new deployment is forced, and that deployment replaces the
+ * tasks of older ones (pending tasks are stopped, and stay DEPROVISIONING for a round); a desired-count-only change
+ * scales the PRIMARY deployment. Tasks move PENDING → RUNNING or fail; scale-downs go through STOPPING. Nothing happens
+ * until the test calls `advance()`. Every write goes through the caller's fence, like the real reconciler.
  */
 export class FakeEcs implements ContainerAws {
   readonly taskDefs = new Map<string, TaskDefinitionInput>();
@@ -82,6 +108,10 @@ export class FakeEcs implements ContainerAws {
   ambiguousForced = 0;
   /** Hooks run inside an operation (after its fence), e.g. to let something race it. */
   readonly hooks = new Map<string, () => Promise<void>>();
+  /** Deployments created by UpdateService (not CreateService). */
+  deploymentsCreated = 0;
+  /** Pending tasks ECS stopped before they ran (replaced by a newer deployment, or scaled in). */
+  readonly abortedPending: string[] = [];
   private seq = 0;
   private lastTime = 0;
 
@@ -136,21 +166,9 @@ export class FakeEcs implements ContainerAws {
       await fence();
       this.maybeFail("ensureService");
       const now = this.ecsTime();
-      this.services.set(input.serviceName, {
-        serviceName: input.serviceName,
-        desiredCount: 0,
-        taskDefinition: input.taskDefinitionArn,
-        deployment: {
-          id: `ecs-svc/${++this.seq}`,
-          taskDefinition: input.taskDefinitionArn,
-          rolloutState: "COMPLETED",
-          reason: "",
-          createdAt: now,
-          updatedAt: now,
-          failures: 0,
-        },
-        events: [],
-      });
+      const svc = new FakeService(input.serviceName);
+      svc.deployments.push(this.newDeployment(input.taskDefinitionArn, "COMPLETED", now));
+      this.services.set(input.serviceName, svc);
       this.tasks.set(input.serviceName, []);
       this.calls.push(`CreateService ${input.serviceName} desired=0`);
     }
@@ -181,6 +199,20 @@ export class FakeEcs implements ContainerAws {
     return { deploymentId: this.services.get(input.serviceName)!.deployment.id };
   }
 
+  private newDeployment(taskDefinition: string, rolloutState: string, now: number): FakeDeployment {
+    return {
+      id: `ecs-svc/${++this.seq}`,
+      taskDefinition,
+      status: "PRIMARY",
+      rolloutState,
+      reason: "",
+      createdAt: now,
+      updatedAt: now,
+      failures: 0,
+      strays: 0,
+    };
+  }
+
   /** UpdateService as ECS applies it (also used by tests to play a stale writer behind the control plane's back). */
   applyUpdate(input: Parameters<ContainerAws["updateService"]>[0]): void {
     const svc = this.services.get(input.serviceName)!;
@@ -189,21 +221,18 @@ export class FakeEcs implements ContainerAws {
     if (input.desiredCount !== undefined) parts.push(`desired=${input.desiredCount}`);
     if (input.forceNewDeployment) parts.push("force");
     this.calls.push(parts.join(" "));
-    const newDeployment =
-      (input.taskDefinitionArn && input.taskDefinitionArn !== svc.taskDefinition) || input.forceNewDeployment;
-    if (input.taskDefinitionArn) svc.taskDefinition = input.taskDefinitionArn;
+    const taskDefinition = input.taskDefinitionArn ?? svc.taskDefinition;
+    const newDeployment = taskDefinition !== svc.taskDefinition || input.forceNewDeployment;
+    const scaleUp = input.desiredCount !== undefined && input.desiredCount > svc.desiredCount;
     if (input.desiredCount !== undefined) svc.desiredCount = input.desiredCount;
     if (newDeployment) {
-      const now = this.ecsTime();
-      svc.deployment = {
-        id: `ecs-svc/${++this.seq}`,
-        taskDefinition: svc.taskDefinition,
-        rolloutState: "IN_PROGRESS",
-        reason: "",
-        createdAt: now,
-        updatedAt: now,
-        failures: 0,
-      };
+      const previous = svc.deployment;
+      previous.status = "ACTIVE";
+      // Observed on ECS (canary, December 2026): scaling up in the same call that creates a deployment makes the
+      // previous deployment launch tasks too, which the new one then replaces ("stopped 1 pending tasks").
+      if (scaleUp) previous.strays = svc.desiredCount;
+      svc.deployments.unshift(this.newDeployment(taskDefinition, "IN_PROGRESS", this.ecsTime()));
+      this.deploymentsCreated++;
     } else if (input.desiredCount !== undefined && svc.deployment.rolloutState === "COMPLETED") {
       svc.deployment.rolloutState = "IN_PROGRESS";
     }
@@ -227,7 +256,8 @@ export class FakeEcs implements ContainerAws {
     const svc = this.services.get(serviceName);
     if (!svc) return null;
     const tasks = this.tasks.get(serviceName)!;
-    const d = svc.deployment;
+    const count = (d: FakeDeployment, status: string) =>
+      tasks.filter((t) => t.startedBy === d.id && t.desiredStatus === "RUNNING" && t.lastStatus === status).length;
     return {
       serviceArn: `arn:aws:ecs:eu-west-1:123456789012:service/easier-test-env/${serviceName}`,
       status: "ACTIVE",
@@ -236,17 +266,18 @@ export class FakeEcs implements ContainerAws {
       runningCount: tasks.filter((t) => t.lastStatus === "RUNNING" && t.desiredStatus === "RUNNING").length,
       pendingCount: tasks.filter((t) => t.lastStatus === "PENDING").length,
       taskDefinition: svc.taskDefinition,
-      deployments: [
-        {
-          id: d.id,
-          status: "PRIMARY",
-          taskDefinition: d.taskDefinition,
-          rolloutState: d.rolloutState,
-          rolloutStateReason: d.reason,
-          createdAt: d.createdAt,
-          updatedAt: d.updatedAt,
-        },
-      ],
+      deployments: svc.deployments.map((d) => ({
+        id: d.id,
+        status: d.status,
+        taskDefinition: d.taskDefinition,
+        rolloutState: d.rolloutState,
+        rolloutStateReason: d.reason,
+        createdAt: d.createdAt,
+        updatedAt: d.updatedAt,
+        desiredCount: d.status === "PRIMARY" ? svc.desiredCount : 0,
+        runningCount: count(d, "RUNNING"),
+        pendingCount: count(d, "PENDING"),
+      })),
       events: svc.events.slice(-5).reverse(),
     };
   }
@@ -271,7 +302,7 @@ export class FakeEcs implements ContainerAws {
           lastStatus: t.lastStatus,
           exitCode: t.exitCode,
           reason: t.containerReason,
-          healthStatus: t.healthStatus,
+          healthStatus: t.appHealth ?? t.healthStatus,
         },
       ],
     }));
@@ -335,23 +366,40 @@ export class FakeEcs implements ContainerAws {
     if (t.healthStatus === "HEALTHY") t.healthStatus = "UNKNOWN";
   }
 
+  /** A pending task stopped before it ran: DEPROVISIONING for a round, as on ECS. */
+  private abort(t: FakeTask, reason: string): void {
+    t.desiredStatus = "STOPPED";
+    t.lastStatus = "DEPROVISIONING";
+    t.stopCode = "ServiceSchedulerInitiated";
+    t.stoppedReason = reason;
+    this.abortedPending.push(t.taskArn);
+  }
+
   /** One round of the ECS scheduler for every service. */
   advance(): void {
     for (const [name, svc] of this.services) {
       const tasks = this.tasks.get(name)!;
+      const primary = svc.deployment;
       const now = this.ecsTime();
       for (const t of tasks) {
         t.fresh = false;
         if (t.desiredStatus === "STOPPED" && t.lastStatus !== "STOPPED") {
           const stopTaskWorks = t.stopRequested && !this.ignoreStopTask;
-          if ((!t.stuck && !this.slowStop) || stopTaskWorks) this.stop(t, now);
+          const deprovisioned = t.lastStatus === "DEPROVISIONING";
+          if (deprovisioned || (!t.stuck && !this.slowStop) || stopTaskWorks) this.stop(t, now);
+        }
+      }
+      // A previous deployment's stray launches (see applyUpdate).
+      for (const d of svc.deployments) {
+        for (; d.strays > 0; d.strays--) {
+          this.addTask(name, { taskDefinitionArn: d.taskDefinition, startedBy: d.id }).fresh = true;
         }
       }
       // Pending tasks start (or fail) according to their revision's behaviour.
       for (const t of tasks) {
-        if (t.lastStatus !== "PENDING" || t.fresh) continue;
+        if (t.lastStatus !== "PENDING" || t.fresh || t.desiredStatus !== "RUNNING") continue;
         const behaviour = this.behaviourOf(t.taskDefinitionArn);
-        if (behaviour === "healthy" || behaviour === "unhealthy") {
+        if (behaviour === "healthy" || behaviour === "unhealthy" || behaviour === "health-check-failure") {
           t.lastStatus = "RUNNING";
           t.healthStatus = behaviour === "healthy" ? "HEALTHY" : "UNHEALTHY";
           continue;
@@ -368,50 +416,75 @@ export class FakeEcs implements ContainerAws {
               ? "CannotPullContainerError: pull image manifest has been retried 5 time(s)"
               : "ResourceInitializationError: failed to invoke EFS utils commands to set up EFS volumes";
         }
-        if (t.startedBy === svc.deployment.id && ++svc.deployment.failures >= 3) {
-          svc.deployment.rolloutState = "FAILED";
-          svc.deployment.reason = "ECS deployment circuit breaker: tasks failed to start.";
-          svc.deployment.updatedAt = now;
+        if (t.startedBy === primary.id && ++primary.failures >= 3) {
+          primary.rolloutState = "FAILED";
+          primary.reason = "ECS deployment circuit breaker: tasks failed to start.";
+          primary.updatedAt = now;
         }
       }
-      // A new deployment replaces tasks of other revisions (minimum healthy 0%).
+      // Failed health checks (after the start period): ECS stops the task.
       for (const t of tasks) {
-        if (t.desiredStatus === "RUNNING" && t.taskDefinitionArn !== svc.taskDefinition) {
-          t.desiredStatus = "STOPPED";
-          t.lastStatus = "STOPPING";
-          t.stopCode = "ServiceSchedulerInitiated";
-          t.stoppedReason = "Deployment replaced the task";
-          if (this.slowStop) t.stuck = true;
-        }
+        if (t.lastStatus !== "RUNNING" || t.healthStatus !== "UNHEALTHY") continue;
+        if (this.behaviourOf(t.taskDefinitionArn) !== "health-check-failure" || t.fresh) continue;
+        t.desiredStatus = "STOPPED";
+        t.lastStatus = "STOPPING";
+        t.stopCode = "ServiceSchedulerInitiated";
+        t.stoppedReason = "Task failed container health checks";
+        t.healthStatus = "UNKNOWN";
+        t.appHealth = "UNHEALTHY";
       }
-      // Scale to the desired count: extra tasks go STOPPING (scheduler-initiated), missing ones are launched.
+      // The PRIMARY deployment replaces the tasks of older ones (minimum healthy 0%), same revision or not.
+      for (const t of tasks) {
+        if (t.desiredStatus !== "RUNNING" || t.startedBy === primary.id || t.fresh) continue;
+        const reason = `Scaling activity initiated by (deployment ${primary.id})`;
+        if (t.lastStatus === "PENDING") {
+          this.abort(t, reason);
+          continue;
+        }
+        t.desiredStatus = "STOPPED";
+        t.lastStatus = "STOPPING";
+        t.stopCode = "ServiceSchedulerInitiated";
+        t.stoppedReason = reason;
+        if (this.slowStop) t.stuck = true;
+      }
+      // Scale the PRIMARY deployment to the desired count (maximum 100%: only tasks meant to run count).
       const active = tasks.filter((t) => t.desiredStatus === "RUNNING");
       for (const extra of active.slice(svc.desiredCount)) {
+        const reason = `Scaling activity initiated by (deployment ${primary.id})`;
+        if (extra.lastStatus === "PENDING") {
+          this.abort(extra, reason);
+          continue;
+        }
         extra.desiredStatus = "STOPPED";
-        extra.lastStatus = extra.lastStatus === "PENDING" ? "STOPPED" : "STOPPING";
+        extra.lastStatus = "STOPPING";
         extra.stopCode = "ServiceSchedulerInitiated";
-        extra.stoppedReason = "Scaling activity initiated by (deployment)";
-        if (extra.lastStatus === "STOPPED") extra.stoppedAt = now;
+        extra.stoppedReason = reason;
         if (this.slowStop) extra.stuck = true;
       }
-      if (svc.deployment.rolloutState !== "FAILED") {
+      if (primary.rolloutState !== "FAILED") {
         for (let i = active.length; i < svc.desiredCount; i++) {
-          const t = this.addTask(name, { taskDefinitionArn: svc.taskDefinition, startedBy: svc.deployment.id });
-          t.fresh = true;
+          this.addTask(name, { taskDefinitionArn: primary.taskDefinition, startedBy: primary.id }).fresh = true;
         }
       }
       const running = tasks.filter((t) => t.desiredStatus === "RUNNING");
       if (
-        svc.deployment.rolloutState === "IN_PROGRESS" &&
+        primary.rolloutState === "IN_PROGRESS" &&
         running.length === svc.desiredCount &&
         running.every(
-          (t) =>
-            t.lastStatus === "RUNNING" && t.healthStatus === "HEALTHY" && t.taskDefinitionArn === svc.taskDefinition,
+          (t) => t.lastStatus === "RUNNING" && t.healthStatus === "HEALTHY" && t.startedBy === primary.id,
         ) &&
         tasks.every((t) => t.desiredStatus === "RUNNING" || t.lastStatus === "STOPPED")
       ) {
-        svc.deployment.rolloutState = "COMPLETED";
-        svc.deployment.updatedAt = now;
+        primary.rolloutState = "COMPLETED";
+        primary.updatedAt = now;
+      }
+      // Older deployments go once the PRIMARY completed and nothing of theirs is left.
+      if (primary.rolloutState === "COMPLETED") {
+        for (const d of svc.deployments.slice(1)) {
+          if (!d.strays && tasks.every((t) => t.startedBy !== d.id || t.lastStatus === "STOPPED")) {
+            svc.deployments.splice(svc.deployments.indexOf(d), 1);
+          }
+        }
       }
     }
   }
@@ -520,10 +593,13 @@ export async function containerHarness(options: HarnessOptions) {
     shimRepositoryUri: SHIM_REPO,
     capacity: { perEnvironment: options.perEnvironment ?? 25, perOwner: options.perOwner ?? 3 },
   };
+  /** The runtime's info log (phase transitions, ECS writes). */
+  const logs: string[] = [];
   const newRuntime = () =>
     new ContainerRuntime(store, sse, ecs, settings, {
       now: () => clock.now,
       stopBuilds: (ids) => lambda.stopBuildsById(ids),
+      log: (line) => logs.push(line),
     });
   const runtime = newRuntime();
 
@@ -625,6 +701,7 @@ export async function containerHarness(options: HarnessOptions) {
     store,
     sse,
     clock,
+    logs,
     ecs,
     builder,
     lambda,

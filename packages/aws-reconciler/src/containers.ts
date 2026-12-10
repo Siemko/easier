@@ -393,6 +393,9 @@ export interface ServiceObservation {
     /** Epoch ms (ECS's clock). */
     readonly createdAt: number;
     readonly updatedAt: number;
+    readonly desiredCount: number;
+    readonly runningCount: number;
+    readonly pendingCount: number;
   }[];
   /** The newest service events first (at most 5). */
   readonly events: readonly { readonly at: number; readonly message: string }[];
@@ -420,6 +423,9 @@ export async function describeEcsServiceWith(
       rolloutStateReason: d.rolloutStateReason ?? "",
       createdAt: d.createdAt ? new Date(d.createdAt).getTime() : 0,
       updatedAt: d.updatedAt ? new Date(d.updatedAt).getTime() : 0,
+      desiredCount: d.desiredCount ?? 0,
+      runningCount: d.runningCount ?? 0,
+      pendingCount: d.pendingCount ?? 0,
     })),
     events: (svc.events ?? []).slice(0, 5).map((e: any) => ({
       at: e.createdAt ? new Date(e.createdAt).getTime() : 0,

@@ -220,8 +220,8 @@ apps using SQLite are built like Lambda apps and run as one ECS Fargate task eac
 the IAP on 8088), with `/data` on the app's own EFS access point (`/app-data/<app_id>`, uid/gid 1000, IAM + TLS). The
 task is 0.25 vCPU / 512 MiB, or 0.5 vCPU / 1 GB and 1 vCPU / 2 GB with `resources.memory = "1gb"` / `"2gb"` in
 `easier.toml`. The app gets `EASIER_DATA_DIR=/data` and `EASIER_DB_PATH=/data/app.db`, and **must listen on `$PORT`
-(8080)**: the task's health check calls it there, and an app that fails its health checks or exits twice while
-starting fails the deploy.
+(8080)**: the task's health check calls it there (after a 3-minute start period), and an app that fails its health
+checks once, or exits twice, while starting fails the deploy.
 `apps/control-plane/src/container-runtime.ts` converges each app's service from `container_services`:
 
 - every change (deploy, config/secret change, rollback, restore, resume) registers a fresh task definition revision
@@ -239,13 +239,17 @@ starting fails the deploy.
 - caps: 25 apps with persistent storage per environment and 3 per owner (409 `container_capacity_reached`); a slot is
   reserved before the first boot and released once the task is confirmed STOPPED at desired 0 (and the reservation
   is at least 2 minutes old);
-- every start is a forced new ECS deployment, marked in the database before it is sent (if its outcome is lost, the
-  app goes back through confirmed STOPPED instead of being started again blind); only its own tasks and rollout state
-  count for fast-fail, and the service counts as changed behind the control plane's back only when seen on two passes
-  in a row. AWS rejecting the start (a 4xx, throttling included) is reported and retried with backoff, and fails
+- every start creates exactly one ECS deployment and one task: a forced new deployment of the target revision at
+  desired 0, marked in the database before it is sent (if its outcome is lost, the app goes back through confirmed
+  STOPPED instead of being started again blind), then a desired-count-only scale of that deployment to 1 once older
+  deployments are empty. (Scaling up in the same call makes ECS launch a task from the previous deployment too and then
+  replace it.) Only the deployment's own tasks count for fast-fail: the first stop for failed health checks fails the
+  start, as does a second crash or any image pull / EFS setup error. The service counts as changed behind the control
+  plane's back only when seen on two passes in a row. AWS rejecting the start (a 4xx, throttling included) is reported and retried with backoff, and fails
   the start after 5 attempts; every start attempt is bounded by 10 minutes, round trips through stopping included.
   ECS is also checked while an app is stopped, deleted apps included (every 1 to 10 minutes): a late or stale change
-  that starts it again is undone and reported.
+  that starts it again is undone and reported. Every phase transition and ECS write is logged at info level
+  (`[container-runtime] <app>: …`) in the control plane's log group.
 
 SQLite's default rollback journal is supported; WAL is not (4b.1). Migrations must be backward-compatible: a failed
 deploy or a rollback runs the previous release against a possibly newer schema.

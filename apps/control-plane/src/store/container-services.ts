@@ -42,6 +42,8 @@ export interface ContainerServiceRecord {
   readonly start_attempts: number;
   /** When the current start attempt's 10-minute window began (0 before it starts). */
   readonly start_window_at: number;
+  /** 1 once this start scaled its deployment (created at desired 0) to 1. */
+  readonly start_scaled: number;
   readonly next_op_kind: QueuedOpKind | "";
   readonly next_release_id: string;
   readonly next_env_gen: number;
@@ -113,6 +115,7 @@ const NUMERIC = new Set([
   "idle_checks",
   "start_attempts",
   "start_window_at",
+  "start_scaled",
   "maintenance_hold",
   "lease_until",
   "attempts",
@@ -215,9 +218,18 @@ export class ContainerServices {
     },
   ): Promise<boolean> {
     const { changes } = await q.run(
-      `UPDATE container_services SET next_op_kind = ?, next_release_id = ?, next_env_gen = 0, next_task_def_id = '',
+      // The same op queued again keeps the revision already registered for it (it is re-registered only if the
+      // environment changed since, see ContainerRuntime.applyNext).
+      `UPDATE container_services SET
+         next_task_def_id = CASE WHEN next_op_kind = ? AND next_release_id = ? THEN next_task_def_id ELSE '' END,
+         next_env_gen = CASE WHEN next_op_kind = ? AND next_release_id = ? THEN next_env_gen ELSE 0 END,
+         next_op_kind = ?, next_release_id = ?,
          next_actor_id = ?, next_actor_type = ?, next_gen = next_gen + 1, retry_at = 0, idle_checks = 0, updated_at = ?
        WHERE app_id = ?${op.kind === "config" ? " AND next_op_kind IN ('', 'config')" : ""}`,
+      op.kind,
+      op.releaseId,
+      op.kind,
+      op.releaseId,
       op.kind,
       op.releaseId,
       op.actorId,

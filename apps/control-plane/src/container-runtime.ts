@@ -234,6 +234,8 @@ export interface ContainerRuntimeOptions {
   readonly now?: () => number;
   /** Stops pending builds (CodeBuild) a rollback supersedes. */
   readonly stopBuilds?: (buildIds: readonly string[]) => Promise<void>;
+  /** Info-level log lines: every phase transition and ECS write (default console.info). */
+  readonly log?: (line: string) => void;
 }
 
 const MINUTE = 60_000;
@@ -268,18 +270,24 @@ function taskId(taskArn: string): string {
   return taskArn.slice(taskArn.lastIndexOf("/") + 1);
 }
 
-/**
- * A stop that means the app couldn't run: it failed to start, exited non-zero, or failed its health checks (ECS stops
- * those itself). Never a stop the control plane asked for, or a scheduler stop for other reasons (scaling, replacing).
- */
-function isFailureStop(task: TaskObservation): boolean {
+/** A crash: the task failed to start, or the app exited non-zero. The second one of a start fails it. */
+function isCrashStop(task: TaskObservation): boolean {
   if (task.stopCode === "TaskFailedToStart") return true;
-  if (task.stopCode === "EssentialContainerExited") {
-    return task.containers.some((c) => c.exitCode !== null && c.exitCode !== 0);
-  }
   return (
-    task.stopCode === "ServiceSchedulerInitiated" &&
-    (HEALTH_CHECK_FAILURE.test(task.stoppedReason) || task.healthStatus === "UNHEALTHY")
+    task.stopCode === "EssentialContainerExited" && task.containers.some((c) => c.exitCode !== null && c.exitCode !== 0)
+  );
+}
+
+/**
+ * ECS stopped the task for failed health checks. They only count after the start period, so the first one is
+ * definitive: the app doesn't answer on $PORT. (On ECS the task's own health then reads UNKNOWN; the app container's
+ * reads UNHEALTHY.)
+ */
+function isHealthCheckStop(task: TaskObservation): boolean {
+  return (
+    HEALTH_CHECK_FAILURE.test(task.stoppedReason) ||
+    task.healthStatus === "UNHEALTHY" ||
+    task.containers.some((c) => c.name === "app" && c.healthStatus === "UNHEALTHY")
   );
 }
 
@@ -328,6 +336,7 @@ export class ContainerRuntime {
   private readonly pollIntervalMs: number;
   private readonly leaseMs: number;
   private readonly now: () => number;
+  private readonly log: (line: string) => void;
   private readonly ops = new Map<string, Promise<void>>();
   private ticking: Promise<void> | null = null;
   private rerun = false;
@@ -344,6 +353,40 @@ export class ContainerRuntime {
     this.pollIntervalMs = options.pollIntervalMs ?? 5_000;
     this.leaseMs = options.leaseMs ?? 90_000;
     this.now = options.now ?? Date.now;
+    this.log = options.log ?? ((line) => console.info(line));
+  }
+
+  private info(appId: string, message: string): void {
+    this.log(`[container-runtime] ${appId}: ${message}`);
+  }
+
+  /** Every UpdateService goes through here (logged with what it was for and the deployment it produced). */
+  private async updateService(
+    lease: Lease,
+    input: Parameters<ContainerAws["updateService"]>[0],
+    why: string,
+  ): Promise<{ readonly deploymentId: string }> {
+    const request = [
+      "UpdateService",
+      input.taskDefinitionArn ? `td=:${input.taskDefinitionArn.split(":").pop()}` : "",
+      input.desiredCount !== undefined ? `desired=${input.desiredCount}` : "",
+      input.forceNewDeployment ? "force=true" : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+    try {
+      const res = await this.aws.updateService(input, () => this.fence(lease));
+      this.info(lease.appId, `${request} → deployment ${res.deploymentId || "?"} (${why})`);
+      return res;
+    } catch (err) {
+      this.info(lease.appId, `${request} failed (${why}): ${describeError(err)}`);
+      throw err;
+    }
+  }
+
+  private async stopTask(lease: Lease, taskArn: string, reason: string): Promise<void> {
+    await this.aws.stopTask(taskArn, reason, () => this.fence(lease));
+    this.info(lease.appId, `StopTask ${taskId(taskArn)} (${reason})`);
   }
 
   /** ECS service and task definition family; within the env role's `easier-<env>-app-*` scope. */
@@ -657,6 +700,8 @@ export class ContainerRuntime {
       readonly state?: ContainerState;
       readonly nextGen?: number;
       readonly inTx?: (tx: DbQueries) => Promise<void>;
+      /** Why (logged with phase and op changes). */
+      readonly reason?: string;
     } = {},
   ): Promise<void> {
     const ok = await this.store.db.transaction(async (tx) => {
@@ -684,6 +729,13 @@ export class ContainerRuntime {
     if (!ok) {
       await this.fence(lease);
       throw new Overtaken();
+    }
+    const phase = patch.phase && patch.phase !== row.phase ? ` ${row.phase} → ${patch.phase}` : "";
+    const op = patch.op_kind && patch.op_kind !== row.op_kind ? ` (op ${row.op_kind || "-"} → ${patch.op_kind})` : "";
+    const state = options.state && options.state !== row.state ? ` [${row.state} → ${options.state}]` : "";
+    if (phase || op || state || options.reason) {
+      const why = options.reason ? `: ${options.reason}` : "";
+      this.info(row.app_id, `${patch.op_kind ?? row.op_kind ?? "-"} op${phase}${op}${state}${why}`);
     }
   }
 
@@ -938,6 +990,7 @@ export class ContainerRuntime {
           fence,
         );
         await this.store.containerServices.setTaskDefArn(td.id, taskDefinitionArn);
+        this.info(app.id, `RegisterTaskDefinition → :${taskDefinitionArn.split(":").pop()} (${kind} of ${release.id})`);
         td = { ...td, arn: taskDefinitionArn };
       }
       ({ serviceArn } = await this.aws.ensureService(
@@ -1081,7 +1134,7 @@ export class ContainerRuntime {
     const svc = await this.aws.describeService(name);
     const tasks = svc ? await this.aws.listTasks(name) : [];
     if (svc && svc.desiredCount > 0) {
-      await this.aws.updateService({ serviceName: name, desiredCount: 0 }, fence);
+      await this.updateService(lease, { serviceName: name, desiredCount: 0 }, "stopping");
       return this.scheduleNext(lease, row, TRANSITION_POLL_MS);
     }
     // Confirmed STOPPED: every task ECS still reports has lastStatus STOPPED (a STOPPING task is not), and the
@@ -1115,6 +1168,7 @@ export class ContainerRuntime {
           deployment_id: "",
           start_requested_at: 0,
           start_drift_seen: 0,
+          start_scaled: 0,
           start_window_at: row.start_window_at || this.now(),
           start_attempts: row.start_window_at ? row.start_attempts : 0,
           retry_at: 0,
@@ -1124,7 +1178,7 @@ export class ContainerRuntime {
     }
     const elapsed = this.now() - row.phase_started_at;
     if (elapsed > STOP_DEADLINE_MS) {
-      for (const task of live) await this.aws.stopTask(task.taskArn, "Easier: stop deadline passed", fence);
+      for (const task of live) await this.stopTask(lease, task.taskArn, "Easier: stop deadline passed");
     }
     if (elapsed > STOP_WARNING_MS && !row.last_error) {
       await this.store.containerServices.patch(
@@ -1138,9 +1192,15 @@ export class ContainerRuntime {
   }
 
   /**
-   * The start: first one UpdateService that applies the target revision at desired 1 as a forced new deployment, whose
-   * id is recorded; failures count only for that deployment and its tasks (an older FAILED deployment is history).
-   * Anything else changing the service meanwhile (a stale writer) is drift: back through confirmed STOPPED.
+   * The start creates exactly one ECS deployment, and ECS starts exactly one task, from it:
+   * 1. `UpdateService(taskDefinition=target, desiredCount=0, forceNewDeployment)`: a new deployment of the target
+   *    revision, at desired 0 (no task anywhere). Its id is recorded; a marker written before the call makes a lost
+   *    answer detectable. Scaling up in this same call would make ECS launch a task from the *previous* deployment
+   *    too, then replace it (seen on ECS: "stopped 1 pending tasks").
+   * 2. Once older deployments have nothing desired, running or pending: `UpdateService(desiredCount=1)`, which scales
+   *    this (PRIMARY) deployment.
+   * Failures count only for this deployment's tasks. Anything else changing the service (a stale writer) is drift,
+   * acted on when seen on two passes in a row: back through confirmed STOPPED.
    */
   private async stepStarting(lease: Lease, row: ContainerServiceRecord, app: AppRecord): Promise<boolean> {
     if (await this.deployAbandoned(lease, row, app)) return true;
@@ -1158,26 +1218,33 @@ export class ContainerRuntime {
         { appId: app.id, serviceName: name, taskDefinitionArn: target, discoveryServiceArn: row.discovery_service_arn },
         fence,
       );
+      this.info(app.id, `CreateService ${name} desired=0 (if missing)`);
       return this.scheduleNext(lease, row, TRANSITION_POLL_MS);
     }
-    const backToStopping = () =>
-      this.transition(lease, row, {
-        phase: "stopping",
-        phase_started_at: this.now(),
-        deployment_id: "",
-        start_requested_at: 0,
-        start_drift_seen: 0,
-        retry_at: 0,
-      });
+    const backToStopping = (reason: string) =>
+      this.transition(
+        lease,
+        row,
+        {
+          phase: "stopping",
+          phase_started_at: this.now(),
+          deployment_id: "",
+          start_requested_at: 0,
+          start_drift_seen: 0,
+          start_scaled: 0,
+          retry_at: 0,
+        },
+        { reason },
+      );
+    const windowStart = row.start_window_at || row.phase_started_at;
     if (!row.deployment_id) {
-      // A start was requested but its deployment never recorded (the response or the write was lost): ECS may already
-      // run a task. Never force again blind: back through confirmed STOPPED, then a fresh start.
+      // A start was requested but its deployment never recorded (the answer or the write was lost): never create
+      // another one blind; back through confirmed STOPPED, then a fresh start.
       if (row.start_requested_at) {
-        console.warn(`[container-runtime] ${app.id}: the start's UpdateService outcome was lost; stopping first`);
-        await backToStopping();
+        await backToStopping("the start's UpdateService outcome was lost");
         return true;
       }
-      if (this.now() - (row.start_window_at || row.phase_started_at) > START_CEILING_MS) {
+      if (this.now() - windowStart > START_CEILING_MS) {
         await this.failStart(lease, row, app, "Amazon ECS couldn't start the app within 10 minutes", svc, []);
         return true;
       }
@@ -1185,9 +1252,10 @@ export class ContainerRuntime {
       await this.transition(lease, row, { start_requested_at: this.now() });
       let deploymentId: string;
       try {
-        ({ deploymentId } = await this.aws.updateService(
-          { serviceName: name, taskDefinitionArn: target, desiredCount: 1, forceNewDeployment: true },
-          fence,
+        ({ deploymentId } = await this.updateService(
+          lease,
+          { serviceName: name, taskDefinitionArn: target, desiredCount: 0, forceNewDeployment: true },
+          `start ${row.op_kind}: new deployment of :${target.split(":").pop()} at desired 0`,
         ));
       } catch (err) {
         if (lease.lost) throw new LeaseLost();
@@ -1201,6 +1269,7 @@ export class ContainerRuntime {
       const current = (await this.store.containerServices.get(row.app_id))!;
       await this.transition(lease, current, {
         deployment_id: deploymentId,
+        start_scaled: 0,
         force_new_deployment: 0,
         retry_at: this.now() + TRANSITION_POLL_MS,
       });
@@ -1209,47 +1278,77 @@ export class ContainerRuntime {
     const tasks = await this.aws.listTasks(name);
     const primary = svc.deployments.find((d) => d.status === "PRIMARY");
     const live = tasks.filter((t) => t.lastStatus !== "STOPPED");
-    const drift =
-      svc.taskDefinition !== target ||
-      svc.desiredCount !== 1 ||
-      primary?.id !== row.deployment_id ||
-      live.some((t) => t.taskDefinitionArn !== target);
-    if (drift) {
-      // One mismatch right after the forced update may be ECS's read lag: act when seen on two passes in a row.
+    // What the start's own calls produce: the target revision in our PRIMARY deployment, desired 0 until we scale it
+    // (1 after; 1 before we recorded it means our scale's answer was lost), and no other deployment's task that ECS
+    // still wants running (tasks it is replacing or stopping are not drift).
+    const driftReason =
+      svc.taskDefinition !== target
+        ? `the service runs ${svc.taskDefinition.split("/").pop()}`
+        : primary?.id !== row.deployment_id
+          ? `the PRIMARY deployment is ${primary?.id ?? "none"}, not ${row.deployment_id}`
+          : row.start_scaled && svc.desiredCount !== 1
+            ? `desired count ${svc.desiredCount}`
+            : svc.desiredCount > 1
+              ? `desired count ${svc.desiredCount}`
+              : live.some((t) => t.desiredStatus === "RUNNING" && t.startedBy !== row.deployment_id)
+                ? "a task of another deployment is running"
+                : "";
+    if (driftReason) {
+      // One mismatch right after an update may be ECS's read lag: act when seen on two passes in a row.
       if (row.start_drift_seen) {
-        await backToStopping();
+        await backToStopping(`drift while starting: ${driftReason}`);
         return true;
       }
+      this.info(app.id, `drift seen once while starting (${driftReason}); checking again`);
       await this.transition(lease, row, { start_drift_seen: 1, retry_at: this.now() + TRANSITION_POLL_MS });
       return false;
     }
     if (row.start_drift_seen) await this.transition(lease, row, { start_drift_seen: 0 });
     const ours = tasks.filter((t) => t.startedBy === row.deployment_id);
-    const stopped = ours.filter((t) => t.lastStatus === "STOPPED");
+    const stopped = ours.filter((t) => t.lastStatus === "STOPPED" || t.desiredStatus === "STOPPED");
     const unpullable = stopped.find((t) => PULL_OR_INIT_FAILURE.test(stopReasons(t)));
     if (unpullable) {
       await this.failStart(lease, row, app, stopReasons(unpullable), svc, ours);
       return true;
     }
-    const failures = stopped.filter(isFailureStop);
-    if (failures.length >= 2) {
-      const health = failures.some((t) => t.stopCode === "ServiceSchedulerInitiated");
-      const reason = health
-        ? `The app failed its health checks twice while starting; ${PORT_HINT}`
-        : `The app stopped twice while starting; ${PORT_HINT} and keep running`;
+    if (stopped.some(isHealthCheckStop)) {
+      const reason = `The app failed its health checks; ${PORT_HINT}`;
+      await this.failStart(lease, row, app, reason, svc, ours);
+      return true;
+    }
+    if (stopped.filter((t) => t.lastStatus === "STOPPED" && isCrashStop(t)).length >= 2) {
+      const reason = `The app stopped twice while starting; ${PORT_HINT} and keep running`;
       await this.failStart(lease, row, app, reason, svc, ours);
       return true;
     }
     if (!primary) return this.scheduleNext(lease, row, TRANSITION_POLL_MS);
-    if (primary.rolloutState === "FAILED") {
+    if (row.start_scaled && primary.rolloutState === "FAILED") {
       const reason = `Amazon ECS failed the deployment: ${primary.rolloutStateReason}`;
       await this.failStart(lease, row, app, reason, svc, ours);
       return true;
     }
-    if (this.now() - (row.start_window_at || row.phase_started_at) > START_CEILING_MS) {
+    if (this.now() - windowStart > START_CEILING_MS) {
       const reason = `The app didn't become healthy within 10 minutes; ${PORT_HINT}`;
       await this.failStart(lease, row, app, reason, svc, ours);
       return true;
+    }
+    if (!row.start_scaled) {
+      if (svc.desiredCount === 1) {
+        // Our scale-up went through but its answer (or the write after it) was lost.
+        await this.transition(lease, row, { start_scaled: 1, retry_at: this.now() + TRANSITION_POLL_MS });
+        return false;
+      }
+      const older = svc.deployments.filter((d) => d.id !== row.deployment_id);
+      if (older.some((d) => d.desiredCount > 0 || d.runningCount > 0 || d.pendingCount > 0)) {
+        return this.scheduleNext(lease, row, TRANSITION_POLL_MS);
+      }
+      await this.updateService(
+        lease,
+        { serviceName: name, desiredCount: 1 },
+        `start ${row.op_kind}: scale deployment ${row.deployment_id} to 1`,
+      );
+      await this.transition(lease, row, { start_scaled: 1, retry_at: this.now() + TRANSITION_POLL_MS });
+      return false;
     }
     const healthy = live.filter(
       (t) => t.lastStatus === "RUNNING" && t.healthStatus === "HEALTHY" && t.startedBy === row.deployment_id,
@@ -1406,10 +1505,11 @@ export class ContainerRuntime {
       if (svc.desiredCount > 0 || svc.runningCount > 0 || svc.pendingCount > 0 || live.length > 0) {
         const fence = () => this.fence(lease);
         console.warn(`[container-runtime] ${app.id}: ECS runs the app while it should be stopped; stopping it`);
-        if (svc.desiredCount > 0) await this.aws.updateService({ serviceName: name, desiredCount: 0 }, fence);
+        if (svc.desiredCount > 0) {
+          await this.updateService(lease, { serviceName: name, desiredCount: 0 }, "the app is meant to be stopped");
+        }
         for (const task of live) {
-          if (task.desiredStatus !== "STOPPED")
-            await this.aws.stopTask(task.taskArn, "Easier: the app is stopped", fence);
+          if (task.desiredStatus !== "STOPPED") await this.stopTask(lease, task.taskArn, "Easier: the app is stopped");
         }
         await this.transition(lease, row, {
           phase: "stopping",
@@ -1633,6 +1733,11 @@ export class ContainerRuntime {
       await publishAppChangeInTx(this.store, this.sse, tx, app.id, { acl: activated !== null });
       return activated;
     });
+    this.info(
+      app.id,
+      `${row.op_kind} op ${row.phase} → steady [${row.state} → running]: serving :${td.arn?.split(":").pop()} ` +
+        `(${td.release_id}${updated ? ", now the active release" : ""})`,
+    );
     if (updated) await this.store.appConfig.writeRuntimeConfig(updated);
   }
 }

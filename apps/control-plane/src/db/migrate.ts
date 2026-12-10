@@ -307,6 +307,8 @@ export async function migrate(db: DbAdapter, options: { readonly defaultEnvId: s
   // stopping after a lost start response or drift don't reset it).
   await ensureColumn(db, "container_services", "start_attempts", "INTEGER NOT NULL DEFAULT 0");
   await ensureColumn(db, "container_services", "start_window_at", "BIGINT NOT NULL DEFAULT 0");
+  // 1 once the start scaled its deployment (created at desired 0) to 1.
+  await ensureColumn(db, "container_services", "start_scaled", "INTEGER NOT NULL DEFAULT 0");
   // The runtime shim version a build wrapped the app image with (the CP's EASIER_RUNTIME_SHIM_VERSION at the time).
   await ensureColumn(db, "release_builds", "shim_version", "TEXT NOT NULL DEFAULT ''");
   // What the IAP needs for a container app's route: its state and the serving task definition's token.
