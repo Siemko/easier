@@ -22,6 +22,31 @@ export interface DbAdapter extends DbQueries {
   transaction<T>(fn: (tx: DbQueries) => Promise<T>): Promise<T>;
 }
 
+/**
+ * Marks code running inside a transaction callback, so using the adapter itself there fails fast (on SQLite it would
+ * wait for the transaction it belongs to; on Postgres it would silently run outside it). The marker is cleared when
+ * the transaction ends, so async work started inside and finishing later isn't affected.
+ */
+class TransactionScope {
+  private readonly storage = new AsyncLocalStorage<{ active: boolean }>();
+
+  assertOutside(): void {
+    if (this.storage.getStore()?.active) {
+      throw new Error("use the transaction handle (tx) inside db.transaction(), not the adapter itself");
+    }
+  }
+
+  async run<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.storage.getStore()?.active) throw new Error("db.transaction() is not reentrant");
+    const marker = { active: true };
+    try {
+      return await this.storage.run(marker, fn);
+    } finally {
+      marker.active = false;
+    }
+  }
+}
+
 export class SqliteAdapter implements DbAdapter {
   readonly kind = "sqlite" as const;
   readonly raw: Database;
@@ -30,8 +55,7 @@ export class SqliteAdapter implements DbAdapter {
    * silently joining it between its awaits.
    */
   private txGate: Promise<void> = Promise.resolve();
-  /** Set while a transaction callback runs, to turn a would-be self-deadlock into an immediate error. */
-  private readonly inTransaction = new AsyncLocalStorage<true>();
+  private readonly scope = new TransactionScope();
 
   constructor(dbPath: string) {
     if (dbPath !== ":memory:") {
@@ -72,14 +96,12 @@ export class SqliteAdapter implements DbAdapter {
   }
 
   private gate(): Promise<void> {
-    if (this.inTransaction.getStore()) {
-      throw new Error("use the transaction handle (tx) inside db.transaction(): the adapter itself would wait forever");
-    }
+    this.scope.assertOutside();
     return this.txGate;
   }
 
   async transaction<T>(fn: (tx: DbQueries) => Promise<T>): Promise<T> {
-    if (this.inTransaction.getStore()) throw new Error("db.transaction() is not reentrant");
+    this.scope.assertOutside();
     // Queue behind any open transaction, then hold the gate until this one finishes.
     let release!: () => void;
     const previous = this.txGate;
@@ -88,7 +110,7 @@ export class SqliteAdapter implements DbAdapter {
     try {
       this.raw.exec("BEGIN IMMEDIATE");
       try {
-        const result = await this.inTransaction.run(true, () => fn(this.direct));
+        const result = await this.scope.run(() => fn(this.direct));
         this.raw.exec("COMMIT");
         return result;
       } catch (err) {
@@ -145,6 +167,7 @@ export class PostgresAdapter implements DbAdapter {
   readonly kind = "postgres" as const;
   private readonly sql: SQL;
   private readonly queries: DbQueries;
+  private readonly scope = new TransactionScope();
 
   constructor(databaseUrl: string) {
     this.sql = new SQL(databaseUrl);
@@ -152,23 +175,28 @@ export class PostgresAdapter implements DbAdapter {
   }
 
   exec(statement: string): Promise<void> {
+    this.scope.assertOutside();
     return this.queries.exec(statement);
   }
 
   get<T = Record<string, unknown>>(statement: string, ...params: unknown[]): Promise<T | null> {
+    this.scope.assertOutside();
     return this.queries.get<T>(statement, ...params);
   }
 
   all<T = Record<string, unknown>>(statement: string, ...params: unknown[]): Promise<T[]> {
+    this.scope.assertOutside();
     return this.queries.all<T>(statement, ...params);
   }
 
   run(statement: string, ...params: unknown[]): Promise<{ readonly changes: number }> {
+    this.scope.assertOutside();
     return this.queries.run(statement, ...params);
   }
 
   /** BEGIN/COMMIT on a dedicated pooled connection (Bun.SQL `begin`). */
   transaction<T>(fn: (tx: DbQueries) => Promise<T>): Promise<T> {
-    return this.sql.begin((tx) => fn(pgQueries(tx))) as Promise<T>;
+    this.scope.assertOutside();
+    return this.sql.begin((tx) => this.scope.run(() => fn(pgQueries(tx)))) as Promise<T>;
   }
 }

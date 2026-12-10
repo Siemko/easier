@@ -50,7 +50,20 @@ async function transactionContract(db: DbAdapter) {
   hold.resolve();
   await Promise.all([first, second]);
   expect(order).toEqual(["first", "second"]);
-  expect(await db.get<{ v: unknown }>("SELECT v FROM tx_test WHERE k = ?", "c")).toEqual({ v: 11 });
+  expect(Number((await db.get<{ v: unknown }>("SELECT v FROM tx_test WHERE k = ?", "c"))?.v)).toBe(11);
+
+  // Using the adapter itself inside a transaction fails fast; so does nesting.
+  await expect(db.transaction(() => db.run("UPDATE tx_test SET v = 0"))).rejects.toThrow(/transaction handle/);
+  await expect(db.transaction(() => db.transaction(async () => 1))).rejects.toThrow(/transaction handle|reentrant/);
+
+  // Async work started inside a transaction but running after it ended may use the adapter normally.
+  const later = deferred();
+  let background: Promise<unknown> | undefined;
+  await db.transaction(async () => {
+    background = later.promise.then(() => db.get("SELECT v FROM tx_test WHERE k = ?", "c"));
+  });
+  later.resolve();
+  expect(Number(((await background) as { v: unknown }).v)).toBe(11);
 }
 
 describe("SqliteAdapter.transaction", () => {
@@ -64,7 +77,7 @@ describe("SqliteAdapter.transaction", () => {
     const db = new SqliteAdapter(":memory:");
     await db.exec("CREATE TABLE t (v INTEGER)");
     await expect(db.transaction(() => db.run("INSERT INTO t (v) VALUES (1)"))).rejects.toThrow(/transaction handle/);
-    await expect(db.transaction(() => db.transaction(async () => 1))).rejects.toThrow(/not reentrant/);
+    await expect(db.transaction(() => db.transaction(async () => 1))).rejects.toThrow(/transaction handle|reentrant/);
     // The failed transactions released the gate.
     await db.run("INSERT INTO t (v) VALUES (2)");
     expect(await db.all<{ v: number }>("SELECT v FROM t")).toEqual([{ v: 2 }]);
