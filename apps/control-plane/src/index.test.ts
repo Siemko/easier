@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { createControlPlaneHandler, ControlPlaneStore, IapSseHub } from "./index.ts";
 
 function makeTestHarness() {
+  process.env["EASIER_DEV_AUTH"] = "true";
+  process.env["EASIER_DEV_MODE"] = "true";
   const dir = mkdtempSync(join(tmpdir(), "easier-cp-test-"));
   const store = new ControlPlaneStore({
     dbPath: ":memory:",

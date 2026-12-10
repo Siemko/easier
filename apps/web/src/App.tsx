@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
 import type { Visibility } from "@easier/schema";
 import { AppDetail } from "./AppDetail.tsx";
 import { ConnectorsView } from "./ConnectorsView.tsx";
@@ -97,9 +97,19 @@ export function App() {
   };
 
   createEffect(() => {
-    if (token()) {
-      void refreshAll();
-    }
+    if (!token()) return;
+    void refreshAll();
+    const timer = setInterval(() => {
+      if (document.visibilityState === "visible") {
+        void refreshAll();
+      }
+    }, 5000);
+    const onFocus = () => void refreshAll();
+    window.addEventListener("focus", onFocus);
+    onCleanup(() => {
+      clearInterval(timer);
+      window.removeEventListener("focus", onFocus);
+    });
   });
 
   const myApps = createMemo(() => apps().filter((a) => a.owner_email === user()?.email));

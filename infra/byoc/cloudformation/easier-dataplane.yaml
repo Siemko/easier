@@ -41,6 +41,11 @@ Parameters:
     Type: String
     Default: ""
     Description: Optional ACM Certificate ARN for HTTPS (443) listener on the IAP ALB.
+  DataPlaneToken:
+    Type: String
+    NoEcho: true
+    Default: ""
+    Description: Shared bearer token authenticating this IAP to the Control Plane SSE & exchange APIs.
 
 Conditions:
   DeployIapService: !Not [!Equals [!Ref IapImageUri, ""]]
@@ -108,6 +113,7 @@ Resources:
     Type: AWS::ECR::Repository
     Properties:
       RepositoryName: !Sub "easier-${EnvId}/apps"
+      ImageTagMutability: IMMUTABLE
       ImageScanningConfiguration:
         ScanOnPush: true
       LifecyclePolicy:
@@ -310,6 +316,18 @@ Resources:
       Encrypted: true
       KmsKeyId: !GetAtt EnvKmsKey.Arn
       ThroughputMode: elastic
+      FileSystemPolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: EnforceTlsMount
+            Effect: Deny
+            Principal:
+              AWS: "*"
+            Action: "elasticfilesystem:*"
+            Resource: "*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
       FileSystemTags:
         - Key: Name
           Value: !Sub "easier-${EnvId}-efs"
@@ -353,6 +371,145 @@ Resources:
     Properties:
       LogGroupName: !Sub "/easier/${EnvId}/iap"
       RetentionInDays: 14
+
+  BuildsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/easier/${EnvId}/builds"
+      RetentionInDays: 14
+
+  # 6a. Ephemeral ARM64 CodeBuild Project ($0 idle, isolated per build, zero access to prod secrets)
+  CodeBuildServiceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "EasierCodeBuildRole-${EnvId}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codebuild.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: EasierCodeBuildScoped
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                Resource: !Sub "${DataBucket.Arn}/_staging/*"
+              - Effect: Allow
+                Action:
+                  - kms:Decrypt
+                Resource: !GetAtt EnvKmsKey.Arn
+              - Effect: Allow
+                Action:
+                  - ecr:GetAuthorizationToken
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:CompleteLayerUpload
+                  - ecr:InitiateLayerUpload
+                  - ecr:PutImage
+                  - ecr:UploadLayerPart
+                Resource: !GetAtt AppsEcrRepository.Arn
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt BuildsLogGroup.Arn
+
+  AppBuilderProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub "easier-${EnvId}-builder"
+      Description: !Sub "Ephemeral ARM64 container builder for Easier (${EnvId})"
+      ServiceRole: !GetAtt CodeBuildServiceRole.Arn
+      Artifacts:
+        Type: NO_ARTIFACTS
+      LogsConfig:
+        CloudWatchLogs:
+          Status: ENABLED
+          GroupName: !Ref BuildsLogGroup
+      Environment:
+        Type: ARM_CONTAINER
+        ComputeType: BUILD_GENERAL1_SMALL
+        Image: aws/codebuild/amazonlinux-aarch64-standard:3.0
+        PrivilegedMode: true
+        EnvironmentVariables:
+          - Name: DATA_BUCKET
+            Value: !Ref DataBucket
+          - Name: ECR_URI
+            Value: !GetAtt AppsEcrRepository.RepositoryUri
+      Source:
+        Type: NO_SOURCE
+        BuildSpec: |
+          version: 0.2
+          phases:
+            pre_build:
+              commands:
+                - aws ecr get-login-password --region $AWS_DEFAULT_REGION | docker login --username AWS --password-stdin ${ECR_URI%%/*}
+                - mkdir -p /tmp/app && aws s3 cp "s3://${DATA_BUCKET}/${SOURCE_S3_KEY}" /tmp/source.zip
+                - unzip -q /tmp/source.zip -d /tmp/app
+                - cd /tmp/app
+                - |
+                  if [ ! -f Dockerfile ]; then
+                    if [ -f go.mod ]; then
+                      cat <<'EOF' > Dockerfile
+                  FROM golang:1.24-alpine AS builder
+                  WORKDIR /src
+                  COPY . .
+                  RUN CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o /out/app ./...
+                  FROM alpine:3.21
+                  COPY --from=public.ecr.aws/awsguru/aws-lambda-adapter:0.8.4 /lambda-adapter /opt/extensions/lambda-adapter
+                  COPY --from=builder /out/app /app
+                  ENV PORT=8080
+                  EXPOSE 8080
+                  ENTRYPOINT ["/app"]
+                  EOF
+                    elif [ -f requirements.txt ] || [ -f pyproject.toml ] || [ -f app.py ]; then
+                      cat <<'EOF' > Dockerfile
+                  FROM python:3.12-slim
+                  COPY --from=public.ecr.aws/awsguru/aws-lambda-adapter:0.8.4 /lambda-adapter /opt/extensions/lambda-adapter
+                  WORKDIR /app
+                  COPY . .
+                  RUN if [ -f requirements.txt ]; then pip install --no-cache-dir -r requirements.txt; fi
+                  ENV PORT=8080
+                  EXPOSE 8080
+                  CMD ["sh", "-c", "if grep -qi fastapi requirements.txt 2>/dev/null; then uvicorn main:app --host 0.0.0.0 --port ${PORT:-8080}; else python app.py; fi"]
+                  EOF
+                    elif ls next.config.* >/dev/null 2>&1; then
+                      cat <<'EOF' > Dockerfile
+                  FROM node:22-alpine
+                  COPY --from=public.ecr.aws/awsguru/aws-lambda-adapter:0.8.4 /lambda-adapter /opt/extensions/lambda-adapter
+                  WORKDIR /app
+                  COPY . .
+                  RUN npm ci && npm run build
+                  ENV PORT=8080
+                  EXPOSE 8080
+                  CMD ["npm", "run", "start", "--", "-p", "8080"]
+                  EOF
+                    else
+                      cat <<'EOF' > Dockerfile
+                  FROM oven/bun:1-alpine
+                  COPY --from=public.ecr.aws/awsguru/aws-lambda-adapter:0.8.4 /lambda-adapter /opt/extensions/lambda-adapter
+                  WORKDIR /app
+                  COPY . .
+                  RUN if [ -f package.json ]; then bun install --production; fi
+                  ENV PORT=8080
+                  EXPOSE 8080
+                  CMD ["sh", "-c", "if [ -f package.json ] && grep -q '\"start\"' package.json; then bun run start; elif [ -f server.ts ]; then bun run server.ts; elif [ -f index.ts ]; then bun run index.ts; else bun run server.js; fi"]
+                  EOF
+                    fi
+                  fi
+            build:
+              commands:
+                - docker build -t "${ECR_URI}:${APP_ID}-${RELEASE_ID}" /tmp/app
+            post_build:
+              commands:
+                - docker push "${ECR_URI}:${APP_ID}-${RELEASE_ID}"
 
   # 6b. Optional ALB + ARM64 ECS Fargate Service for easier-iap (enabled when IapImageUri is provided)
   AlbSecurityGroup:
@@ -407,6 +564,42 @@ Resources:
       HealthCheckIntervalSeconds: 15
       HealthyThresholdCount: 2
 
+  IapSecrets:
+    Type: AWS::SecretsManager::Secret
+    Condition: DeployIapService
+    Properties:
+      Name: !Sub "easier/${EnvId}/iap-runtime-secrets"
+      KmsKeyId: !GetAtt EnvKmsKey.Arn
+      GenerateSecretString:
+        SecretStringTemplate: "{}"
+        GenerateStringKey: master_secret
+        PasswordLength: 48
+        ExcludePunctuation: true
+
+  IapCronSecret:
+    Type: AWS::SecretsManager::Secret
+    Condition: DeployIapService
+    Properties:
+      Name: !Sub "easier/${EnvId}/iap-cron-secret"
+      KmsKeyId: !GetAtt EnvKmsKey.Arn
+      GenerateSecretString:
+        SecretStringTemplate: "{}"
+        GenerateStringKey: cron_secret
+        PasswordLength: 48
+        ExcludePunctuation: true
+
+  IapConnectorSecret:
+    Type: AWS::SecretsManager::Secret
+    Condition: DeployIapService
+    Properties:
+      Name: !Sub "easier/${EnvId}/iap-connector-secret"
+      KmsKeyId: !GetAtt EnvKmsKey.Arn
+      GenerateSecretString:
+        SecretStringTemplate: "{}"
+        GenerateStringKey: connector_secret
+        PasswordLength: 48
+        ExcludePunctuation: true
+
   IapHttpListener:
     Type: AWS::ElasticLoadBalancingV2::Listener
     Condition: DeployIapService
@@ -415,8 +608,15 @@ Resources:
       Port: 80
       Protocol: HTTP
       DefaultActions:
-        - Type: forward
-          TargetGroupArn: !Ref IapTargetGroup
+        - !If
+          - HasHttpsCert
+          - Type: redirect
+            RedirectConfig:
+              Protocol: HTTPS
+              Port: "443"
+              StatusCode: HTTP_301
+          - Type: forward
+            TargetGroupArn: !Ref IapTargetGroup
 
   IapHttpsListener:
     Type: AWS::ElasticLoadBalancingV2::Listener
@@ -445,6 +645,22 @@ Resources:
             Action: sts:AssumeRole
       ManagedPolicyArns:
         - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: ReadIapRuntimeSecrets
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource:
+                  - !Ref IapSecrets
+                  - !Ref IapCronSecret
+                  - !Ref IapConnectorSecret
+              - Effect: Allow
+                Action:
+                  - kms:Decrypt
+                Resource: !GetAtt EnvKmsKey.Arn
 
   IapTaskRole:
     Type: AWS::IAM::Role
@@ -521,8 +737,19 @@ Resources:
               Value: "/data"
             - Name: CONTROL_PLANE_URL
               Value: !Ref ControlPlaneUrl
+            - Name: EASIER_DATAPLANE_TOKEN
+              Value: !Ref DataPlaneToken
             - Name: EASIER_SECURE_COOKIES
               Value: !If [HasHttpsCert, "true", "false"]
+            - Name: EASIER_LOCAL_RUNTIME
+              Value: "false"
+          Secrets:
+            - Name: EASIER_IAP_MASTER_SECRET
+              ValueFrom: !Sub "${IapSecrets}:master_secret::"
+            - Name: EASIER_CRON_SECRET
+              ValueFrom: !Sub "${IapCronSecret}:cron_secret::"
+            - Name: EASIER_CONNECTOR_SECRET
+              ValueFrom: !Sub "${IapConnectorSecret}:connector_secret::"
           LogConfiguration:
             LogDriver: awslogs
             Options:
@@ -656,32 +883,41 @@ Resources:
               - Sid: ManageEnvAppCompute
                 Effect: Allow
                 Action:
-                  - "lambda:*"
-                  - "ecs:*"
-                  - "ecr:GetAuthorizationToken"
-                  - "ecr:BatchCheckLayerAvailability"
-                  - "ecr:BatchGetImage"
-                  - "ecr:DescribeImages"
-                  - "elasticfilesystem:CreateAccessPoint"
-                  - "elasticfilesystem:DeleteAccessPoint"
-                  - "elasticfilesystem:DescribeAccessPoints"
-                  - "logs:FilterLogEvents"
-                  - "logs:DescribeLogGroups"
-                Resource: "*"
-                Condition:
-                  StringEquals:
-                    "aws:RequestedRegion": !Ref AWS::Region
+                  - lambda:CreateFunction
+                  - lambda:UpdateFunctionCode
+                  - lambda:UpdateFunctionConfiguration
+                  - lambda:DeleteFunction
+                  - lambda:GetFunction
+                  - lambda:InvokeFunction
+                Resource: !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:easier-${EnvId}-app-*"
+              - Sid: ManageEnvEcsAndBuilds
+                Effect: Allow
+                Action:
+                  - codebuild:StartBuild
+                  - codebuild:BatchGetBuilds
+                Resource: !GetAtt AppBuilderProject.Arn
               - Sid: CreateAppRolesOnlyWithBoundary
                 Effect: Allow
                 Action:
                   - iam:CreateRole
                   - iam:PutRolePolicy
-                  - iam:TagRole
-                  - iam:PassRole
                 Resource: !Sub "arn:aws:iam::${AWS::AccountId}:role/easier-${EnvId}-app-*"
                 Condition:
                   StringEquals:
                     "iam:PermissionsBoundary": !Ref AppPermissionsBoundary
+              - Sid: PassScopedAppRolesToLambda
+                Effect: Allow
+                Action:
+                  - iam:PassRole
+                Resource: !Sub "arn:aws:iam::${AWS::AccountId}:role/easier-${EnvId}-app-*"
+                Condition:
+                  StringEquals:
+                    "iam:PassedToService": "lambda.amazonaws.com"
+              - Sid: TagScopedAppRoles
+                Effect: Allow
+                Action:
+                  - iam:TagRole
+                Resource: !Sub "arn:aws:iam::${AWS::AccountId}:role/easier-${EnvId}-app-*"
               - Sid: DenyControlPlaneReadingAppSecrets
                 Effect: Deny
                 Action:
@@ -717,6 +953,8 @@ Outputs:
     Value: !Ref EnvEfsFileSystem
   EcsClusterName:
     Value: !Ref EnvEcsCluster
+  CodeBuildProjectName:
+    Value: !Ref AppBuilderProject
   VpcId:
     Value: !Ref EnvVpc
   IapAlbDnsName:

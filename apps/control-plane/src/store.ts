@@ -40,6 +40,9 @@ export interface AppRecord {
   readonly env_config_json: string;
   readonly env_keys_set_json: string;
   readonly manifest_json: string;
+  readonly git_repo_url: string;
+  readonly lambda_arn: string;
+  readonly env_id: string;
   readonly created_at: string;
 }
 
@@ -81,6 +84,8 @@ export interface AuditEventRecord {
 
 export interface ConnectorRecord {
   readonly name: string;
+  readonly owner_user_id: string;
+  readonly env_id: string;
   readonly kind: "http-proxy";
   readonly target_base_url: string;
   readonly allowed_methods: readonly string[];
@@ -195,6 +200,9 @@ export class ControlPlaneStore {
         env_config_json TEXT NOT NULL DEFAULT '{}',
         env_keys_set_json TEXT NOT NULL DEFAULT '[]',
         manifest_json TEXT NOT NULL DEFAULT '{}',
+        git_repo_url TEXT NOT NULL DEFAULT '',
+        lambda_arn TEXT NOT NULL DEFAULT '',
+        env_id TEXT NOT NULL DEFAULT 'local',
         created_at TEXT NOT NULL
       );
 
@@ -247,6 +255,8 @@ export class ControlPlaneStore {
 
       CREATE TABLE IF NOT EXISTS connectors (
         name TEXT PRIMARY KEY,
+        owner_user_id TEXT NOT NULL DEFAULT '',
+        env_id TEXT NOT NULL DEFAULT 'local',
         kind TEXT NOT NULL DEFAULT 'http-proxy',
         target_base_url TEXT NOT NULL,
         allowed_methods_json TEXT NOT NULL DEFAULT '["GET"]',
@@ -290,6 +300,11 @@ export class ControlPlaneStore {
     await this.ensureColumnSqlite("apps", "env_config_json", "TEXT NOT NULL DEFAULT '{}'");
     await this.ensureColumnSqlite("apps", "env_keys_set_json", "TEXT NOT NULL DEFAULT '[]'");
     await this.ensureColumnSqlite("apps", "manifest_json", "TEXT NOT NULL DEFAULT '{}'");
+    await this.ensureColumnSqlite("apps", "git_repo_url", "TEXT NOT NULL DEFAULT ''");
+    await this.ensureColumnSqlite("apps", "lambda_arn", "TEXT NOT NULL DEFAULT ''");
+    await this.ensureColumnSqlite("apps", "env_id", "TEXT NOT NULL DEFAULT 'local'");
+    await this.ensureColumnSqlite("connectors", "owner_user_id", "TEXT NOT NULL DEFAULT ''");
+    await this.ensureColumnSqlite("connectors", "env_id", "TEXT NOT NULL DEFAULT 'local'");
     await this.ensureColumnSqlite("releases", "actor_type", "TEXT NOT NULL DEFAULT 'human'");
     await this.ensureColumnSqlite("approval_requests", "expires_at", "TEXT");
   }
@@ -594,6 +609,9 @@ export class ControlPlaneStore {
       env_config_json: String(row["env_config_json"] ?? "{}"),
       env_keys_set_json: String(row["env_keys_set_json"] ?? "[]"),
       manifest_json: String(row["manifest_json"] ?? "{}"),
+      git_repo_url: String(row["git_repo_url"] ?? ""),
+      lambda_arn: String(row["lambda_arn"] ?? ""),
+      env_id: String(row["env_id"] ?? "local"),
       created_at: String(row["created_at"]),
     };
   }
@@ -1171,7 +1189,66 @@ export class ControlPlaneStore {
     return { approval: updatedApproval, updatedApp };
   }
 
-  buildRouteRecord(app: AppRecord): IapRouteRecord & { readonly webhooks?: unknown[]; readonly crons?: unknown[] } {
+  async renameApp(appId: string, newSlugRaw: string, actor: UserRecord): Promise<AppRecord> {
+    await this.ready;
+    const newSlug = slugify(newSlugRaw);
+    const existing = await this.getAppBySlug(newSlug);
+    if (existing && existing.id !== appId) {
+      throw new Error(`Slug '${newSlug}' is already in use`);
+    }
+    const hostname = `${newSlug}.${this.appDomain}`;
+    await this.db.run(
+      "UPDATE apps SET slug = ?, hostname = ?, acl_epoch = acl_epoch + 1 WHERE id = ?",
+      newSlug,
+      hostname,
+      appId,
+    );
+    await this.recordAudit(appId, actor.email, "human", "app.renamed", `Renamed app to ${newSlug} (${hostname})`);
+    return (await this.getAppById(appId))!;
+  }
+
+  async setAppGitRepo(appId: string, repoUrl: string): Promise<void> {
+    await this.ready;
+    await this.db.run("UPDATE apps SET git_repo_url = ? WHERE id = ?", repoUrl.trim().replace(/\.git$/, ""), appId);
+  }
+
+  async findAppsByGitRepo(repoUrl: string): Promise<readonly AppRecord[]> {
+    await this.ready;
+    const normalized = repoUrl.trim().replace(/\.git$/, "").replace(/\/$/, "");
+    const rows = await this.db.all<Record<string, unknown>>(
+      "SELECT * FROM apps WHERE state != 'deleted' AND git_repo_url = ?",
+      normalized,
+    );
+    return rows.map((r) => this.mapAppRow(r));
+  }
+
+  async copyAclToPreviewApp(sourceAppId: string, previewAppId: string): Promise<void> {
+    await this.ready;
+    const src = await this.getAppById(sourceAppId);
+    if (!src) return;
+    await this.db.run("UPDATE apps SET visibility = ?, acl_epoch = acl_epoch + 1 WHERE id = ?", src.visibility, previewAppId);
+    const grants = await this.getGrants(sourceAppId);
+    const now = new Date().toISOString();
+    for (const g of grants) {
+      await this.db.run(
+        `INSERT INTO app_acl_grants (app_id, principal_type, principal_id, role, granted_by, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT (app_id, principal_type, principal_id) DO UPDATE SET role = excluded.role`,
+        previewAppId,
+        g.principal_type,
+        g.principal_id,
+        g.role,
+        src.owner_user_id,
+        now,
+      );
+    }
+  }
+
+  buildRouteRecord(app: AppRecord): IapRouteRecord & {
+    readonly webhooks?: unknown[];
+    readonly crons?: unknown[];
+    readonly lambda_arn?: string;
+  } {
     let manifest: { webhooks?: unknown[]; crons?: unknown[] } = {};
     try {
       manifest = JSON.parse(app.manifest_json || "{}") as { webhooks?: unknown[]; crons?: unknown[] };
@@ -1188,6 +1265,7 @@ export class ControlPlaneStore {
       spa_fallback: app.spa_fallback,
       state: app.state,
       owner_email: app.owner_email,
+      lambda_arn: app.lambda_arn || undefined,
       webhooks: manifest.webhooks ?? [],
       crons: manifest.crons ?? [],
     };
@@ -1203,11 +1281,18 @@ export class ControlPlaneStore {
     };
   }
 
-  async listConnectors(): Promise<readonly ConnectorRecord[]> {
+  async listConnectors(ownerUserId?: string): Promise<readonly ConnectorRecord[]> {
     await this.ready;
-    const rows = await this.db.all<Record<string, unknown>>("SELECT * FROM connectors ORDER BY name ASC");
+    const rows = ownerUserId
+      ? await this.db.all<Record<string, unknown>>(
+          "SELECT * FROM connectors WHERE owner_user_id = ? ORDER BY name ASC",
+          ownerUserId,
+        )
+      : await this.db.all<Record<string, unknown>>("SELECT * FROM connectors ORDER BY name ASC");
     return rows.map((r) => ({
       name: String(r["name"]),
+      owner_user_id: String(r["owner_user_id"] ?? ""),
+      env_id: String(r["env_id"] ?? "local"),
       kind: "http-proxy" as const,
       target_base_url: String(r["target_base_url"]),
       allowed_methods: JSON.parse(String(r["allowed_methods_json"] ?? '["GET"]')) as string[],
@@ -1222,6 +1307,8 @@ export class ControlPlaneStore {
 
   async upsertConnector(input: {
     readonly name: string;
+    readonly owner_user_id: string;
+    readonly env_id?: string;
     readonly target_base_url: string;
     readonly allowed_methods?: readonly string[];
     readonly allowed_path_prefixes?: readonly string[];
@@ -1232,19 +1319,27 @@ export class ControlPlaneStore {
   }): Promise<ConnectorRecord> {
     await this.ready;
     const name = slugify(input.name);
+    const existingRow = (await this.listConnectors()).find((c) => c.name === name);
+    if (existingRow && existingRow.owner_user_id !== input.owner_user_id) {
+      throw new Error("FORBIDDEN_CONNECTOR_OWNER");
+    }
+    if (existingRow && existingRow.target_base_url !== input.target_base_url) {
+      throw new Error("CONNECTOR_TARGET_IMMUTABLE");
+    }
+    const envId = input.env_id ?? existingRow?.env_id ?? "local";
     const now = new Date().toISOString();
     await this.db.run(
-      `INSERT INTO connectors (name, kind, target_base_url, allowed_methods_json, allowed_path_prefixes_json, auth_header_name, auth_header_prefix, docs, revoked, created_at)
-       VALUES (?, 'http-proxy', ?, ?, ?, ?, ?, ?, 0, ?)
+      `INSERT INTO connectors (name, owner_user_id, env_id, kind, target_base_url, allowed_methods_json, allowed_path_prefixes_json, auth_header_name, auth_header_prefix, docs, revoked, created_at)
+       VALUES (?, ?, ?, 'http-proxy', ?, ?, ?, ?, ?, ?, 0, ?)
        ON CONFLICT (name) DO UPDATE SET
-         target_base_url = excluded.target_base_url,
          allowed_methods_json = excluded.allowed_methods_json,
          allowed_path_prefixes_json = excluded.allowed_path_prefixes_json,
          auth_header_name = excluded.auth_header_name,
          auth_header_prefix = excluded.auth_header_prefix,
-         docs = excluded.docs,
-         revoked = 0`,
+         docs = excluded.docs`,
       name,
+      input.owner_user_id,
+      envId,
       input.target_base_url,
       JSON.stringify(input.allowed_methods ?? ["GET"]),
       JSON.stringify(input.allowed_path_prefixes ?? ["/"]),
@@ -1272,9 +1367,14 @@ export class ControlPlaneStore {
     return (await this.listConnectors()).find((c) => c.name === name)!;
   }
 
-  async setConnectorRevoked(name: string, revoked: boolean): Promise<ConnectorRecord | null> {
+  async setConnectorRevoked(name: string, revoked: boolean, actorUserId: string): Promise<ConnectorRecord | null> {
     await this.ready;
     const cleaned = slugify(name);
+    const existing = (await this.listConnectors()).find((c) => c.name === cleaned);
+    if (!existing) return null;
+    if (existing.owner_user_id !== actorUserId) {
+      throw new Error("FORBIDDEN_CONNECTOR_OWNER");
+    }
     await this.db.run("UPDATE connectors SET revoked = ? WHERE name = ?", revoked ? 1 : 0, cleaned);
     return (await this.listConnectors()).find((c) => c.name === cleaned) ?? null;
   }
@@ -1398,7 +1498,10 @@ export class ControlPlaneStore {
 
   async buildIapSnapshot(envId: string): Promise<IapSnapshot & { readonly connectors: readonly ConnectorRecord[] }> {
     await this.ready;
-    const allApps = await this.db.all<Record<string, unknown>>("SELECT * FROM apps WHERE state != 'deleted'");
+    const allApps = await this.db.all<Record<string, unknown>>(
+      "SELECT * FROM apps WHERE state != 'deleted' AND env_id = ?",
+      envId,
+    );
     const routes: IapRouteRecord[] = [];
     const acls: IapAclRecord[] = [];
     for (const raw of allApps) {
@@ -1415,11 +1518,13 @@ export class ControlPlaneStore {
       revoked[u.id] = Number(u.session_ver);
     }
 
+    const envConnectors = (await this.listConnectors()).filter((c) => c.env_id === envId);
+
     return {
       env_id: envId,
       routes,
       acls,
-      connectors: await this.listConnectors(),
+      connectors: envConnectors,
       revoked_users: revoked,
     };
   }

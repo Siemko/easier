@@ -16,6 +16,8 @@
     "clean": "rm -rf dist"
   },
   "dependencies": {
+    "@aws-sdk/client-codebuild": "^3.780.0",
+    "@aws-sdk/client-lambda": "^3.780.0",
     "@aws-sdk/client-s3": "^3.780.0",
     "@aws-sdk/client-sts": "^3.780.0",
     "@aws-sdk/credential-providers": "^3.780.0",

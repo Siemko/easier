@@ -108,6 +108,12 @@ const SECRET_PATTERNS: ReadonlyArray<{ readonly name: string; readonly regex: Re
   { name: "AWS_ACCESS_KEY_ID", regex: /\bAKIA[0-9A-Z]{16}\b/g },
   { name: "STRIPE_LIVE_KEY", regex: /\bsk_live_[0-9A-Za-z]{16,}\b/g },
   { name: "OPENAI_KEY", regex: /\bsk-[A-Za-z0-9_-]{20,}\b/g },
+  { name: "GITHUB_TOKEN", regex: /\b(?:ghp|gho|ghu|ghs)_[A-Za-z0-9]{30,}\b/g },
+  { name: "GITHUB_PAT", regex: /\bgithub_pat_[A-Za-z0-9_]{30,}\b/g },
+  { name: "SLACK_TOKEN", regex: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g },
+  { name: "GOOGLE_API_KEY", regex: /\bAIza[0-9A-Za-z_-]{35}\b/g },
+  { name: "SENDGRID_KEY", regex: /\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b/g },
+  { name: "DB_URL_PASSWORD", regex: /\bpostgres(?:ql)?:\/\/[^:\s]+:[^@\s]{6,}@/gi },
   { name: "PEM_PRIVATE_KEY", regex: /-----BEGIN [A-Z ]*PRIVATE KEY-----/g },
 ];
 

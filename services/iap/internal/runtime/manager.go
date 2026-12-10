@@ -127,12 +127,15 @@ func (m *Manager) EnsureRunning(ctx context.Context, appID, releaseID string) (i
 	cmd := exec.CommandContext(procCtx, cmdName, cmdArgs...)
 	cmd.Dir = releaseDir
 
-	env := append(os.Environ(),
+	// Scrubbed allowlist env ONLY — never inherit IAP master/cron secrets or AWS task credentials!
+	env := []string{
+		fmt.Sprintf("PATH=%s", os.Getenv("PATH")),
+		fmt.Sprintf("HOME=%s", dataDir),
 		fmt.Sprintf("PORT=%d", port),
 		fmt.Sprintf("EASIER_DB_PATH=%s", dbPath),
 		fmt.Sprintf("EASIER_DATA_DIR=%s", dataDir),
 		fmt.Sprintf("EASIER_APP_ID=%s", appID),
-	)
+	}
 	for k, v := range secrets {
 		env = append(env, fmt.Sprintf("%s=%s", k, v))
 	}

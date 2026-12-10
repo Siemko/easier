@@ -68,6 +68,6 @@ export async function sendMagicLinkEmail(msg: MagicLinkEmail): Promise<MailSendR
   console.log(`\n[easier-auth] Magic Link for ${msg.to}${msg.appSlug ? ` (${msg.appSlug})` : ""}:\n  ${msg.magicUrl}\n`);
   return {
     provider: "console",
-    devPreviewUrl: process.env["EASIER_DEV_MODE"] === "false" ? undefined : msg.magicUrl,
+    devPreviewUrl: process.env["EASIER_DEV_MODE"] === "true" ? msg.magicUrl : undefined,
   };
 }

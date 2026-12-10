@@ -96,7 +96,7 @@ func InvokeLambdaHTTP(ctx context.Context, client LambdaInvoker, lambdaArn strin
 		return fmt.Errorf("lambda invoke failed: %w", err)
 	}
 	if out.FunctionError != nil && *out.FunctionError != "" {
-		return fmt.Errorf("lambda function error (%s): %s", *out.FunctionError, string(out.Payload))
+		return fmt.Errorf("lambda execution error (%s)", *out.FunctionError)
 	}
 
 	var resp apigwV2Response

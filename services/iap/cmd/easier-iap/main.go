@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
+	"time"
 
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
@@ -23,13 +25,40 @@ func envOr(key, fallback string) string {
 	return fallback
 }
 
+func requireSecret(name, devDefault string, devMode bool) string {
+	val := strings.TrimSpace(os.Getenv(name))
+	if val == "" {
+		if devMode {
+			return devDefault
+		}
+		log.Fatalf("FATAL: %s must be set in production (refusing to start with default secret)", name)
+	}
+	if !devMode && (len(val) < 32 || strings.HasPrefix(val, "dev-local-")) {
+		log.Fatalf("FATAL: %s is too weak or uses a dev default in production", name)
+	}
+	return val
+}
+
 func main() {
+	devMode := os.Getenv("EASIER_DEV_MODE") == "true"
 	port := envOr("IAP_PORT", "8080")
 	cpURL := envOr("CONTROL_PLANE_URL", "http://localhost:4000")
 	envID := envOr("EASIER_ENV_ID", "local")
-	masterSecret := envOr("EASIER_IAP_MASTER_SECRET", "dev-local-master-secret-change-in-prod")
-	cronSecret := envOr("EASIER_CRON_SECRET", "dev-local-cron-secret")
-	secureCookies := os.Getenv("EASIER_SECURE_COOKIES") == "true"
+	dpToken := os.Getenv("EASIER_DATAPLANE_TOKEN")
+
+	masterSecret := requireSecret("EASIER_IAP_MASTER_SECRET", "dev-local-master-secret-change-in-prod", devMode)
+	cronSecret := requireSecret("EASIER_CRON_SECRET", "dev-local-cron-secret", devMode)
+	connectorSecret := requireSecret("EASIER_CONNECTOR_SECRET", "dev-local-connector-secret", devMode)
+
+	// Secure cookies ON by default; only disabled when explicitly running local HTTP dev mode
+	secureCookies := !devMode || os.Getenv("EASIER_SECURE_COOKIES") == "true"
+	allowLocalRuntime := os.Getenv("EASIER_LOCAL_RUNTIME") == "true"
+	if !devMode && allowLocalRuntime {
+		log.Fatalf("FATAL: EASIER_LOCAL_RUNTIME=true is forbidden when EASIER_DEV_MODE!=true")
+	}
+	if !devMode && cpURL != "" && cpURL != "none" && strings.TrimSpace(dpToken) == "" {
+		log.Fatalf("FATAL: EASIER_DATAPLANE_TOKEN must be set in production")
+	}
 
 	storageDir := os.Getenv("EASIER_STORAGE_DIR")
 	if storageDir == "" {
@@ -59,23 +88,34 @@ func main() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	if cpURL != "" && cpURL != "none" {
-		go iapsync.RunLoop(ctx, cpURL, envID, st)
+		if !devMode && !strings.HasPrefix(cpURL, "https://") {
+			log.Fatalf("FATAL: CONTROL_PLANE_URL must use https:// in production (got %q)", cpURL)
+		}
+		go iapsync.RunLoop(ctx, cpURL, envID, dpToken, st)
 	}
 
 	srv := proxy.NewServer(proxy.Config{
-		EnvID:           envID,
-		ControlPlaneURL: cpURL,
-		StorageDir:      storageDir,
-		S3Bucket:        s3Bucket,
-		S3Client:        s3Client,
-		LambdaClient:    lambdaClient,
-		CronSecret:      cronSecret,
-		SecureCookies:   secureCookies,
+		EnvID:             envID,
+		ControlPlaneURL:   cpURL,
+		DataPlaneToken:    dpToken,
+		StorageDir:        storageDir,
+		S3Bucket:          s3Bucket,
+		S3Client:          s3Client,
+		LambdaClient:      lambdaClient,
+		CronSecret:        cronSecret,
+		ConnectorSecret:   connectorSecret,
+		SecureCookies:     secureCookies,
+		AllowLocalRuntime: allowLocalRuntime,
+		AllowPrivateProxy: devMode,
 	}, st, kr)
 
-	addr := ":" + port
-	log.Printf("easier-iap listening on http://localhost%s (control-plane=%s, storage=%s)", addr, cpURL, storageDir)
-	if err := http.ListenAndServe(addr, srv); err != nil {
+	httpSrv := &http.Server{
+		Addr:              ":" + port,
+		Handler:           srv,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	log.Printf("easier-iap listening on :%s (env=%s, secure_cookies=%v, local_runtime=%v)", port, envID, secureCookies, allowLocalRuntime)
+	if err := httpSrv.ListenAndServe(); err != nil {
 		log.Fatal(err)
 	}
 }

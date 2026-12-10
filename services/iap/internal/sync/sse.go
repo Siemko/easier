@@ -13,13 +13,13 @@ import (
 	"github.com/Siemko/easier/services/iap/internal/state"
 )
 
-func RunLoop(ctx context.Context, controlPlaneURL, envID string, store *state.Store) {
+func RunLoop(ctx context.Context, controlPlaneURL, envID, bearerToken string, store *state.Store) {
 	backoff := 500 * time.Millisecond
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		err := streamOnce(ctx, controlPlaneURL, envID, store)
+		err := streamOnce(ctx, controlPlaneURL, envID, bearerToken, store)
 		if err != nil && ctx.Err() == nil {
 			log.Printf("[iap-sse] stream disconnected (%v), reconnecting in %v", err, backoff)
 		}
@@ -34,13 +34,16 @@ func RunLoop(ctx context.Context, controlPlaneURL, envID string, store *state.St
 	}
 }
 
-func streamOnce(ctx context.Context, controlPlaneURL, envID string, store *state.Store) error {
+func streamOnce(ctx context.Context, controlPlaneURL, envID, bearerToken string, store *state.Store) error {
 	endpoint := fmt.Sprintf("%s/v1/dataplane/environments/%s/stream", strings.TrimRight(controlPlaneURL, "/"), envID)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Accept", "text/event-stream")
+	if bearerToken != "" {
+		req.Header.Set("Authorization", "Bearer "+bearerToken)
+	}
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {

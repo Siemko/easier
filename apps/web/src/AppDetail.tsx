@@ -1,4 +1,4 @@
-import { createEffect, createSignal, For, Show } from "solid-js";
+import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
 import { CONTROL_PLANE_URL, formatAppUrl, type AppSummary } from "./apps.ts";
 
 interface ReleaseItem {
@@ -63,6 +63,7 @@ export function AppDetail(props: {
 
   const [secretKey, setSecretKey] = createSignal("");
   const [secretVal, setSecretVal] = createSignal("");
+  const [renameSlug, setRenameSlug] = createSignal("");
   const [localMsg, setLocalMsg] = createSignal("");
 
   const authedFetch = (path: string, init?: RequestInit) =>
@@ -107,8 +108,30 @@ export function AppDetail(props: {
 
   createEffect(() => {
     void props.app.id;
+    setRenameSlug(props.app.slug);
     void loadWorkspace();
+    const timer = setInterval(() => {
+      if (document.visibilityState === "visible") {
+        void loadWorkspace();
+      }
+    }, 2500);
+    onCleanup(() => clearInterval(timer));
   });
+
+  const handleRename = async () => {
+    const next = renameSlug().trim();
+    if (!next || next === props.app.slug) return;
+    const res = await authedFetch(`/v1/apps/${props.app.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ slug: next }),
+    });
+    if (res.ok) {
+      setLocalMsg(`Renamed to ${next} (IAP route updated live)`);
+      await props.onMutated(`Renamed app to ${next}`);
+    } else {
+      setLocalMsg(`Rename failed: ${await res.text()}`);
+    }
+  };
 
   const rollbackTo = async (releaseId: string, seqNum: number) => {
     const res = await authedFetch(`/v1/apps/${props.app.id}/rollback`, {
@@ -200,7 +223,19 @@ export function AppDetail(props: {
             {formatAppUrl(props.app)} ↗
           </a>
         </div>
-        <div style={{ display: "flex", gap: "0.5rem" }}>
+        <div style={{ display: "flex", gap: "0.5rem", "align-items": "center", "flex-wrap": "wrap" }}>
+          <input
+            class="input"
+            value={renameSlug()}
+            onInput={(e) => setRenameSlug(e.currentTarget.value)}
+            style={{ width: "150px", padding: "0.35rem 0.6rem", "font-size": "0.82rem" }}
+            placeholder="new-slug"
+          />
+          <Show when={renameSlug().trim() && renameSlug().trim() !== props.app.slug}>
+            <button onClick={() => void handleRename()} style={{ padding: "0.4rem 0.7rem", "border-radius": "8px", border: 0, background: "#10b981", color: "#052e16", "font-weight": 600, cursor: "pointer", "font-size": "0.82rem" }}>
+              Rename
+            </button>
+          </Show>
           <button onClick={() => void loadWorkspace()} style={{ padding: "0.4rem 0.75rem", "border-radius": "8px", border: "1px solid #374151", background: "transparent", color: "#d1d5db", cursor: "pointer", "font-size": "0.84rem" }}>
             Refresh
           </button>

@@ -307,10 +307,24 @@ func TestManagedConnectorProxyAllowlistAndRevocation(t *testing.T) {
 	})
 
 	kr, _ := iapcrypto.NewKeyring("test-key")
-	srv := NewServer(Config{EnvID: "local", StorageDir: storageDir}, st, kr)
+	srv := NewServer(Config{
+		EnvID:             "local",
+		StorageDir:        storageDir,
+		ConnectorSecret:   "con-secret-123",
+		AllowPrivateProxy: true,
+	}, st, kr)
+
+	// 0. Unauthenticated connector call rejected with 401
+	unauthReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/__easier/connectors/corp-api/v1/items", nil)
+	unauthRec := httptest.NewRecorder()
+	srv.ServeHTTP(unauthRec, unauthReq)
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without connector token, got %d", unauthRec.Code)
+	}
 
 	// 1. Allowed GET /v1/items injects real upstream secret
 	req1 := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/__easier/connectors/corp-api/v1/items", nil)
+	req1.Header.Set("X-Easier-Connector-Token", "con-secret-123")
 	rec1 := httptest.NewRecorder()
 	srv.ServeHTTP(rec1, req1)
 	if rec1.Code != http.StatusOK || seenAuth != "Bearer real-corp-secret" {
@@ -319,14 +333,16 @@ func TestManagedConnectorProxyAllowlistAndRevocation(t *testing.T) {
 
 	// 2. Disallowed method DELETE rejected with 403
 	req2 := httptest.NewRequest(http.MethodDelete, "http://127.0.0.1:8080/__easier/connectors/corp-api/v1/items", nil)
+	req2.Header.Set("X-Easier-Connector-Token", "con-secret-123")
 	rec2 := httptest.NewRecorder()
 	srv.ServeHTTP(rec2, req2)
 	if rec2.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for disallowed DELETE, got %d", rec2.Code)
 	}
 
-	// 3. Disallowed path /admin rejected with 403
+	// 3. Disallowed path /admin and traversal /v1/items/../admin rejected
 	req3 := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/__easier/connectors/corp-api/admin", nil)
+	req3.Header.Set("X-Easier-Connector-Token", "con-secret-123")
 	rec3 := httptest.NewRecorder()
 	srv.ServeHTTP(rec3, req3)
 	if rec3.Code != http.StatusForbidden {
@@ -345,6 +361,7 @@ func TestManagedConnectorProxyAllowlistAndRevocation(t *testing.T) {
 	_ = st.ApplyEvent("connector.upsert", rawCon)
 
 	req4 := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/__easier/connectors/corp-api/v1/items", nil)
+	req4.Header.Set("X-Easier-Connector-Token", "con-secret-123")
 	rec4 := httptest.NewRecorder()
 	srv.ServeHTTP(rec4, req4)
 	if rec4.Code != http.StatusForbidden {

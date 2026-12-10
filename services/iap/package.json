@@ -3,7 +3,7 @@
   "version": "0.0.1",
   "private": true,
   "scripts": {
-    "dev": "go run ./cmd/easier-iap",
+    "dev": "EASIER_DEV_MODE=true EASIER_LOCAL_RUNTIME=true go run ./cmd/easier-iap",
     "build": "go build -o bin/easier-iap ./cmd/easier-iap",
     "typecheck": "go vet ./...",
     "test": "go test ./...",

@@ -144,3 +144,25 @@ export function renderMagicConfirmPage(params: {
 </body>
 </html>`;
 }
+
+export function renderCheckInboxPage(params: { readonly email: string; readonly appSlug: string }): string {
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Check your inbox · Easier</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; background: #090b10; color: #f3f4f6; display: grid; place-items: center; min-height: 100vh; margin: 0; }
+    .card { background: #111520; border: 1px solid #232b3e; border-radius: 14px; padding: 2rem; width: min(410px, 90vw); text-align: center; }
+    p { color: #94a3b8; font-size: 0.92rem; line-height: 1.5; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Check your inbox</h1>
+    <p>We sent a single-use Magic Link to <strong>${escapeHtml(params.email)}</strong> to open <code>${escapeHtml(params.appSlug)}</code>.</p>
+  </div>
+</body>
+</html>`;
+}

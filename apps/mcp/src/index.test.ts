@@ -8,6 +8,8 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { EASIER_MCP_TOOLS, EasierMcpClient, createEasierMcpServer } from "./index.ts";
 
 async function setupMcpIntegration() {
+  process.env["EASIER_DEV_AUTH"] = "true";
+  process.env["EASIER_DEV_MODE"] = "true";
   const dir = mkdtempSync(join(tmpdir(), "easier-mcp-test-"));
   const store = new ControlPlaneStore({
     dbPath: ":memory:",

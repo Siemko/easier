@@ -2,17 +2,23 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io"
+	"log"
 	"mime"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -25,22 +31,27 @@ import (
 )
 
 type Config struct {
-	EnvID           string
-	ControlPlaneURL string
-	StorageDir      string
-	S3Bucket        string
-	S3Client        *s3.Client
-	LambdaClient    iapruntime.LambdaInvoker
-	CronSecret      string
-	SecureCookies   bool
-	HTTPClient      *http.Client
+	EnvID             string
+	ControlPlaneURL   string
+	DataPlaneToken    string
+	StorageDir        string
+	S3Bucket          string
+	S3Client          *s3.Client
+	LambdaClient      iapruntime.LambdaInvoker
+	CronSecret        string
+	ConnectorSecret   string
+	SecureCookies     bool
+	AllowLocalRuntime bool
+	AllowPrivateProxy bool
+	HTTPClient        *http.Client
 }
 
-// StripUntrustedEasierHeaders removes any client-supplied X-Easier-* headers
+// StripUntrustedEasierHeaders removes any client-supplied X-Easier-* or X_Easier_* headers
 // before the IAP injects cryptographically verified identity headers (RFC-002).
 func StripUntrustedEasierHeaders(h http.Header) {
 	for k := range h {
-		if strings.HasPrefix(strings.ToLower(k), "x-easier-") {
+		normalized := strings.ReplaceAll(strings.ToLower(k), "_", "-")
+		if strings.HasPrefix(normalized, "x-easier-") {
 			h.Del(k)
 		}
 	}
@@ -86,15 +97,14 @@ func (s *Server) cookieName() string {
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	cronSig := r.Header.Get("X-Easier-Cron-Signature")
+	connectorToken := r.Header.Get("X-Easier-Connector-Token")
 	StripUntrustedEasierHeaders(r.Header)
 
 	if r.URL.Path == "/healthz" {
 		w.Header().Set("Content-Type", "application/json")
-		snap := s.store.Load()
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"ok":           true,
-			"service":      "easier-iap",
-			"routes_count": len(snap.RoutesByHost),
+			"ok":      true,
+			"service": "easier-iap",
 		})
 		return
 	}
@@ -105,9 +115,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Internal Managed Connector Proxy (RFC-003 §6 — zero raw credentials in app code!)
+	// Internal Managed Connector Proxy (RFC-003 §6 — requires verified X-Easier-Connector-Token!)
 	if strings.HasPrefix(r.URL.Path, "/__easier/connectors/") {
-		s.handleConnectorProxy(w, r)
+		s.handleConnectorProxy(w, r, connectorToken)
 		return
 	}
 
@@ -115,7 +125,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(http.StatusNotFound)
-		_, _ = fmt.Fprintf(w, "<h1>App not found</h1><p>No Easier app is mapped to <code>%s</code>.</p>", r.Host)
+		_, _ = fmt.Fprintf(w, "<h1>App not found</h1><p>No Easier app is mapped to <code>%s</code>.</p>", html.EscapeString(r.Host))
 		return
 	}
 
@@ -124,7 +134,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.runtime.Stop(route.AppID)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(http.StatusUnavailableForLegalReasons)
-		_, _ = fmt.Fprintf(w, "<h1>App Paused</h1><p><strong>%s</strong> is currently paused (%s).</p>", route.Slug, route.State)
+		_, _ = fmt.Fprintf(w, "<h1>App Paused</h1><p><strong>%s</strong> is currently paused (%s).</p>", html.EscapeString(route.Slug), html.EscapeString(route.State))
 		return
 	}
 
@@ -147,8 +157,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	cleanPath := path.Clean("/" + r.URL.Path)
+
 	// 1. Proxy-layer Cron Gate (RFC-002 §7)
-	if cronRule, matched := matchCron(route.Crons, r.URL.Path); matched {
+	if cronRule, matched := matchCron(route.Crons, cleanPath); matched {
 		if !s.verifyCronSignature(cronSig, route.AppID, cronRule.Path) {
 			http.Error(w, "invalid or missing cron signature", http.StatusUnauthorized)
 			return
@@ -161,9 +173,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 2. Proxy-layer Webhook Gate (RFC-002 §7 — verifies HMAC/Slack BEFORE waking app compute!)
-	if whRule, matched := matchWebhook(route.Webhooks, r.Method, r.URL.Path); matched {
+	if whRule, matched := matchWebhook(route.Webhooks, r.Method, cleanPath); matched {
 		if err := s.verifyWebhook(r, route.AppID, whRule); err != nil {
-			http.Error(w, fmt.Sprintf("webhook verification failed: %v", err), http.StatusUnauthorized)
+			http.Error(w, "webhook verification failed", http.StatusUnauthorized)
 			return
 		}
 		r.Header.Set("X-Easier-App-Id", route.AppID)
@@ -261,11 +273,16 @@ func (s *Server) dispatchApp(w http.ResponseWriter, r *http.Request, route state
 			defer release()
 		}
 		if err := iapruntime.InvokeLambdaHTTP(r.Context(), s.cfg.LambdaClient, route.LambdaArn, w, r); err != nil {
-			http.Error(w, fmt.Sprintf("lambda invocation error: %v", err), http.StatusBadGateway)
+			log.Printf("[iap] lambda invocation failed for %s: %v", route.AppID, err)
+			http.Error(w, "upstream service unavailable", http.StatusBadGateway)
 		}
 		return
 	}
 	if route.RuntimeTier != "static" && route.ActiveReleaseID != "" {
+		if !s.cfg.AllowLocalRuntime {
+			http.Error(w, "isolated lambda runtime required in production", http.StatusServiceUnavailable)
+			return
+		}
 		s.proxyDynamicRelease(w, r, route)
 		return
 	}
@@ -310,7 +327,7 @@ func (s *Server) readAppSecret(appID, key string) (string, bool) {
 
 func (s *Server) verifyWebhook(r *http.Request, appID string, rule state.WebhookRule) error {
 	if rule.Verify == nil {
-		return nil
+		return fmt.Errorf("webhook verification config is required")
 	}
 	const maxWebhookBody = 5 << 20 // 5 MB cap (RFC-002 §7)
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxWebhookBody+1))
@@ -427,7 +444,66 @@ func (s *Server) readConnectorSecret(name string) (string, bool) {
 	return v, ok && v != ""
 }
 
-func (s *Server) handleConnectorProxy(w http.ResponseWriter, r *http.Request) {
+var (
+	_, cgnatCIDR, _ = net.ParseCIDR("100.64.0.0/10")
+	_, nat64CIDR, _ = net.ParseCIDR("64:ff9b::/96")
+)
+
+func isBlockedIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+		return true
+	}
+	if cgnatCIDR != nil && cgnatCIDR.Contains(ip) {
+		return true
+	}
+	if nat64CIDR != nil && nat64CIDR.Contains(ip) {
+		return true
+	}
+	return false
+}
+
+func safeDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	if strings.EqualFold(host, "localhost") || strings.HasSuffix(strings.ToLower(host), ".internal") {
+		return nil, fmt.Errorf("blocked host %q", host)
+	}
+	ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
+	if err != nil || len(ips) == 0 {
+		return nil, fmt.Errorf("failed resolving %q", host)
+	}
+	var chosen net.IP
+	for _, ip := range ips {
+		if isBlockedIP(ip) {
+			return nil, fmt.Errorf("blocked private/link-local IP %s", ip.String())
+		}
+		if chosen == nil {
+			chosen = ip
+		}
+	}
+	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	return dialer.DialContext(ctx, network, net.JoinHostPort(chosen.String(), port))
+}
+
+func (s *Server) handleConnectorProxy(w http.ResponseWriter, r *http.Request, connectorToken string) {
+	// Authenticate caller via constant-time ConnectorSecret (blocks unauthenticated internet access!)
+	if s.cfg.ConnectorSecret == "" || !hmac.Equal([]byte(connectorToken), []byte(s.cfg.ConnectorSecret)) {
+		http.Error(w, "unauthorized connector caller", http.StatusUnauthorized)
+		return
+	}
+
+	// Reject raw path traversal or encoded dot segments before routing
+	rawLower := strings.ToLower(r.URL.RawPath)
+	if strings.Contains(r.URL.Path, "..") || strings.Contains(rawLower, "%2e") || strings.Contains(rawLower, "%2f") {
+		http.Error(w, "invalid connector path", http.StatusBadRequest)
+		return
+	}
+
 	rest := strings.TrimPrefix(r.URL.Path, "/__easier/connectors/")
 	slashIdx := strings.Index(rest, "/")
 	var name, upstreamPath string
@@ -436,7 +512,7 @@ func (s *Server) handleConnectorProxy(w http.ResponseWriter, r *http.Request) {
 		upstreamPath = "/"
 	} else {
 		name = rest[:slashIdx]
-		upstreamPath = rest[slashIdx:]
+		upstreamPath = path.Clean("/" + rest[slashIdx:])
 	}
 
 	con, ok := s.store.ConnectorByName(name)
@@ -449,7 +525,6 @@ func (s *Server) handleConnectorProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Enforce HTTP method allowlist
 	if len(con.AllowedMethods) > 0 {
 		allowed := false
 		for _, m := range con.AllowedMethods {
@@ -459,22 +534,21 @@ func (s *Server) handleConnectorProxy(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if !allowed {
-			http.Error(w, fmt.Sprintf("method %s not allowed on connector %s", r.Method, name), http.StatusForbidden)
+			http.Error(w, "method not allowed on connector", http.StatusForbidden)
 			return
 		}
 	}
 
-	// Enforce path prefix allowlist
 	if len(con.AllowedPathPrefixes) > 0 {
 		allowed := false
 		for _, p := range con.AllowedPathPrefixes {
-			if strings.HasPrefix(upstreamPath, p) {
+			if strings.HasPrefix(upstreamPath, path.Clean("/"+p)) {
 				allowed = true
 				break
 			}
 		}
 		if !allowed {
-			http.Error(w, fmt.Sprintf("path %s not allowed on connector %s", upstreamPath, name), http.StatusForbidden)
+			http.Error(w, "path not allowed on connector", http.StatusForbidden)
 			return
 		}
 	}
@@ -484,14 +558,35 @@ func (s *Server) handleConnectorProxy(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid connector target", http.StatusBadGateway)
 		return
 	}
+	if !s.cfg.AllowPrivateProxy && target.Scheme != "https" {
+		http.Error(w, "connector target must use https", http.StatusForbidden)
+		return
+	}
+
+	var transport http.RoundTripper = http.DefaultTransport
+	if !s.cfg.AllowPrivateProxy {
+		transport = &http.Transport{
+			DialContext: safeDialContext,
+			TLSClientConfig: &tls.Config{
+				ServerName: target.Hostname(),
+				MinVersion: tls.VersionTLS12,
+			},
+		}
+	}
 
 	rp := &httputil.ReverseProxy{
+		Transport: transport,
 		Director: func(req *http.Request) {
 			req.URL.Scheme = target.Scheme
 			req.URL.Host = target.Host
 			req.URL.Path = strings.TrimRight(target.Path, "/") + upstreamPath
 			req.Host = target.Host
+			// Strip sensitive client/proxy headers before forwarding to third parties
 			req.Header.Del("Authorization")
+			req.Header.Del("Cookie")
+			req.Header.Del("X-Forwarded-For")
+			req.Header.Del("X-Forwarded-Host")
+			req.Header.Del("X-Forwarded-Proto")
 			if secret, ok := s.readConnectorSecret(name); ok {
 				hdrName := con.AuthHeaderName
 				if hdrName == "" {
@@ -529,10 +624,22 @@ func (s *Server) proxyDynamicRelease(w http.ResponseWriter, r *http.Request, rou
 	rp.ServeHTTP(w, r)
 }
 
+func isSafeReturnTo(returnTo string) bool {
+	if !strings.HasPrefix(returnTo, "/") || strings.HasPrefix(returnTo, "//") || strings.HasPrefix(returnTo, "/\\") {
+		return false
+	}
+	for i := 0; i < len(returnTo); i++ {
+		if returnTo[i] < 0x20 || returnTo[i] == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request, route state.RouteRecord) {
 	code := r.URL.Query().Get("code")
 	returnTo := r.URL.Query().Get("return_to")
-	if returnTo == "" || !strings.HasPrefix(returnTo, "/") {
+	if !isSafeReturnTo(returnTo) {
 		returnTo = "/"
 	}
 	if code == "" {
@@ -545,7 +652,12 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request, route st
 		"app_id": route.AppID,
 	})
 	endpoint := strings.TrimRight(s.cfg.ControlPlaneURL, "/") + "/v1/auth/exchange"
-	resp, err := s.cfg.HTTPClient.Post(endpoint, "application/json", bytes.NewReader(reqBody))
+	reqOut, _ := http.NewRequestWithContext(r.Context(), http.MethodPost, endpoint, bytes.NewReader(reqBody))
+	reqOut.Header.Set("Content-Type", "application/json")
+	if s.cfg.DataPlaneToken != "" {
+		reqOut.Header.Set("Authorization", "Bearer "+s.cfg.DataPlaneToken)
+	}
+	resp, err := s.cfg.HTTPClient.Do(reqOut)
 	if err != nil {
 		http.Error(w, "auth broker unreachable", http.StatusBadGateway)
 		return

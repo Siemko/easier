@@ -10,7 +10,7 @@
     }
   },
   "scripts": {
-    "dev": "bun --watch src/index.ts",
+    "dev": "EASIER_DEV_AUTH=true EASIER_DEV_MODE=true EASIER_ALLOW_INPROCESS_BUILD=true bun --watch src/index.ts",
     "build": "tsc --noEmit",
     "typecheck": "tsc --noEmit",
     "test": "bun test",
