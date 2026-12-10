@@ -45,6 +45,8 @@ interface FakeTask {
   /** Never finishes stopping on its own (a slow shutdown); StopTask ends it. */
   stuck: boolean;
   stopRequested: boolean;
+  /** advance() rounds it has been RUNNING and HEALTHY (Cloud Map follows after discoveryLag of them). */
+  healthyRounds: number;
 }
 
 interface FakeDeployment {
@@ -62,6 +64,7 @@ interface FakeDeployment {
 
 class FakeService {
   desiredCount = 0;
+  discoveryServiceArn = "";
   /** Newest first; [0] is the PRIMARY deployment. */
   readonly deployments: FakeDeployment[] = [];
   readonly events: Array<{ at: number; message: string }> = [];
@@ -114,6 +117,17 @@ export class FakeEcs implements ContainerAws {
   deploymentsCreated = 0;
   /** Pending tasks ECS stopped before they ran (replaced by a newer deployment, or scaled in). */
   readonly abortedPending: string[] = [];
+  /**
+   * Deployments stay IN_PROGRESS once their task is healthy (on ECS, COMPLETED came 1.5–3 minutes after the task was
+   * HEALTHY in the canaries), until this is cleared.
+   */
+  holdRollout = false;
+  /** Rounds a task is RUNNING and HEALTHY before Cloud Map answers it as HEALTHY (0: in the same round). */
+  discoveryLag = 0;
+  /** Cloud Map health reads fail with this (e.g. AccessDenied before the IAM update). */
+  discoveryError: Error | null = null;
+  /** Cloud Map health reads. */
+  discoveryReads = 0;
   private seq = 0;
   private lastTime = 0;
 
@@ -174,6 +188,7 @@ export class FakeEcs implements ContainerAws {
       this.tasks.set(input.serviceName, []);
       this.calls.push(`CreateService ${input.serviceName} desired=0`);
     }
+    this.services.get(input.serviceName)!.discoveryServiceArn = input.discoveryServiceArn;
     return { serviceArn: `arn:aws:ecs:eu-west-1:123456789012:service/easier-test-env/${input.serviceName}` };
   }
 
@@ -315,6 +330,21 @@ export class FakeEcs implements ContainerAws {
     }));
   }
 
+  async discoveryHealth(discoveryServiceArn: string): Promise<Readonly<Record<string, string>>> {
+    this.discoveryReads++;
+    if (this.discoveryError) throw this.discoveryError;
+    const health: Record<string, string> = {};
+    for (const [name, svc] of this.services) {
+      if (svc.discoveryServiceArn !== discoveryServiceArn) continue;
+      for (const t of this.tasks.get(name)!) {
+        if (t.lastStatus !== "RUNNING") continue;
+        health[t.taskArn.split("/").pop()!] =
+          t.healthStatus === "HEALTHY" && t.healthyRounds > this.discoveryLag ? "HEALTHY" : "UNKNOWN";
+      }
+    }
+    return health;
+  }
+
   async stopTask(taskArn: string, reason: string, fence: Fence): Promise<void> {
     await fence();
     this.calls.push(`StopTask ${taskArn.split("/").pop()}`);
@@ -351,6 +381,7 @@ export class FakeEcs implements ContainerAws {
       fresh: false,
       stuck: false,
       stopRequested: false,
+      healthyRounds: 0,
       ...task,
     };
     this.tasks.get(serviceName)!.push(created);
@@ -476,6 +507,7 @@ export class FakeEcs implements ContainerAws {
       const running = tasks.filter((t) => t.desiredStatus === "RUNNING");
       if (
         primary.rolloutState === "IN_PROGRESS" &&
+        !this.holdRollout &&
         running.length === svc.desiredCount &&
         running.every(
           (t) => t.lastStatus === "RUNNING" && t.healthStatus === "HEALTHY" && t.startedBy === primary.id,
@@ -485,6 +517,7 @@ export class FakeEcs implements ContainerAws {
         primary.rolloutState = "COMPLETED";
         primary.updatedAt = now;
       }
+      for (const t of tasks) if (t.lastStatus === "RUNNING" && t.healthStatus === "HEALTHY") t.healthyRounds++;
       // Older deployments go once the PRIMARY completed and nothing of theirs is left.
       if (primary.rolloutState === "COMPLETED") {
         for (const d of svc.deployments.slice(1)) {
@@ -568,6 +601,9 @@ export interface HarnessOptions {
   readonly perOwner?: number;
   readonly perEnvironment?: number;
   readonly databaseUrl?: string;
+  /** ContainerRuntimeOptions.fastPollLimit and .random. */
+  readonly fastPollLimit?: number;
+  readonly random?: () => number;
   readonly cleanups: Array<() => void>;
 }
 
@@ -607,6 +643,8 @@ export async function containerHarness(options: HarnessOptions) {
       now: () => clock.now,
       stopBuilds: (ids) => lambda.stopBuildsById(ids),
       log: (line) => logs.push(line),
+      fastPollLimit: options.fastPollLimit,
+      random: options.random,
     });
   const runtime = newRuntime();
 

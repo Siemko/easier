@@ -163,7 +163,8 @@ export function registerDeployRoutes(router: AppRouter, ctx: AppContext): void {
       const res = await fetch(targetUrl.toString(), {
         method: "POST",
         headers: { "X-Easier-Cron-Signature": `t=${ts},v1=${sig}` },
-        signal: AbortSignal.timeout(30_000),
+        // A container app may be starting (a deploy now; a wake with item 4b.2): cold starts take 1–3 minutes.
+        signal: AbortSignal.timeout(120_000),
       });
       const body = await res.text();
       const durationMs = Date.now() - started;

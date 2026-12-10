@@ -1250,7 +1250,10 @@ Resources:
                     aws:TagKeys: [easier-app-id, "easier:managed"]
               - Sid: ReadAppDiscoveryServices
                 Effect: Allow
-                Action: servicediscovery:GetService
+                Action:
+                  - servicediscovery:GetService
+                  # A start completes once Cloud Map answers its task as healthy.
+                  - servicediscovery:GetInstancesHealthStatus
                 Resource: !Sub "arn:aws:servicediscovery:${AWS::Region}:${AWS::AccountId}:service/*"
                 Condition:
                   "Null":

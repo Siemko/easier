@@ -215,6 +215,8 @@ export interface ContainerAws {
   describeService(serviceName: string): Promise<ServiceObservation | null>;
   /** Every task of the service ECS reports (desired RUNNING and STOPPED, all pages). */
   listTasks(serviceName: string): Promise<readonly TaskObservation[]>;
+  /** Cloud Map's health of the app's instances, by instance id (= ECS task id); unregistered ones are absent. */
+  discoveryHealth(discoveryServiceArn: string): Promise<Readonly<Record<string, string>>>;
   stopTask(taskArn: string, reason: string, fence: Fence): Promise<void>;
   /** The last lines of a log stream (oldest first); [] when it doesn't exist. */
   getLogTail(logGroupName: string, logStreamName: string): Promise<readonly string[]>;
@@ -236,6 +238,10 @@ export interface ContainerRuntimeOptions {
   readonly stopBuilds?: (buildIds: readonly string[]) => Promise<void>;
   /** Info-level log lines: every phase transition and ECS write (default console.info). */
   readonly log?: (line: string) => void;
+  /** How many pending starts this task polls every ~3 s at once (default 8); the others every 5 s. */
+  readonly fastPollLimit?: number;
+  /** Jitter source (tests pin it). */
+  readonly random?: () => number;
 }
 
 const MINUTE = 60_000;
@@ -244,6 +250,13 @@ const STOP_WARNING_MS = 10 * MINUTE;
 const START_CEILING_MS = 10 * MINUTE;
 const RESTART_CEILING_MS = 10 * MINUTE;
 const TRANSITION_POLL_MS = 5_000;
+/**
+ * A pending start is polled every 3 s ± 0.5 s. Each pass makes 3–5 ECS and Cloud Map reads, and ECS throttles its
+ * Describe/List calls at about 20 per second per account and region: FAST_POLL_LIMIT starts poll this fast at once.
+ */
+const START_POLL_MS = 3_000;
+const START_POLL_JITTER_MS = 500;
+const FAST_POLL_LIMIT = 8;
 const STEADY_POLL_MS = 30_000;
 const IDLE_POLL_MS = 60_000;
 const MAX_IDLE_POLL_MS = 10 * MINUTE;
@@ -342,6 +355,15 @@ export class ContainerRuntime {
   private rerun = false;
   private running = false;
   private timer: ReturnType<typeof setTimeout> | null = null;
+  /** When the pending timer fires, and the earliest tick a pending start asked for (see wakeAt). */
+  private timerAt = 0;
+  private wakeAtMs = Infinity;
+  private readonly fastPollLimit: number;
+  private readonly random: () => number;
+  /** Apps polled at START_POLL_MS, until when (a lapsed entry frees its slot). */
+  private readonly fastPollers = new Map<string, number>();
+  /** Apps whose Cloud Map health couldn't be read (logged once). */
+  private readonly discoveryUnavailable = new Set<string>();
 
   constructor(
     private readonly store: ControlPlaneStore,
@@ -354,6 +376,8 @@ export class ContainerRuntime {
     this.leaseMs = options.leaseMs ?? 90_000;
     this.now = options.now ?? Date.now;
     this.log = options.log ?? ((line) => console.info(line));
+    this.fastPollLimit = options.fastPollLimit ?? FAST_POLL_LIMIT;
+    this.random = options.random ?? Math.random;
   }
 
   private info(appId: string, message: string): void {
@@ -569,11 +593,39 @@ export class ContainerRuntime {
 
   private schedule(delayMs: number): void {
     if (!this.running) return;
-    this.timer = setTimeout(async () => {
-      this.timer = null;
-      await this.tick();
-      this.schedule(this.pollIntervalMs);
-    }, delayMs);
+    if (this.timer) clearTimeout(this.timer);
+    this.timerAt = Math.min(this.now() + delayMs, this.wakeAtMs);
+    this.timer = setTimeout(
+      async () => {
+        this.timer = null;
+        this.wakeAtMs = Infinity;
+        await this.tick();
+        this.schedule(this.pollIntervalMs);
+      },
+      Math.max(0, this.timerAt - this.now()),
+    );
+  }
+
+  /** The loop ticks again no later than `at` (a pending start's next pass, sooner than the regular tick). */
+  private wakeAt(at: number): void {
+    if (at >= this.wakeAtMs) return;
+    this.wakeAtMs = at;
+    // While a tick runs there's no timer: the one it schedules afterwards honours wakeAtMs.
+    if (this.timer && this.timerAt > at) this.schedule(this.timerAt - this.now());
+  }
+
+  /**
+   * The delay to a pending start's next pass: START_POLL_MS with jitter, for at most fastPollLimit apps at once in
+   * this task, else TRANSITION_POLL_MS (see START_POLL_MS).
+   */
+  private startPollMs(appId: string): number {
+    const now = this.now();
+    for (const [id, until] of this.fastPollers) if (until <= now) this.fastPollers.delete(id);
+    if (!this.fastPollers.has(appId) && this.fastPollers.size >= this.fastPollLimit) return TRANSITION_POLL_MS;
+    const delay = START_POLL_MS + Math.round((this.random() * 2 - 1) * START_POLL_JITTER_MS);
+    this.fastPollers.set(appId, now + delay + TRANSITION_POLL_MS);
+    this.wakeAt(now + delay);
+    return delay;
   }
 
   private async tickOnce(): Promise<void> {
@@ -1219,7 +1271,7 @@ export class ContainerRuntime {
         fence,
       );
       this.info(app.id, `CreateService ${name} desired=0 (if missing)`);
-      return this.scheduleNext(lease, row, TRANSITION_POLL_MS);
+      return this.scheduleNext(lease, row, this.startPollMs(app.id));
     }
     const backToStopping = (reason: string) =>
       this.transition(
@@ -1271,9 +1323,10 @@ export class ContainerRuntime {
         deployment_id: deploymentId,
         start_scaled: 0,
         force_new_deployment: 0,
-        retry_at: this.now() + TRANSITION_POLL_MS,
+        retry_at: 0,
       });
-      return false;
+      // Observe again right away: from a stopped service the scale-up gate usually holds already.
+      return true;
     }
     const tasks = await this.aws.listTasks(name);
     const primary = svc.deployments.find((d) => d.status === "PRIMARY");
@@ -1305,7 +1358,7 @@ export class ContainerRuntime {
         return true;
       }
       this.info(app.id, `drift seen once while starting (${driftReason}); checking again`);
-      await this.transition(lease, row, { start_drift_seen: 1, retry_at: this.now() + TRANSITION_POLL_MS });
+      await this.transition(lease, row, { start_drift_seen: 1, retry_at: this.now() + this.startPollMs(app.id) });
       return false;
     }
     if (row.start_drift_seen) await this.transition(lease, row, { start_drift_seen: 0 });
@@ -1333,7 +1386,7 @@ export class ContainerRuntime {
       await this.failStart(lease, row, app, reason, svc, ours);
       return true;
     }
-    if (!primary) return this.scheduleNext(lease, row, TRANSITION_POLL_MS);
+    if (!primary) return this.scheduleNext(lease, row, this.startPollMs(app.id));
     if (row.start_scaled && primary.rolloutState === "FAILED") {
       const reason = `Amazon ECS failed the deployment: ${primary.rolloutStateReason}`;
       await this.failStart(lease, row, app, reason, svc, ours);
@@ -1347,7 +1400,7 @@ export class ContainerRuntime {
     if (!row.start_scaled) {
       if (svc.desiredCount === 1) {
         // Our scale-up went through but its answer (or the write after it) was lost.
-        await this.transition(lease, row, { start_scaled: 1, retry_at: this.now() + TRANSITION_POLL_MS });
+        await this.transition(lease, row, { start_scaled: 1, retry_at: this.now() + this.startPollMs(app.id) });
         return false;
       }
       // Nothing else may still run: every task not started by our deployment is down (STOPPED, or DEPROVISIONING: its
@@ -1368,7 +1421,7 @@ export class ContainerRuntime {
             : "";
       if (wait) {
         this.info(app.id, `waiting to scale deployment ${row.deployment_id} to 1: ${wait}`);
-        return this.scheduleNext(lease, row, TRANSITION_POLL_MS);
+        return this.scheduleNext(lease, row, this.startPollMs(app.id));
       }
       try {
         await this.updateService(
@@ -1382,17 +1435,50 @@ export class ContainerRuntime {
         if (!isDefinitiveRejection(err)) throw err;
         return this.startRejected(lease, app, err);
       }
-      await this.transition(lease, row, { start_scaled: 1, retry_at: this.now() + TRANSITION_POLL_MS });
+      await this.transition(lease, row, { start_scaled: 1, retry_at: this.now() + this.startPollMs(app.id) });
       return false;
     }
-    const healthy = live.filter(
-      (t) => t.lastStatus === "RUNNING" && t.healthStatus === "HEALTHY" && t.startedBy === row.deployment_id,
-    );
-    if (live.length === 1 && healthy.length === 1 && primary.rolloutState === "COMPLETED") {
-      await this.complete(lease, row, app, td);
-      return true;
+    // Done when our deployment's task, the only one left, passes its health checks (both containers'), and the IAP can
+    // reach it: Cloud Map answers it as healthy. That comes a minute or two before ECS calls the deployment COMPLETED,
+    // which also does (e.g. when Cloud Map's health can't be read). A later FAILED is the steady phase's (stepSteady).
+    const only = live.length === 1 ? live[0]! : null;
+    if (
+      only &&
+      only.startedBy === row.deployment_id &&
+      only.taskDefinitionArn === target &&
+      only.lastStatus === "RUNNING" &&
+      only.healthStatus === "HEALTHY"
+    ) {
+      const via =
+        primary.rolloutState === "COMPLETED"
+          ? "deployment completed"
+          : (await this.healthyInCloudMap(app, row, only))
+            ? "healthy in Cloud Map"
+            : "";
+      if (via) {
+        this.info(app.id, `task ${taskId(only.taskArn)} of deployment ${row.deployment_id} is healthy (${via})`);
+        await this.complete(lease, row, app, td);
+        return true;
+      }
     }
-    return this.scheduleNext(lease, row, TRANSITION_POLL_MS);
+    return this.scheduleNext(lease, row, this.startPollMs(app.id));
+  }
+
+  /** Whether Cloud Map answers the task as healthy; false when its health can't be read (logged once per app). */
+  private async healthyInCloudMap(app: AppRecord, row: ContainerServiceRecord, task: TaskObservation) {
+    if (!row.discovery_service_arn) return false;
+    try {
+      const health = await this.aws.discoveryHealth(row.discovery_service_arn);
+      this.discoveryUnavailable.delete(app.id);
+      return health[taskId(task.taskArn)] === "HEALTHY";
+    } catch (err) {
+      // E.g. a data-plane stack without servicediscovery:GetInstancesHealthStatus yet.
+      if (!this.discoveryUnavailable.has(app.id)) {
+        this.discoveryUnavailable.add(app.id);
+        this.info(app.id, `Cloud Map health unavailable (${describeError(err)}); completing on ECS's COMPLETED`);
+      }
+      return false;
+    }
   }
 
   /**
@@ -1426,13 +1512,17 @@ export class ContainerRuntime {
     const tasks = svc ? await this.aws.listTasks(name) : [];
     const live = tasks.filter((t) => t.lastStatus !== "STOPPED" && t.desiredStatus === "RUNNING");
     const now = this.now();
+    // A start completes before ECS finishes the deployment (stepStarting); ECS can still fail it afterwards (its
+    // circuit breaker). Like drift, that's a restore through confirmed STOPPED.
+    const failed = svc?.deployments.find((d) => d.status === "PRIMARY" && d.rolloutState === "FAILED");
     // Someone changed the service behind our back (or a stale writer did): stop and start the same revision again.
     const drift =
       !svc ||
       !td?.arn ||
       svc.taskDefinition !== td.arn ||
       svc.desiredCount !== 1 ||
-      live.some((t) => t.taskDefinitionArn !== td.arn);
+      live.some((t) => t.taskDefinitionArn !== td.arn) ||
+      failed !== undefined;
     // From here on the op re-applies the serving revision: a failure to start is a restore's (backoff, retry).
     if (drift) {
       await this.transition(
@@ -1446,7 +1536,12 @@ export class ContainerRuntime {
           start_window_at: 0,
           retry_at: 0,
         },
-        { state: "restarting" },
+        {
+          state: "restarting",
+          reason: failed
+            ? `Amazon ECS failed deployment ${failed.id}: ${failed.rolloutStateReason}`
+            : "drift while steady",
+        },
       );
       return true;
     }

@@ -36,6 +36,7 @@ import {
   ensureDiscoveryServiceWith,
   ensureEcsServiceWith,
   ensureTaskRoleWith,
+  getInstancesHealthWith,
   listServiceTasksWith,
   registerTaskDefinitionWith,
   stopTaskWith,
@@ -249,6 +250,11 @@ export interface AwsReconcilerService {
   readonly ensureAppDiscoveryService: (
     input: WithEnv<EnsureDiscoveryServiceInput>,
   ) => Effect.Effect<{ readonly serviceArn: string }, ReconcileError | StsAssumeRoleError>;
+
+  /** Cloud Map's health of the app's instances, by instance id (= ECS task id). */
+  readonly getAppDiscoveryHealth: (
+    input: WithEnv<{ readonly serviceArn: string }>,
+  ) => Effect.Effect<Readonly<Record<string, string>>, ReconcileError | StsAssumeRoleError>;
 
   readonly registerAppTaskDefinition: (
     input: WithEnv<{ readonly spec: AppTaskDefinitionSpec; readonly beforeMutation?: () => Promise<void> }>,
@@ -883,6 +889,8 @@ export const AwsReconcilerLive = Layer.succeed(AwsReconciler, {
   ensureAppTaskRole: (input) => awsCall(input.appId, () => ensureTaskRoleWith(envClients(input.env).iam, input)),
   ensureAppDiscoveryService: (input) =>
     awsCall(input.appId, () => ensureDiscoveryServiceWith(envClients(input.env).sd, input)),
+  getAppDiscoveryHealth: (input) =>
+    awsCall(input.serviceArn, () => getInstancesHealthWith(envClients(input.env).sd, input)),
   registerAppTaskDefinition: (input) =>
     awsCall(input.spec.appId, () =>
       registerTaskDefinitionWith(envClients(input.env).ecs, input.spec, input.beforeMutation),
@@ -938,6 +946,7 @@ export const AwsReconcilerStubLive = Layer.succeed(AwsReconciler, {
     Effect.succeed({
       serviceArn: `arn:aws:servicediscovery:${input.env.region}:${input.env.accountId}:service/srv-stub`,
     }),
+  getAppDiscoveryHealth: () => Effect.succeed({}),
   registerAppTaskDefinition: (input) =>
     Effect.succeed({
       taskDefinitionArn: `arn:aws:ecs:${input.env.region}:${input.env.accountId}:task-definition/${input.spec.family}:1`,

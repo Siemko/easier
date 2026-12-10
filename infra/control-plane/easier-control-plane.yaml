@@ -232,6 +232,10 @@ Resources:
       Subnets: !Ref PublicSubnets
       SecurityGroups:
         - !Ref CpAlbSecurityGroup
+      LoadBalancerAttributes:
+        # Above the 120 s a manual cron run may wait for its app (routes/deploys.ts).
+        - Key: idle_timeout.timeout_seconds
+          Value: "130"
 
   CpTargetGroup:
     Type: AWS::ElasticLoadBalancingV2::TargetGroup

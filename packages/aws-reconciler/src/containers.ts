@@ -12,6 +12,7 @@ import { CreateAccessPointCommand, DescribeAccessPointsCommand } from "@aws-sdk/
 import { CreateRoleCommand, GetRoleCommand, PutRolePolicyCommand, type Role } from "@aws-sdk/client-iam";
 import {
   CreateServiceCommand as CreateDiscoveryServiceCommand,
+  GetInstancesHealthStatusCommand,
   GetServiceCommand,
 } from "@aws-sdk/client-servicediscovery";
 
@@ -239,6 +240,25 @@ export async function ensureDiscoveryServiceWith(
   return { serviceArn: service.Arn };
 }
 
+/**
+ * Cloud Map's health of the service's instances, by instance id (ECS registers each task under its task id): HEALTHY,
+ * UNHEALTHY or UNKNOWN. Instances not (or no longer) registered are absent.
+ */
+export async function getInstancesHealthWith(
+  sd: AwsApi,
+  input: { readonly serviceArn: string },
+): Promise<Record<string, string>> {
+  const serviceId = input.serviceArn.slice(input.serviceArn.lastIndexOf("/") + 1);
+  const status: Record<string, string> = {};
+  let nextToken: string | undefined;
+  do {
+    const res = await sd.send(new GetInstancesHealthStatusCommand({ ServiceId: serviceId, NextToken: nextToken }));
+    Object.assign(status, res.Status ?? {});
+    nextToken = res.NextToken;
+  } while (nextToken);
+  return status;
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Task definition: the app container behind the proxy sidecar, with the app's data on its access point at /data.
 
@@ -328,7 +348,8 @@ export function appTaskDefinitionInput(spec: AppTaskDefinitionSpec): RegisterTas
         mountPoints: [{ sourceVolume: "data", containerPath: "/data", readOnly: false }],
         healthCheck: {
           command: ["CMD", "/opt/easier/runtime-shim", "healthcheck"],
-          interval: 10,
+          // ECS's minimum (like the sidecar's): a start completes on the first passing check.
+          interval: 5,
           timeout: 5,
           retries: 3,
           startPeriod: 180,
