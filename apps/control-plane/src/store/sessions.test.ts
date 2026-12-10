@@ -71,6 +71,28 @@ describe("Sessions.ensureServiceToken", () => {
     expect(await tokensOf(await userId())).toEqual([fresh]);
   });
 
+  test("disable racing a first-time install still revokes the install's token", async () => {
+    // Deterministic interleaving: the install commits right before the disable transaction takes the account lock
+    // (with the user lookup done outside the transaction, the token would survive).
+    const realTransaction = store.db.transaction.bind(store.db);
+    let injected = false;
+    store.db.transaction = (async (fn: Parameters<typeof realTransaction>[0]) => {
+      if (!injected) {
+        injected = true;
+        await store.sessions.ensureServiceToken(EMAIL, TOKEN, "agent", 1);
+      }
+      return realTransaction(fn);
+    }) as typeof store.db.transaction;
+    try {
+      await store.sessions.disableServiceAccount(EMAIL);
+    } finally {
+      store.db.transaction = realTransaction;
+    }
+    expect(injected).toBe(true);
+    expect(await tokensOf(await userId())).toEqual([]);
+    expect(await store.sessions.resolveToken(TOKEN)).toBeNull();
+  });
+
   test("a token/generation pair straddling a rotation (old token, new generation) can't revive the old token", async () => {
     await store.sessions.ensureServiceToken(EMAIL, TOKEN, "agent", 1);
     await store.sessions.ensureServiceToken(EMAIL, ROTATED, "agent", 2);

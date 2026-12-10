@@ -60,6 +60,16 @@ describe("SqliteAdapter.transaction", () => {
     await transactionContract(new SqliteAdapter(join(dir, "t.db")));
   });
 
+  test("using the adapter itself inside a transaction fails fast instead of hanging", async () => {
+    const db = new SqliteAdapter(":memory:");
+    await db.exec("CREATE TABLE t (v INTEGER)");
+    await expect(db.transaction(() => db.run("INSERT INTO t (v) VALUES (1)"))).rejects.toThrow(/transaction handle/);
+    await expect(db.transaction(() => db.transaction(async () => 1))).rejects.toThrow(/not reentrant/);
+    // The failed transactions released the gate.
+    await db.run("INSERT INTO t (v) VALUES (2)");
+    expect(await db.all<{ v: number }>("SELECT v FROM t")).toEqual([{ v: 2 }]);
+  });
+
   test("plain operations wait for an open transaction instead of joining it", async () => {
     const db = new SqliteAdapter(":memory:");
     await db.exec("CREATE TABLE t (v INTEGER)");

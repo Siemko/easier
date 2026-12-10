@@ -121,7 +121,6 @@ export class Sessions {
    */
   async disableServiceAccount(emailRaw: string): Promise<void> {
     const email = emailRaw.trim().toLowerCase();
-    const user = await this.users.getByEmail(email);
     await this.db.transaction(async (tx) => {
       await tx.run(
         `INSERT INTO service_accounts (email, generation, enabled, updated_at) VALUES (?, 0, 0, ?)
@@ -129,7 +128,9 @@ export class Sessions {
         email,
         new Date().toISOString(),
       );
-      if (user) await pruneServiceTokens(tx, user);
+      // Looked up under the row lock, so an install that created the user just before is still pruned.
+      const row = await tx.get<Record<string, unknown>>("SELECT * FROM users WHERE email = ?", email);
+      if (row) await pruneServiceTokens(tx, mapUserRow(row));
     });
   }
 

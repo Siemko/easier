@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { SQL } from "bun";
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
@@ -15,7 +16,8 @@ export interface DbAdapter extends DbQueries {
   /**
    * Runs `fn` in one transaction: committed if it resolves, rolled back if it throws. Statements inside must go
    * through the `tx` handle. Row locks taken by UPDATEs (Postgres) or the database write lock (SQLite) are held
-   * until commit, so concurrent transactions touching the same rows are serialized. Not reentrant.
+   * until commit, so concurrent transactions touching the same rows are serialized. Not reentrant, and inside `fn`
+   * never call the adapter itself (only `tx`): on SQLite that waits for the transaction it is part of and hangs.
    */
   transaction<T>(fn: (tx: DbQueries) => Promise<T>): Promise<T>;
 }
@@ -28,6 +30,8 @@ export class SqliteAdapter implements DbAdapter {
    * silently joining it between its awaits.
    */
   private txGate: Promise<void> = Promise.resolve();
+  /** Set while a transaction callback runs, to turn a would-be self-deadlock into an immediate error. */
+  private readonly inTransaction = new AsyncLocalStorage<true>();
 
   constructor(dbPath: string) {
     if (dbPath !== ":memory:") {
@@ -48,26 +52,34 @@ export class SqliteAdapter implements DbAdapter {
   };
 
   async exec(sql: string): Promise<void> {
-    await this.txGate;
+    await this.gate();
     return this.direct.exec(sql);
   }
 
   async get<T = Record<string, unknown>>(sql: string, ...params: unknown[]): Promise<T | null> {
-    await this.txGate;
+    await this.gate();
     return this.direct.get<T>(sql, ...params);
   }
 
   async all<T = Record<string, unknown>>(sql: string, ...params: unknown[]): Promise<T[]> {
-    await this.txGate;
+    await this.gate();
     return this.direct.all<T>(sql, ...params);
   }
 
   async run(sql: string, ...params: unknown[]): Promise<{ readonly changes: number }> {
-    await this.txGate;
+    await this.gate();
     return this.direct.run(sql, ...params);
   }
 
+  private gate(): Promise<void> {
+    if (this.inTransaction.getStore()) {
+      throw new Error("use the transaction handle (tx) inside db.transaction(): the adapter itself would wait forever");
+    }
+    return this.txGate;
+  }
+
   async transaction<T>(fn: (tx: DbQueries) => Promise<T>): Promise<T> {
+    if (this.inTransaction.getStore()) throw new Error("db.transaction() is not reentrant");
     // Queue behind any open transaction, then hold the gate until this one finishes.
     let release!: () => void;
     const previous = this.txGate;
@@ -76,11 +88,15 @@ export class SqliteAdapter implements DbAdapter {
     try {
       this.raw.exec("BEGIN IMMEDIATE");
       try {
-        const result = await fn(this.direct);
+        const result = await this.inTransaction.run(true, () => fn(this.direct));
         this.raw.exec("COMMIT");
         return result;
       } catch (err) {
-        this.raw.exec("ROLLBACK");
+        try {
+          this.raw.exec("ROLLBACK");
+        } catch {
+          // SQLite may already have rolled back; keep the original error.
+        }
         throw err;
       }
     } finally {
