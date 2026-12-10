@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -169,12 +170,17 @@ func lockEnv(dir string) []string {
 func TestRunsTheAppUnderTheWriterLock(t *testing.T) {
 	dir := t.TempDir()
 	var stdout, stderr syncBuffer
-	code := Run([]string{"sh", "-c", "cat " + filepath.Join(dir, ".easier", "writer.lock") + "; exit 4"}, lockEnv(dir), strings.NewReader(""), &stdout, &stderr, make(chan os.Signal))
+	var released atomic.Bool
+	hooks := lockHooks{clock: writerlock.RealClock{}, released: func() { released.Store(true) }}
+	code := runApp([]string{"sh", "-c", "cat " + filepath.Join(dir, ".easier", "writer.lock") + "; exit 4"}, lockEnv(dir), strings.NewReader(""), &stdout, &stderr, make(chan os.Signal), hooks)
 	if code != 4 {
 		t.Fatalf("exit code = %d, stderr %q", code, stderr.String())
 	}
 	if h, ok := writerlock.ParseHolder([]byte(stdout.String())); !ok || h.HB == 0 {
 		t.Fatalf("the app started before the lock file was written: %q", stdout.String())
+	}
+	if !released.Load() {
+		t.Fatal("the lock wasn't released after the app exited")
 	}
 }
 
@@ -193,12 +199,19 @@ func TestWatchdogKillsTheAppsProcessGroup(t *testing.T) {
 	clock := fakeclock.New()
 	unblock := make(chan struct{})
 	defer close(unblock)
-	hooks := lockHooks{clock: clock, beat: func(beat func(time.Time) error) func(time.Time) error {
-		return func(now time.Time) error {
-			<-unblock
-			return beat(now)
-		}
-	}}
+	exited := make(chan int, 1)
+	var released atomic.Bool
+	hooks := lockHooks{
+		clock: clock,
+		beat: func(beat func(time.Time) error) func(time.Time) error {
+			return func(now time.Time) error {
+				<-unblock
+				return beat(now)
+			}
+		},
+		exit:     func(code int) { exited <- code },
+		released: func() { released.Store(true) },
+	}
 	pidFile := filepath.Join(dir, "background.pid")
 	script := `sleep 300 & echo $! > ` + pidFile + `; echo ready; wait`
 	var stdout, stderr syncBuffer
@@ -232,6 +245,18 @@ func TestWatchdogKillsTheAppsProcessGroup(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "writer lock heartbeat stalled") {
 		t.Fatalf("stderr = %q", stderr.String())
+	}
+	// The shim exits right away (the test's exit hook returns, so Run goes on), and never closes the lock.
+	select {
+	case code := <-exited:
+		if code != 128+int(syscall.SIGKILL) {
+			t.Fatalf("exit code = %d", code)
+		}
+	default:
+		t.Fatal("the shim didn't exit after the watchdog kill")
+	}
+	if released.Load() {
+		t.Fatal("the lock was released after a watchdog kill")
 	}
 	fakeclock.WaitFor(t, func() bool { return syscall.Kill(background, 0) == syscall.ESRCH })
 }

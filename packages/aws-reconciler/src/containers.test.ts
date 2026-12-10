@@ -242,8 +242,19 @@ describe("container operations", () => {
   });
 
   test("a desired-count-only update names no task definition", async () => {
-    const ecs = new FakeApi({ UpdateService: () => ({}) });
-    await updateEcsServiceWith(ecs, { cluster: "c", serviceName: "svc", desiredCount: 0 });
+    const ecs = new FakeApi({
+      UpdateService: () => ({
+        service: {
+          deployments: [
+            { id: "ecs-svc/2", status: "PRIMARY" },
+            { id: "ecs-svc/1", status: "ACTIVE" },
+          ],
+        },
+      }),
+    });
+    expect(await updateEcsServiceWith(ecs, { cluster: "c", serviceName: "svc", desiredCount: 0 })).toEqual({
+      deploymentId: "ecs-svc/2",
+    });
     expect(ecs.named("UpdateService")[0]).toEqual({ cluster: "c", service: "svc", desiredCount: 0 });
   });
 

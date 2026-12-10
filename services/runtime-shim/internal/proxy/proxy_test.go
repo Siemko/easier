@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -232,6 +233,106 @@ func TestPassesWebSocketUpgradesThroughWithoutIdleTimeout(t *testing.T) {
 		}
 		if got := readLine(t, reader); got != msg {
 			t.Fatalf("echo %q, want %q", got, msg)
+		}
+	}
+}
+
+// rawApp counts requests by method. On each connection it answers the first one (keep-alive), then reads the next and
+// drops the connection without answering: an idle connection the app closed just as it was reused.
+type rawApp struct {
+	addr string
+	mu   sync.Mutex
+	seen map[string]int
+}
+
+func startRawApp(t *testing.T) *rawApp {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	a := &rawApp{addr: ln.Addr().String(), seen: map[string]int{}}
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				br := bufio.NewReader(conn)
+				for i := 0; ; i++ {
+					req, err := http.ReadRequest(br)
+					if err != nil {
+						return
+					}
+					_, _ = io.Copy(io.Discard, req.Body)
+					a.mu.Lock()
+					a.seen[req.Method]++
+					a.mu.Unlock()
+					if i > 0 {
+						return
+					}
+					_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+				}
+			}()
+		}
+	}()
+	return a
+}
+
+func (a *rawApp) count(method string) int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.seen[method]
+}
+
+// Control: through the reused connections alone, Go re-sends an empty-body POST carrying Idempotency-Key.
+func TestReusedConnectionsWouldReplayAMutation(t *testing.T) {
+	app := startRawApp(t)
+	tr := newAppTransport(Config{DialTimeout: time.Second, ResponseHeaderTimeout: time.Second}).reuse
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Transport: tr}
+	res, err := client.Get("http://" + app.addr + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, res.Body)
+	_ = res.Body.Close()
+	req, _ := http.NewRequest(http.MethodPost, "http://"+app.addr+"/charge", nil)
+	req.Header.Set("Idempotency-Key", "k1")
+	if res, err := client.Do(req); err == nil {
+		_ = res.Body.Close()
+	}
+	if app.count(http.MethodPost) != 2 {
+		t.Fatalf("control case: expected Go to replay the POST, the app saw %d", app.count(http.MethodPost))
+	}
+}
+
+// The sidecar delivers a mutation at most once, whatever its headers and body, across a dropped idle connection.
+func TestMutationsReachTheAppAtMostOnce(t *testing.T) {
+	for _, header := range []string{"", "Idempotency-Key", "X-Idempotency-Key"} {
+		for _, body := range []string{"", `{"amount":1}`} {
+			t.Run(fmt.Sprintf("%q/body=%d", header, len(body)), func(t *testing.T) {
+				app := startRawApp(t)
+				url := startProxyTo(t, app.addr)
+				get(t, url+"/", appID+"."+token) // leaves an idle connection to the app in the pool
+				req, _ := http.NewRequest(http.MethodPost, url+"/charge", strings.NewReader(body))
+				if body == "" {
+					req.Body = http.NoBody
+				}
+				req.Header.Set(TargetHeader, appID+"."+token)
+				if header != "" {
+					req.Header.Set(header, "key-1")
+				}
+				if res, err := http.DefaultClient.Do(req); err == nil {
+					_ = res.Body.Close()
+				}
+				if n := app.count(http.MethodPost); n != 1 {
+					t.Fatalf("the app saw the POST %d times", n)
+				}
+			})
 		}
 	}
 }

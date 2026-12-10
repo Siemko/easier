@@ -484,9 +484,13 @@ export interface UpdateEcsServiceInput {
   readonly beforeMutation?: Fence;
 }
 
-export async function updateEcsServiceWith(ecs: AwsApi, input: UpdateEcsServiceInput): Promise<void> {
+/** Returns the service's PRIMARY deployment after the update ('' when ECS didn't report one). */
+export async function updateEcsServiceWith(
+  ecs: AwsApi,
+  input: UpdateEcsServiceInput,
+): Promise<{ readonly deploymentId: string }> {
   await (input.beforeMutation ?? noFence)();
-  await ecs.send(
+  const res = await ecs.send(
     new UpdateServiceCommand({
       cluster: input.cluster,
       service: input.serviceName,
@@ -495,6 +499,8 @@ export async function updateEcsServiceWith(ecs: AwsApi, input: UpdateEcsServiceI
       ...(input.forceNewDeployment ? { forceNewDeployment: true } : {}),
     }),
   );
+  const primary = (res?.service?.deployments ?? []).find((d: { status?: string }) => d.status === "PRIMARY");
+  return { deploymentId: primary?.id ?? "" };
 }
 
 export interface TaskObservation {

@@ -294,6 +294,10 @@ export async function migrate(db: DbAdapter, options: { readonly defaultEnvId: s
       version BIGINT NOT NULL DEFAULT 0
     );
   `);
+  // The ECS deployment the current start forced (failures are attributed to it only), and when the app's capacity slot
+  // was last reserved (a fresh reservation is in use even before its build row exists).
+  await ensureColumn(db, "container_services", "deployment_id", "TEXT NOT NULL DEFAULT ''");
+  await ensureColumn(db, "container_services", "capacity_reserved_at", "BIGINT NOT NULL DEFAULT 0");
   // The runtime shim version a build wrapped the app image with (the CP's EASIER_RUNTIME_SHIM_VERSION at the time).
   await ensureColumn(db, "release_builds", "shim_version", "TEXT NOT NULL DEFAULT ''");
   // What the IAP needs for a container app's route: its state and the serving task definition's token.

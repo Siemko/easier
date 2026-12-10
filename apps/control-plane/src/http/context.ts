@@ -17,7 +17,10 @@ export type Session = { readonly user: UserRecord; readonly actorType: "human" |
 
 export type AppRouter = Router<Session>;
 
-export type AppPayload = AppRecord & { readonly url: string; readonly grants: readonly AclGrant[] };
+/** An app as the API shows it: its URL, and everything but the serving token (the IAP's business). */
+export type AppView<T extends AppRecord = AppRecord> = Omit<T, "container_token"> & { readonly url: string };
+
+export type AppPayload = AppView & { readonly grants: readonly AclGrant[] };
 
 /** Shared dependencies and helpers for route modules. */
 export interface AppContext {
@@ -42,6 +45,8 @@ export interface AppContext {
   issueCallbackRedirect(appHostname: string, code: string, returnTo: string, cpToken?: string): Response;
   /** Resolves an app by id or slug and checks the session's access; returns an error Response otherwise. */
   loadApp(appKey: string, session: Session, need: "view" | "edit"): Promise<AppRecord | Response>;
+  /** Every app the API returns goes through this. */
+  appView<T extends AppRecord>(app: T): AppView<T>;
   appPayload(app: AppRecord): Promise<AppPayload>;
   /** Pushes the app's route and ACL to its environment's IAPs. */
   broadcastApp(app: AppRecord): Promise<void>;
@@ -99,9 +104,10 @@ export function createAppContext(
       return allowed ? app : jsonResponse({ error: "forbidden" }, 403);
     },
 
+    appView: <T extends AppRecord>({ container_token: _, ...app }: T): AppView<T> =>
+      ({ ...app, url: appUrl(app.hostname) }) as AppView<T>,
     appPayload: async ({ container_token: _, ...app }) => ({
       ...app,
-      container_token: "",
       url: appUrl(app.hostname),
       grants: await store.apps.grants(app.id),
     }),

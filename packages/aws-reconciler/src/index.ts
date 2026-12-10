@@ -225,7 +225,11 @@ export interface AwsReconcilerService {
 
   /** Creates (or keeps) a log group with the given retention. */
   readonly ensureLogGroup: (
-    input: WithEnv<{ readonly logGroupName: string; readonly retentionDays?: number; readonly beforeMutation?: () => Promise<void> }>,
+    input: WithEnv<{
+      readonly logGroupName: string;
+      readonly retentionDays?: number;
+      readonly beforeMutation?: () => Promise<void>;
+    }>,
   ) => Effect.Effect<void, ReconcileError | StsAssumeRoleError>;
 
   /** The app's EFS access point (created once, idempotently), once it is available. */
@@ -253,7 +257,7 @@ export interface AwsReconcilerService {
 
   readonly updateAppEcsService: (
     input: WithEnv<UpdateEcsServiceInput>,
-  ) => Effect.Effect<void, ReconcileError | StsAssumeRoleError>;
+  ) => Effect.Effect<{ readonly deploymentId: string }, ReconcileError | StsAssumeRoleError>;
 
   /** Null when the service doesn't exist (or is INACTIVE). */
   readonly describeAppEcsService: (
@@ -926,7 +930,7 @@ export const AwsReconcilerStubLive = Layer.succeed(AwsReconciler, {
     Effect.succeed({
       serviceArn: `arn:aws:ecs:${input.env.region}:${input.env.accountId}:service/${input.cluster}/${input.serviceName}`,
     }),
-  updateAppEcsService: () => Effect.void,
+  updateAppEcsService: () => Effect.succeed({ deploymentId: "ecs-svc/stub" }),
   describeAppEcsService: () => Effect.succeed(null),
   listAppEcsTasks: () => Effect.succeed([]),
   stopAppEcsTask: () => Effect.void,

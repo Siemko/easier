@@ -113,6 +113,7 @@ export function formatHelp(): string {
     "  easier unshare <app> <email>                       Revoke a colleague's access immediately",
     "  easier logs <app>                                  Show redacted runtime & audit logs",
     "  easier env set <app> KEY=VAL                       Write @sensitive secret to Data Plane",
+    "  easier rollback <app> [release_id]                 Roll back to the previous (or a given) release",
     "  easier quarantine <app> | resume <app>             Instant Kill Switch pause/resume",
     "  easier version                                     Print CLI version",
   ].join("\n");
@@ -185,7 +186,9 @@ async function waitForBuild(
       const log = build.log_tail ? `\n\nLast lines of the ${logName}:\n${toPlainText(build.log_tail)}` : "";
       // A container release that didn't start: the app keeps (or goes back to) its previous release.
       const app = status.runtime?.last_error ? `\n${toPlainText(status.runtime.last_error)}` : "";
-      return { ok: false, message: `Build failed: ${toPlainText(build.error ?? "unknown error")}${app}${log}` };
+      const error = build.error ?? "unknown error";
+      const hint = error.startsWith("The release failed to start") && !error.includes("$PORT") ? `\n${PORT_HINT}` : "";
+      return { ok: false, message: `Build failed: ${toPlainText(error)}${hint}${app}${log}` };
     }
     if (build.status !== last) {
       cfg.onProgress?.(build.status === "deploying" ? `Deploying to ${target}…` : "Building…");
@@ -193,6 +196,40 @@ async function waitForBuild(
     last = build.status;
   }
   return { ok: false, message: "Still building after 20 minutes; check the dashboard for progress." };
+}
+
+const PORT_HINT = "Your app must listen on $PORT (8080) and keep running.";
+
+/**
+ * Polls the app's status until a pending rollback to `releaseId` (an app with persistent storage) went live, failed
+ * (the previous release was restored), or the app moved on to another release.
+ */
+async function waitForRollback(
+  doFetch: typeof fetch,
+  statusUrl: string,
+  headers: Record<string, string>,
+  release: { readonly id: string; readonly seq_num: number },
+  cfg: CliConfig,
+): Promise<{ readonly ok: boolean; readonly message?: string }> {
+  const deadline = Date.now() + BUILD_WAIT_MS;
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, cfg.buildPollIntervalMs ?? 3_000));
+    const res = await doFetch(statusUrl, { headers });
+    if (!res.ok) continue;
+    const status = (await res.json()) as {
+      app?: { active_release_id?: string };
+      runtime?: (ContainerRuntimeState & { pending_op?: string | null }) | null;
+    };
+    if (status.app?.active_release_id === release.id) return { ok: true };
+    const error = status.runtime?.last_error ?? "";
+    if (error.startsWith(`Rollback to release #${release.seq_num} failed`)) {
+      return { ok: false, message: toPlainText(error) };
+    }
+    if (status.runtime && !status.runtime.pending_op && status.runtime.state === "running") {
+      return { ok: false, message: "The app is running another release (a newer deploy or rollback replaced it)." };
+    }
+  }
+  return { ok: false, message: "Still rolling back after 20 minutes; check the dashboard for progress." };
 }
 
 function parseErrorCode(text: string): string | undefined {
@@ -455,6 +492,38 @@ export async function runCli(
     });
     if (!res.ok) return { exitCode: 1, output: `Failed to set secret (${res.status}): ${await res.text()}` };
     return { exitCode: 0, output: `Stored ${key} in Data Plane secrets for ${appSlug} (runtime log redaction active)` };
+  }
+
+  if (cmd === "rollback") {
+    const appSlug = rest[0];
+    const releaseId = rest[1];
+    if (!appSlug) return { exitCode: 1, output: "Usage: easier rollback <app> [release_id]" };
+    const res = await doFetch(`${apiUrl}/v1/apps/${encodeURIComponent(appSlug)}/rollback`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify(releaseId ? { release_id: releaseId } : {}),
+    });
+    if (!res.ok) return { exitCode: 1, output: `Rollback failed (${res.status}): ${await res.text()}` };
+    const data = (await res.json()) as {
+      app: { id: string; slug: string; url: string };
+      release: { id: string; seq_num: number };
+      rollback?: { status: string };
+    };
+    const done = `Rolled back ${data.app.slug} to release #${data.release.seq_num}: ${data.app.url}`;
+    if (data.rollback?.status !== "pending") return { exitCode: 0, output: done };
+    // Apps with persistent storage: the release goes live once its task is running.
+    cfg.onProgress?.(`Rolling back ${data.app.slug} to release #${data.release.seq_num}; starting it…`);
+    const outcome = await waitForRollback(
+      doFetch,
+      `${apiUrl}/v1/apps/${encodeURIComponent(data.app.id)}/status`,
+      authHeaders,
+      data.release,
+      cfg,
+    );
+    if (!outcome.ok) {
+      return { exitCode: 1, output: `Release #${data.release.seq_num} is not live. ${outcome.message}` };
+    }
+    return { exitCode: 0, output: done };
   }
 
   if (cmd === "quarantine" || cmd === "resume") {

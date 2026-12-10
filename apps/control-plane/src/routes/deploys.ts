@@ -137,7 +137,7 @@ export function registerDeployRoutes(router: AppRouter, ctx: AppContext): void {
     // Without a Lambda version for that release, the reconcile loop republishes it from its image.
     runtime?.kick();
     containers?.kick();
-    const payload = { app: { ...rolled.app, url: ctx.appUrl(rolled.app.hostname) }, release: rolled.release };
+    const payload = { app: ctx.appView(rolled.app), release: rolled.release };
     return rolled.deferred ? jsonResponse({ ...payload, rollback: { status: "pending" } }, 202) : jsonResponse(payload);
   });
 

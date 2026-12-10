@@ -118,8 +118,6 @@ export function createContainerAws(config: ContainerRuntimeConfig): ContainerAws
             region: config.region,
             executionRoleArn: config.executionRoleArn,
             fileSystemId: config.fileSystemId,
-            cpu: 256,
-            memoryMiB: 512,
           },
           beforeMutation: fence,
         }),

@@ -205,20 +205,33 @@ export class Apps {
     return (await this.getById(appId))!;
   }
 
-  async setState(appId: string, state: AppState, actorEmail = "system", actorType = "admin"): Promise<AppRecord> {
-    await this.db.run("UPDATE apps SET state = ?, acl_epoch = acl_epoch + 1 WHERE id = ?", state, appId);
-    await this.audit.record(appId, actorEmail, actorType, "app.state.changed", `App state changed to ${state}`, {
-      state,
-    });
-    return (await this.getById(appId))!;
+  /** Through `q` when it must commit with other changes (e.g. a container app's stop). */
+  async setState(
+    appId: string,
+    state: AppState,
+    actorEmail = "system",
+    actorType = "admin",
+    q: DbQueries = this.db,
+  ): Promise<AppRecord> {
+    await q.run("UPDATE apps SET state = ?, acl_epoch = acl_epoch + 1 WHERE id = ?", state, appId);
+    await this.audit.record(
+      appId,
+      actorEmail,
+      actorType,
+      "app.state.changed",
+      `App state changed to ${state}`,
+      { state },
+      q,
+    );
+    return (await this.getById(appId, q))!;
   }
 
-  async delete(appId: string, actor: UserRecord): Promise<AppRecord | null> {
-    const app = await this.getById(appId);
+  async delete(appId: string, actor: UserRecord, q: DbQueries = this.db): Promise<AppRecord | null> {
+    const app = await this.getById(appId, q);
     if (!app) return null;
-    await this.db.run("UPDATE apps SET state = 'deleted', acl_epoch = acl_epoch + 1 WHERE id = ?", appId);
-    await this.audit.record(appId, actor.email, "human", "app.deleted", `Deleted app ${app.slug}`);
-    return this.getById(appId);
+    await q.run("UPDATE apps SET state = 'deleted', acl_epoch = acl_epoch + 1 WHERE id = ?", appId);
+    await this.audit.record(appId, actor.email, "human", "app.deleted", `Deleted app ${app.slug}`, {}, q);
+    return this.getById(appId, q);
   }
 
   async rename(appId: string, newSlugRaw: string, actor: UserRecord): Promise<AppRecord> {

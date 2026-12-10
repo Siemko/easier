@@ -265,11 +265,77 @@ describe("@easier/cli", () => {
       expect(failed.exitCode).toBe(1);
       expect(failed.output).toBe(
         "Release #2 is not live. Build failed: The release failed to start: exited twice\n" +
+          "Your app must listen on $PORT (8080) and keep running.\n" +
           "Deploy of release #2 failed: exited twice\n\nLast lines of the log:\nboom",
       );
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("a rollback of an app with persistent storage waits until the release is live, or reports the restore", async () => {
+    const run = async (statuses: ReadonlyArray<Record<string, unknown>>) => {
+      const states = [...statuses];
+      const progress: string[] = [];
+      const mockFetch = (async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url.endsWith("/v1/apps/db/rollback")) {
+          return Response.json(
+            {
+              app: { id: "app_1", slug: "db", url: "https://db.example.test", active_release_id: "rel_2" },
+              release: { id: "rel_1", seq_num: 1 },
+              rollback: { status: "pending" },
+            },
+            { status: 202 },
+          );
+        }
+        if (url.endsWith("/v1/apps/app_1/status")) return Response.json(states.shift());
+        throw new Error(`Unexpected network call: ${url}`);
+      }) as typeof fetch;
+      const configDir = mkdtempSync(join(tmpdir(), "easier-cli-rb-"));
+      const creds = { apiUrl: "https://cp.example.test", token: "t", email: "alice@acme.com" };
+      writeFileSync(join(configDir, "credentials.json"), JSON.stringify(creds));
+      try {
+        const res = await runCli(["rollback", "db"], {
+          apiUrl: "https://cp.example.test",
+          configDir,
+          fetchImpl: mockFetch,
+          buildPollIntervalMs: 1,
+          onProgress: (line: string) => progress.push(line),
+        });
+        return { ...res, progress };
+      } finally {
+        rmSync(configDir, { recursive: true, force: true });
+      }
+    };
+    const pending = {
+      app: { active_release_id: "rel_2" },
+      runtime: { kind: "container", state: "updating", pending_op: "rollback" },
+    };
+
+    const ok = await run([
+      pending,
+      { app: { active_release_id: "rel_1" }, runtime: { kind: "container", state: "running" } },
+    ]);
+    expect(ok.exitCode).toBe(0);
+    expect(ok.progress).toEqual(["Rolling back db to release #1; starting it…"]);
+    expect(ok.output).toBe("Rolled back db to release #1: https://db.example.test");
+
+    const failed = await run([
+      pending,
+      {
+        app: { active_release_id: "rel_2" },
+        runtime: {
+          kind: "container",
+          state: "running",
+          last_error: "Rollback to release #1 failed. Restored release #2; the app was unavailable from a to b",
+        },
+      },
+    ]);
+    expect(failed.exitCode).toBe(1);
+    expect(failed.output).toBe(
+      "Release #1 is not live. Rollback to release #1 failed. Restored release #2; the app was unavailable from a to b",
+    );
   });
 
   test("version comes from package.json", async () => {

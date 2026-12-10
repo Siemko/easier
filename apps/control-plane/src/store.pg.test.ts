@@ -203,17 +203,21 @@ describe.skipIf(!databaseUrl)("ControlPlaneStore on Postgres", () => {
       const limits = { perEnvironment: 4, perOwner: 3 };
       const results = await Promise.all(
         apps.map((app, i) =>
-          (i % 2 ? a : b).containerServices.reserveCapacity(app.id, "pg-env", app.owner_email, limits),
+          (i % 2 ? a : b).containerServices.reserveCapacity(app.id, "pg-env", app.owner_email, limits, Date.now()),
         ),
       );
       const reserved = apps.filter((_, i) => results[i]!.reserved);
       expect(reserved).toHaveLength(4);
       expect(reserved.filter((app) => app.owner_email === "alice@acme.com").length).toBeLessThanOrEqual(3);
       // Asking again for an app that holds a slot keeps it.
-      expect(
-        (await a.containerServices.reserveCapacity(reserved[0]!.id, "pg-env", reserved[0]!.owner_email, limits))
-          .reserved,
-      ).toBe(true);
+      const again = await a.containerServices.reserveCapacity(
+        reserved[0]!.id,
+        "pg-env",
+        reserved[0]!.owner_email,
+        limits,
+        Date.now(),
+      );
+      expect(again.reserved).toBe(true);
       await Promise.all([a, b].map((s) => (s.db as PostgresAdapter).close()));
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -278,6 +282,10 @@ describe.skipIf(!databaseUrl)("ControlPlaneStore on Postgres", () => {
         ecs.advance();
         clock.now += 5_000;
       }
+      // Past the grace period of the reservation made for the deploy: the slot goes back.
+      clock.now += 2 * 60_000;
+      await Promise.all(runtimes.map((r) => r.tick()));
+      await Promise.all(runtimes.map((r) => r.idle()));
       const stopped = (await a.containerServices.get(app.id))!;
       expect([stopped.phase, stopped.desired_count, stopped.capacity_reserved]).toEqual(["idle", 0, 0]);
       await Promise.all([a, b].map((s) => (s.db as PostgresAdapter).close()));

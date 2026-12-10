@@ -216,9 +216,12 @@ Follow-ups (known gaps):
 ### SQLite apps on ECS Fargate + EFS
 
 Design: `docs/design/4b-ecs-efs.md` (4b.1, always on). With `ContainerRuntime=ecs` on the control-plane stack, server
-apps using SQLite are built like Lambda apps and run as one ECS Fargate task each (0.25 vCPU / 0.5 GB, public subnet,
-ingress only from the IAP on 8088), with `/data` on the app's own EFS access point (`/app-data/<app_id>`, uid/gid 1000,
-IAM + TLS). The app gets `EASIER_DATA_DIR=/data`, `EASIER_DB_PATH=/data/app.db` and listens on `PORT=8080` as before.
+apps using SQLite are built like Lambda apps and run as one ECS Fargate task each (public subnet, ingress only from
+the IAP on 8088), with `/data` on the app's own EFS access point (`/app-data/<app_id>`, uid/gid 1000, IAM + TLS). The
+task is 0.25 vCPU / 512 MiB, or 0.5 vCPU / 1 GB and 1 vCPU / 2 GB with `resources.memory = "1gb"` / `"2gb"` in
+`easier.toml`. The app gets `EASIER_DATA_DIR=/data` and `EASIER_DB_PATH=/data/app.db`, and **must listen on `$PORT`
+(8080)**: the task's health check calls it there, and an app that fails its health checks or exits twice while
+starting fails the deploy.
 `apps/control-plane/src/container-runtime.ts` converges each app's service from `container_services`:
 
 - every change (deploy, config/secret change, rollback, restore, resume) registers a fresh task definition revision
@@ -234,7 +237,10 @@ IAM + TLS). The app gets `EASIER_DATA_DIR=/data`, `EASIER_DB_PATH=/data/app.db` 
 - one op at a time per app: ops arriving meanwhile queue (the latest deploy/rollback/resume wins; a config change only
   fills an empty slot); quarantine, delete and a static deploy stop the task at once;
 - caps: 25 apps with persistent storage per environment and 3 per owner (409 `container_capacity_reached`); a slot is
-  reserved before the first boot and released once the task is confirmed STOPPED at desired 0.
+  reserved before the first boot and released once the task is confirmed STOPPED at desired 0 (and the reservation
+  is at least 2 minutes old);
+- every start is a forced new ECS deployment; only its own tasks and rollout state count for fast-fail. ECS is also
+  checked while an app is stopped: a late or stale change that starts it again is undone and reported.
 
 SQLite's default rollback journal is supported; WAL is not (4b.1). Migrations must be backward-compatible: a failed
 deploy or a rollback runs the previous release against a possibly newer schema.
@@ -284,7 +290,9 @@ Restoring an app's data from AWS Backup (daily, kept 35 days):
 Follow-ups (known gaps): apps never sleep yet (4b.2, every container app costs ≈ $11/month); secrets are task
 definition environment variables (readable with `ecs:DescribeTaskDefinition` in the account, 4 KB in total); deleting
 an app leaves its ECS service (at 0), task definitions, access point and data, task role, Cloud Map service and log
-group behind; a live SQLite backup is crash-consistent at best.
+group behind; task definition revisions are never deregistered (one per deploy, config change, rollback and restore);
+a steady app's pass lists the service's STOPPED tasks too (it could skip that call while steady, halving its ECS
+reads); a live SQLite backup is crash-consistent at best.
 
 ---
 

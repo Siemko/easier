@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -51,11 +52,15 @@ func Run(argv []string, environ []string, stdin io.Reader, stdout, stderr io.Wri
 	return runApp(argv, environ, stdin, stdout, stderr, signals, lockHooks{clock: writerlock.RealClock{}})
 }
 
-// lockHooks let tests drive the writer lock's clock and heartbeat.
+// lockHooks let tests drive the writer lock's clock and heartbeat, and observe how the shim ends.
 type lockHooks struct {
 	clock writerlock.Clock
 	// beat wraps the lock's heartbeat when set.
 	beat func(lock func(time.Time) error) func(time.Time) error
+	// exit ends the process once the watchdog killed the app (default os.Exit).
+	exit func(code int)
+	// released is called after the lock was released normally.
+	released func()
 }
 
 func runApp(argv []string, environ []string, stdin io.Reader, stdout, stderr io.Writer, signals <-chan os.Signal, hooks lockHooks) int {
@@ -74,8 +79,17 @@ func runApp(argv []string, environ []string, stdin io.Reader, stdout, stderr io.
 			fmt.Fprintf(stderr, "runtime-shim: writer lock %s: %v\n", lockCfg.Path, err)
 			return 1
 		}
-		defer lock.Release()
 	}
+	var fatal atomic.Bool
+	defer func() {
+		// After a watchdog kill the lock's descriptor is never closed: on a `hard` mount that can block.
+		if lock != nil && !fatal.Load() {
+			lock.Release()
+			if hooks.released != nil {
+				hooks.released()
+			}
+		}
+	}()
 
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Env = environ
@@ -97,9 +111,16 @@ func runApp(argv []string, environ []string, stdin io.Reader, stdout, stderr io.
 			beat = hooks.beat(beat)
 		}
 		pid := cmd.Process.Pid
+		exit := hooks.exit
+		if exit == nil {
+			exit = os.Exit
+		}
 		stop := writerlock.Watch(lockCfg, hooks.clock, beat, func(err error) {
+			fatal.Store(true)
 			fmt.Fprintf(stderr, "runtime-shim: %v; killing the app\n", err)
 			_ = syscall.Kill(-pid, syscall.SIGKILL)
+			// Exit now: waiting for the app (it may be stuck in the file system) or closing the lock could block.
+			exit(128 + int(syscall.SIGKILL))
 		})
 		defer stop()
 	}

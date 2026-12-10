@@ -72,11 +72,14 @@ Parameters:
   RuntimeShimVersion:
     Type: String
     Default: ""
-    AllowedPattern: '^$|^[0-9]+\.[0-9]+\.[0-9]+$'
+    # Empty, or a version >= 0.2.0 (the oldest shim with the sidecar and writer lock): a value the control plane would
+    # refuse at startup can't reach it.
+    AllowedPattern: '^$|^(0\.([2-9]|[1-9][0-9]+)|[1-9][0-9]*\.[0-9]+)\.[0-9]+$'
+    ConstraintDescription: must be empty or a version of 0.2.0 or later (e.g. 0.2.0)
     Description: >-
       Runtime shim every server app build is wrapped with (pushed to the data plane's runtime-shim repository as
-      runtime-shim-<version>); recorded on each build. Empty leaves the builder's default. ContainerRuntime=ecs needs
-      0.2.0 or later.
+      runtime-shim-<version>); recorded on each build. Empty leaves the builder's default. Required (>= 0.2.0) by
+      ContainerRuntime=ecs.
   ContainerRuntime:
     Type: String
     Default: disabled
@@ -126,9 +129,9 @@ Rules:
           - !Not [!Equals [!Ref AppServiceNamespaceId, ""]]
           - !Not [!Equals [!Ref EfsFileSystemId, ""]]
         AssertDescription: ContainerRuntime=ecs requires AppComputeSecurityGroupId, AppServiceNamespaceId and EfsFileSystemId
-      # The control plane also refuses to start unless the version is at least 0.2.0.
-      - Assert: !Not [!Contains [["", "0.0.0", "0.1.0"], !Ref RuntimeShimVersion]]
-        AssertDescription: ContainerRuntime=ecs requires RuntimeShimVersion 0.2.0 or later
+      # The parameter's pattern only admits versions >= 0.2.0.
+      - Assert: !Not [!Equals [!Ref RuntimeShimVersion, ""]]
+        AssertDescription: ContainerRuntime=ecs requires RuntimeShimVersion (0.2.0 or later)
 
 Conditions:
   HasHttpsCert: !Not [!Equals [!Ref CertificateArn, ""]]

@@ -57,6 +57,37 @@ func ConfigFromEnv() (Config, error) {
 	return cfg, nil
 }
 
+// appTransport sends GET, HEAD and OPTIONS over reused connections and every other method over a fresh one: Go's
+// transport re-sends a request it already wrote when a reused connection closes and it considers the request
+// replayable, which includes any method with an empty body or an Idempotency-Key / X-Idempotency-Key header. A fresh
+// connection is never "reused", so a mutation reaches the app at most once.
+type appTransport struct {
+	reuse *http.Transport
+	fresh *http.Transport
+}
+
+func newAppTransport(cfg Config) *appTransport {
+	transport := func(keepAlive bool) *http.Transport {
+		return &http.Transport{
+			DialContext:           (&net.Dialer{Timeout: cfg.DialTimeout, KeepAlive: 30 * time.Second}).DialContext,
+			ResponseHeaderTimeout: cfg.ResponseHeaderTimeout,
+			DisableKeepAlives:     !keepAlive,
+			MaxIdleConnsPerHost:   64,
+			IdleConnTimeout:       60 * time.Second,
+			DisableCompression:    true,
+		}
+	}
+	return &appTransport{reuse: transport(true), fresh: transport(false)}
+}
+
+func (t *appTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	switch req.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return t.reuse.RoundTrip(req)
+	}
+	return t.fresh.RoundTrip(req)
+}
+
 // Handler returns the sidecar's request handler.
 func Handler(cfg Config) http.Handler {
 	upstream := &url.URL{Scheme: "http", Host: cfg.Upstream}
@@ -72,13 +103,7 @@ func Handler(cfg Config) http.Handler {
 			}
 			pr.Out.Header.Del(TargetHeader)
 		},
-		Transport: &http.Transport{
-			DialContext:           (&net.Dialer{Timeout: cfg.DialTimeout, KeepAlive: 30 * time.Second}).DialContext,
-			ResponseHeaderTimeout: cfg.ResponseHeaderTimeout,
-			MaxIdleConnsPerHost:   64,
-			IdleConnTimeout:       60 * time.Second,
-			DisableCompression:    true,
-		},
+		Transport: newAppTransport(cfg),
 		// Flush every write: SSE and other streamed responses reach the client as they are produced.
 		FlushInterval: -1,
 		ModifyResponse: func(res *http.Response) error {

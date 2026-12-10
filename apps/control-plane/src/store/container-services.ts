@@ -30,6 +30,8 @@ export interface ContainerServiceRecord {
   readonly task_baseline_at: number;
   readonly deployment_attempt: number;
   readonly force_new_deployment: number;
+  /** The ECS deployment this start forced ('' until it did); only its tasks and rollout count for fast-fail. */
+  readonly deployment_id: string;
   readonly next_op_kind: QueuedOpKind | "";
   readonly next_release_id: string;
   readonly next_env_gen: number;
@@ -51,6 +53,8 @@ export interface ContainerServiceRecord {
   readonly state: ContainerState;
   readonly restarting_since: number;
   readonly capacity_reserved: number;
+  /** When the slot was last reserved (epoch ms). */
+  readonly capacity_reserved_at: number;
   readonly maintenance_hold: number;
   readonly lease_owner: string;
   readonly lease_until: number;
@@ -93,6 +97,7 @@ const NUMERIC = new Set([
   "failed_env_gen",
   "restarting_since",
   "capacity_reserved",
+  "capacity_reserved_at",
   "maintenance_hold",
   "lease_until",
   "attempts",
@@ -313,6 +318,7 @@ export class ContainerServices {
     envId: string,
     ownerEmail: string,
     limits: CapacityLimits,
+    now: number,
   ): Promise<{ readonly reserved: boolean; readonly reason?: "environment" | "owner" }> {
     await this.ensure(appId);
     await this.db.run("INSERT INTO runtime_capacity (env_id) VALUES (?) ON CONFLICT (env_id) DO NOTHING", envId);
@@ -323,7 +329,11 @@ export class ContainerServices {
         "SELECT capacity_reserved FROM container_services WHERE app_id = ?",
         appId,
       );
-      if (Number(own?.capacity_reserved) === 1) return { reserved: true };
+      if (Number(own?.capacity_reserved) === 1) {
+        // Renewed: whatever asked for it (a deploy about to create its build row) counts as using it for a while.
+        await tx.run("UPDATE container_services SET capacity_reserved_at = ? WHERE app_id = ?", now, appId);
+        return { reserved: true };
+      }
       const counts = await tx.get<{ env_count: number | string; owner_count: number | string }>(
         `SELECT COUNT(*) AS env_count,
                 COALESCE(SUM(CASE WHEN a.owner_email = ? THEN 1 ELSE 0 END), 0) AS owner_count
@@ -335,7 +345,8 @@ export class ContainerServices {
       if (Number(counts?.env_count ?? 0) >= limits.perEnvironment) return { reserved: false, reason: "environment" };
       if (Number(counts?.owner_count ?? 0) >= limits.perOwner) return { reserved: false, reason: "owner" };
       await tx.run(
-        "UPDATE container_services SET capacity_reserved = 1, updated_at = ? WHERE app_id = ?",
+        "UPDATE container_services SET capacity_reserved = 1, capacity_reserved_at = ?, updated_at = ? WHERE app_id = ?",
+        now,
         Date.now(),
         appId,
       );

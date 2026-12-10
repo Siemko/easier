@@ -70,7 +70,6 @@ Conditions:
     - !Not [!Equals [!Ref CertificateArn, ""]]
 
 Resources:
-  # 1. Environment KMS Customer Managed Key
   EnvKmsKey:
     Type: AWS::KMS::Key
     Properties:
@@ -97,7 +96,6 @@ Resources:
       AliasName: !Sub "alias/easier-${EnvId}"
       TargetKeyId: !Ref EnvKmsKey
 
-  # 2. Private S3 Data, Static Release & Staging Bucket
   DataBucket:
     Type: AWS::S3::Bucket
     Properties:
@@ -124,7 +122,6 @@ Resources:
         - Key: easier:env-id
           Value: !Ref EnvId
 
-  # 3. Amazon ECR Repository for App Container Images (ARM64)
   AppsEcrRepository:
     Type: AWS::ECR::Repository
     Properties:
@@ -147,29 +144,14 @@ Resources:
               StringLike:
                 aws:sourceArn: !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:easier-${EnvId}-app-*"
       LifecyclePolicy:
-        LifecyclePolicyText: |
-          {
-            "rules": [
-              {
-                "rulePriority": 1,
-                "description": "Expire untagged images only: tagged ones may back a live or rollback-able Lambda version",
-                "selection": {
-                  "tagStatus": "untagged",
-                  "countType": "sinceImagePushed",
-                  "countUnit": "days",
-                  "countNumber": 14
-                },
-                "action": { "type": "expire" }
-              }
-            ]
-          }
+        LifecyclePolicyText: '{"rules":[{"rulePriority":1,"description":"Expire untagged images only: tagged ones may back a live or rollback-able Lambda version","selection":{"tagStatus":"untagged","countType":"sinceImagePushed","countUnit":"days","countNumber":14},"action":{"type":"expire"}}]}'
       Tags:
         - Key: easier:managed
           Value: "true"
         - Key: easier:env-id
           Value: !Ref EnvId
 
-  # 3b. Platform images (control plane, IAP), kept apart from app images; app builds can't read them.
+  # Control-plane and IAP images; app builds can't read them.
   PlatformEcrRepository:
     Type: AWS::ECR::Repository
     Properties:
@@ -178,29 +160,14 @@ Resources:
       ImageScanningConfiguration:
         ScanOnPush: true
       LifecyclePolicy:
-        LifecyclePolicyText: |
-          {
-            "rules": [
-              {
-                "rulePriority": 1,
-                "description": "Expire untagged images only",
-                "selection": {
-                  "tagStatus": "untagged",
-                  "countType": "sinceImagePushed",
-                  "countUnit": "days",
-                  "countNumber": 14
-                },
-                "action": { "type": "expire" }
-              }
-            ]
-          }
+        LifecyclePolicyText: '{"rules":[{"rulePriority":1,"description":"Expire untagged images only","selection":{"tagStatus":"untagged","countType":"sinceImagePushed","countUnit":"days","countNumber":14},"action":{"type":"expire"}}]}'
       Tags:
         - Key: easier:managed
           Value: "true"
         - Key: easier:env-id
           Value: !Ref EnvId
 
-  # 3c. The runtime shim only: the one image app builds may pull from this account.
+  # The one image of this account app builds may pull.
   RuntimeShimEcrRepository:
     Type: AWS::ECR::Repository
     Properties:
@@ -209,29 +176,13 @@ Resources:
       ImageScanningConfiguration:
         ScanOnPush: true
       LifecyclePolicy:
-        LifecyclePolicyText: |
-          {
-            "rules": [
-              {
-                "rulePriority": 1,
-                "description": "Expire untagged images only",
-                "selection": {
-                  "tagStatus": "untagged",
-                  "countType": "sinceImagePushed",
-                  "countUnit": "days",
-                  "countNumber": 14
-                },
-                "action": { "type": "expire" }
-              }
-            ]
-          }
+        LifecyclePolicyText: '{"rules":[{"rulePriority":1,"description":"Expire untagged images only","selection":{"tagStatus":"untagged","countType":"sinceImagePushed","countUnit":"days","countNumber":14},"action":{"type":"expire"}}]}'
       Tags:
         - Key: easier:managed
           Value: "true"
         - Key: easier:env-id
           Value: !Ref EnvId
 
-  # 4. Zero-NAT Lite-Proxy VPC (RFC-001 §3 Preset 1)
   EnvVpc:
     Type: AWS::EC2::VPC
     Properties:
@@ -355,7 +306,6 @@ Resources:
       SubnetId: !Ref PrivateSubnetB
       RouteTableId: !Ref PrivateRouteTable
 
-  # Free S3 Gateway VPC Endpoint ($0/mo) so private subnets reach S3 with zero NAT Gateway
   S3GatewayEndpoint:
     Type: AWS::EC2::VPCEndpoint
     Properties:
@@ -366,7 +316,6 @@ Resources:
         - !Ref PrivateRouteTable
         - !Ref PublicRouteTable
 
-  # Security Groups
   IapSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
@@ -399,18 +348,16 @@ Resources:
           ToPort: 2049
           SourceSecurityGroupId: !Ref AppComputeSecurityGroup
 
-  # 5. Encrypted Amazon EFS (Elastic Throughput — $0 idle, per-app POSIX Access Points)
   EnvEfsFileSystem:
     Type: AWS::EFS::FileSystem
     Properties:
       Encrypted: true
       KmsKeyId: !GetAtt EnvKmsKey.Arn
       ThroughputMode: elastic
-      # Daily AWS Backup (default plan, 35-day retention).
+      # Daily, 35 days.
       BackupPolicy:
         Status: ENABLED
-      # Phase B: no Allow. Clients need an identity policy (each app's task role: its own access point only), must
-      # mount through an access point, and must use TLS; anonymous mounts are refused.
+      # No Allow: clients need an identity policy (an app's task role: its own access point), an access point and TLS.
       FileSystemPolicy:
         Version: "2012-10-17"
         Statement:
@@ -459,7 +406,6 @@ Resources:
       SecurityGroups:
         - !Ref EfsSecurityGroup
 
-  # 6. ECS Cluster & Log Group
   EnvEcsCluster:
     Type: AWS::ECS::Cluster
     Properties:
@@ -485,7 +431,7 @@ Resources:
       LogGroupName: !Sub "/easier/${EnvId}/builds"
       RetentionInDays: 14
 
-  # 6c. Container apps (SQLite apps on ECS Fargate + EFS): service discovery for the IAP, and the shared execution role.
+  # Container apps (SQLite on ECS + EFS).
   AppServiceNamespace:
     Type: AWS::ServiceDiscovery::PrivateDnsNamespace
     Properties:
@@ -543,7 +489,6 @@ Resources:
         - Key: easier:env-id
           Value: !Ref EnvId
 
-  # 6a. Ephemeral ARM64 CodeBuild Project ($0 idle, isolated per build, zero access to prod secrets)
   CodeBuildServiceRole:
     Type: AWS::IAM::Role
     Properties:
@@ -623,10 +568,8 @@ Resources:
             Value: !Sub "${RuntimeShimEcrRepository.RepositoryUri}:runtime-shim-${RuntimeShimVersion}"
       Source:
         Type: NO_SOURCE
-        # Base images come from the public ECR mirror of Docker's official images (no Docker Hub rate limits). Bun has
-        # no official image there, so the Bun/Node fallback installs a pinned bun from npm on the official Node image.
-        # Every image (generated or the app's own Dockerfile) is then wrapped so the runtime shim starts the app and
-        # redacts its secrets from its logs; the Lambda Web Adapter extension is untouched by the wrapper.
+        # Base images: public ECR mirror of Docker's official images (bun via npm on Node). Every image is then wrapped
+        # by the runtime shim; the Lambda Web Adapter extension is untouched.
         BuildSpec: |
           version: 0.2
           phases:
@@ -745,7 +688,7 @@ Resources:
               commands:
                 - docker push "${ECR_URI}:${APP_ID}-${RELEASE_ID}"
 
-  # 6b. Optional ALB + ARM64 ECS Fargate Service for easier-iap (enabled when IapImageUri is provided)
+  # IAP (when IapImageUri is set)
   AlbSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Condition: DeployIapService
@@ -1014,7 +957,6 @@ Resources:
           ContainerPort: 8080
           TargetGroupArn: !Ref IapTargetGroup
 
-  # 7. Per-App ABAC IAM Permissions Boundary (RFC-001 §2.2)
   AppPermissionsBoundary:
     Type: AWS::IAM::ManagedPolicy
     Properties:
@@ -1062,7 +1004,7 @@ Resources:
               - logs:CreateLogStream
               - logs:PutLogEvents
             Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/easier/${EnvId}/apps/${!aws:PrincipalTag/easier-app-id}:*"
-          # Container apps' task roles narrow this to their own access point; ClientRootAccess is never granted.
+          # Task roles narrow this to their own access point; never ClientRootAccess.
           - Sid: AppEfsClientViaAccessPoint
             Effect: Allow
             Action:
@@ -1081,7 +1023,6 @@ Resources:
               - "lambda:*"
             Resource: "*"
 
-  # 8. Least-Privilege Cross-Account Control Plane Role (RFC-001 §2.1)
   ControlPlaneRole:
     Type: AWS::IAM::Role
     Properties:
@@ -1140,7 +1081,6 @@ Resources:
                   - ecr:GetDownloadUrlForLayer
                   - ecr:GetRepositoryPolicy
                 Resource: !GetAtt AppsEcrRepository.Arn
-              # The end of a failed build's log, shown to the app's editors.
               - Sid: ReadBuildLogs
                 Effect: Allow
                 Action:
@@ -1191,7 +1131,7 @@ Resources:
                     aws:TagKeys:
                       - easier-app-id
                       - easier:managed
-              # Container apps. ...IfExists: a desired-count-only UpdateService (and DescribeServices) carry none of these.
+              # Container apps. ...IfExists: desired-count-only UpdateService and DescribeServices carry none of these.
               - Sid: RegisterAppTaskDefinitions
                 Effect: Allow
                 Action:
@@ -1201,7 +1141,7 @@ Resources:
                   "Null":
                     aws:RequestTag/easier-app-id: "false"
                   NumericLessThanEquals:
-                    ecs:task-cpu: "256"
+                    ecs:task-cpu: "1024"
                     ecs:task-memory: "2048"
                   BoolIfExists:
                     ecs:privileged: "false"
@@ -1216,7 +1156,7 @@ Resources:
                   ArnEquals:
                     ecs:cluster: !GetAtt EnvEcsCluster.Arn
                   NumericLessThanEqualsIfExists:
-                    ecs:task-cpu: "256"
+                    ecs:task-cpu: "1024"
                     ecs:task-memory: "2048"
                   BoolIfExists:
                     ecs:enable-execute-command: "false"
@@ -1292,17 +1232,29 @@ Resources:
                 Resource:
                   - !GetAtt EnvEfsFileSystem.Arn
                   - !Sub "arn:aws:elasticfilesystem:${AWS::Region}:${AWS::AccountId}:access-point/*"
-              - Sid: ManageAppDiscoveryServices
+              - Sid: CreateAppDiscoveryServices
                 Effect: Allow
-                Action:
-                  - servicediscovery:CreateService
-                  - servicediscovery:GetService
-                  - servicediscovery:TagResource
+                Action: servicediscovery:CreateService
                 Resource: "*"
                 Condition:
                   StringEquals:
                     servicediscovery:NamespaceArn: !GetAtt AppServiceNamespace.Arn
-              # Container apps' log tail (diagnostics of a failed start), shown to the app's editors.
+              - Sid: TagAppDiscoveryServices
+                Effect: Allow
+                Action: servicediscovery:TagResource
+                Resource: "*"
+                Condition:
+                  "Null":
+                    aws:RequestTag/easier-app-id: "false"
+                  ForAllValues:StringEquals:
+                    aws:TagKeys: [easier-app-id, "easier:managed"]
+              - Sid: ReadAppDiscoveryServices
+                Effect: Allow
+                Action: servicediscovery:GetService
+                Resource: !Sub "arn:aws:servicediscovery:${AWS::Region}:${AWS::AccountId}:service/*"
+                Condition:
+                  "Null":
+                    aws:ResourceTag/easier-app-id: "false"
               - Sid: ReadAppLogs
                 Effect: Allow
                 Action:
@@ -1349,7 +1301,6 @@ Outputs:
     Value: !Ref EnvEfsFileSystem
   EcsClusterName:
     Value: !Ref EnvEcsCluster
-  # Control-plane parameters for container apps (ContainerRuntime=ecs).
   PublicSubnetIds:
     Value: !Join [",", [!Ref PublicSubnetA, !Ref PublicSubnetB]]
   AppComputeSecurityGroupId:

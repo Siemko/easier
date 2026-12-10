@@ -16,6 +16,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -71,8 +72,13 @@ func runProxy() int {
 		defer cancel()
 		_ = srv.Shutdown(shutdownCtx)
 	}()
-	fmt.Fprintf(os.Stderr, "runtime-shim %s proxy: listening on %s for app %s, forwarding to %s\n", Version, addr, cfg.AppID, cfg.Upstream)
-	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "runtime-shim proxy: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(os.Stderr, "runtime-shim %s proxy: listening on %s for app %s, forwarding to %s\n", Version, ln.Addr(), cfg.AppID, cfg.Upstream)
+	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		fmt.Fprintf(os.Stderr, "runtime-shim proxy: %v\n", err)
 		return 1
 	}

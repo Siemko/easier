@@ -147,11 +147,15 @@ export class FakeEcs implements ContainerAws {
     return { serviceArn: `arn:aws:ecs:eu-west-1:123456789012:service/easier-test-env/${input.serviceName}` };
   }
 
-  async updateService(input: Parameters<ContainerAws["updateService"]>[0], fence: Fence): Promise<void> {
+  async updateService(
+    input: Parameters<ContainerAws["updateService"]>[0],
+    fence: Fence,
+  ): Promise<{ readonly deploymentId: string }> {
     await fence();
     this.maybeFail("updateService");
     this.applyUpdate(input);
     await this.hooks.get("updateService")?.();
+    return { deploymentId: this.services.get(input.serviceName)!.deployment.id };
   }
 
   /** UpdateService as ECS applies it (also used by tests to play a stale writer behind the control plane's back). */
@@ -556,6 +560,11 @@ export async function containerHarness(options: HarnessOptions) {
     }
     return service(id);
   };
+  /** Moves past the grace period of a fresh capacity reservation, and takes one round. */
+  const afterGrace = async () => {
+    clock.now += 2 * 60_000;
+    await rounds(1);
+  };
   /** A SQLite deploy whose build succeeds, rolled out until settled. Returns the release id. */
   const deployLive = async (files?: Record<string, string>, id = appId, as = api) => {
     const { res, body } = await deploy(files, id, as);
@@ -594,6 +603,7 @@ export async function containerHarness(options: HarnessOptions) {
     reconcile,
     rounds,
     settle,
+    afterGrace,
     service,
     app,
     route,

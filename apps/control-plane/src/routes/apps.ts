@@ -3,7 +3,10 @@ import type { AppContext, AppRouter } from "../http/context.ts";
 import { jsonResponse } from "../http/respond.ts";
 import type { ContainerServiceRecord, ReleaseRecord } from "../store/index.ts";
 
-/** A container app's runtime as the status API reports it; logs (which can quote data) only for editors. */
+/**
+ * A container app's runtime as the status API reports it; its error, diagnostics and log tail (they can quote app
+ * data) only for editors.
+ */
 function containerRuntimeStatus(
   row: ContainerServiceRecord,
   releases: readonly ReleaseRecord[],
@@ -21,7 +24,7 @@ function containerRuntimeStatus(
     state: row.state,
     phase: row.phase,
     pending_op: row.next_op_kind || (row.phase === "stopping" || row.phase === "starting" ? row.op_kind : null),
-    last_error: row.last_error || null,
+    last_error: canEdit ? row.last_error || null : null,
     diagnostics: canEdit ? diagnostics : null,
     log_tail: canEdit ? row.log_tail || null : null,
     serving_release: serving ? { id: serving.id, seq_num: Number(serving.seq_num) } : null,
@@ -33,10 +36,7 @@ export function registerAppRoutes(router: AppRouter, ctx: AppContext): void {
   const { store, sse } = ctx;
 
   router.get("/v1/apps", "session", async ({ session }) => {
-    const apps = (await store.apps.listForUser(session.user)).map(({ container_token: _, ...a }) => ({
-      ...a,
-      url: ctx.appUrl(a.hostname),
-    }));
+    const apps = (await store.apps.listForUser(session.user)).map((a) => ctx.appView(a));
     return jsonResponse({ apps });
   });
 
@@ -62,10 +62,8 @@ export function registerAppRoutes(router: AppRouter, ctx: AppContext): void {
     // Build logs can quote source lines, so only editors see them.
     const canEdit = await store.apps.canEdit(app, session.user);
     const releases = await store.releases.list(app.id);
-    // The serving token is the IAP's business.
-    const { container_token: _, ...appFields } = app;
     return jsonResponse({
-      app: { ...appFields, url: ctx.appUrl(app.hostname) },
+      app: ctx.appView(app),
       grants: await store.apps.grants(app.id),
       releases,
       // Build of the latest release (null when it needed none); the deploy is live once it has succeeded.
@@ -96,7 +94,7 @@ export function registerAppRoutes(router: AppRouter, ctx: AppContext): void {
     if (typeof body?.slug !== "string" || !body.slug.trim()) return jsonResponse({ error: "slug required" }, 400);
     const renamed = await store.apps.rename(app.id, body.slug, session.user);
     sse.broadcast({ type: "route.upsert", route: store.dataplane.routeRecord(renamed) }, renamed.env_id);
-    return jsonResponse({ app: { ...renamed, url: ctx.appUrl(renamed.hostname) } });
+    return jsonResponse({ app: ctx.appView(renamed) });
   });
 
   router.delete("/v1/apps/:id", "session", async ({ params, session }) => {
@@ -104,8 +102,13 @@ export function registerAppRoutes(router: AppRouter, ctx: AppContext): void {
     const app = await ctx.loadApp(params["id"]!, session, "view");
     if (app instanceof Response) return app;
     if (app.owner_user_id !== session.user.id) return jsonResponse({ error: "only_owner_can_delete" }, 403);
-    await store.apps.delete(app.id, session.user);
-    await ctx.containerRuntime?.stopApp(app.id, session.user);
+    const containers = ctx.containerRuntime;
+    // The app's state and its task's stop commit together.
+    await store.db.transaction(async (tx) => {
+      await store.apps.delete(app.id, session.user, tx);
+      await containers?.stopAppInTx(tx, app.id, session.user);
+    });
+    containers?.kick();
     sse.broadcast({ type: "route.delete", app_id: app.id }, app.env_id);
     return jsonResponse({ ok: true, deleted_app_id: app.id });
   });
@@ -121,11 +124,16 @@ export function registerAppRoutes(router: AppRouter, ctx: AppContext): void {
       const containers = ctx.containerRuntime;
       // A container app needs its capacity slot back before it may run again (409 otherwise).
       const restart = action === "resume" && app.state === "quarantined" && (await containers?.prepareResume(app));
-      const updated = await store.apps.setState(app.id, nextState, session.user.email, session.actorType);
-      if (action === "quarantine") await containers?.stopApp(app.id, session.user);
-      if (restart) await containers!.resume(updated, session.user);
+      // The app's state and its task's stop (or restart) commit together.
+      const updated = await store.db.transaction(async (tx) => {
+        const next = await store.apps.setState(app.id, nextState, session.user.email, session.actorType, tx);
+        if (action === "quarantine") await containers?.stopAppInTx(tx, app.id, session.user);
+        if (restart) await containers!.resumeInTx(tx, next, session.user);
+        return next;
+      });
+      containers?.kick();
       sse.broadcast({ type: "app.state", app_id: updated.id, state: updated.state }, updated.env_id);
-      return jsonResponse({ app: { ...updated, url: ctx.appUrl(updated.hostname) } });
+      return jsonResponse({ app: ctx.appView(updated) });
     });
   }
 }

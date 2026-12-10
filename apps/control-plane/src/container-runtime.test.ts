@@ -57,7 +57,7 @@ describe("ContainerRuntime", () => {
     expect(h.ecs.calls).toEqual([
       `Register arn:aws:ecs:eu-west-1:123456789012:task-definition/${name}:1`,
       `CreateService ${name} desired=0`,
-      `UpdateService ${name} td=1 desired=1`,
+      `UpdateService ${name} td=1 desired=1 force`,
     ]);
     const row = await h.service();
     expect(row.phase).toBe("starting");
@@ -115,7 +115,7 @@ describe("ContainerRuntime", () => {
 
     await h.rounds(2);
     // The old task stopped (two ECS scheduler rounds: STOPPING, then STOPPED), then the start.
-    expect(h.ecs.calls.at(-1)).toBe(`UpdateService ${name} td=2 desired=1`);
+    expect(h.ecs.calls.at(-1)).toBe(`UpdateService ${name} td=2 desired=1 force`);
     await h.settle();
     expect((await h.app()).active_release_id).toBe(release2);
     const after = await tokens(h);
@@ -203,7 +203,9 @@ describe("ContainerRuntime", () => {
     expect(row.phase).toBe("idle");
     expect(row.state).toBe("failed");
     expect(row.last_error).toContain("ResourceInitializationError");
-    expect(row.capacity_reserved).toBe(0);
+    await h.afterGrace();
+    const settledRow = await h.service();
+    expect(settledRow.capacity_reserved).toBe(0);
     expect((await h.ecs.describeService(await h.serviceName()))!.desiredCount).toBe(0);
     expect((await h.app()).active_release_id).toBe("");
   });
@@ -229,7 +231,9 @@ describe("ContainerRuntime", () => {
     h.ecs.addTask(name, { ...stopped, stopCode: "TaskFailedToStart", stoppedReason: "Task failed to start" });
     h.clock.now += 5_000;
     await h.reconcile();
-    expect((await h.store.builds.get(release2))!.error).toContain("exited twice");
+    expect((await h.store.builds.get(release2))!.error).toContain(
+      "stopped twice while starting; the app must listen on $PORT (8080)",
+    );
   });
 
   test("starting: rolloutState FAILED fails the deploy (never a concurrent change)", async () => {
@@ -582,7 +586,9 @@ describe("ContainerRuntime", () => {
     expect((await h.store.builds.get(release2))!.status).toBe("failed");
     const row = await h.service();
     expect(row.phase).toBe("idle");
-    expect(row.capacity_reserved).toBe(0);
+    await h.afterGrace();
+    const settledRow = await h.service();
+    expect(settledRow.capacity_reserved).toBe(0);
     expect((await h.ecs.describeService(name))!.desiredCount).toBe(0);
   });
 
@@ -605,6 +611,7 @@ describe("ContainerRuntime", () => {
     h.ecs.ignoreStopTask = false;
     h.clock.now += 6 * 60_000;
     await h.settle(apps[0]);
+    await h.afterGrace();
     expect((await h.service(apps[0])).capacity_reserved).toBe(0);
     expect((await h.deploy(undefined, fourth)).res.status).toBe(202);
 
@@ -629,6 +636,7 @@ describe("ContainerRuntime", () => {
     const releaseId = await h.deployLive();
     expect((await h.api("POST", `/v1/apps/${h.appId}/quarantine`)).status).toBe(200);
     await h.settle();
+    await h.afterGrace();
     expect((await h.service()).capacity_reserved).toBe(0);
     expect((await h.api("POST", `/v1/apps/${h.appId}/resume`)).status).toBe(200);
     expect((await h.service()).capacity_reserved).toBe(1);
@@ -643,6 +651,7 @@ describe("ContainerRuntime", () => {
     await h.deployLive();
     expect((await h.api("DELETE", `/v1/apps/${h.appId}`)).status).toBe(200);
     await h.settle();
+    await h.afterGrace();
     const row = await h.service();
     expect([row.phase, row.capacity_reserved, row.desired_count]).toEqual(["idle", 0, 0]);
     expect(h.ecs.running(await h.serviceName())).toHaveLength(0);
@@ -656,6 +665,7 @@ describe("ContainerRuntime", () => {
     expect((await h.app()).runtime_tier).toBe("static");
     expect((await h.service()).op_kind).toBe("stop");
     await h.settle();
+    await h.afterGrace();
     const row = await h.service();
     expect([row.phase, row.capacity_reserved, row.desired_count]).toEqual(["idle", 0, 0]);
     expect(h.ecs.running(await h.serviceName())).toHaveLength(0);
@@ -667,6 +677,7 @@ describe("ContainerRuntime", () => {
     const release1 = await h.deployLive();
     await h.deploy({ "index.html": "<h1>static</h1>" });
     await h.settle();
+    await h.afterGrace();
     expect((await h.service()).capacity_reserved).toBe(0);
     const res = await h.api("POST", `/v1/apps/${h.appId}/rollback`, { release_id: release1 });
     expect(res.status).toBe(202);
@@ -845,6 +856,228 @@ describe("ContainerRuntime", () => {
     await h.reconcile();
     expect(h.ecs.calls).toHaveLength(1); // the registration, then nothing
     expect((await h.service()).phase).toBe("idle");
+  });
+
+  // Council round 1 (GPT's reproduction): a late stale write while the app is stopped must not run it indefinitely.
+  test("idle: a late stale write that starts the app is undone and reported (back through confirmed STOPPED)", async () => {
+    const h = await harness();
+    await h.deployLive();
+    expect((await h.api("POST", `/v1/apps/${h.appId}/quarantine`)).status).toBe(200);
+    await h.settle();
+    await h.afterGrace();
+    expect((await h.service()).capacity_reserved).toBe(0);
+    const name = await h.serviceName();
+
+    // A control-plane task that lost its lease long ago finally sends its UpdateService.
+    h.ecs.applyUpdate({ serviceName: name, desiredCount: 1 });
+    h.ecs.advance();
+    h.ecs.advance();
+    expect(h.ecs.running(name)).toHaveLength(1);
+    h.clock.now += 60_000;
+    await h.reconcile();
+    expect(h.ecs.calls.slice(-2)).toEqual([`UpdateService ${name} desired=0`, expect.stringMatching(/^StopTask /)]);
+    let row = await h.service();
+    expect(row.last_error).toContain("meant to be stopped");
+    await h.settle();
+    row = await h.service();
+    expect([row.phase, row.desired_count, row.capacity_reserved]).toEqual(["idle", 0, 0]);
+    expect(h.ecs.running(name)).toHaveLength(0);
+    // And it stays stopped.
+    await h.rounds(10, 30_000);
+    expect(h.ecs.running(name)).toHaveLength(0);
+  });
+
+  test("starting: drift goes back through confirmed STOPPED instead of being overwritten in place", async () => {
+    const h = await harness();
+    await h.deployLive();
+    const name = await h.serviceName();
+    const oldArn = [...h.ecs.taskDefs.keys()][0]!;
+    await built(h);
+    await h.rounds(2);
+    let row = await h.service();
+    expect(row.phase).toBe("starting");
+    expect(row.deployment_id).not.toBe("");
+
+    // A stale writer puts the old revision back while the new one starts.
+    h.ecs.applyUpdate({ serviceName: name, taskDefinitionArn: oldArn });
+    h.ecs.advance();
+    const before = h.ecs.calls.length;
+    h.clock.now += 5_000;
+    await h.reconcile();
+    row = await h.service();
+    expect(row.phase).toBe("stopping");
+    expect(h.ecs.calls.slice(before)).toEqual([`UpdateService ${name} desired=0`]);
+    await h.settle();
+    const now = await tokens(h);
+    expect(now.route).toBe(now.task);
+    expect(h.ecs.revision(h.ecs.running(name)[0]!.taskDefinitionArn).releaseId).toBe((await h.app()).active_release_id);
+  });
+
+  // Council round 1 (GPT's reproduction): a FAILED deployment must not block the retry.
+  test("an older FAILED deployment doesn't fail the retry: the forced deployment is issued first and judged alone", async () => {
+    const h = await harness();
+    const releaseId = await h.deployLive();
+    const name = await h.serviceName();
+    h.ecs.behaviour.set(releaseId, "unhealthy");
+    const task = h.ecs.running(name)[0]!;
+    Object.assign(task, {
+      lastStatus: "STOPPED",
+      desiredStatus: "STOPPED",
+      stopCode: "EssentialContainerExited",
+      exitCode: 1,
+    });
+    await h.rounds(2, 30_000);
+    h.clock.now += 10 * 60_000;
+    await h.reconcile();
+    expect((await h.service()).phase).toBe("failed");
+    // ECS's circuit breaker marked the deployment FAILED, late (after every task it created).
+    const svc = h.ecs.services.get(name)!;
+    svc.deployment.rolloutState = "FAILED";
+    svc.deployment.updatedAt = h.clock.now + 60_000;
+    const failedDeployment = svc.deployment.id;
+
+    h.ecs.behaviour.set(releaseId, "healthy");
+    h.clock.now += 2 * 60_000;
+    await h.settle();
+    const row = await h.service();
+    expect(row.state).toBe("running");
+    expect(row.deployment_id).not.toBe(failedDeployment);
+    expect(h.ecs.calls.filter((c) => c.endsWith("force")).length).toBeGreaterThanOrEqual(2);
+  });
+
+  // Council round 1 (GPT's reproduction): quarantine must survive a crash between the two writes.
+  test("quarantine commits the app's state and the stop together; the loop also derives the stop from the state", async () => {
+    const h = await harness();
+    await h.deployLive();
+    const name = await h.serviceName();
+    // The stop can't be recorded: the state change rolls back with it.
+    const preempt = h.store.containerServices.preemptStop.bind(h.store.containerServices);
+    h.store.containerServices.preemptStop = async () => {
+      throw new Error("database went away");
+    };
+    expect((await h.api("POST", `/v1/apps/${h.appId}/quarantine`)).status).toBe(500);
+    expect((await h.app()).state).toBe("active");
+    h.store.containerServices.preemptStop = preempt;
+
+    // A state change that reached the database without its stop (e.g. written by an older control plane).
+    await h.store.apps.setState(h.appId, "quarantined");
+    expect((await h.service()).desired_count).toBe(1);
+    h.clock.now += 30_000; // the steady app's next pass
+    await h.settle();
+    const row = await h.service();
+    expect([row.phase, row.desired_count, row.op_kind]).toEqual(["idle", 0, "stop"]);
+    expect(h.ecs.running(name)).toHaveLength(0);
+  });
+
+  test("deleting an app commits the deletion and the stop together", async () => {
+    const h = await harness();
+    await h.deployLive();
+    expect((await h.api("DELETE", `/v1/apps/${h.appId}`)).status).toBe(200);
+    const row = await h.service();
+    expect([row.op_kind, row.desired_count]).toEqual(["stop", 0]);
+  });
+
+  test("a fresh reservation is in use before its build row exists (no release in between)", async () => {
+    const h = await harness();
+    await h.runtime.reserveCapacity(await h.app());
+    // The loop runs before the deploy creates its build row.
+    await h.rounds(3);
+    expect((await h.service()).capacity_reserved).toBe(1);
+    await h.afterGrace();
+    expect((await h.service()).capacity_reserved).toBe(0);
+  });
+
+  test("health-check failure stops count for fast-fail, with a hint about $PORT", async () => {
+    const h = await harness();
+    await h.deployLive();
+    const name = await h.serviceName();
+    const release2 = await built(h);
+    h.ecs.behaviour.set(release2, "unhealthy");
+    await h.rounds(3);
+    const row = await h.service();
+    expect(row.phase).toBe("starting");
+    const target = (await h.store.containerServices.getTaskDef(row.target_task_def_id))!.arn!;
+    for (let i = 0; i < 2; i++) {
+      h.ecs.addTask(name, {
+        taskDefinitionArn: target,
+        lastStatus: "STOPPED",
+        desiredStatus: "STOPPED",
+        healthStatus: "UNHEALTHY",
+        stopCode: "ServiceSchedulerInitiated",
+        stoppedReason: "Task failed container health checks",
+      });
+    }
+    h.clock.now += 5_000;
+    await h.reconcile();
+    expect((await h.store.builds.get(release2))!.error).toContain(
+      "failed its health checks twice while starting; the app must listen on $PORT (8080)",
+    );
+  });
+
+  test("the task size follows resources.memory (valid Fargate combinations)", async () => {
+    const h = await harness();
+    const sizes: Array<[string | null, number, number]> = [
+      [null, 256, 512],
+      ["512mb", 256, 512],
+      ["1gb", 512, 1024],
+      ["2gb", 1024, 2048],
+    ];
+    for (const [memory, cpu, memoryMiB] of sizes) {
+      const files: Record<string, string> = { "server.ts": SQLITE_SERVER };
+      if (memory) files["easier.toml"] = `[resources]\nmemory = "${memory}"\n`;
+      await h.deployLive(files);
+      const td = h.ecs.taskDefs.get([...h.ecs.taskDefs.keys()].at(-1)!)!;
+      expect([memory, td.cpu, td.memoryMiB]).toEqual([memory, cpu, memoryMiB]);
+    }
+  });
+
+  test("the Lambda runtime never times out a container rollout waiting behind another op", async () => {
+    const h = await harness();
+    await h.deployLive();
+    await h.store.containerServices.setHold(h.appId, true);
+    await h.settle();
+    const release2 = await built(h);
+    await h.reconcile();
+    expect((await h.store.builds.get(release2))!.status).toBe("deploying");
+    await h.store.db.run(
+      "UPDATE release_builds SET updated_at = ?, created_at = ? WHERE release_id = ?",
+      "2000-01-01T00:00:00.000Z",
+      "2000-01-01T00:00:00.000Z",
+      release2,
+    );
+    await h.lambda.tick();
+    await h.lambda.idle();
+    expect((await h.store.builds.get(release2))!.status).toBe("deploying");
+  });
+
+  test("no API payload carries the serving token; the runtime's error is for editors only", async () => {
+    const h = await harness();
+    const release1 = await h.deployLive();
+    await h.deployLive();
+    expect((await h.app()).container_token).not.toBe("");
+    const responses = [
+      await h.api("GET", "/v1/apps"),
+      await h.api("GET", `/v1/apps/${h.appId}/status`),
+      await h.api("PATCH", `/v1/apps/${h.appId}`, { slug: "renamed-sqlite-app" }),
+      await h.api("POST", `/v1/apps/${h.appId}/rollback`, { release_id: release1 }),
+      await h.api("POST", `/v1/apps/${h.appId}/quarantine`),
+      await h.api("POST", `/v1/apps/${h.appId}/resume`),
+    ];
+    for (const res of responses) {
+      const text = await res.text();
+      expect([res.status, text.includes("container_token")]).toEqual([res.status, false]);
+      expect(res.status).toBeLessThan(300);
+    }
+
+    await h.store.containerServices.patch(h.store.db, h.appId, {
+      last_error: "Deploy of release #3 failed: secret-ish",
+    });
+    const shared = await h.api("PUT", `/v1/apps/${h.appId}/shares`, { grant: { email: "bob@acme.com", role: "user" } });
+    expect(shared.status).toBe(200);
+    const bob = await h.login("bob@acme.com");
+    const asViewer = (await (await bob("GET", `/v1/apps/${h.appId}/status`)).json()) as Record<string, any>;
+    expect(asViewer["runtime"].last_error).toBeNull();
+    expect((await h.status())["runtime"].last_error).toContain("secret-ish");
   });
 
   test("the allowlist decides who may deploy SQLite apps: empty is nobody, `*` everyone", async () => {

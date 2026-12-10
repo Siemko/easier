@@ -433,9 +433,15 @@ export class LambdaRuntime {
     const minutes = Math.round(this.buildTimeoutMs / 60_000);
     const cutoff = new Date(Date.now() - this.buildTimeoutMs).toISOString();
     for (const build of await this.store.builds.stuck(cutoff)) {
+      // A container rollout has its own deadlines (and may wait for the op ahead of it): never timed out here.
+      if (build.status === "deploying" && (await this.isContainerRelease(build))) continue;
       const failed = await this.failBuild(build, [build.status], `Build timed out after ${minutes} minutes`);
       if (failed && build.status !== "deploying" && build.build_id) await this.stopBuilds([build.build_id]);
     }
+  }
+
+  private async isContainerRelease(build: BuildRecord): Promise<boolean> {
+    return (await this.store.releases.get(build.app_id, build.release_id))?.runtime_tier === "container";
   }
 
   private async pollBuilds(): Promise<void> {
