@@ -22,7 +22,10 @@ beforeAll(async () => {
     storageDir: join(dir, "storage"),
     appDomain: "localhost",
   });
-  handle = createControlPlaneHandler(store, new IapSseHub(), { iapPort: 8080, webOrigin: "http://localhost:3000" });
+  handle = createControlPlaneHandler(store, new IapSseHub(store.db), {
+    iapPort: 8080,
+    webOrigin: "http://localhost:3000",
+  });
   const login = await handle(
     new Request(`${BASE}/v1/auth/login`, { method: "POST", body: JSON.stringify({ email: "alice@acme.com" }) }),
   );

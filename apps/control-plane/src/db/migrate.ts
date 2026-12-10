@@ -167,6 +167,17 @@ export async function migrate(db: DbAdapter, options: { readonly defaultEnvId: s
     );
   `);
 
+  // Outbox of IAP sync events, polled by every control-plane process (see sse.ts).
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS iap_events (
+      seq ${db.kind === "postgres" ? "BIGSERIAL PRIMARY KEY" : "INTEGER PRIMARY KEY AUTOINCREMENT"},
+      env_id TEXT NOT NULL,
+      event_json TEXT NOT NULL,
+      created_at BIGINT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS iap_events_created_at_idx ON iap_events (created_at);
+  `);
+
   await ensureColumn(db, "apps", "env_schema_json", "TEXT");
   await ensureColumn(db, "apps", "env_config_json", "TEXT NOT NULL DEFAULT '{}'");
   await ensureColumn(db, "apps", "env_keys_set_json", "TEXT NOT NULL DEFAULT '[]'");

@@ -24,10 +24,11 @@ if (import.meta.main) {
     defaultEnvId: process.env["EASIER_DEFAULT_ENV_ID"] ?? "local",
     s3Bucket,
   });
-  const sse = new IapSseHub();
+  const sse = new IapSseHub(store.db);
+  await sse.start();
   const handler = createControlPlaneHandler(store, sse, { iapPort, webOrigin });
 
-  Bun.serve({
+  const server = Bun.serve({
     port,
     fetch: handler,
     idleTimeout: 255,
@@ -36,4 +37,23 @@ if (import.meta.main) {
   console.log(
     `easier control-plane listening on http://localhost:${port} (db=${store.db.kind}, storage=${store.storageDir}, control_docs=${s3Bucket ? `s3://${s3Bucket}/control` : "fs"})`,
   );
+
+  let shuttingDown = false;
+  const shutdown = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`easier control-plane received ${signal}, shutting down`);
+    try {
+      // Closing the IAP streams first makes them reconnect right away, to a task that is not draining.
+      await sse.stop();
+      const drained = await Promise.race([server.stop().then(() => true), Bun.sleep(10_000).then(() => false)]);
+      if (!drained) await server.stop(true);
+    } catch (err) {
+      console.error("[shutdown] error while stopping:", err);
+    } finally {
+      process.exit(0);
+    }
+  };
+  process.on("SIGTERM", () => void shutdown("SIGTERM"));
+  process.on("SIGINT", () => void shutdown("SIGINT"));
 }

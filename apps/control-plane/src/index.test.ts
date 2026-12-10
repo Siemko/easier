@@ -16,7 +16,7 @@ async function makeTestHarness() {
     storageDir: join(dir, "storage"),
     appDomain: "localhost",
   });
-  const sse = new IapSseHub();
+  const sse = new IapSseHub(store.db);
   const handle = createControlPlaneHandler(store, sse, {
     iapPort: 8080,
     webOrigin: "http://localhost:3000",
@@ -447,7 +447,7 @@ describe("@easier/control-plane", () => {
     const broadcast = sse.broadcast.bind(sse);
     sse.broadcast = (event, envId) => {
       events.push({ event, envId });
-      broadcast(event, envId);
+      return broadcast(event, envId);
     };
     try {
       const token = await loginAs(handle, "alice@acme.com");
@@ -518,7 +518,10 @@ describe("@easier/control-plane", () => {
   });
 
   test("SSE subscribers registered during snapshot load still receive concurrent broadcasts", async () => {
-    const sse = new IapSseHub();
+    const dir = mkdtempSync(join(tmpdir(), "easier-cp-sse-test-"));
+    const store = await ControlPlaneStore.open({ dbPath: ":memory:", storageDir: join(dir, "storage") });
+    const sse = new IapSseHub(store.db);
+    await sse.poll();
     let release!: () => void;
     const gate = new Promise<void>((r) => (release = r));
     const res = sse.subscribe("env-a", async () => {
@@ -527,8 +530,9 @@ describe("@easier/control-plane", () => {
     });
     const reader = res.body!.getReader();
     await Bun.sleep(0);
-    sse.broadcast({ type: "route.delete", app_id: "app_1" }, "env-a");
-    sse.broadcast({ type: "route.delete", app_id: "app_other" }, "env-b");
+    await sse.broadcast({ type: "route.delete", app_id: "app_1" }, "env-a");
+    await sse.broadcast({ type: "route.delete", app_id: "app_other" }, "env-b");
+    await sse.poll();
     release();
     const decoder = new TextDecoder();
     let text = "";
@@ -540,5 +544,7 @@ describe("@easier/control-plane", () => {
     expect(text.indexOf("event: snapshot")).toBeLessThan(text.indexOf("event: route.delete"));
     expect(text).toContain("app_1");
     expect(text).not.toContain("app_other");
+    expect(text).toMatch(/id: \d+\nevent: route.delete/);
+    rmSync(dir, { recursive: true, force: true });
   });
 });

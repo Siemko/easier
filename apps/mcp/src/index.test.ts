@@ -25,7 +25,7 @@ async function setupMcpIntegration() {
     storageDir: join(dir, "storage"),
     appDomain: "localhost",
   });
-  const sse = new IapSseHub();
+  const sse = new IapSseHub(store.db);
   const handle = createControlPlaneHandler(store, sse, {
     iapPort: 8080,
     webOrigin: "http://localhost:3000",
