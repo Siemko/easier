@@ -70,16 +70,20 @@ export function registerDataPlaneRoutes(router: AppRouter, { store, sse, contain
     const envId = params["envId"]!;
     const snapshotOnly = url.searchParams.get("oneshot") === "1";
     // An IAP on ECS registers as a member (its activity reports count for sleep decisions) before it gets any route.
-    // In production every IAP runs on ECS and must say which task it is; local development runs without.
+    // In production every IAP runs on ECS and must say which task it is; local development runs without. While sleep
+    // is disabled there is no membership, and the stream keeps its old contract (so an older IAP can still connect).
     const task = req.headers.get("x-easier-iap-task") ?? "";
-    if (!TASK_ARN.test(task)) {
+    if (!membership()) {
+      if (task && !TASK_ARN.test(task))
+        console.warn(`[dataplane] ignoring a malformed X-Easier-Iap-Task: ${task.slice(0, 200)}`);
+    } else if (!TASK_ARN.test(task)) {
       if (production()) return jsonResponse({ error: task ? "invalid_iap_task" : "iap_task_required" }, 400);
       if (task) console.warn(`[dataplane] ignoring a malformed X-Easier-Iap-Task: ${task.slice(0, 200)}`);
     } else if (task.split("/")[1] !== `easier-${envId}`) {
       // The shared token says nothing about the environment: an IAP may only stream (and register) as its own.
       console.warn(`[dataplane] refused the stream of ${task}: its cluster isn't easier-${envId}`);
       return jsonResponse({ error: "iap_task_rejected" }, 403);
-    } else if (membership()) {
+    } else {
       // Serving never waits on AWS: an inconclusive lookup registers the IAP unverified (it blocks sleeps) and streams.
       const verdict = await containerRuntime!.sleep.registerIap(envId, task);
       if (verdict === "rejected") {

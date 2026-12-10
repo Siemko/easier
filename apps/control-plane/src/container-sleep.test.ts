@@ -450,6 +450,7 @@ for (const engine of ["sqlite", "postgres"] as const)
     it("in production an IAP must say which task it is (400 otherwise); development streams without", async () => {
       const h = await harness();
       expect((await stream(h, null)).status).toBe(200);
+      const off = await harness({ sleep: "disabled" });
       const saved = { env: process.env["NODE_ENV"], token: process.env["EASIER_DATAPLANE_TOKEN"] };
       const token = "t".repeat(40);
       process.env["NODE_ENV"] = "production";
@@ -460,6 +461,11 @@ for (const engine of ["sqlite", "postgres"] as const)
         expect(await stream(h, "iap-1", "test-env", auth)).toMatchObject({ status: 400, error: "invalid_iap_task" });
         h.ecs.iapTasks.set(ARN(15), "RUNNING");
         expect((await stream(h, ARN(15), "test-env", auth)).status).toBe(200);
+        // Council round on fa9095d (Sonnet): with sleep disabled (the escape hatch) the stream keeps its old
+        // contract, so an IAP without the header (a rolled-back image) still gets its routes.
+        expect((await stream(off, null, "test-env", auth)).status).toBe(200);
+        expect((await stream(off, "iap-1", "test-env", auth)).status).toBe(200);
+        expect((await stream(off, ARN(15), "wrong-env", auth)).status).toBe(200);
       } finally {
         for (const [key, value] of [
           ["NODE_ENV", saved.env],
