@@ -314,8 +314,11 @@ export class ContainerSleep {
       sleep_blocked_by: row.sleep_blocked_by,
       slept_at: row.slept_at,
       short_idle_since: row.short_idle_since,
+      sleep_mode: row.sleep_mode,
     };
     const next = { ...before };
+    // A real sleep (the route asleep, or a sleep applied under enabled that no wake closed yet) is never reset.
+    const realSleep = row.state === "asleep" || (row.slept_at > 0 && row.sleep_mode === "enabled");
     let wake: { readonly at: number; readonly by: string; readonly cls: string } | null = null;
     let slept: { readonly windowMs: number; readonly idleSince: number } | null = null;
     let detail = "";
@@ -346,6 +349,16 @@ export class ContainerSleep {
         next.short_idle_since = row.phase_started_at;
         detail = `a ${row.op_kind} started it; 10-minute window until a request`;
       }
+      // The app's effective mode changed (shadow ↔ enabled, or its owner joined or left the allowlist) since its
+      // bookkeeping was recorded: the decision starts over under the new mode (a newer report still confirms it). An
+      // open would-be sleep is closed as `mode_change` (not a wake: the success signal leaves it out).
+      const recorded = row.sleep_mode || "shadow";
+      if (!wake && !realSleep && recorded !== mode && (next.slept_at || next.sleep_check_at)) {
+        if (next.slept_at) wake = { at: now, by: "mode_change", cls: "" };
+        next.slept_at = 0;
+        next.sleep_check_at = 0;
+        detail = `mode ${recorded} → ${mode}: starting over`;
+      }
       if (!next.slept_at) {
         if (next.short_idle_since && row.last_request_at > next.short_idle_since) next.short_idle_since = 0;
         if (wake) next.sleep_check_at = 0;
@@ -370,6 +383,8 @@ export class ContainerSleep {
       }
     }
 
+    // Recorded under the current mode, except a real sleep's (kept until a wake closes it).
+    next.sleep_mode = realSleep && next.slept_at ? row.sleep_mode || "enabled" : mode;
     const changed = (Object.keys(next) as (keyof ContainerSleepFields)[]).some((k) => next[k] !== before[k]);
     if (!changed) return;
     if (slept && mode === "enabled") {
@@ -405,7 +420,7 @@ export class ContainerSleep {
     });
     if (!written) return;
     const from = sleepDecision(before);
-    const to = slept ? "would_sleep" : wake ? "would_wake" : sleepDecision(next);
+    const to = slept ? "would_sleep" : wake && wake.by !== "mode_change" ? "would_wake" : sleepDecision(next);
     if (from !== to || detail) {
       this.log(`[container-sleep] ${row.app_id}: ${mode} decision ${from} → ${to}${detail ? ` (${detail})` : ""}`);
     }

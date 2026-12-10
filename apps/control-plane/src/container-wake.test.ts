@@ -691,6 +691,7 @@ for (const engine of ["sqlite", "postgres"] as const)
         sleep_blocked_by: row.sleep_blocked_by,
         slept_at: 0,
         short_idle_since: row.short_idle_since,
+        sleep_mode: row.sleep_mode,
       };
       const next = { ...before, sleep_check_at: 0, slept_at: h.clock.now };
       expect(await h.runtime.applySleep(row, { before, next }, { windowMs: 60 * MINUTE, idleSince: 0 })).toBe(false);
@@ -880,5 +881,114 @@ for (const engine of ["sqlite", "postgres"] as const)
       const woke = JSON.parse((await audits(h, "app.woke")).at(-1)!.metadata_json);
       expect(woke.trigger).toBe("deploy");
       expect(woke.class).toBeUndefined();
+    });
+    // Production canary (cp-v0.1.30): a shadow would-be sleep carried over the switch to enabled; the app never slept.
+    test("a shadow would-be sleep starts over when sleep is enabled, then really sleeps after the confirmation", async () => {
+      const h = await harness({ sleep: "shadow" });
+      await h.deployLive();
+      await registerIap(h);
+      await confirmSleep(h);
+      const shadowSlept = (await h.service()).slept_at;
+      expect(shadowSlept).toBe(h.clock.now);
+      // As written by cp-v0.1.30, before sleep_mode existed.
+      await h.store.db.run("UPDATE container_services SET sleep_mode = '' WHERE app_id = ?", h.appId);
+
+      const enabled = h.newRuntime({ sleep: "enabled" });
+      h.clock.now += 30_000;
+      await report(h, {});
+      await enabled.sleep.tick();
+      let row = await h.service();
+      expect([row.state, row.slept_at, row.sleep_check_at, row.sleep_mode]).toEqual([
+        "running",
+        0,
+        h.clock.now,
+        "enabled",
+      ]);
+      const closed = await h.store.db.all<Record<string, unknown>>(
+        "SELECT woke_by, woke_at FROM container_sleep_shadow WHERE slept_at = ?",
+        shadowSlept,
+      );
+      expect(closed.map((r) => [r["woke_by"], Number(r["woke_at"])])).toEqual([["mode_change", h.clock.now]]);
+      expect(h.logs.some((l) => l.includes("mode shadow → enabled: starting over"))).toBe(true);
+
+      h.clock.now += 30_000;
+      await report(h, {});
+      await enabled.sleep.tick();
+      row = await h.service();
+      expect([row.state, row.op_kind, row.sleep_mode]).toEqual(["asleep", "sleep", "enabled"]);
+      expect((await h.route()).container_state).toBe("asleep");
+      // The success signal leaves mode changes out.
+      const signal = await h.store.db.get<Record<string, unknown>>(
+        "SELECT count(*) AS would_sleep FROM container_sleep_shadow WHERE woke_by <> 'mode_change'",
+      );
+      expect(Number(signal?.["would_sleep"])).toBe(1);
+    });
+
+    test("enabled → shadow while an app really sleeps: it stays asleep, and a request wakes it as usual", async () => {
+      const h = await harness();
+      await asleep(h);
+      const slept = (await h.service()).slept_at;
+      const shadow = h.newRuntime({ sleep: "shadow" });
+      await report(h, {});
+      await shadow.sleep.tick();
+      let row = await h.service();
+      expect([row.state, row.phase, row.slept_at, row.sleep_mode]).toEqual(["asleep", "idle", slept, "enabled"]);
+      expect(await h.store.db.all("SELECT 1 FROM container_sleep_shadow WHERE woke_by = 'mode_change'")).toEqual([]);
+
+      expect((await wake(h)).body).toEqual({ state: "starting" });
+      expect((await h.settle()).state).toBe("running");
+      await report(h, {});
+      await shadow.sleep.tick();
+      row = await h.service();
+      expect([row.slept_at, row.sleep_mode]).toEqual([0, "shadow"]);
+      const log = await h.store.db.all<{ woke_by: string }>("SELECT woke_by FROM container_sleep_shadow");
+      expect(log).toEqual([{ woke_by: "authenticated_request" }]);
+    });
+
+    test("an owner leaving the allowlist mid-confirmation starts over in shadow; rejoining it starts over again", async () => {
+      const h = await harness();
+      await h.deployLive();
+      await registerIap(h);
+      h.clock.now += 61 * MINUTE;
+      await report(h, { [h.appId]: 61 * MINUTE });
+      await h.runtime.sleep.tick();
+      expect([(await h.service()).sleep_check_at, (await h.service()).sleep_mode]).toEqual([h.clock.now, "enabled"]);
+
+      const without = h.newRuntime({ sleepAllowlist: "" });
+      h.clock.now += 10_000;
+      await without.sleep.tick();
+      let row = await h.service();
+      expect([row.sleep_check_at, row.sleep_mode]).toEqual([h.clock.now, "shadow"]);
+      h.clock.now += 30_000;
+      await report(h, {});
+      await without.sleep.tick();
+      row = await h.service();
+      expect([row.state, row.slept_at, row.sleep_mode]).toEqual(["running", h.clock.now, "shadow"]);
+
+      // Back on the list: the would-be sleep closes as a mode change, and a real one follows the next confirmation.
+      const back = h.newRuntime({ sleepAllowlist: "alice@acme.com" });
+      h.clock.now += 10_000;
+      await report(h, {});
+      await back.sleep.tick();
+      expect([(await h.service()).slept_at, (await h.service()).sleep_mode]).toEqual([0, "enabled"]);
+      h.clock.now += 30_000;
+      await report(h, {});
+      await back.sleep.tick();
+      expect((await h.service()).state).toBe("asleep");
+    });
+    test("a switch to shadow while the sleep op is still stopping never resets that real sleep", async () => {
+      const h = await harness();
+      await h.deployLive();
+      await registerIap(h);
+      await confirmSleep(h);
+      let row = await h.service();
+      const slept = row.slept_at;
+      expect([row.state, row.phase, row.op_kind]).toEqual(["asleep", "stopping", "sleep"]);
+      const shadow = h.newRuntime({ sleep: "shadow" });
+      await report(h, {});
+      await shadow.sleep.tick();
+      row = await h.service();
+      expect([row.state, row.slept_at, row.sleep_mode]).toEqual(["asleep", slept, "enabled"]);
+      expect(await h.store.db.all("SELECT 1 FROM container_sleep_shadow WHERE woke_at > 0")).toEqual([]);
     });
   });

@@ -696,8 +696,9 @@ export async function containerHarness(options: HarnessOptions) {
   };
   /** The runtime's info log (phase transitions, ECS writes). */
   const logs: string[] = [];
-  const newRuntime = () =>
-    new ContainerRuntime(store, sse, ecs, settings, {
+  /** Another control-plane task on the same database (e.g. after a configuration change: other sleep settings). */
+  const newRuntime = (overrides: Partial<typeof settings> = {}) =>
+    new ContainerRuntime(store, sse, ecs, { ...settings, ...overrides }, {
       now: () => clock.now,
       stopBuilds: (ids) => lambda.stopBuildsById(ids),
       log: (line) => logs.push(line),

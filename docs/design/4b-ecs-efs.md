@@ -686,27 +686,28 @@ Sleeping costs only EFS storage (≈ $0.33/GB-month, backups ≈ $0.06/GB-month)
    - `woke_by`: `request`, `authenticated_request` or `op:<kind>`;
    - `woke_class`: `browser`, `api`, `webhook`, `cron`, or `''` when unknown.
 
-   Review queries (Postgres; times are epoch ms):
+   Review queries (Postgres; times are epoch ms). Rows closed as `mode_change` (the app's effective sleep mode
+   changed, and its decision started over) are left out of every query below except the mix of what ends sleeps:
 
    ```sql
    -- The success signal: would-be sleeps followed by a request within 10 minutes (each would have cost a cold start).
    SELECT count(*) AS would_sleep,
           sum(CASE WHEN woke_by LIKE '%request' AND woke_at - slept_at <= 600000 THEN 1 ELSE 0 END) AS woken_within_10_min
-   FROM container_sleep_shadow;
+   FROM container_sleep_shadow WHERE woke_by <> 'mode_change';
 
    -- Would-be sleeps per app and day.
    SELECT app_id, to_timestamp(slept_at / 1000)::date AS day, count(*) AS sleeps
-   FROM container_sleep_shadow GROUP BY 1, 2 ORDER BY 2, 3 DESC;
+   FROM container_sleep_shadow WHERE woke_by <> 'mode_change' GROUP BY 1, 2 ORDER BY 2, 3 DESC;
 
    -- Share of app-hours asleep since the shadow started (open sleeps count until now).
    SELECT sum(COALESCE(NULLIF(woke_at, 0), extract(epoch FROM now()) * 1000) - slept_at) / 3600000.0 AS asleep_hours,
           (SELECT count(*) FROM container_services) * (extract(epoch FROM now()) * 1000 - min(slept_at)) / 3600000.0
             AS app_hours
-   FROM container_sleep_shadow;
+   FROM container_sleep_shadow WHERE woke_by <> 'mode_change';
 
    -- Median asleep duration (closed sleeps), in minutes.
    SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY (woke_at - slept_at) / 60000.0) AS median_min
-   FROM container_sleep_shadow WHERE woke_at > 0;
+   FROM container_sleep_shadow WHERE woke_at > 0 AND woke_by <> 'mode_change';
 
    -- What ends would-be sleeps.
    SELECT woke_by, woke_class, count(*) FROM container_sleep_shadow WHERE woke_at > 0 GROUP BY 1, 2 ORDER BY 3 DESC;
@@ -739,7 +740,14 @@ really sleep. The others behave as in shadow, so the smoke account goes first.
   verified, `wake_version ≥ 1`, and reported since the confirmation began; no retired member may still report. IAPs
   declare `wake: 1` in their reports; a member without it blocks real sleeps (`member_cannot_wake`).
 
-  The stop waits `SLEEP_ROUTE_GRACE_MS` (5 s), even on an early pass. Confirmed STOPPED ends `idle`/`asleep`, and the
+  The stop waits `SLEEP_ROUTE_GRACE_MS` (5 s), even on an early pass.
+
+  The sleep fields record the effective mode they were decided under (`sleep_mode`; '' from before it counts as
+  shadow). When an app's effective mode changes (shadow ↔ enabled, its owner joins or leaves the allowlist), its
+  decision starts over: an open would-be sleep closes as `woke_by = 'mode_change'`, and the confirmation runs again
+  under the new mode. A real sleep is never reset: an app whose route is `asleep`, or whose sleep was applied under
+  `enabled`, keeps its record until a wake closes it. (Found by the production canary of cp-v0.1.30: a would-be sleep
+  from shadow kept the app "asleep" in the bookkeeping, and awake in fact.) Confirmed STOPPED ends `idle`/`asleep`, and the
   slot goes at the next clean idle check.
 - **Wake.** `POST /v1/dataplane/environments/<env>/apps/<id>/wake` (with the request's class, kept as `wake_class`
   for `app.woke` and the sleep log's `woke_class`) → `requestWake` (`container-wake.ts`). It answers

@@ -384,6 +384,9 @@ export async function migrate(db: DbAdapter, options: { readonly defaultEnvId: s
   // The class of the request whose wake started the app (browser, api, webhook, cron), for the sleep log; and the
   // IAP's wake capability (the version of the wake protocol it implements; 0: none, it can't wake a sleeping app).
   await ensureColumn(db, "container_services", "wake_class", "TEXT NOT NULL DEFAULT ''");
+  // The sleep mode (shadow or enabled, per owner) the app's sleep bookkeeping was recorded under: a switch starts the
+  // decision over (except for a real sleep). '' predates it: shadow.
+  await ensureColumn(db, "container_services", "sleep_mode", "TEXT NOT NULL DEFAULT ''");
   await ensureColumn(db, "iap_members", "wake_version", "INTEGER NOT NULL DEFAULT 0");
   await ensureColumn(db, "apps", "always_on", "INTEGER NOT NULL DEFAULT 0");
   // Anonymous wake budgets (§6.6), shared by every control-plane task: one counter per key and hourly window.

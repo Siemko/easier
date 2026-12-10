@@ -106,12 +106,14 @@ export interface ContainerServiceRecord {
   readonly wake_refused_audit_at: number;
   /** The class of the request whose wake started the app ('' otherwise; reset when it sleeps again). */
   readonly wake_class: string;
+  /** The effective sleep mode (`shadow` or `enabled`) the sleep fields were recorded under ('' before: shadow). */
+  readonly sleep_mode: string;
 }
 
 /** The columns ContainerSleep owns (written compare-and-set, never by the reconciler). */
 export type ContainerSleepFields = Pick<
   ContainerServiceRecord,
-  "sleep_check_at" | "sleep_blocked_by" | "slept_at" | "short_idle_since"
+  "sleep_check_at" | "sleep_blocked_by" | "slept_at" | "short_idle_since" | "sleep_mode"
 >;
 
 /** One registered (or about to be registered) task definition revision; its token is baked into the sidecar. */
@@ -260,7 +262,7 @@ export class ContainerServices {
     expected: ContainerSleepFields,
     next: ContainerSleepFields,
   ): Promise<boolean> {
-    const cols = ["sleep_check_at", "sleep_blocked_by", "slept_at", "short_idle_since"] as const;
+    const cols = ["sleep_check_at", "sleep_blocked_by", "slept_at", "short_idle_since", "sleep_mode"] as const;
     const { changes } = await q.run(
       `UPDATE container_services SET ${cols.map((c) => `${c} = ?`).join(", ")}
        WHERE app_id = ? AND ${cols.map((c) => `${c} = ?`).join(" AND ")}`,

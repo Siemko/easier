@@ -450,6 +450,8 @@ The IAPs on ECS register on their stream connection and report per-app activity 
   and `wake_failed_until`. Decision changes are logged as `[container-sleep] <app>: …`, and the audit log records
   `app.slept`, `app.woke` (trigger and wake duration), `app.wake_failed` and `app.wake_refused`. Every sleep, or
   would-be sleep in shadow mode, is a `container_sleep_shadow` row, closed by the first request or start after it.
+  When an app's effective mode changes (shadow ↔ enabled, or the allowlist), an open would-be sleep closes as
+  `mode_change` and the decision starts over; a real sleep is never reset.
 
 SQLite's default rollback journal is supported; WAL is not (4b.1). Migrations must be backward-compatible: a failed
 deploy or a rollback runs the previous release against a possibly newer schema.
