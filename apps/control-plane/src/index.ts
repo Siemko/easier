@@ -28,8 +28,14 @@ if (import.meta.main) {
   const sse = new IapSseHub(store.db);
   await sse.start();
   try {
-    const smoke = await syncSmokeAccount(store, sse, process.env["EASIER_SMOKE_TOKEN"] || undefined);
-    if (smoke.enabled) console.log(`smoke service account ready (${SMOKE_EMAIL})`);
+    const smokeToken = process.env["EASIER_SMOKE_TOKEN"] || undefined;
+    const smokeGeneration = Number(process.env["EASIER_SMOKE_TOKEN_GENERATION"] ?? NaN);
+    const smoke = await syncSmokeAccount(
+      store,
+      sse,
+      smokeToken ? { token: smokeToken, generation: smokeGeneration } : undefined,
+    );
+    if (smoke.appReady) console.log(`smoke service account ready (${SMOKE_EMAIL})`);
   } catch (err) {
     console.error(`refusing to start: EASIER_SMOKE_TOKEN: ${(err as Error).message}`);
     process.exit(1);

@@ -35,8 +35,8 @@ const call = (handle: (req: Request) => Promise<Response>, method: string, path:
 
 describe("syncSmokeAccount", () => {
   test("provisions an isolated agent account with a public smoke app", async () => {
-    await syncSmokeAccount(store, sse, TOKEN);
-    await syncSmokeAccount(store, sse, TOKEN); // idempotent
+    await syncSmokeAccount(store, sse, { token: TOKEN, generation: 1 });
+    await syncSmokeAccount(store, sse, { token: TOKEN, generation: 1 }); // idempotent
     const session = await store.sessions.resolveToken(TOKEN);
     expect(session).toMatchObject({ actorType: "agent", user: { email: SMOKE_EMAIL, org_domain: "smoke.invalid" } });
     const app = await store.apps.getBySlug(SMOKE_APP_SLUG);
@@ -44,7 +44,7 @@ describe("syncSmokeAccount", () => {
   });
 
   test("the smoke token can deploy its app but can't mint tokens, write secrets or delete apps", async () => {
-    await syncSmokeAccount(store, sse, TOKEN);
+    await syncSmokeAccount(store, sse, { token: TOKEN, generation: 1 });
     const handle = createControlPlaneHandler(store, sse);
     const app = (await store.apps.getBySlug(SMOKE_APP_SLUG))!;
 
@@ -59,12 +59,12 @@ describe("syncSmokeAccount", () => {
   });
 
   test("rotating the token revokes the old one; removing it revokes everything", async () => {
-    await syncSmokeAccount(store, sse, TOKEN);
-    await syncSmokeAccount(store, sse, ROTATED);
+    await syncSmokeAccount(store, sse, { token: TOKEN, generation: 1 });
+    await syncSmokeAccount(store, sse, { token: ROTATED, generation: 2 });
     expect(await store.sessions.resolveToken(TOKEN)).toBeNull();
     expect(await store.sessions.resolveToken(ROTATED)).not.toBeNull();
 
-    expect(await syncSmokeAccount(store, sse, undefined)).toEqual({ enabled: false });
+    expect(await syncSmokeAccount(store, sse, undefined)).toEqual({ enabled: false, appReady: false });
     expect(await store.sessions.resolveToken(ROTATED)).toBeNull();
   });
 
@@ -74,7 +74,10 @@ describe("syncSmokeAccount", () => {
     const original = console.warn;
     console.warn = () => {};
     try {
-      expect(await syncSmokeAccount(store, sse, TOKEN)).toEqual({ enabled: true });
+      expect(await syncSmokeAccount(store, sse, { token: TOKEN, generation: 1 })).toEqual({
+        enabled: true,
+        appReady: false,
+      });
     } finally {
       console.warn = original;
     }
@@ -82,14 +85,17 @@ describe("syncSmokeAccount", () => {
   });
 
   test("the smoke token can't rename its app away (which would free the slug for squatting)", async () => {
-    await syncSmokeAccount(store, sse, TOKEN);
+    await syncSmokeAccount(store, sse, { token: TOKEN, generation: 1 });
     const handle = createControlPlaneHandler(store, sse);
     const app = (await store.apps.getBySlug(SMOKE_APP_SLUG))!;
     expect((await call(handle, "PATCH", `/v1/apps/${app.id}`, { slug: "login" })).status).toBe(403);
   });
 
   test("concurrent first-time bootstraps provision exactly one app", async () => {
-    await Promise.all([syncSmokeAccount(store, sse, TOKEN), syncSmokeAccount(store, sse, TOKEN)]);
+    await Promise.all([
+      syncSmokeAccount(store, sse, { token: TOKEN, generation: 1 }),
+      syncSmokeAccount(store, sse, { token: TOKEN, generation: 1 }),
+    ]);
     const app = await store.apps.getBySlug(SMOKE_APP_SLUG);
     expect(app?.visibility).toBe("public");
     const session = await store.sessions.resolveToken(TOKEN);

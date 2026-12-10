@@ -9,7 +9,8 @@ export const SMOKE_EMAIL = "smoke@smoke.invalid";
 export const SMOKE_APP_SLUG = "easier-smoke";
 
 /**
- * Reconciles the smoke account with the configured token (`EASIER_SMOKE_TOKEN`):
+ * Reconciles the smoke account with the configured credential (`EASIER_SMOKE_TOKEN` + `EASIER_SMOKE_TOKEN_GENERATION`,
+ * both from one Secrets Manager secret; bump the generation on every rotation):
  * - set: the token becomes the account's ONLY credential, as an agent (can create/deploy its own apps; can't mint
  *   tokens, write secrets, delete apps or widen sharing). The public smoke app is provisioned here, so the agent
  *   never needs approval and nobody else can claim the slug first.
@@ -18,15 +19,15 @@ export const SMOKE_APP_SLUG = "easier-smoke";
 export async function syncSmokeAccount(
   store: ControlPlaneStore,
   sse: IapSseHub,
-  token: string | undefined,
-): Promise<{ readonly enabled: boolean }> {
-  if (!token) {
+  credential: { readonly token: string; readonly generation: number } | undefined,
+): Promise<{ readonly enabled: boolean; readonly appReady: boolean }> {
+  if (!credential) {
     const existing = await store.users.getByEmail(SMOKE_EMAIL);
     if (existing) await store.sessions.revokeAllForUser(existing.id);
-    return { enabled: false };
+    return { enabled: false, appReady: false };
   }
 
-  const user = await store.sessions.ensureServiceToken(SMOKE_EMAIL, token, "agent");
+  const user = await store.sessions.ensureServiceToken(SMOKE_EMAIL, credential.token, "agent", credential.generation);
   let app: AppRecord;
   try {
     app = (await store.apps.createOrGet(user, SMOKE_APP_SLUG)).app;
@@ -39,7 +40,7 @@ export async function syncSmokeAccount(
   if (app.owner_user_id !== user.id) {
     // Never block startup on tenant-controlled state: the smoke test fails (and alerts) instead.
     console.warn(`[smoke] app slug '${SMOKE_APP_SLUG}' is owned by another user; smoke deploys will fail`);
-    return { enabled: true };
+    return { enabled: true, appReady: false };
   }
   let changed = false;
   if (app.visibility !== "public") {
@@ -47,7 +48,7 @@ export async function syncSmokeAccount(
     changed = true;
   }
   if (changed || !app.active_release_id) await broadcastApp(store, sse, app);
-  return { enabled: true };
+  return { enabled: true, appReady: true };
 }
 
 async function broadcastApp(store: ControlPlaneStore, sse: IapSseHub, app: AppRecord): Promise<void> {

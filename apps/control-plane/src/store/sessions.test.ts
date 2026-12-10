@@ -19,40 +19,57 @@ afterEach(() => {
 const TOKEN = `eas_${"ab".repeat(24)}`;
 const ROTATED = `eas_${"cd".repeat(24)}`;
 const EMAIL = "svc@svc.invalid";
+const tok = (n: number) => `eas_${n.toString(16).padStart(2, "0").repeat(24)}`;
 
 const tokensOf = async (userId: string) =>
   (await store.db.all<{ token: string }>("SELECT token FROM tokens WHERE user_id = ?", userId)).map((r) => r.token);
+const userId = async () => (await store.users.getByEmail(EMAIL))!.id;
 
 describe("Sessions.ensureServiceToken", () => {
   test("creates the user and a token of the requested type, idempotently (also concurrently)", async () => {
     const [a, b] = await Promise.all([
-      store.sessions.ensureServiceToken(EMAIL, TOKEN, "agent"),
-      store.sessions.ensureServiceToken(EMAIL, TOKEN, "agent"),
+      store.sessions.ensureServiceToken(EMAIL, TOKEN, "agent", 1),
+      store.sessions.ensureServiceToken(EMAIL, TOKEN, "agent", 1),
     ]);
     expect(a.id).toBe(b.id);
     expect(await tokensOf(a.id)).toEqual([TOKEN]);
     expect(await store.sessions.resolveToken(TOKEN)).toMatchObject({ user: { email: EMAIL }, actorType: "agent" });
   });
 
-  test("the configured token becomes the only credential: rotation revokes the old one and anything minted", async () => {
-    const user = await store.sessions.ensureServiceToken(EMAIL, TOKEN, "agent");
+  test("rotation (higher generation) revokes the old token and anything minted", async () => {
+    const user = await store.sessions.ensureServiceToken(EMAIL, TOKEN, "agent", 1);
     const minted = await store.sessions.createToken(user.id, "human");
-    await store.sessions.ensureServiceToken(EMAIL, ROTATED, "agent");
+    await store.sessions.ensureServiceToken(EMAIL, ROTATED, "agent", 2);
     expect(await tokensOf(user.id)).toEqual([ROTATED]);
     expect(await store.sessions.resolveToken(TOKEN)).toBeNull();
     expect(await store.sessions.resolveToken(minted)).toBeNull();
   });
 
-  test("concurrent startups holding different tokens (mid-rotation) never leave the account without a token", async () => {
+  test("a delayed startup with stale configuration can't restore a revoked token", async () => {
+    await store.sessions.ensureServiceToken(EMAIL, TOKEN, "agent", 1);
+    await store.sessions.ensureServiceToken(EMAIL, ROTATED, "agent", 2);
+    await store.sessions.ensureServiceToken(EMAIL, TOKEN, "agent", 1); // old task bootstrapping late
+    expect(await tokensOf(await userId())).toEqual([ROTATED]);
+  });
+
+  test("concurrent startups with different generations always converge to the newest one", async () => {
     for (let i = 0; i < 20; i++) {
       const email = `race${i}@svc.invalid`;
-      const hex = (n: number) => `eas_${n.toString(16).padStart(2, "0").repeat(24)}`;
-      await Promise.all([
-        store.sessions.ensureServiceToken(email, hex(i), "agent"),
-        store.sessions.ensureServiceToken(email, hex(i + 100), "agent"),
-      ]);
+      const [older, newer] = [tok(i), tok(i + 100)];
+      await Promise.all(
+        (i % 2
+          ? [
+              [older, 1],
+              [newer, 2],
+            ]
+          : [
+              [newer, 2],
+              [older, 1],
+            ]
+        ).map(([t, g]) => store.sessions.ensureServiceToken(email, t as string, "agent", g as number)),
+      );
       const user = (await store.users.getByEmail(email))!;
-      expect(await tokensOf(user.id)).toHaveLength(1);
+      expect(await tokensOf(user.id)).toEqual([newer]);
     }
   });
 
@@ -64,7 +81,7 @@ describe("Sessions.ensureServiceToken", () => {
       user.id,
       new Date().toISOString(),
     );
-    await store.sessions.ensureServiceToken(EMAIL, TOKEN, "agent");
+    await store.sessions.ensureServiceToken(EMAIL, TOKEN, "agent", 1);
     expect((await store.sessions.resolveToken(TOKEN))?.actorType).toBe("agent");
   });
 
@@ -76,15 +93,18 @@ describe("Sessions.ensureServiceToken", () => {
       other.id,
       new Date().toISOString(),
     );
-    const err = await store.sessions.ensureServiceToken(EMAIL, TOKEN, "agent").catch((e: Error) => e);
+    const err = await store.sessions.ensureServiceToken(EMAIL, TOKEN, "agent", 1).catch((e: Error) => e);
     expect(err).toBeInstanceOf(Error);
     expect((err as Error).message).not.toContain(TOKEN);
     expect(await tokensOf(other.id)).toEqual([TOKEN]);
   });
 
-  test("rejects malformed tokens", async () => {
+  test("rejects malformed tokens and generations", async () => {
     for (const bad of ["", "eas_short", `xyz_${"ab".repeat(24)}`, `eas_${"AB".repeat(24)}`]) {
-      await expect(store.sessions.ensureServiceToken(EMAIL, bad, "agent")).rejects.toThrow(/eas_/);
+      await expect(store.sessions.ensureServiceToken(EMAIL, bad, "agent", 1)).rejects.toThrow(/eas_/);
+    }
+    for (const gen of [0, -1, 1.5, Number.NaN]) {
+      await expect(store.sessions.ensureServiceToken(EMAIL, TOKEN, "agent", gen)).rejects.toThrow(/generation/);
     }
   });
 

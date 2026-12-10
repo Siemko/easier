@@ -304,6 +304,8 @@ Resources:
             - HasSmokeToken
             - - Name: EASIER_SMOKE_TOKEN
                 ValueFrom: !Sub "${SmokeTokenSecretArn}:token::"
+              - Name: EASIER_SMOKE_TOKEN_GENERATION
+                ValueFrom: !Sub "${SmokeTokenSecretArn}:generation::"
             - !Ref AWS::NoValue
           LogConfiguration:
             LogDriver: awslogs

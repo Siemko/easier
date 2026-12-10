@@ -42,47 +42,69 @@ export class Sessions {
   }
 
   /**
-   * Makes `token` the service account's credential (user created if needed, actor type enforced, marked `service`)
-   * and revokes everything else: every non-service token (anything minted) and every OLDER service token, so
-   * rotating the configured secret and redeploying revokes the previous one.
+   * Reconciles a service account with its configured credential. `generation` comes from the same secret as the
+   * token and must be bumped on every rotation; it fences out stale configuration.
    *
-   * Lock-free and safe for concurrent startups, including mid-rotation ones holding different tokens: service tokens
-   * are only deleted when ordered before the caller's by (created_at, token), so all tasks agree and the newest
-   * configured token always survives — never zero. Throws if the token is malformed or belongs to another user;
-   * never logs the token.
+   * The account ends up with exactly one token: the configured one with the highest (generation, token). A token
+   * older than one already present is never inserted, and every call finishes by deleting all other tokens of the
+   * account (minted ones included) in one statement that reads the current maximum. Each task re-checks its own
+   * insert that way, so concurrent or delayed startups with stale configuration converge to the newest credential and
+   * can never restore a revoked one. Throws if the token is malformed or belongs to another user; never logs it.
    */
-  async ensureServiceToken(email: string, token: string, actorType: "human" | "agent"): Promise<UserRecord> {
+  async ensureServiceToken(
+    email: string,
+    token: string,
+    actorType: "human" | "agent",
+    generation: number,
+  ): Promise<UserRecord> {
     if (!SERVICE_TOKEN_RE.test(token)) {
       throw new Error("service token must be 'eas_' followed by at least 40 lowercase hex characters");
     }
+    if (!Number.isSafeInteger(generation) || generation < 1) {
+      throw new Error("service token generation must be a positive integer");
+    }
     const user = await this.users.upsert(email);
     await this.db.run(
-      `INSERT INTO tokens (token, user_id, actor_type, created_at, service) VALUES (?, ?, ?, ?, 1)
+      `INSERT INTO tokens (token, user_id, actor_type, created_at, service, service_generation)
+       SELECT ?, ?, ?, ?, 1, ?
+       WHERE NOT EXISTS (SELECT 1 FROM tokens WHERE user_id = ? AND service = 1 AND service_generation > ?)
        ON CONFLICT (token) DO NOTHING`,
       token,
       user.id,
       actorType,
       new Date().toISOString(),
+      generation,
+      user.id,
+      generation,
     );
-    const row = await this.db.get<{ user_id: string; actor_type: string; created_at: string; service: unknown }>(
-      "SELECT user_id, actor_type, created_at, service FROM tokens WHERE token = ?",
-      token,
-    );
-    if (row?.user_id !== user.id) {
+    const row = await this.db.get<{
+      user_id: string;
+      actor_type: string;
+      service: unknown;
+      service_generation: unknown;
+    }>("SELECT user_id, actor_type, service, service_generation FROM tokens WHERE token = ?", token);
+    if (row && row.user_id !== user.id) {
       throw new Error(`service token for ${user.email} is already assigned to another user`);
     }
-    if (row.actor_type !== actorType || Number(row.service) !== 1) {
-      await this.db.run("UPDATE tokens SET actor_type = ?, service = 1 WHERE token = ?", actorType, token);
+    if (
+      row &&
+      (row.actor_type !== actorType || Number(row.service) !== 1 || Number(row.service_generation) !== generation)
+    ) {
+      await this.db.run(
+        "UPDATE tokens SET actor_type = ?, service = 1, service_generation = ? WHERE token = ?",
+        actorType,
+        generation,
+        token,
+      );
     }
+    // Keep only the newest configured credential (this one, unless a newer generation exists).
     await this.db.run(
-      `DELETE FROM tokens WHERE user_id = ? AND token <> ? AND (
-         service = 0 OR created_at < ? OR (created_at = ? AND token < ?)
-       )`,
+      `DELETE FROM tokens WHERE user_id = ? AND token <> COALESCE((
+         SELECT token FROM tokens WHERE user_id = ? AND service = 1
+         ORDER BY service_generation DESC, token DESC LIMIT 1
+       ), '')`,
       user.id,
-      token,
-      row.created_at,
-      row.created_at,
-      token,
+      user.id,
     );
     return user;
   }
