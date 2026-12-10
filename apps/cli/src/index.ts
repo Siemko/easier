@@ -139,6 +139,18 @@ interface BuildState {
 
 const BUILD_WAIT_MS = 20 * 60_000;
 
+/**
+ * Removes ANSI escape sequences (CSI, OSC, other ESC sequences) and control characters except newline and tab, so
+ * untrusted text (a build log) can't move the cursor, rewrite the screen or set the terminal title.
+ */
+export function toPlainText(text: string): string {
+  return text
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?/g, "")
+    .replace(/\x1b[@-_]/g, "")
+    .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
+}
+
 /** Polls the app's status until the build of `releaseId` succeeded or failed (or another deploy replaced it). */
 async function waitForBuild(
   doFetch: typeof fetch,
@@ -159,8 +171,8 @@ async function waitForBuild(
     }
     if (build.status === "succeeded") return { ok: true };
     if (build.status === "failed") {
-      const log = build.log_tail ? `\n\nLast lines of the build log:\n${build.log_tail}` : "";
-      return { ok: false, message: `Build failed: ${build.error ?? "unknown error"}${log}` };
+      const log = build.log_tail ? `\n\nLast lines of the build log:\n${toPlainText(build.log_tail)}` : "";
+      return { ok: false, message: `Build failed: ${toPlainText(build.error ?? "unknown error")}${log}` };
     }
     if (build.status !== last) {
       cfg.onProgress?.(build.status === "deploying" ? "Deploying to AWS Lambda…" : "Building…");

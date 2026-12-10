@@ -27,12 +27,15 @@ export function registerAppRoutes(router: AppRouter, ctx: AppContext): void {
     if (app instanceof Response) return app;
     const manifest = store.apps.manifest(app);
     const fn = app.lambda_arn ? await store.lambdaFunctions.get(app.id) : null;
+    const build = await store.builds.latestForApp(app.id);
+    // Build logs can quote source lines, so only editors see them.
+    const canEdit = await store.apps.canEdit(app, session.user);
     return jsonResponse({
       app: { ...app, url: ctx.appUrl(app.hostname) },
       grants: await store.apps.grants(app.id),
       releases: await store.releases.list(app.id),
       // Build of the latest release (null when it needed none); the deploy is live once it has succeeded.
-      build: await store.builds.latestForApp(app.id),
+      build: build && !canEdit ? { ...build, log_tail: null } : build,
       // Whether the app's Lambda function still has to pick up a config/secrets change or a rollback.
       runtime_sync:
         fn && app.runtime_tier === "serverless"

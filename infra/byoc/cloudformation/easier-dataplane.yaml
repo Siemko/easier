@@ -32,6 +32,11 @@ Parameters:
   IapImageUri:
     Type: String
     Default: ""
+    # Never an image from the apps repository, which app builds can push to.
+    AllowedPattern: '^$|^[0-9]{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com/([a-z0-9._-]+/)*platform(:[A-Za-z0-9._-]+|@sha256:[a-f0-9]{64})$|^(public\.ecr\.aws|ghcr\.io)/[a-z0-9._/-]+(:[A-Za-z0-9._-]+|@sha256:[a-f0-9]{64})$'
+    ConstraintDescription: >-
+      must be empty, an image in an ECR repository named .../platform (output PlatformRepositoryUri), or a
+      public.ecr.aws / ghcr.io image, with a tag or digest
     Description: >-
       Optional ECR image URI for easier-iap (when set, deploys ALB + ARM64 ECS Fargate IAP service). Push it to the
       platform repository (output PlatformRepositoryUri), not the apps repository app builds write to.
@@ -55,7 +60,8 @@ Parameters:
     AllowedPattern: "^[0-9]+\\.[0-9]+\\.[0-9]+$"
     Description: >-
       Version of the runtime shim image (services/runtime-shim) the builder wraps every app image with; it must be
-      pushed to the platform repository (output PlatformRepositoryUri) as `runtime-shim-<version>` before builds run.
+      pushed to the runtime-shim repository (output RuntimeShimRepositoryUri) as `runtime-shim-<version>` before builds
+      run.
 
 Conditions:
   DeployIapService: !Not [!Equals [!Ref IapImageUri, ""]]
@@ -163,12 +169,42 @@ Resources:
         - Key: easier:env-id
           Value: !Ref EnvId
 
-  # 3b. Platform images (runtime shim, control plane, IAP), kept apart from app images: app builds may only read the
-  # runtime shim from here and only push to the apps repository.
+  # 3b. Platform images (control plane, IAP), kept apart from app images; app builds can't read them.
   PlatformEcrRepository:
     Type: AWS::ECR::Repository
     Properties:
       RepositoryName: !Sub "easier-${EnvId}/platform"
+      ImageTagMutability: IMMUTABLE
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {
+            "rules": [
+              {
+                "rulePriority": 1,
+                "description": "Expire untagged images only",
+                "selection": {
+                  "tagStatus": "untagged",
+                  "countType": "sinceImagePushed",
+                  "countUnit": "days",
+                  "countNumber": 14
+                },
+                "action": { "type": "expire" }
+              }
+            ]
+          }
+      Tags:
+        - Key: easier:managed
+          Value: "true"
+        - Key: easier:env-id
+          Value: !Ref EnvId
+
+  # 3c. The runtime shim only: the one image app builds may pull from this account.
+  RuntimeShimEcrRepository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Sub "easier-${EnvId}/runtime-shim"
       ImageTagMutability: IMMUTABLE
       ImageScanningConfiguration:
         ScanOnPush: true
@@ -488,12 +524,12 @@ Resources:
                   - ecr:PutImage
                   - ecr:UploadLayerPart
                 Resource: !GetAtt AppsEcrRepository.Arn
-              # Pulls the runtime shim; the builder can't push there.
+              # Pulls the runtime shim, the only image of this account a build may read; it can't push there.
               - Effect: Allow
                 Action:
                   - ecr:BatchGetImage
                   - ecr:GetDownloadUrlForLayer
-                Resource: !GetAtt PlatformEcrRepository.Arn
+                Resource: !GetAtt RuntimeShimEcrRepository.Arn
               - Effect: Allow
                 Action:
                   - logs:CreateLogStream
@@ -524,7 +560,7 @@ Resources:
           - Name: ECR_URI
             Value: !GetAtt AppsEcrRepository.RepositoryUri
           - Name: SHIM_IMAGE
-            Value: !Sub "${PlatformEcrRepository.RepositoryUri}:runtime-shim-${RuntimeShimVersion}"
+            Value: !Sub "${RuntimeShimEcrRepository.RepositoryUri}:runtime-shim-${RuntimeShimVersion}"
       Source:
         Type: NO_SOURCE
         # Base images come from the public ECR mirror of Docker's official images (no Docker Hub rate limits). Bun has
@@ -541,11 +577,39 @@ Resources:
                   # Containers of the app's build (its Dockerfile's RUN steps) must not reach the CodeBuild credentials
                   # endpoint or the instance metadata service. Their traffic is forwarded from the docker bridge, so it
                   # passes FORWARD (and DOCKER-USER); this agent's own calls (aws s3 cp, docker push) are local output.
-                  for target in 169.254.170.2 169.254.169.254; do
-                    iptables -I FORWARD 1 -d "$target" -j DROP
-                    if iptables -n -L DOCKER-USER >/dev/null 2>&1; then iptables -I DOCKER-USER 1 -d "$target" -j DROP; fi
-                  done
-                  iptables -n -L FORWARD | grep -q "169.254.170.2"
+                  # In a subshell so `set -e` doesn't leak into the later commands.
+                  (
+                    set -e
+                    for target in 169.254.170.2 169.254.169.254; do
+                      iptables -I FORWARD 1 -d "$target" -j DROP
+                      iptables -C FORWARD -d "$target" -j DROP
+                      if iptables -n -L DOCKER-USER >/dev/null 2>&1; then
+                        iptables -I DOCKER-USER 1 -d "$target" -j DROP
+                        iptables -C DOCKER-USER -d "$target" -j DROP
+                      fi
+                    done
+                    # IPv6 metadata endpoint; CodeBuild currently runs with IPv6 disabled.
+                    if [ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || echo 1)" = "1" ]; then
+                      echo "IPv6 is disabled: no ip6tables rule needed for fd00:ec2::254"
+                    else
+                      ip6tables -I FORWARD 1 -d fd00:ec2::254 -j DROP
+                      ip6tables -C FORWARD -d fd00:ec2::254 -j DROP
+                      if ip6tables -n -L DOCKER-USER >/dev/null 2>&1; then
+                        ip6tables -I DOCKER-USER 1 -d fd00:ec2::254 -j DROP
+                        ip6tables -C DOCKER-USER -d fd00:ec2::254 -j DROP
+                      fi
+                    fi
+                  )
+                - |
+                  # Self-test from a bridge container: any HTTP response (even a 404) means the endpoint is reachable,
+                  # so look for the status line instead of trusting wget's exit code.
+                  docker run --rm --network bridge public.ecr.aws/docker/library/alpine:3.21 sh -c '
+                    for url in http://169.254.170.2/ http://169.254.169.254/latest/meta-data/; do
+                      if wget -S -T 3 -O /dev/null "$url" 2>&1 | grep -q "HTTP/"; then
+                        echo "build containers can reach $url" >&2
+                        exit 1
+                      fi
+                    done'
                 - mkdir -p /tmp/app /tmp/wrap && aws s3 cp "s3://${DATA_BUCKET}/${SOURCE_S3_KEY}" /tmp/source.zip
                 - unzip -q /tmp/source.zip -d /tmp/app
                 - cd /tmp/app
@@ -602,6 +666,8 @@ Resources:
                   fi
             build:
               commands:
+                # Never pass `--network host` or `--allow network.host`: without that entitlement BuildKit refuses
+                # `RUN --network=host` ("network.host is not allowed"), so RUN steps stay on the filtered bridge.
                 - docker build -t "easier-local/app:${RELEASE_ID}" /tmp/app
                 - |
                   ENTRY=$(docker image inspect -f '{{json .Config.Entrypoint}}' "easier-local/app:${RELEASE_ID}")
@@ -1095,8 +1161,11 @@ Outputs:
   EcrRepositoryUri:
     Value: !GetAtt AppsEcrRepository.RepositoryUri
   PlatformRepositoryUri:
-    Description: Where the runtime shim, control-plane and IAP images are pushed (IapImageUri should point here).
+    Description: Where the control-plane and IAP images are pushed (IapImageUri / ControlPlaneImageUri point here).
     Value: !GetAtt PlatformEcrRepository.RepositoryUri
+  RuntimeShimRepositoryUri:
+    Description: Where the runtime shim image (runtime-shim-<RuntimeShimVersion>) is pushed.
+    Value: !GetAtt RuntimeShimEcrRepository.RepositoryUri
   EfsFileSystemId:
     Value: !Ref EnvEfsFileSystem
   EcsClusterName:

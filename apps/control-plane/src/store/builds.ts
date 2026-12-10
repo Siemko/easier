@@ -26,6 +26,10 @@ export interface BuildRecord {
   readonly superseded: number;
   /** Last lines of a failed build's log, with the app's secrets redacted ('' when unavailable). */
   readonly log_tail: string;
+  /** Rollouts of this build abandoned because the function changed concurrently. */
+  readonly deploy_attempts: number;
+  /** Epoch ms before which a deploying build isn't rolled out again (backoff after a concurrent change). */
+  readonly next_attempt_at: number;
   readonly created_at: string;
   readonly updated_at: string;
   readonly finished_at: string | null;
@@ -43,6 +47,8 @@ function mapBuild(row: Record<string, unknown>): BuildRecord {
     ...(row as unknown as BuildRecord),
     version_env_gen: Number(row["version_env_gen"] ?? 0),
     superseded: Number(row["superseded"] ?? 0),
+    deploy_attempts: Number(row["deploy_attempts"] ?? 0),
+    next_attempt_at: Number(row["next_attempt_at"] ?? 0),
   };
 }
 
@@ -152,6 +158,16 @@ export class Builds {
       releaseId,
     );
     return changes === 1;
+  }
+
+  /** Records an abandoned rollout attempt of a deploying build and when to try again. */
+  async markDeployRetry(releaseId: string, attempts: number, nextAttemptAt: number): Promise<void> {
+    await this.db.run(
+      "UPDATE release_builds SET deploy_attempts = ?, next_attempt_at = ? WHERE release_id = ? AND status = 'deploying'",
+      attempts,
+      nextAttemptAt,
+      releaseId,
+    );
   }
 
   /** deploying → succeeded with the version now serving the release, inside the caller's activation transaction. */

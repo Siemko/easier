@@ -18,6 +18,11 @@ Parameters:
     Default: easier-hosted-dev
   ControlPlaneImageUri:
     Type: String
+    # Never an image from the data plane's apps repository, which app builds can push to.
+    AllowedPattern: '^[0-9]{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com/([a-z0-9._-]+/)*platform(:[A-Za-z0-9._-]+|@sha256:[a-f0-9]{64})$|^(public\.ecr\.aws|ghcr\.io)/[a-z0-9._/-]+(:[A-Za-z0-9._-]+|@sha256:[a-f0-9]{64})$'
+    ConstraintDescription: >-
+      must be an image in an ECR repository named .../platform (the data plane's PlatformRepositoryUri), or a
+      public.ecr.aws / ghcr.io image, with a tag or digest
     Description: >-
       Control-plane image; push it to the data plane's platform repository (its output PlatformRepositoryUri). The
       execution role's AmazonECSTaskExecutionRolePolicy may pull from any repository in the account.

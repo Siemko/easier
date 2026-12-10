@@ -117,7 +117,7 @@ async function harness(options: { readonly allowlist?: string } = { allowlist: "
   const sse = new IapSseHub(store.db);
   const aws = new FakeAws();
   const config = { envId: "test-env", ecrRepositoryUri: ECR };
-  const runtime = new LambdaRuntime(store, sse, aws, config);
+  const runtime = new LambdaRuntime(store, sse, aws, config, { logRetryDelayMs: 0 });
   // The deploy pipeline reads the allowlist when the handler is created.
   const previousAllowlist = process.env["EASIER_DYNAMIC_RUNTIME_ALLOWLIST"];
   if (options.allowlist === undefined) delete process.env["EASIER_DYNAMIC_RUNTIME_ALLOWLIST"];
@@ -175,6 +175,7 @@ async function harness(options: { readonly allowlist?: string } = { allowlist: "
     config,
     runtime,
     api,
+    handle,
     appId,
     deploy,
     deployLive,
@@ -651,6 +652,40 @@ describe("LambdaRuntime", () => {
     expect(build.log_tail.endsWith("/root/.npm/_logs")).toBe(true);
     expect(Buffer.byteLength(build.log_tail)).toBeLessThanOrEqual(8 * 1024);
     expect(build.log_tail).not.toContain("x".repeat(1_001));
+
+    // Build logs can quote source, so a viewer of the shared app sees the failure without the log.
+    await h.api("PUT", `/v1/apps/${h.appId}/shares`, { grant: { email: "bob@acme.com", role: "user" } });
+    const bobLogin = await h.handle(
+      new Request(`${BASE}/v1/auth/login`, { method: "POST", body: JSON.stringify({ email: "bob@acme.com" }) }),
+    );
+    const bobToken = ((await bobLogin.json()) as { token: string }).token;
+    const bobStatus = await h.handle(
+      new Request(`${BASE}/v1/apps/${h.appId}/status`, { headers: { Authorization: `Bearer ${bobToken}` } }),
+    );
+    expect(bobStatus.status).toBe(200);
+    const bobBuild = ((await bobStatus.json()) as Record<string, any>)["build"];
+    expect(bobBuild.status).toBe("failed");
+    expect(bobBuild.log_tail).toBeNull();
+
+    const buildAs = async (email: string) => {
+      const login = await h.handle(
+        new Request(`${BASE}/v1/auth/login`, { method: "POST", body: JSON.stringify({ email }) }),
+      );
+      const token = ((await login.json()) as { token: string }).token;
+      const res = await h.handle(
+        new Request(`${BASE}/v1/apps/${h.appId}/status`, { headers: { Authorization: `Bearer ${token}` } }),
+      );
+      expect(res.status).toBe(200);
+      return ((await res.json()) as Record<string, any>)["build"];
+    };
+    // Viewers through org-wide and public visibility don't get it either.
+    await h.api("PUT", `/v1/apps/${h.appId}/shares`, { visibility: "org" });
+    expect(await buildAs("carol@acme.com")).toMatchObject({ status: "failed", log_tail: null });
+    await h.api("PUT", `/v1/apps/${h.appId}/shares`, { visibility: "public" });
+    expect(await buildAs("dave@elsewhere.org")).toMatchObject({ status: "failed", log_tail: null });
+    // Editors do.
+    await h.api("PUT", `/v1/apps/${h.appId}/shares`, { grant: { email: "erin@elsewhere.org", role: "editor" } });
+    expect((await buildAs("erin@elsewhere.org")).log_tail).toBe(build.log_tail);
   });
 
   test("a concurrent change to the function during a rollout is retried, not a build failure", async () => {
@@ -662,13 +697,97 @@ describe("LambdaRuntime", () => {
     };
     h.aws.finish(body["release"].id, "SUCCEEDED");
     await h.reconcile();
-    expect((await h.store.builds.get(body["release"].id))!.status).toBe("deploying");
+    const backingOff = (await h.store.builds.get(body["release"].id))!;
+    expect(backingOff).toMatchObject({ status: "deploying", deploy_attempts: 1 });
+    expect(backingOff.next_attempt_at).toBeGreaterThan(Date.now() + 5_000);
     expect(h.aws.versions.size).toBe(0);
     expect(await h.auditCount("app.build.failed")).toBe(0);
 
+    await h.reconcile(); // still backing off: no new rollout
+    expect(h.aws.deploys).toHaveLength(1);
+    await h.store.db.run("UPDATE release_builds SET next_attempt_at = 0");
     await h.reconcile();
     expect((await h.store.builds.get(body["release"].id))!.status).toBe("succeeded");
     expect((await h.app()).active_release_id).toBe(body["release"].id);
+  });
+
+  test("a build whose rollouts keep hitting concurrent changes fails after 5 attempts with a fixed message", async () => {
+    const h = await harness();
+    const { body } = await h.deploy({ "server.ts": SERVER_TS });
+    h.aws.deployHook = async () => {
+      throw new ConcurrentChange();
+    };
+    h.aws.finish(body["release"].id, "SUCCEEDED");
+    for (let attempt = 1; attempt <= 5; attempt++) {
+      await h.store.db.run("UPDATE release_builds SET next_attempt_at = 0");
+      await h.reconcile();
+    }
+    expect(h.aws.deploys).toHaveLength(5);
+    expect((await h.store.builds.get(body["release"].id))!).toMatchObject({
+      status: "failed",
+      error: "the function was changed concurrently; deploy again",
+    });
+    expect((await h.app()).active_release_id).toBe("");
+  });
+
+  test("a config sync that keeps failing backs off, capped at 10 minutes", async () => {
+    const h = await harness();
+    await h.deployLive({ "server.ts": SERVER_TS });
+    h.aws.deployHook = async () => {
+      throw new ConcurrentChange();
+    };
+    const delays: number[] = [];
+    for (let attempt = 1; attempt <= 8; attempt++) {
+      await h.store.lambdaFunctions.bumpEnvGeneration(h.appId);
+      await h.store.db.run("UPDATE lambda_functions SET retry_at = 0");
+      const before = Date.now();
+      await h.reconcile();
+      delays.push((await h.store.lambdaFunctions.get(h.appId))!.retry_at - before);
+    }
+    expect(delays[0]).toBeGreaterThanOrEqual(9_000);
+    expect(delays[1]).toBeGreaterThan(delays[0]!);
+    expect(Math.max(...delays)).toBeLessThanOrEqual(10 * 60_000 + 1_000);
+    expect(delays.at(-1)).toBeGreaterThanOrEqual(10 * 60_000 - 1_000);
+  });
+
+  test("an empty failed-build log is read again on a later pass before the failure is recorded", async () => {
+    const h = await harness();
+    const runtime = new LambdaRuntime(h.store, h.sse, h.aws, h.config, { logRetryDelayMs: 60_000 });
+    const { body } = await h.deploy({ "server.ts": SERVER_TS });
+    const releaseId = body["release"].id as string;
+    h.aws.finish(releaseId, "FAILED", "BUILD phase failed: exit status 1");
+
+    await h.reconcile(runtime);
+    expect((await h.store.builds.get(releaseId))!.status).toBe("building"); // log not delivered yet
+    h.aws.logs.set(h.aws.buildId(releaseId), ["error: Cannot find module 'express'"]);
+    await h.reconcile(runtime);
+    expect((await h.status())["build"]).toMatchObject({
+      status: "failed",
+      log_tail: "error: Cannot find module 'express'",
+    });
+
+    // A log that stays empty doesn't hold the failure back beyond the retry.
+    const second = await h.deploy({ "server.ts": `${SERVER_TS}// v2\n` });
+    h.aws.finish(second.body["release"].id, "FAILED", "BUILD phase failed");
+    await h.reconcile(); // defers once
+    expect((await h.status())["build"]).toMatchObject({ status: "building" });
+    await h.reconcile(); // logRetryDelayMs: 0, so the retry is due
+    expect((await h.status())["build"]).toMatchObject({ status: "failed", log_tail: null });
+  });
+
+  test("secrets are redacted from the build log before lines are truncated", async () => {
+    const h = await harness();
+    const secret = "tok_" + "s".repeat(46); // 50 characters
+    await h.store.appConfig.setSecrets(await h.app(), await h.alice(), { API_TOKEN: secret });
+    const { body } = await h.deploy({ "server.ts": SERVER_TS });
+    const releaseId = body["release"].id as string;
+    // The secret straddles the 1,000-character cut of its line.
+    h.aws.logs.set(h.aws.buildId(releaseId), [`${"x".repeat(980)}${secret} trailing`]);
+    h.aws.finish(releaseId, "FAILED", "BUILD phase failed");
+    await h.reconcile();
+    const logTail = (await h.status())["build"].log_tail as string;
+    expect(logTail).toBe(`${"x".repeat(980)}*** trailing`);
+    expect(logTail).not.toContain("tok_ssss");
   });
 
   test("rollback notifications are committed with the rollback, not broadcast after it", async () => {

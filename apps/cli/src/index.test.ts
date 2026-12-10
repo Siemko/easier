@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import pkg from "../package.json" with { type: "json" };
-import { CLI_VERSION, DEFAULT_API_URL, collectStaticFiles, encodeFileContent, runCli } from "./index.ts";
+import { CLI_VERSION, DEFAULT_API_URL, collectStaticFiles, encodeFileContent, runCli, toPlainText } from "./index.ts";
 
 describe("@easier/cli", () => {
   test("prints help output cleanly", async () => {
@@ -192,6 +192,16 @@ describe("@easier/cli", () => {
       expect(withLog.output).toBe(
         "Release #2 is not live. Build failed: BUILD phase failed\n\nLast lines of the build log:\nnpm ERR! missing script",
       );
+
+      const hostile = await run([
+        {
+          release_id: "rel_1",
+          status: "failed",
+          error: "BUILD phase failed",
+          log_tail: "\x1b[31mred\x1b[0m\tok\n\x1b]0;pwned title\x07line\x1b[2J\r\x07\x00end",
+        },
+      ]);
+      expect(hostile.output.endsWith("Last lines of the build log:\nred\tok\nlineend")).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -201,5 +211,9 @@ describe("@easier/cli", () => {
     const res = await runCli(["version"]);
     expect(res.output).toBe(`easier v${pkg.version}`);
     expect(CLI_VERSION).toBe(pkg.version);
+  });
+
+  test("toPlainText keeps newlines and tabs but drops escape sequences and control characters", () => {
+    expect(toPlainText("a\x1b[1;32mb\x1b[0m\tc\nd\x1bPe\x9bf\x1b]8;;http://x\x1b\\g")).toBe("ab\tc\ndefg");
   });
 });

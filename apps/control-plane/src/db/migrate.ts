@@ -223,6 +223,9 @@ export async function migrate(db: DbAdapter, options: { readonly defaultEnvId: s
   await ensureColumn(db, "release_builds", "superseded", "INTEGER NOT NULL DEFAULT 0");
   // Last lines of a failed build's log (redacted, capped), shown to the app's editors.
   await ensureColumn(db, "release_builds", "log_tail", "TEXT NOT NULL DEFAULT ''");
+  // Rollouts of a deploying build that hit a concurrent change to the function back off between attempts.
+  await ensureColumn(db, "release_builds", "deploy_attempts", "INTEGER NOT NULL DEFAULT 0");
+  await ensureColumn(db, "release_builds", "next_attempt_at", "BIGINT NOT NULL DEFAULT 0");
 
   // 1 for tokens provisioned from configuration (service accounts), see Sessions.ensureServiceToken.
   await ensureColumn(db, "tokens", "service", "INTEGER NOT NULL DEFAULT 0");

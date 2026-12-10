@@ -100,6 +100,8 @@ const MEMORY_MB: Record<string, number> = { "128mb": 128, "256mb": 256, "512mb":
 const DEFAULT_MEMORY_MB = 512;
 const FUNCTION_TIMEOUT_SECONDS = 60;
 const LOG_TAIL_MAX_LINE = 1_000;
+const MAX_DEPLOY_ATTEMPTS = 5;
+const CONCURRENT_CHANGE_FAILURE = "the function was changed concurrently; deploy again";
 const LOG_TAIL_MAX_BYTES = 8 * 1024;
 
 function describeError(err: unknown): string {
@@ -107,6 +109,8 @@ function describeError(err: unknown): string {
 }
 
 export interface LambdaRuntimeOptions {
+  /** How long to wait before re-reading an empty failed-build log once (CloudWatch delivery lag). */
+  readonly logRetryDelayMs?: number;
   readonly pollIntervalMs?: number;
   /** Lease on an app's function; renewed while held, so a crashed task's work resumes after this long. */
   readonly leaseMs?: number;
@@ -124,8 +128,9 @@ class LeaseLost extends Error {
 class Overtaken extends Error {}
 
 /**
- * Another writer changed the function mid-rollout (a Lambda precondition failed); nothing was published. Not a build
- * failure: the reconciler retries (a deploying build until the build timeout, a sync with backoff).
+ * Another writer changed the function mid-rollout (a Lambda precondition failed); nothing was published. The reconciler
+ * retries with backoff: a deploying build up to MAX_DEPLOY_ATTEMPTS times, a config sync indefinitely (its backoff is
+ * capped at 10 minutes, since a secrets change must eventually reach the function).
  */
 export class ConcurrentChange extends Error {
   constructor() {
@@ -165,6 +170,12 @@ export class LambdaRuntime {
   private readonly pollIntervalMs: number;
   private readonly leaseMs: number;
   private readonly buildTimeoutMs: number;
+  private readonly logRetryDelayMs: number;
+  /**
+   * Failed builds whose log read empty, by release id, with when that was first seen. In memory: a restarted task only
+   * retries the read once more.
+   */
+  private readonly emptyLogSince = new Map<string, number>();
   /** Per-app operations running in this process (at most one per app). */
   private readonly ops = new Map<string, Promise<void>>();
   private ticking: Promise<void> | null = null;
@@ -182,6 +193,7 @@ export class LambdaRuntime {
     this.pollIntervalMs = options.pollIntervalMs ?? 5_000;
     this.leaseMs = options.leaseMs ?? 90_000;
     this.buildTimeoutMs = options.buildTimeoutMs ?? 30 * 60_000;
+    this.logRetryDelayMs = options.logRetryDelayMs ?? 5_000;
   }
 
   /** Function and execution role name; within the env role's `easier-<env>-app-*` scope. */
@@ -336,8 +348,9 @@ export class LambdaRuntime {
     await this.step("build timeouts", () => this.expireStuckBuilds());
     await this.step("build polling", () => this.pollBuilds());
     await this.step("deploys", async () => {
+      const now = Date.now();
       for (const build of await this.store.builds.listByStatus(["deploying"])) {
-        this.launch(build.app_id, () => this.deployBuild(build.release_id));
+        if (build.next_attempt_at <= now) this.launch(build.app_id, () => this.deployBuild(build.release_id));
       }
     });
     await this.step("function sync", async () => {
@@ -383,6 +396,10 @@ export class LambdaRuntime {
 
   private async pollBuilds(): Promise<void> {
     const building = (await this.store.builds.listByStatus(["building"])).filter((b) => b.build_id);
+    const buildingIds = new Set(building.map((b) => b.release_id));
+    for (const releaseId of this.emptyLogSince.keys()) {
+      if (!buildingIds.has(releaseId)) this.emptyLogSince.delete(releaseId);
+    }
     if (building.length === 0) return;
     const statuses = new Map((await this.aws.getBuilds(building.map((b) => b.build_id))).map((s) => [s.id, s]));
     for (const build of building) {
@@ -390,10 +407,18 @@ export class LambdaRuntime {
       if (!status || status.status === "IN_PROGRESS") continue;
       if (status.status === "SUCCEEDED") {
         await this.store.builds.markImageReady(build.release_id, this.imageUri(build));
-      } else {
-        const logTail = await this.buildLogTail(build, status);
-        await this.failBuild(build, ["building"], status.reason ?? "Build failed", "", logTail);
+        continue;
       }
+      const logTail = await this.buildLogTail(build, status);
+      // CloudWatch may not have the last events yet: look again on a later pass (once) before recording the failure.
+      const firstEmpty = this.emptyLogSince.get(build.release_id);
+      if (!logTail && firstEmpty === undefined) {
+        this.emptyLogSince.set(build.release_id, Date.now());
+        continue;
+      }
+      if (!logTail && Date.now() - firstEmpty! < this.logRetryDelayMs) continue;
+      this.emptyLogSince.delete(build.release_id);
+      await this.failBuild(build, ["building"], status.reason ?? "Build failed", "", logTail);
     }
   }
 
@@ -405,7 +430,11 @@ export class LambdaRuntime {
     try {
       const lines = await this.aws.getBuildLogTail(status);
       const secrets = Object.values(await this.store.documents.read(ControlDocs.appSecrets(build.app_id)));
-      const text = redactSecrets(lines.map((l) => l.slice(0, LOG_TAIL_MAX_LINE)).join("\n"), secrets);
+      // Redact the whole text first: truncating first could cut a secret so its remaining part no longer matches.
+      const text = redactSecrets(lines.join("\n"), secrets)
+        .split("\n")
+        .map((l) => l.slice(0, LOG_TAIL_MAX_LINE))
+        .join("\n");
       const bytes = Buffer.from(text);
       return bytes.byteLength <= LOG_TAIL_MAX_BYTES
         ? text
@@ -557,7 +586,16 @@ export class LambdaRuntime {
       } catch (err) {
         if (err instanceof LeaseLost) throw err;
         if (err instanceof ConcurrentChange) {
-          console.warn(`[lambda-runtime] the function of ${app.id} changed during a rollout; retrying`);
+          const attempts = current.deploy_attempts + 1;
+          if (attempts >= MAX_DEPLOY_ATTEMPTS) {
+            await this.failBuild(current, ["deploying"], CONCURRENT_CHANGE_FAILURE, lease.owner);
+          } else {
+            // 10s, 20s, 40s, 80s
+            await this.store.builds.markDeployRetry(release.id, attempts, Date.now() + 10_000 * 2 ** (attempts - 1));
+            console.warn(
+              `[lambda-runtime] the function of ${app.id} changed during rollout ${attempts}; retrying later`,
+            );
+          }
           return;
         }
         // Nothing served changed: the live release keeps its own version.
