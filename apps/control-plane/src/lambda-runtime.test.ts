@@ -632,6 +632,28 @@ describe("LambdaRuntime", () => {
     expect((await h.app()).lambda_arn).toBe(v1Arn);
   });
 
+  test("the log tail ends at the failed phase, without CodeBuild's bookkeeping after it", async () => {
+    const h = await harness();
+    const { body } = await h.deploy({ "server.ts": SERVER_TS });
+    const releaseId = body["release"].id as string;
+    h.aws.logs.set(h.aws.buildId(releaseId), [
+      ...Array.from({ length: 60 }, (_, i) => `#12 0.${i} step ${i}`),
+      "#12 0.425 error: easier-this-package-does-not-exist-404@9.9.9 failed to resolve",
+      "[Container] 2026/12/10 12:57:58.785004 Command did not exit successfully docker build exit status 1",
+      "[Container] 2026/12/10 12:57:58.789641 Phase complete: BUILD State: FAILED",
+      "[Container] 2026/12/10 12:57:58.826965 Entering phase POST_BUILD",
+      "[Container] 2026/12/10 12:57:58.902812 Phase complete: UPLOAD_ARTIFACTS State: SUCCEEDED",
+    ]);
+    h.aws.finish(releaseId, "FAILED", "BUILD phase failed: exit status 1");
+    await h.reconcile();
+
+    const lines = ((await h.status())["build"].log_tail as string).split("\n");
+    expect(lines).toHaveLength(50);
+    expect(lines.at(-1)).toContain("Phase complete: BUILD State: FAILED");
+    expect(lines.at(-3)).toContain("failed to resolve");
+    expect(lines.join("\n")).not.toContain("UPLOAD_ARTIFACTS");
+  });
+
   test("a failed build exposes the redacted, capped end of its log", async () => {
     const h = await harness();
     await h.store.appConfig.setSecrets(await h.app(), await h.alice(), { NPM_TOKEN: "npm_supersecret_123" });

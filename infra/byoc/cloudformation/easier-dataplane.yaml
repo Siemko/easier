@@ -665,6 +665,8 @@ Resources:
                     fi
                   fi
             build:
+              # A failed build must not run post_build (the push would only add noise to the log tail).
+              on-failure: ABORT
               commands:
                 # Never pass `--network host` or `--allow network.host`: without that entitlement BuildKit refuses
                 # `RUN --network=host` ("network.host is not allowed"), so RUN steps stay on the filtered bridge.

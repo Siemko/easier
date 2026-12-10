@@ -39,7 +39,7 @@ export function createRuntimeAws(config: LambdaRuntimeConfig): RuntimeAws {
               env,
               logGroupName: build.logGroupName,
               logStreamName: build.logStreamName,
-              lines: 50,
+              lines: 100,
             }),
           )
         : [],

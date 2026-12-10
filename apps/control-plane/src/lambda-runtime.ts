@@ -103,6 +103,8 @@ const LOG_TAIL_MAX_LINE = 1_000;
 const MAX_DEPLOY_ATTEMPTS = 5;
 const CONCURRENT_CHANGE_FAILURE = "the function was changed concurrently; deploy again";
 const LOG_TAIL_MAX_BYTES = 8 * 1024;
+const LOG_TAIL_LINES = 50;
+const FAILED_PHASE = /^\[Container\] .* Phase complete: \w+ State: FAILED/;
 
 function describeError(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
@@ -428,7 +430,10 @@ export class LambdaRuntime {
    */
   private async buildLogTail(build: BuildRecord, status: ContainerBuildStatus): Promise<string> {
     try {
-      const lines = await this.aws.getBuildLogTail(status);
+      const all = await this.aws.getBuildLogTail(status);
+      // CodeBuild's own bookkeeping follows the failed phase; the useful part ends there.
+      const failedAt = all.findIndex((l) => FAILED_PHASE.test(l));
+      const lines = (failedAt >= 0 ? all.slice(0, failedAt + 1) : all).slice(-LOG_TAIL_LINES);
       const secrets = Object.values(await this.store.documents.read(ControlDocs.appSecrets(build.app_id)));
       // Redact the whole text first: truncating first could cut a secret so its remaining part no longer matches.
       const text = redactSecrets(lines.join("\n"), secrets)
