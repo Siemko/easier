@@ -1197,6 +1197,122 @@ describe("ContainerRuntime", () => {
     expect((await h.service()).capacity_reserved).toBe(0);
   });
 
+  /** Runs passes until the start created its deployment (and hasn't scaled it yet). */
+  async function untilDeploymentCreated(h: Harness) {
+    let row = await h.service();
+    for (let i = 0; i < 10; i++) {
+      await h.reconcile();
+      row = await h.service();
+      if (row.phase === "starting" && row.deployment_id) break;
+      h.ecs.advance();
+      h.clock.now += 5_000;
+    }
+    expect([row.phase, row.start_scaled]).toEqual(["starting", 0]);
+    return row;
+  }
+
+  // Council round 5 (Opus; GPT reproduced it): with every deployment count at zero, a task ECS already wants stopped
+  // can still be running its app (STOPPING, during its stop timeout).
+  test("the scale-up waits until every task of another deployment is down (STOPPED or DEPROVISIONING)", async () => {
+    const h = await harness();
+    await h.deployLive();
+    const name = await h.serviceName();
+    await built(h);
+    const row = await untilDeploymentCreated(h);
+    // E.g. started by a stale desiredCount=1 between confirmed STOPPED and the forced deployment, then replaced.
+    const foreign = h.ecs.addTask(name, {
+      taskDefinitionArn: [...h.ecs.taskDefs.keys()][0]!,
+      startedBy: "ecs-svc/stale",
+      lastStatus: "STOPPING",
+      desiredStatus: "STOPPED",
+      stopCode: "ServiceSchedulerInitiated",
+      stuck: true,
+    });
+    const svc = (await h.ecs.describeService(name))!;
+    expect(svc.deployments.map((d) => [d.desiredCount, d.runningCount, d.pendingCount])).toEqual(
+      svc.deployments.map(() => [0, 0, 0]),
+    );
+    const baseline = h.ecs.calls.length;
+    const scaled = () => h.ecs.calls.slice(baseline).includes(`UpdateService ${name} desired=1`);
+    for (const status of ["STOPPING", "DEACTIVATING", "RUNNING", "PENDING"]) {
+      foreign.lastStatus = status;
+      h.clock.now += 5_000;
+      await h.reconcile();
+      expect([status, scaled(), (await h.service()).phase]).toEqual([status, false, "starting"]);
+      expect(h.logs.at(-1)).toContain(
+        `waiting to scale deployment ${row.deployment_id} to 1: task ${foreign.taskArn.split("/").pop()} of another deployment is ${status}`,
+      );
+    }
+    // Bounded like any stop: StopTask once the 5-minute stopping deadline passed.
+    foreign.lastStatus = "STOPPING";
+    h.clock.now += 5 * 60_000;
+    await h.reconcile();
+    expect(h.ecs.calls.slice(baseline)).toContain(`StopTask ${foreign.taskArn.split("/").pop()}`);
+    expect(scaled()).toBe(false);
+
+    foreign.lastStatus = "DEPROVISIONING";
+    h.clock.now += 5_000;
+    await h.reconcile();
+    expect(scaled()).toBe(true);
+    foreign.lastStatus = "STOPPED";
+    await h.settle();
+    expect((await h.service()).state).toBe("running");
+  });
+
+  test("a task of another deployment that is not down after the scale-up sends the start back through STOPPED", async () => {
+    const h = await harness();
+    await h.deployLive();
+    const name = await h.serviceName();
+    await built(h);
+    await untilDeploymentCreated(h);
+    h.clock.now += 5_000;
+    await h.reconcile();
+    expect((await h.service()).start_scaled).toBe(1);
+    const foreign = h.ecs.addTask(name, {
+      taskDefinitionArn: [...h.ecs.taskDefs.keys()][0]!,
+      startedBy: "ecs-svc/stale",
+      lastStatus: "STOPPING",
+      desiredStatus: "STOPPED",
+      stopCode: "ServiceSchedulerInitiated",
+      stuck: true,
+    });
+    const baseline = h.ecs.calls.length;
+    h.clock.now += 5_000;
+    await h.reconcile();
+    const row = await h.service();
+    expect([row.phase, row.deployment_id, row.start_scaled]).toEqual(["stopping", "", 0]);
+    expect(h.ecs.calls.slice(baseline)).toEqual([`UpdateService ${name} desired=0`]);
+    expect(h.logs.some((l) => l.includes(`of another deployment is STOPPING while ours starts`))).toBe(true);
+    foreign.lastStatus = "STOPPED";
+    await h.settle();
+    expect((await h.service()).state).toBe("running");
+  });
+
+  // Council round 5 (Sonnet): the scale-up is a start call too.
+  test("a rejected scale-up is reported, retried with backoff, and fails the start after 5 attempts", async () => {
+    const h = await harness();
+    const release1 = await h.deployLive();
+    const name = await h.serviceName();
+    const release2 = await built(h);
+    h.ecs.rejectScaleUp = 5;
+    await untilDeploymentCreated(h);
+    h.clock.now += 5_000;
+    await h.reconcile();
+    let row = await h.service();
+    expect([row.phase, row.start_scaled, row.start_attempts]).toEqual(["starting", 0, 1]);
+    expect(row.last_error).toBe("Amazon ECS refused to start the app: ThrottlingException: Rate exceeded");
+    await h.rounds(12, 60_000);
+    expect(h.ecs.calls.filter((c) => c === `UpdateService ${name} rejected`)).toHaveLength(5);
+    expect((await h.store.builds.get(release2))!.error).toContain("Amazon ECS refused to start the app");
+    await h.settle();
+    row = await h.service();
+    expect([row.state, row.serving_release_id]).toEqual(["running", release1]);
+    // The failed deploy says when the app was down.
+    expect(row.last_error).toMatch(
+      /^Deploy of release #2 failed\. Restored release #1; the app was unavailable from \S+ to \S+$/,
+    );
+  });
+
   // Canary on real ECS: a wrong-port release took two health-check failures (and the 10-minute ceiling) to fail.
   test("the first health-check failure stop fails the start, with a hint about $PORT", async () => {
     const h = await harness();

@@ -104,6 +104,8 @@ export class FakeEcs implements ContainerAws {
   readonly failNext = new Map<string, number>();
   /** The next N forced starts are rejected by AWS (a 4xx: nothing applied). */
   rejectForced = 0;
+  /** The next N count-only scale-ups to 1 are rejected by AWS (a 4xx: nothing applied). */
+  rejectScaleUp = 0;
   /** The next N forced starts are applied, but the answer never arrives (a timeout: the outcome is unknown). */
   ambiguousForced = 0;
   /** Hooks run inside an operation (after its fence), e.g. to let something race it. */
@@ -189,6 +191,11 @@ export class FakeEcs implements ContainerAws {
         400,
         "InvalidParameterException",
       );
+    }
+    if (!input.forceNewDeployment && input.desiredCount === 1 && this.rejectScaleUp > 0) {
+      this.rejectScaleUp--;
+      this.calls.push(`UpdateService ${input.serviceName} rejected`);
+      throw new AwsRequestError("ThrottlingException: Rate exceeded", 400, "ThrottlingException");
     }
     this.applyUpdate(input);
     if (input.forceNewDeployment && this.ambiguousForced > 0) {

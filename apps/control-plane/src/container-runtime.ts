@@ -1281,6 +1281,11 @@ export class ContainerRuntime {
     // What the start's own calls produce: the target revision in our PRIMARY deployment, desired 0 until we scale it
     // (1 after; 1 before we recorded it means our scale's answer was lost), and no other deployment's task that ECS
     // still wants running (tasks it is replacing or stopping are not drift).
+    // Tasks of another deployment that may still execute: only STOPPED and DEPROVISIONING (containers exited, the
+    // network interface being detached) are demonstrably down, whatever ECS's desired status for the task says.
+    const foreignUp = tasks.filter(
+      (t) => t.startedBy !== row.deployment_id && t.lastStatus !== "STOPPED" && t.lastStatus !== "DEPROVISIONING",
+    );
     const driftReason =
       svc.taskDefinition !== target
         ? `the service runs ${svc.taskDefinition.split("/").pop()}`
@@ -1290,8 +1295,8 @@ export class ContainerRuntime {
             ? `desired count ${svc.desiredCount}`
             : svc.desiredCount > 1
               ? `desired count ${svc.desiredCount}`
-              : live.some((t) => t.desiredStatus === "RUNNING" && t.startedBy !== row.deployment_id)
-                ? "a task of another deployment is running"
+              : foreignUp.some((t) => t.desiredStatus === "RUNNING")
+                ? "a task of another deployment is meant to run"
                 : "";
     if (driftReason) {
       // One mismatch right after an update may be ECS's read lag: act when seen on two passes in a row.
@@ -1304,6 +1309,13 @@ export class ContainerRuntime {
       return false;
     }
     if (row.start_drift_seen) await this.transition(lease, row, { start_drift_seen: 0 });
+    // Ours runs (or may), and another deployment's task is not down: they could both write. Not read lag (the task is
+    // listed): straight back through confirmed STOPPED.
+    if (row.start_scaled && foreignUp.length > 0) {
+      const t = foreignUp[0]!;
+      await backToStopping(`task ${taskId(t.taskArn)} of another deployment is ${t.lastStatus} while ours starts`);
+      return true;
+    }
     const ours = tasks.filter((t) => t.startedBy === row.deployment_id);
     const stopped = ours.filter((t) => t.lastStatus === "STOPPED" || t.desiredStatus === "STOPPED");
     const unpullable = stopped.find((t) => PULL_OR_INIT_FAILURE.test(stopReasons(t)));
@@ -1338,15 +1350,38 @@ export class ContainerRuntime {
         await this.transition(lease, row, { start_scaled: 1, retry_at: this.now() + TRANSITION_POLL_MS });
         return false;
       }
+      // Nothing else may still run: every task not started by our deployment is down (STOPPED, or DEPROVISIONING: its
+      // containers have exited, only the network interface is still being detached), as the service's counts say too.
+      // A task ECS already wants stopped (desired STOPPED) but still DEACTIVATING or STOPPING is in no deployment's
+      // counts, and its app may still write during its stop timeout.
       const older = svc.deployments.filter((d) => d.id !== row.deployment_id);
-      if (older.some((d) => d.desiredCount > 0 || d.runningCount > 0 || d.pendingCount > 0)) {
+      const notDown = foreignUp[0];
+      if (notDown && this.now() - row.phase_started_at > STOP_DEADLINE_MS) {
+        for (const t of foreignUp) await this.stopTask(lease, t.taskArn, "Easier: stop deadline passed");
+      }
+      const wait = older.some((d) => d.desiredCount > 0 || d.runningCount > 0 || d.pendingCount > 0)
+        ? "an older deployment still wants or runs tasks"
+        : notDown
+          ? `task ${taskId(notDown.taskArn)} of another deployment is ${notDown.lastStatus}`
+          : svc.runningCount > 0 || svc.pendingCount > 0
+            ? `the service reports ${svc.runningCount} running and ${svc.pendingCount} pending tasks`
+            : "";
+      if (wait) {
+        this.info(app.id, `waiting to scale deployment ${row.deployment_id} to 1: ${wait}`);
         return this.scheduleNext(lease, row, TRANSITION_POLL_MS);
       }
-      await this.updateService(
-        lease,
-        { serviceName: name, desiredCount: 1 },
-        `start ${row.op_kind}: scale deployment ${row.deployment_id} to 1`,
-      );
+      try {
+        await this.updateService(
+          lease,
+          { serviceName: name, desiredCount: 1 },
+          `start ${row.op_kind}: scale deployment ${row.deployment_id} to 1`,
+        );
+      } catch (err) {
+        if (lease.lost) throw new LeaseLost();
+        // Ambiguous: the next pass sees desired 1 (adopted) or 0 (sent again; it only scales our deployment).
+        if (!isDefinitiveRejection(err)) throw err;
+        return this.startRejected(lease, app, err);
+      }
       await this.transition(lease, row, { start_scaled: 1, retry_at: this.now() + TRANSITION_POLL_MS });
       return false;
     }
@@ -1361,8 +1396,9 @@ export class ContainerRuntime {
   }
 
   /**
-   * AWS rejected the forced start (a 4xx, throttling included): nothing was applied, so the marker goes. The start is
-   * retried with backoff and fails after MAX_APPLY_ATTEMPTS rejections, like any failed start.
+   * AWS rejected a start call (the forced deployment or the scale-up; a 4xx, throttling included): nothing was
+   * applied, so the marker goes. The start is retried with backoff and fails after MAX_APPLY_ATTEMPTS rejections, like
+   * any failed start.
    */
   private async startRejected(lease: Lease, app: AppRecord, err: unknown): Promise<boolean> {
     const row = (await this.store.containerServices.get(app.id))!;

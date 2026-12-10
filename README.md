@@ -241,8 +241,9 @@ checks once, or exits twice, while starting fails the deploy.
   is at least 2 minutes old);
 - every start creates exactly one ECS deployment and one task: a forced new deployment of the target revision at
   desired 0, marked in the database before it is sent (if its outcome is lost, the app goes back through confirmed
-  STOPPED instead of being started again blind), then a desired-count-only scale of that deployment to 1 once older
-  deployments are empty. (Scaling up in the same call makes ECS launch a task from the previous deployment too and then
+  STOPPED instead of being started again blind), then a desired-count-only scale of that deployment to 1 once every
+  task of other deployments is down (STOPPED or DEPROVISIONING, whatever ECS's desired status for it; StopTask after
+  5 minutes). Such a task appearing after the scale-up sends the start back through confirmed STOPPED. (Scaling up in the same call makes ECS launch a task from the previous deployment too and then
   replace it.) Only the deployment's own tasks count for fast-fail: the first stop for failed health checks fails the
   start, as does a second crash or any image pull / EFS setup error. The service counts as changed behind the control
   plane's back only when seen on two passes in a row. AWS rejecting the start (a 4xx, throttling included) is reported and retried with backoff, and fails
