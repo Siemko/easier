@@ -20,3 +20,24 @@ func TestRedactorScrubsRawAndEncodedSecrets(t *testing.T) {
 		t.Fatalf("expected 2 redactions, got %q", got)
 	}
 }
+
+func TestRedactorScrubsMultiLineAndJSONEscapedSecrets(t *testing.T) {
+	pem := "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\nBKcwggSjAgEAAoIBAQC7\n-----END PRIVATE KEY-----"
+	jsonKey := `{"type":"service_account","private_key":"a\"b"}`
+	r := New(map[string]string{"PEM": pem, "SA": jsonKey, "SHORT": "true"})
+
+	for _, line := range []string{
+		"MIIEvQIBADANBgkqhkiG9w0BAQEFAASC",
+		`{"pem":"-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\nBKcwggSjAgEAAoIBAQC7\n-----END PRIVATE KEY-----"}`,
+		`config={"type":"service_account","private_key":"a\"b"}`,
+		`escaped="{\"type\":\"service_account\",\"private_key\":\"a\\\"b\"}"`,
+	} {
+		got := r.Line(line)
+		if strings.Contains(got, "MIIEvQ") || strings.Contains(got, "service_account") {
+			t.Fatalf("secret leaked: %q -> %q", line, got)
+		}
+	}
+	if got := r.Line("enabled=true"); got != "enabled=true" {
+		t.Fatalf("short values must not be redacted: %q", got)
+	}
+}

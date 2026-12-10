@@ -28,11 +28,17 @@ export function createRuntimeAws(config: LambdaRuntimeConfig): RuntimeAws {
     uploadBuildSource: (key, body) =>
       run(reconciler.uploadBuildSource({ env, bucketName: config.dataBucket, key, body })),
     startBuild: (input) => run(reconciler.triggerContainerBuild({ env, projectName: config.buildProject, ...input })),
+    stopBuild: (buildId) => run(reconciler.stopContainerBuild({ env, buildId })),
     getBuilds: (buildIds) => run(reconciler.getContainerBuilds({ env, buildIds })),
-    ensureExecutionRole: (input) =>
-      run(reconciler.ensureAppExecutionRole({ env, permissionsBoundaryArn: config.appBoundaryArn, ...input })),
-    deployFunction: async (spec) => ({
-      functionArn: (await run(reconciler.deployLambdaImage({ env, ...spec }))).lambdaArn,
-    }),
+    ensureExecutionRole: (input, fence) =>
+      run(
+        reconciler.ensureAppExecutionRole({
+          env,
+          permissionsBoundaryArn: config.appBoundaryArn,
+          ...input,
+          beforeMutation: fence,
+        }),
+      ),
+    deployFunction: (spec, fence) => run(reconciler.deployLambdaImage({ env, ...spec, beforeMutation: fence })),
   };
 }

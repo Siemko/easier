@@ -24,7 +24,11 @@ export const EASIER_MCP_TOOLS: readonly McpToolSpec[] = [
   },
   {
     name: "deploy_app",
-    description: "Run varlock scan, build, and deploy a directory or inline files as a Private Small Software app.",
+    description:
+      "Run varlock scan, build, and deploy a directory or inline files as a Private Small Software app. Static apps " +
+      "are live when this returns. Server apps return build.status 'building': the release is NOT live yet (the " +
+      "previous one keeps serving), so poll get_app_status until build.status is 'succeeded' or 'failed' (see " +
+      "build.error), every ~5 seconds; builds take a few minutes.",
   },
   {
     name: "get_app_logs",
@@ -32,7 +36,9 @@ export const EASIER_MCP_TOOLS: readonly McpToolSpec[] = [
   },
   {
     name: "get_app_status",
-    description: "Return app state, URL, visibility, releases, grants, and env schema status.",
+    description:
+      "Return app state, URL, visibility, releases, grants, env schema status, and `build` (the latest server " +
+      "release's build: queued, building, deploying, succeeded or failed).",
   },
   {
     name: "set_app_config",

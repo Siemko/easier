@@ -152,7 +152,9 @@ async function waitForBuild(
     const res = await doFetch(statusUrl, { headers });
     if (!res.ok) continue;
     const build = ((await res.json()) as { build?: BuildState | null }).build;
-    if (!build || build.release_id !== releaseId) return { ok: false, message: "A newer deploy replaced this one." };
+    if (!build || build.release_id !== releaseId) {
+      return { ok: false, message: "It was superseded by a newer deploy or a rollback." };
+    }
     if (build.status === "succeeded") return { ok: true };
     if (build.status === "failed") return { ok: false, message: `Build failed: ${build.error ?? "unknown error"}` };
     if (build.status !== last) {

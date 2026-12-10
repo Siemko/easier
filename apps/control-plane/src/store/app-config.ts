@@ -1,6 +1,7 @@
 import type { ParsedEnvSchema } from "@easier/varlock-bridge";
 import type { DbAdapter } from "../db/adapter.ts";
 import { DomainError } from "../errors.ts";
+import { lambdaEnvironment } from "../lambda-env.ts";
 import type { Apps } from "./apps.ts";
 import type { AuditLog } from "./audit.ts";
 import { ControlDocs, type ControlDocuments } from "./documents.ts";
@@ -91,9 +92,13 @@ export class AppConfig {
 
     const envConfigJson = JSON.stringify(configMap);
     const envKeysSetJson = JSON.stringify([...keysSet]);
+    const next = { ...app, env_config_json: envConfigJson, env_keys_set_json: envKeysSetJson };
+    if (await this.runsOnLambda(app.id)) {
+      lambdaEnvironment(app.id, this.runtimeConfig(next), await this.documents.read(ControlDocs.appSecrets(app.id)));
+    }
     // Runtime document first: if it can't be written (e.g. 413) the database keeps the old config, and an explicit
     // change never reports success the runtime won't see (deploys stay best-effort).
-    await this.writeRuntimeConfigOrThrow({ ...app, env_config_json: envConfigJson, env_keys_set_json: envKeysSetJson });
+    await this.writeRuntimeConfigOrThrow(next);
     await this.db.run(
       "UPDATE apps SET env_config_json = ?, env_keys_set_json = ? WHERE id = ?",
       envConfigJson,
@@ -115,7 +120,13 @@ export class AppConfig {
   }
 
   async setSecrets(app: AppRecord, actor: UserRecord, secrets: Record<string, string>): Promise<readonly string[]> {
-    await this.documents.update(ControlDocs.appSecrets(app.id), (current) => ({ ...current, ...secrets }));
+    const lambdaConfig = (await this.runsOnLambda(app.id)) ? this.runtimeConfig(app) : null;
+    await this.documents.update(ControlDocs.appSecrets(app.id), (current) => {
+      const next = { ...current, ...secrets };
+      // Refused before anything is stored: the function's environment couldn't hold it.
+      if (lambdaConfig) lambdaEnvironment(app.id, lambdaConfig, next);
+      return next;
+    });
 
     const keysSet = new Set<string>([...parseJsonOr<string[]>(app.env_keys_set_json, []), ...Object.keys(secrets)]);
     await this.db.run("UPDATE apps SET env_keys_set_json = ? WHERE id = ?", JSON.stringify([...keysSet]), app.id);
@@ -131,6 +142,11 @@ export class AppConfig {
       { keys: updatedKeys },
     );
     return updatedKeys;
+  }
+
+  /** Apps with a Lambda function get config and secrets as its (size-limited) environment. */
+  private async runsOnLambda(appId: string): Promise<boolean> {
+    return (await this.lambdaFunctions.get(appId)) !== null;
   }
 
   /** Best-effort: a failed write is logged, never thrown. */

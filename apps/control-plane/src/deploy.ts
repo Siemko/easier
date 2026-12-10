@@ -105,7 +105,12 @@ export async function buildProjectIfNeeded(repoDir: string): Promise<string> {
   }
 
   // Zero-secret build env: never expose Control Plane secrets to user builds.
-  const env = { PATH: process.env["PATH"] ?? "/usr/local/bin:/usr/bin:/bin", HOME: repoDir, NODE_ENV: "production", CI: "true" };
+  const env = {
+    PATH: process.env["PATH"] ?? "/usr/local/bin:/usr/bin:/bin",
+    HOME: repoDir,
+    NODE_ENV: "production",
+    CI: "true",
+  };
   const install = await runCommand(["bun", "install"], { cwd: repoDir, env, timeoutMs: INSTALL_TIMEOUT_MS });
   if (install.exitCode !== 0) {
     throw new DomainError("build_failed", 422, `bun install failed:\n${install.stderr.slice(-1200)}`);
@@ -147,6 +152,13 @@ export function createDeployPipeline(
   const s3 = s3Bucket ? new S3Client({ region: process.env["AWS_REGION"] ?? "eu-west-1" }) : null;
   const dynamicRuntimeEnabled =
     process.env["EASIER_DYNAMIC_RUNTIME"] === "true" || process.env["NODE_ENV"] !== "production";
+  // Canary: when set, only apps owned by these emails may deploy server releases to Lambda.
+  const lambdaAllowlist = new Set(
+    (process.env["EASIER_DYNAMIC_RUNTIME_ALLOWLIST"] ?? "")
+      .split(",")
+      .map((e) => e.trim().toLowerCase())
+      .filter(Boolean),
+  );
 
   const uploadRelease = async (appId: string, release: ReleaseRecord, files: DeployFiles) => {
     if (!s3) return;
@@ -168,6 +180,13 @@ export function createDeployPipeline(
       scanFilesForSecrets(files);
       const manifest = parseManifest(files);
       const dynamic = isDynamicRelease(files);
+      if (dynamic && lambdaRuntime && lambdaAllowlist.size > 0 && !lambdaAllowlist.has(app.owner_email.toLowerCase())) {
+        throw new DomainError(
+          "dynamic_runtime_unavailable",
+          422,
+          "Server apps are in limited preview in this environment. Deploy prebuilt static files for now.",
+        );
+      }
       if (dynamic && lambdaRuntime && releaseDbEngine(app, files) === "sqlite") {
         throw new DomainError(
           "persistent_storage_unavailable",
@@ -203,16 +222,13 @@ export function createDeployPipeline(
       try {
         await uploadRelease(app.id, release, files);
         // An older release still building must not go live after this one.
-        await store.builds.supersedeOlder(
-          store.db,
-          app.id,
-          Number(release.seq_num),
-          `Superseded by release #${release.seq_num}`,
-        );
+        if (lambdaRuntime) await lambdaRuntime.supersedeOlder(app.id, Number(release.seq_num));
         updated = await store.releases.activate(app, release, actor, actorType, "deployed");
       } catch (err) {
         // Never leave a half-published release behind as a rollback target.
-        await store.releases.discard(release).catch((cleanupErr) => console.error("[deploy] discard failed:", cleanupErr));
+        await store.releases
+          .discard(release)
+          .catch((cleanupErr) => console.error("[deploy] discard failed:", cleanupErr));
         throw err;
       }
 

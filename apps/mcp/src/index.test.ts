@@ -115,6 +115,9 @@ describe("@easier/mcp", () => {
         expect(names).toContain(spec.name);
       }
       expect(tools).toHaveLength(9);
+      // Agents must not report a server deploy as live before its build finished.
+      const deployTool = tools.find((t) => t.name === "deploy_app")!;
+      expect(deployTool.description).toContain("poll get_app_status until build.status");
     } finally {
       await cleanup();
     }

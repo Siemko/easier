@@ -12,11 +12,13 @@ import (
 )
 
 type fakeLambda struct {
-	lastReq apigwV2Request
+	lastReq      apigwV2Request
+	functionName string
 }
 
 func (f *fakeLambda) Invoke(_ context.Context, params *lambda.InvokeInput, _ ...func(*lambda.Options)) (*lambda.InvokeOutput, error) {
 	_ = json.Unmarshal(params.Payload, &f.lastReq)
+	f.functionName = *params.FunctionName
 	resp, _ := json.Marshal(apigwV2Response{
 		StatusCode: http.StatusOK,
 		Headers:    map[string]string{"Content-Type": "application/json"},
@@ -39,5 +41,18 @@ func TestInvokeLambdaHTTPTranslatesIdentityHeaders(t *testing.T) {
 	}
 	if fake.lastReq.RawPath != "/api/items" || fake.lastReq.RawQueryString != "a=1" {
 		t.Fatalf("unexpected lambda event: %+v", fake.lastReq)
+	}
+}
+
+// Routes carry the version-qualified ARN of the release's Lambda version; it must be invoked exactly as given.
+func TestInvokeLambdaHTTPInvokesTheQualifiedVersionArn(t *testing.T) {
+	fake := &fakeLambda{}
+	arn := "arn:aws:lambda:eu-west-1:378529104742:function:easier-hosted-dev-app-abc:7"
+	req := httptest.NewRequest(http.MethodGet, "https://tool.apps.easier.sh/", nil)
+	if err := InvokeLambdaHTTP(context.Background(), fake, arn, httptest.NewRecorder(), req); err != nil {
+		t.Fatal(err)
+	}
+	if fake.functionName != arn {
+		t.Fatalf("invoked %q, want %q", fake.functionName, arn)
 	}
 }

@@ -1,5 +1,5 @@
 import type { IapAclRecord, IapRouteRecord, IapSnapshot } from "@easier/schema";
-import type { DbAdapter } from "../db/adapter.ts";
+import type { DbAdapter, DbQueries } from "../db/adapter.ts";
 import { groupGrantsByApp, type AppGrantRow, type Apps } from "./apps.ts";
 import type { Connectors } from "./connectors.ts";
 import { mapAppRow, type AppRecord, type ConnectorRecord } from "./records.ts";
@@ -31,8 +31,8 @@ export class DataPlane {
     };
   }
 
-  async aclRecord(app: AppRecord): Promise<IapAclRecord> {
-    return this.toAclRecord(app, await this.apps.grants(app.id));
+  async aclRecord(app: AppRecord, q: DbQueries = this.db): Promise<IapAclRecord> {
+    return this.toAclRecord(app, await this.apps.grants(app.id, q));
   }
 
   async snapshot(envId: string): Promise<IapSnapshot & { readonly connectors: readonly ConnectorRecord[] }> {

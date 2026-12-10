@@ -85,8 +85,8 @@ export class Apps {
     return { app: (await this.getById(id))!, created: true };
   }
 
-  async getById(id: string): Promise<AppRecord | null> {
-    const row = await this.db.get<Record<string, unknown>>("SELECT * FROM apps WHERE id = ?", id);
+  async getById(id: string, q: DbQueries = this.db): Promise<AppRecord | null> {
+    const row = await q.get<Record<string, unknown>>("SELECT * FROM apps WHERE id = ?", id);
     return row ? mapAppRow(row) : null;
   }
 
@@ -135,8 +135,8 @@ export class Apps {
     return result;
   }
 
-  async grants(appId: string): Promise<readonly AclGrant[]> {
-    return this.db.all<AclGrant>(
+  async grants(appId: string, q: DbQueries = this.db): Promise<readonly AclGrant[]> {
+    return q.all<AclGrant>(
       `SELECT principal_type, principal_id, role FROM app_acl_grants WHERE app_id = ? ORDER BY ${GRANT_ORDER}`,
       appId,
     );

@@ -1,10 +1,20 @@
 import type { IapSnapshot, IapSyncEvent } from "@easier/schema";
-import type { DbAdapter } from "./db/adapter.ts";
+import type { DbAdapter, DbQueries } from "./db/adapter.ts";
 
 interface Subscriber {
   readonly envId: string;
   readonly send: (event: string, data: unknown, id?: number) => void;
   readonly close: () => void;
+}
+
+/** Appends an IAP sync event to the outbox through `q`; inside a transaction it is delivered iff that commits. */
+export async function appendOutboxEvent(q: DbQueries, event: IapSyncEvent, envId: string): Promise<void> {
+  await q.run(
+    "INSERT INTO iap_events (env_id, event_json, created_at) VALUES (?, ?, ?)",
+    envId,
+    JSON.stringify(event),
+    Date.now(),
+  );
 }
 
 export interface OutboxRow {
@@ -267,6 +277,14 @@ export class IapSseHub {
         await this.retryPendingResyncs(Date.now() + this.resyncRetryWindowMs);
       }
     });
+  }
+
+  /**
+   * Publishes as part of the caller's transaction, so the event can't be lost to a crash after the commit (unlike
+   * `broadcast`, which runs after it). Delivery order across processes is the commit order, as for every event.
+   */
+  publishInTx(tx: DbQueries, event: IapSyncEvent, envId: string): Promise<void> {
+    return appendOutboxEvent(tx, event, envId);
   }
 
   subscriberCount(): number {

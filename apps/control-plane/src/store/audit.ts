@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import type { DbAdapter } from "../db/adapter.ts";
+import type { DbAdapter, DbQueries } from "../db/adapter.ts";
 import { makeId, type AuditEventRecord } from "./records.ts";
 
 export class AuditLog {
@@ -16,8 +16,9 @@ export class AuditLog {
     eventType: string,
     message: string,
     metadata: Record<string, unknown> = {},
+    q: DbQueries = this.db,
   ): Promise<void> {
-    await this.db.run(
+    await q.run(
       `INSERT INTO audit_events (id, app_id, actor_email, actor_type, event_type, message, metadata_json, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       makeId("aud"),

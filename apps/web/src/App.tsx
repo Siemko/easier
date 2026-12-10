@@ -12,7 +12,10 @@ import {
   formatAppUrl,
   type ApprovalSummary,
   type AppSummary,
+  type BuildState,
+  type DeployResponse,
   type UserSummary,
+  waitForBuild,
 } from "./apps.ts";
 
 function initials(email: string): string {
@@ -164,17 +167,41 @@ export function App() {
   const createApp = (slug: string) =>
     apiRequest<{ app: AppSummary }>("/v1/apps", { method: "POST", body: JSON.stringify({ name: slug }) });
 
+  /**
+   * Server apps answer 202 while their release is built; the previous release stays live until then, so "Live" is
+   * only reported once the status shows the build succeeded.
+   */
+  const reportDeploy = async (app: AppSummary, res: DeployResponse, liveMsg: string) => {
+    if (!res.build || res.build.status === "succeeded") {
+      succeed(liveMsg);
+      return;
+    }
+    const seq = res.release.seq_num;
+    succeed(`Building release #${seq}… the previous release stays live until it is deployed.`);
+    const outcome = await waitForBuild(
+      res.release.id,
+      async () => (await apiRequest<{ build?: BuildState | null }>(`/v1/apps/${app.id}/status`)).build,
+      (status) => succeed(status === "deploying" ? `Deploying release #${seq}…` : `Building release #${seq}…`),
+    );
+    if (outcome.ok) {
+      succeed(liveMsg);
+      await refreshAll();
+    } else {
+      fail(new Error(outcome.message), `Release #${seq} is not live`);
+    }
+  };
+
   const deployFiles = async (slug: string, files: DeployFiles) => {
     succeed(`Deploying ${slug}...`);
     try {
       const { app } = await createApp(slug);
-      await apiRequest(`/v1/apps/${app.id}/deploy`, {
+      const res = await apiRequest<DeployResponse>(`/v1/apps/${app.id}/deploy`, {
         method: "POST",
         body: JSON.stringify({ files }),
       });
-      succeed(`Live (Private): ${formatAppUrl(app)}`);
       setSection("my-apps");
       await refreshAll();
+      await reportDeploy(app, res, `Live (Private): ${formatAppUrl(app)}`);
     } catch (err) {
       fail(err, "Deploy failed");
     }
@@ -190,14 +217,14 @@ export function App() {
       succeed(`Uploading ${zipFile.name}...`);
       try {
         const { app } = await createApp(slug);
-        await apiRequest(`/v1/apps/${app.id}/deploy-zip`, {
+        const res = await apiRequest<DeployResponse>(`/v1/apps/${app.id}/deploy-zip`, {
           method: "POST",
           headers: { "Content-Type": "application/zip" },
           body: await zipFile.arrayBuffer(),
         });
-        succeed(`Live (Private): ${formatAppUrl(app)}`);
         setSection("my-apps");
         await refreshAll();
+        await reportDeploy(app, res, `Live (Private): ${formatAppUrl(app)}`);
       } catch (err) {
         fail(err, "Zip deploy failed");
       }
@@ -227,13 +254,13 @@ export function App() {
     succeed(`Cloning & deploying ${repoUrl}...`);
     try {
       const { app } = await createApp(slug);
-      await apiRequest(`/v1/apps/${app.id}/deploy-github`, {
+      const res = await apiRequest<DeployResponse>(`/v1/apps/${app.id}/deploy-github`, {
         method: "POST",
         body: JSON.stringify({ repo_url: repoUrl }),
       });
       setGithubUrl("");
-      succeed(`Live from GitHub (Private): ${formatAppUrl(app)}`);
       await refreshAll();
+      await reportDeploy(app, res, `Live from GitHub (Private): ${formatAppUrl(app)}`);
     } catch (err) {
       fail(err, "GitHub deploy failed");
     }

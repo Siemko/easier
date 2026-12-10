@@ -4,29 +4,37 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ContainerBuildStatus } from "@easier/aws-reconciler";
 import { DomainError } from "./errors.ts";
+import { lambdaEnvironment, redact } from "./lambda-env.ts";
 import {
   LambdaRuntime,
-  lambdaEnvironment,
   loadLambdaRuntimeConfig,
+  type Fence,
   type FunctionSpec,
   type RuntimeAws,
 } from "./lambda-runtime.ts";
 import { createControlPlaneHandler } from "./server.ts";
 import { IapSseHub } from "./sse.ts";
-import { ControlPlaneStore } from "./store/index.ts";
+import { ControlDocs, ControlPlaneStore } from "./store/index.ts";
 import { extractZip } from "./zip.ts";
 
 const BASE = "http://localhost:4000";
 const ECR = "123456789012.dkr.ecr.eu-west-1.amazonaws.com/easier-test-env/apps";
 const SERVER_TS = "Bun.serve({ port: Number(process.env.PORT), fetch: () => new Response('hi') });\n";
 
+/** Models a function's `$LATEST` plus immutable published versions; every write goes through the caller's fence. */
 class FakeAws implements RuntimeAws {
   readonly uploads = new Map<string, Uint8Array>();
   readonly builds = new Map<string, ContainerBuildStatus>();
+  readonly stopped: string[] = [];
   readonly roles: string[] = [];
+  /** Every `$LATEST` update, in order. */
   readonly deploys: FunctionSpec[] = [];
+  /** Published versions: ARN → the spec it froze. */
+  readonly versions = new Map<string, FunctionSpec>();
   failStart = false;
-  /** Runs inside deployFunction (after the call is recorded), e.g. to block or fail it. */
+  /** Runs inside StartBuild, e.g. to let a newer deploy win the race. */
+  startHook: ((releaseId: string) => Promise<void>) | null = null;
+  /** Runs between updating `$LATEST` and publishing, e.g. to block or fail the rollout. */
   deployHook: ((spec: FunctionSpec) => Promise<void>) | null = null;
 
   async uploadBuildSource(key: string, body: Uint8Array): Promise<void> {
@@ -35,28 +43,42 @@ class FakeAws implements RuntimeAws {
 
   async startBuild(input: { readonly releaseId: string }): Promise<{ readonly buildId: string }> {
     if (this.failStart) throw new Error("AccessDeniedException: not allowed");
-    const id = `easier-test-env-builder:${input.releaseId}`;
+    const id = this.buildId(input.releaseId);
     this.builds.set(id, { id, status: "IN_PROGRESS" });
+    await this.startHook?.(input.releaseId);
     return { buildId: id };
+  }
+
+  async stopBuild(buildId: string): Promise<void> {
+    this.stopped.push(buildId);
   }
 
   async getBuilds(buildIds: readonly string[]): Promise<readonly ContainerBuildStatus[]> {
     return buildIds.flatMap((id) => this.builds.get(id) ?? []);
   }
 
-  async ensureExecutionRole(input: { readonly roleName: string }): Promise<{ readonly roleArn: string }> {
+  async ensureExecutionRole(input: { readonly roleName: string }, fence: Fence): Promise<{ readonly roleArn: string }> {
+    await fence();
     this.roles.push(input.roleName);
     return { roleArn: `arn:aws:iam::123456789012:role/${input.roleName}` };
   }
 
-  async deployFunction(spec: FunctionSpec): Promise<{ readonly functionArn: string }> {
+  async deployFunction(spec: FunctionSpec, fence: Fence): Promise<{ readonly versionArn: string }> {
+    await fence();
     this.deploys.push(spec);
     await this.deployHook?.(spec);
-    return { functionArn: `arn:aws:lambda:eu-west-1:123456789012:function:${spec.functionName}` };
+    await fence();
+    const versionArn = `arn:aws:lambda:eu-west-1:123456789012:function:${spec.functionName}:${this.versions.size + 1}`;
+    this.versions.set(versionArn, spec);
+    return { versionArn };
+  }
+
+  buildId(releaseId: string): string {
+    return `easier-test-env-builder:${releaseId}`;
   }
 
   finish(releaseId: string, status: ContainerBuildStatus["status"], reason?: string): void {
-    const id = `easier-test-env-builder:${releaseId}`;
+    const id = this.buildId(releaseId);
     this.builds.set(id, { id, status, ...(reason ? { reason } : {}) });
   }
 }
@@ -113,33 +135,53 @@ async function harness() {
     await r.tick();
     await r.idle();
   };
+  /** Deploys a server release and lets its build succeed and go live. */
+  const deployLive = async (files: Record<string, string>) => {
+    const { body } = await deploy(files);
+    aws.finish(body["release"].id, "SUCCEEDED");
+    await reconcile();
+    return body["release"].id as string;
+  };
   const app = async () => (await store.apps.getById(appId))!;
   const status = async () => (await (await api("GET", `/v1/apps/${appId}/status`)).json()) as Record<string, any>;
-  const events = async () => {
-    await sse.flush(1_000);
-    return (await store.db.all<{ event_json: string }>("SELECT event_json FROM iap_events ORDER BY seq")).map(
+  /** Outbox rows only: what reached `iap_events` in a committed transaction. */
+  const outbox = async () =>
+    (await store.db.all<{ event_json: string }>("SELECT event_json FROM iap_events ORDER BY seq")).map(
       (r) => JSON.parse(r.event_json) as Record<string, any>,
     );
-  };
   const auditCount = async (eventType: string) =>
     (await store.audit.listAppLogs(appId, 200)).filter((e) => e.event_type === eventType).length;
+  const alice = async () => (await store.users.getByEmail("alice@acme.com"))!;
 
-  return { store, sse, aws, config, runtime, api, appId, deploy, reconcile, app, status, events, auditCount };
+  return {
+    store,
+    sse,
+    aws,
+    config,
+    runtime,
+    api,
+    appId,
+    deploy,
+    deployLive,
+    reconcile,
+    app,
+    status,
+    outbox,
+    auditCount,
+    alice,
+  };
 }
 
 describe("LambdaRuntime", () => {
-  test("a server deploy returns 202 building, then goes live on Lambda once the build succeeds", async () => {
+  test("a server deploy returns 202 building, then goes live on its own Lambda version", async () => {
     const h = await harness();
-    await h.store.appConfig.setSecrets(await h.app(), (await h.store.users.getByEmail("alice@acme.com"))!, {
-      API_TOKEN: "tok-123456",
-    });
+    await h.store.appConfig.setSecrets(await h.app(), await h.alice(), { API_TOKEN: "tok-123456" });
 
     const { res, body } = await h.deploy({ "server.ts": SERVER_TS, "easier.toml": '[resources]\nmemory = "1gb"\n' });
     expect(res.status).toBe(202);
     expect(body["build"].status).toBe("building");
     const releaseId = body["release"].id as string;
 
-    // The source went to the builder's staging prefix and the app still serves nothing new.
     const zip = h.aws.uploads.get(`_staging/builds/${h.appId}/${releaseId}.zip`)!;
     expect(Object.keys(extractZip(zip)).sort()).toEqual(["easier.toml", "server.ts"]);
     expect((await h.app()).active_release_id).toBe("");
@@ -157,52 +199,93 @@ describe("LambdaRuntime", () => {
     expect(spec.imageUri).toBe(`${ECR}:${h.appId}-${releaseId}`);
     expect(spec.memoryMb).toBe(1024);
     expect(spec.logGroupName).toBe(`/easier/test-env/apps/${h.appId}`);
-    expect(spec.environment).toMatchObject({ PORT: "8080", EASIER_APP_ID: h.appId, API_TOKEN: "tok-123456" });
+    expect(spec.environment).toMatchObject({
+      PORT: "8080",
+      EASIER_APP_ID: h.appId,
+      API_TOKEN: "tok-123456",
+      EASIER_REDACT_KEYS: "API_TOKEN",
+    });
 
     const live = await h.app();
     expect(live.active_release_id).toBe(releaseId);
     expect(live.runtime_tier).toBe("serverless");
-    expect(live.lambda_arn).toBe(`arn:aws:lambda:eu-west-1:123456789012:function:${spec.functionName}`);
+    expect(live.lambda_arn).toBe(`arn:aws:lambda:eu-west-1:123456789012:function:${spec.functionName}:1`);
+    expect((await h.store.builds.get(releaseId))!.version_arn).toBe(live.lambda_arn);
     expect((await h.status())["build"]).toMatchObject({ release_id: releaseId, status: "succeeded" });
     expect(await h.auditCount("app.deployed")).toBe(1);
 
-    const events = await h.events();
+    const events = await h.outbox();
     const route = events.find((e) => e["type"] === "route.upsert" && e["route"].active_release_id === releaseId);
     expect(route?.["route"].lambda_arn).toBe(live.lambda_arn);
     expect(events.some((e) => e["type"] === "acl.upsert")).toBe(true);
     expect(events.some((e) => e["type"] === "app.secrets")).toBe(true);
 
-    // Nothing left to do.
     await h.reconcile();
     expect(h.aws.deploys).toHaveLength(1);
+  });
+
+  test("activation events go to the outbox in the activation transaction, not through broadcast()", async () => {
+    const h = await harness();
+    const hub = new IapSseHub(h.store.db);
+    hub.broadcast = () => {
+      throw new Error("broadcast() must not be used for activations");
+    };
+    const runtime = new LambdaRuntime(h.store, hub, h.aws, h.config);
+    const { body } = await h.deploy({ "server.ts": SERVER_TS });
+    h.aws.finish(body["release"].id, "SUCCEEDED");
+    await h.reconcile(runtime);
+
+    expect((await h.app()).active_release_id).toBe(body["release"].id);
+    const types = (await h.outbox()).map((e) => e["type"]);
+    expect(types).toEqual(expect.arrayContaining(["route.upsert", "acl.upsert", "app.secrets"]));
+  });
+
+  test("a rollout never changes what is served before its activation commits", async () => {
+    const h = await harness();
+    await h.deployLive({ "server.ts": SERVER_TS });
+    const v1 = (await h.app()).lambda_arn;
+
+    const { body } = await h.deploy({ "server.ts": `${SERVER_TS}// v2\n` });
+    const started = deferred();
+    const gate = deferred();
+    h.aws.deployHook = async () => {
+      started.resolve();
+      await gate.promise;
+    };
+    h.aws.finish(body["release"].id, "SUCCEEDED");
+    await h.runtime.tick();
+    await started.promise; // $LATEST already has the v2 image
+    expect((await h.app()).lambda_arn).toBe(v1);
+
+    gate.resolve();
+    await h.runtime.idle();
+    expect((await h.app()).lambda_arn).toMatch(/:2$/);
+    expect(h.aws.versions.get((await h.app()).lambda_arn)!.imageUri).toContain(body["release"].id);
   });
 
   test("a failed build leaves the live release alone and reports why", async () => {
     const h = await harness();
     const { body } = await h.deploy({ "server.ts": SERVER_TS });
-    const releaseId = body["release"].id as string;
-
-    h.aws.finish(releaseId, "FAILED", "BUILD phase failed: exit status 1");
+    h.aws.finish(body["release"].id, "FAILED", "BUILD phase failed: exit status 1");
     await Promise.all([h.reconcile(), h.reconcile()]);
 
     expect(h.aws.deploys).toHaveLength(0);
     expect((await h.app()).active_release_id).toBe("");
-    expect((await h.status())["build"]).toMatchObject({
-      status: "failed",
-      error: "BUILD phase failed: exit status 1",
-    });
+    expect((await h.status())["build"]).toMatchObject({ status: "failed", error: "BUILD phase failed: exit status 1" });
     expect(await h.auditCount("app.build.failed")).toBe(1);
-    expect(await h.auditCount("app.deployed")).toBe(0);
   });
 
   test("a failed Lambda rollout fails the build without leaking secret values", async () => {
     const h = await harness();
-    await h.store.appConfig.setSecrets(await h.app(), (await h.store.users.getByEmail("alice@acme.com"))!, {
-      DB_PASSWORD: "hunter2-very-secret",
+    const pem =
+      "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\nBKcwggSjAgEAAoIBAQC7\n-----END PRIVATE KEY-----";
+    await h.store.appConfig.setSecrets(await h.app(), await h.alice(), {
+      DB_PASSWORD: 'p"a\\ss-very-secret',
+      KEY: pem,
     });
     const { body } = await h.deploy({ "server.ts": SERVER_TS });
     h.aws.deployHook = async () => {
-      throw new Error("InvalidParameterValueException: bad value hunter2-very-secret");
+      throw new Error(`InvalidParameterValueException: ${JSON.stringify({ a: 'p"a\\ss-very-secret', b: pem })}`);
     };
     h.aws.finish(body["release"].id, "SUCCEEDED");
     await h.reconcile();
@@ -210,12 +293,12 @@ describe("LambdaRuntime", () => {
     const build = (await h.status())["build"];
     expect(build.status).toBe("failed");
     expect(build.error).toContain("Deploying to AWS Lambda failed");
-    expect(build.error).not.toContain("hunter2");
-    expect((await h.app()).active_release_id).toBe("");
+    expect(build.error).not.toContain("very-secret");
+    expect(build.error).not.toContain("MIIEvQ");
     expect((await h.app()).lambda_arn).toBe("");
   });
 
-  test("builds stuck longer than the timeout are failed", async () => {
+  test("builds stuck longer than the timeout are failed and stopped", async () => {
     const h = await harness();
     const { body } = await h.deploy({ "server.ts": SERVER_TS });
     await h.store.db.run(
@@ -225,7 +308,24 @@ describe("LambdaRuntime", () => {
     );
     await h.reconcile();
     expect((await h.status())["build"]).toMatchObject({ status: "failed", error: "Build timed out after 30 minutes" });
-    expect((await h.app()).active_release_id).toBe("");
+    expect(h.aws.stopped).toEqual([h.aws.buildId(body["release"].id)]);
+  });
+
+  test("a deploying build is never timed out while another task holds the function lease", async () => {
+    const h = await harness();
+    const { body } = await h.deploy({ "server.ts": SERVER_TS });
+    h.aws.finish(body["release"].id, "SUCCEEDED");
+    await h.store.builds.markImageReady(body["release"].id, `${ECR}:x`);
+    await h.store.lambdaFunctions.ensure(h.appId);
+    await h.store.lambdaFunctions.acquireLease(h.appId, "other-task", Date.now(), 60_000);
+    await h.store.db.run("UPDATE release_builds SET updated_at = ?", new Date(Date.now() - 31 * 60_000).toISOString());
+
+    await h.reconcile();
+    expect((await h.store.builds.get(body["release"].id))!.status).toBe("deploying");
+
+    await h.store.lambdaFunctions.releaseLease(h.appId, "other-task");
+    await h.reconcile();
+    expect((await h.store.builds.get(body["release"].id))!.status).toBe("failed");
   });
 
   test("two reconcilers racing on one finished build deploy and activate it once", async () => {
@@ -241,7 +341,7 @@ describe("LambdaRuntime", () => {
     h.aws.finish(body["release"].id, "SUCCEEDED");
 
     await h.runtime.tick();
-    await started.promise; // the first reconciler holds the function lease, mid-rollout
+    await started.promise;
     await h.reconcile(other);
     expect(h.aws.deploys).toHaveLength(1);
     expect((await h.app()).active_release_id).toBe("");
@@ -250,11 +350,11 @@ describe("LambdaRuntime", () => {
     await h.runtime.idle();
     await Promise.all([h.reconcile(), h.reconcile(other)]);
     expect(h.aws.deploys).toHaveLength(1);
+    expect(h.aws.versions.size).toBe(1);
     expect(await h.auditCount("app.deployed")).toBe(1);
-    expect((await h.app()).active_release_id).toBe(body["release"].id);
   });
 
-  test("a reconciler that lost its lease mid-rollout never activates the release a second time", async () => {
+  test("a worker that lost its lease aborts before its next AWS write and never changes what is served", async () => {
     const h = await harness();
     const other = new LambdaRuntime(h.store, h.sse, h.aws, h.config);
     const { body } = await h.deploy({ "server.ts": SERVER_TS });
@@ -271,16 +371,38 @@ describe("LambdaRuntime", () => {
     await h.store.db.run("UPDATE lambda_functions SET lease_until = 0"); // as if the task stalled past its lease
     h.aws.deployHook = null;
     await h.reconcile(other);
-    expect((await h.app()).active_release_id).toBe(body["release"].id);
+    const served = (await h.app()).lambda_arn;
+    expect(served).toMatch(/:1$/);
 
     gate.resolve();
     await h.runtime.idle();
-    expect(h.aws.deploys).toHaveLength(2);
+    expect(h.aws.deploys).toHaveLength(2); // the stale worker had updated $LATEST before stalling
+    expect(h.aws.versions.size).toBe(1); // but never published
+    expect((await h.app()).lambda_arn).toBe(served);
     expect(await h.auditCount("app.deployed")).toBe(1);
-    expect((await h.store.lambdaFunctions.get(h.appId))!.deployed_release_id).toBe(body["release"].id);
+    expect((await h.store.builds.get(body["release"].id))!.status).toBe("succeeded");
   });
 
-  test("a newer deploy supersedes an older build still in flight", async () => {
+  test("a worker whose lease renewal fails stops at its next AWS write without failing the build", async () => {
+    const h = await harness();
+    const runtime = new LambdaRuntime(h.store, h.sse, h.aws, h.config, { leaseMs: 1_500 });
+    const { body } = await h.deploy({ "server.ts": SERVER_TS });
+    h.aws.deployHook = async () => {
+      // Another task took over; the heartbeat (every second here) finds out before the publish.
+      await h.store.db.run(
+        "UPDATE lambda_functions SET lease_owner = 'someone-else', lease_until = ?",
+        Date.now() + 60_000,
+      );
+      await Bun.sleep(1_100);
+    };
+    h.aws.finish(body["release"].id, "SUCCEEDED");
+    await h.reconcile(runtime);
+    expect(h.aws.versions.size).toBe(0);
+    expect((await h.store.builds.get(body["release"].id))!.status).toBe("deploying");
+    expect((await h.app()).lambda_arn).toBe("");
+  });
+
+  test("one build in flight per app: a newer deploy supersedes and stops the older build", async () => {
     const h = await harness();
     const first = await h.deploy({ "server.ts": SERVER_TS });
     const second = await h.deploy({ "server.ts": `${SERVER_TS}// v2\n` });
@@ -288,24 +410,77 @@ describe("LambdaRuntime", () => {
       status: "failed",
       error: `Superseded by release #${second.body["release"].seq_num}`,
     });
+    expect(h.aws.stopped).toEqual([h.aws.buildId(first.body["release"].id)]);
 
     h.aws.finish(first.body["release"].id, "SUCCEEDED");
     h.aws.finish(second.body["release"].id, "SUCCEEDED");
     await h.reconcile();
     expect(h.aws.deploys.map((d) => d.imageUri)).toEqual([`${ECR}:${h.appId}-${second.body["release"].id}`]);
-    expect((await h.app()).active_release_id).toBe(second.body["release"].id);
   });
 
-  test("apps using SQLite are refused with 422 persistent_storage_unavailable", async () => {
+  test("a build that lost the race to a newer deploy while starting is stopped right away", async () => {
     const h = await harness();
-    const { res, body } = await h.deploy({
-      "server.ts": `import { Database } from "bun:sqlite";\nconst db = new Database(process.env.EASIER_DB_PATH);\n`,
-    });
-    expect(res.status).toBe(422);
-    expect(body["error"]).toBe("persistent_storage_unavailable");
-    expect(body["message"]).toContain("ECS with persistent storage soon");
+    let newer: Record<string, any> | null = null;
+    h.aws.startHook = async () => {
+      h.aws.startHook = null;
+      newer = (await h.deploy({ "server.ts": `${SERVER_TS}// newer\n` })).body;
+    };
+    const older = await h.deploy({ "server.ts": SERVER_TS });
+    expect(older.res.status).toBe(202);
+    expect(older.body["build"].status).toBe("failed");
+    expect(h.aws.stopped).toEqual([h.aws.buildId(older.body["release"].id)]);
+    expect((await h.store.builds.get(newer!["release"].id))!.status).toBe("building");
+  });
+
+  test("a static deploy supersedes and stops a server build in flight", async () => {
+    const h = await harness();
+    const server = await h.deploy({ "server.ts": SERVER_TS });
+    await h.deploy({ "index.html": "<h1>static</h1>" });
+    expect(h.aws.stopped).toEqual([h.aws.buildId(server.body["release"].id)]);
+  });
+
+  test("apps using SQLite in any form are refused with 422 persistent_storage_unavailable", async () => {
+    const h = await harness();
+    const cases: Array<Record<string, string>> = [
+      { "server.ts": `import { Database } from "bun:sqlite";\n` },
+      { "server.js": `import { DatabaseSync } from "node:sqlite";\n` },
+      { "server.js": "", "package.json": '{"dependencies":{"better-sqlite3":"^11"}}' },
+      { "server.ts": `import { createClient } from "@libsql/client";\n` },
+      { "app.py": "import sqlite3\n" },
+    ];
+    for (const files of cases) {
+      const { res, body } = await h.deploy(files);
+      expect(res.status).toBe(422);
+      expect(body["error"]).toBe("persistent_storage_unavailable");
+      expect(body["message"]).toContain("ECS with persistent storage soon");
+    }
     expect(await h.store.releases.list(h.appId)).toHaveLength(0);
     expect(h.aws.uploads.size).toBe(0);
+  });
+
+  test("the canary allowlist limits Lambda deploys to listed app owners", async () => {
+    const previous = process.env["EASIER_DYNAMIC_RUNTIME_ALLOWLIST"];
+    process.env["EASIER_DYNAMIC_RUNTIME_ALLOWLIST"] = "smoke@smoke.invalid, Bob@acme.com";
+    try {
+      const h = await harness(); // the app is owned by alice@acme.com
+      const { res, body } = await h.deploy({ "server.ts": "Bun.serve({ fetch: () => new Response('hi') })" });
+      expect(res.status).toBe(422);
+      expect(body["error"]).toBe("dynamic_runtime_unavailable");
+      expect(h.aws.uploads.size).toBe(0);
+      // Static deploys are unaffected.
+      expect((await h.deploy({ "index.html": "<p>static</p>" })).res.status).toBe(200);
+    } finally {
+      if (previous === undefined) delete process.env["EASIER_DYNAMIC_RUNTIME_ALLOWLIST"];
+      else process.env["EASIER_DYNAMIC_RUNTIME_ALLOWLIST"] = previous;
+    }
+    process.env["EASIER_DYNAMIC_RUNTIME_ALLOWLIST"] = "alice@acme.com";
+    try {
+      const h = await harness();
+      expect((await h.deploy({ "server.ts": "Bun.serve({ fetch: () => new Response('hi') })" })).res.status).toBe(202);
+    } finally {
+      if (previous === undefined) delete process.env["EASIER_DYNAMIC_RUNTIME_ALLOWLIST"];
+      else process.env["EASIER_DYNAMIC_RUNTIME_ALLOWLIST"] = previous;
+    }
   });
 
   test("a build that can't be started fails the deploy and discards the release", async () => {
@@ -317,42 +492,61 @@ describe("LambdaRuntime", () => {
     expect(await h.store.releases.list(h.appId)).toHaveLength(0);
   });
 
-  test("secret and config changes update the function's environment without losing concurrent changes", async () => {
+  test("secret and config changes publish a new version without losing concurrent changes", async () => {
     const h = await harness();
-    const { body } = await h.deploy({ "server.ts": SERVER_TS });
-    h.aws.finish(body["release"].id, "SUCCEEDED");
-    await h.reconcile();
-    expect(h.aws.deploys).toHaveLength(1);
+    await h.deployLive({ "server.ts": SERVER_TS });
+    const v1 = (await h.app()).lambda_arn;
 
     const res = await h.api("POST", `/v1/apps/${h.appId}/secrets`, { secrets: { STRIPE_KEY: "sk-one" } });
     expect(res.status).toBe(200);
     expect((await h.status())["runtime_sync"]).toEqual({ pending: true, error: null });
 
-    // Another change lands while the function is being updated with the first one.
-    const alice = (await h.store.users.getByEmail("alice@acme.com"))!;
+    // Another change lands while the version with the first one is being published.
+    const alice = await h.alice();
     h.aws.deployHook = async () => {
       h.aws.deployHook = null;
       await h.store.appConfig.setSecrets(await h.app(), alice, { OTHER_KEY: "two" });
     };
     await h.reconcile();
-    expect(h.aws.deploys[1]!.environment["STRIPE_KEY"]).toBe("sk-one");
+    expect(h.aws.versions.get((await h.app()).lambda_arn)!.environment["STRIPE_KEY"]).toBe("sk-one");
+    expect((await h.app()).lambda_arn).not.toBe(v1);
     expect((await h.status())["runtime_sync"].pending).toBe(true);
 
     await h.reconcile();
-    expect(h.aws.deploys).toHaveLength(3);
-    expect(h.aws.deploys[2]!.environment).toMatchObject({ STRIPE_KEY: "sk-one", OTHER_KEY: "two" });
-    expect(h.aws.deploys[2]!.imageUri).toBe(h.aws.deploys[0]!.imageUri);
+    const served = h.aws.versions.get((await h.app()).lambda_arn)!;
+    expect(served.environment).toMatchObject({ STRIPE_KEY: "sk-one", OTHER_KEY: "two" });
+    expect(served.environment["EASIER_REDACT_KEYS"]).toBe("OTHER_KEY,STRIPE_KEY");
+    expect(served.imageUri).toBe(h.aws.versions.get(v1)!.imageUri);
     expect((await h.status())["runtime_sync"]).toEqual({ pending: false, error: null });
+    const routes = (await h.outbox()).filter((e) => e["type"] === "route.upsert");
+    expect(routes.at(-1)!["route"].lambda_arn).toBe((await h.app()).lambda_arn);
 
     await h.reconcile();
     expect(h.aws.deploys).toHaveLength(3);
   });
 
+  test("secret and config changes the function's environment can't hold are refused before being stored", async () => {
+    const h = await harness();
+    await h.deployLive({
+      "server.ts": SERVER_TS,
+      ".env.schema": ["# @defaultSensitive=true", "# ---", "# @type=string @sensitive=false", "HUGE="].join("\n"),
+    });
+
+    const big = await h.api("POST", `/v1/apps/${h.appId}/secrets`, { secrets: { BIG: "x".repeat(5_000) } });
+    expect(big.status).toBe(413);
+    const body = (await big.json()) as { error: string; message: string };
+    expect(body.error).toBe("lambda_environment_too_large");
+    expect(body.message).not.toContain("xxxx");
+    expect((await h.store.documents.read(ControlDocs.appSecrets(h.appId)))["BIG"]).toBeUndefined();
+
+    const config = await h.api("PUT", `/v1/apps/${h.appId}/config`, { vars: { HUGE: "y".repeat(5_000) } });
+    expect(config.status).toBe(413);
+    expect((await h.app()).env_config_json).not.toContain("HUGE");
+  });
+
   test("a failed environment update is retried later and surfaced in the status", async () => {
     const h = await harness();
-    const { body } = await h.deploy({ "server.ts": SERVER_TS });
-    h.aws.finish(body["release"].id, "SUCCEEDED");
-    await h.reconcile();
+    await h.deployLive({ "server.ts": SERVER_TS });
 
     await h.store.lambdaFunctions.bumpEnvGeneration(h.appId);
     h.aws.deployHook = async () => {
@@ -373,35 +567,66 @@ describe("LambdaRuntime", () => {
     expect((await h.status())["runtime_sync"]).toEqual({ pending: false, error: null });
   });
 
-  test("rolling back to an earlier server release redeploys its image; unbuilt releases are refused", async () => {
+  test("rolling back to a server release switches to its version instantly; without one it is republished", async () => {
     const h = await harness();
-    const v1 = await h.deploy({ "server.ts": SERVER_TS });
-    h.aws.finish(v1.body["release"].id, "SUCCEEDED");
-    await h.reconcile();
-    const v2 = await h.deploy({ "server.ts": `${SERVER_TS}// v2\n` });
-    h.aws.finish(v2.body["release"].id, "SUCCEEDED");
-    await h.reconcile();
-    expect((await h.app()).active_release_id).toBe(v2.body["release"].id);
+    const v1 = await h.deployLive({ "server.ts": SERVER_TS });
+    const v1Arn = (await h.app()).lambda_arn;
+    const v2 = await h.deployLive({ "server.ts": `${SERVER_TS}// v2\n` });
+    const v2Arn = (await h.app()).lambda_arn;
+    expect(v2Arn).not.toBe(v1Arn);
+    const v3 = await h.deploy({ "server.ts": `${SERVER_TS}// v3\n` }); // still building
 
-    const res = await h.api("POST", `/v1/apps/${h.appId}/rollback`, { release_id: v1.body["release"].id });
+    const res = await h.api("POST", `/v1/apps/${h.appId}/rollback`, { release_id: v1 });
     expect(res.status).toBe(200);
-    expect((await h.app()).active_release_id).toBe(v1.body["release"].id);
+    expect((await h.app()).lambda_arn).toBe(v1Arn); // in the activation transaction, no AWS call
     await h.reconcile();
-    expect(h.aws.deploys.at(-1)!.imageUri).toBe(`${ECR}:${h.appId}-${v1.body["release"].id}`);
-    expect((await h.store.lambdaFunctions.get(h.appId))!.deployed_release_id).toBe(v1.body["release"].id);
+    expect(h.aws.deploys).toHaveLength(2);
+    // The rollback ended (and stopped) the build in flight, which isn't shown as a failed build.
+    expect(h.aws.stopped).toEqual([h.aws.buildId(v3.body["release"].id)]);
+    expect((await h.store.builds.get(v3.body["release"].id))!.status).toBe("failed");
+    expect((await h.status())["build"]).toBeNull();
 
-    // A server release activated before this runtime existed has no image to roll back to.
-    await h.store.db.run("DELETE FROM release_builds WHERE release_id = ?", v2.body["release"].id);
-    const refused = await h.api("POST", `/v1/apps/${h.appId}/rollback`, { release_id: v2.body["release"].id });
+    // A release whose version is unknown is republished from its image, then swapped in.
+    await h.store.db.run("UPDATE release_builds SET version_arn = '' WHERE release_id = ?", v2);
+    await h.api("POST", `/v1/apps/${h.appId}/rollback`, { release_id: v2 });
+    expect((await h.app()).lambda_arn).toBe(v1Arn);
+    await h.reconcile();
+    const served = (await h.app()).lambda_arn;
+    expect(h.aws.versions.get(served)!.imageUri).toBe(`${ECR}:${h.appId}-${v2}`);
+
+    // A server release without any image is refused.
+    await h.store.db.run("DELETE FROM release_builds WHERE release_id = ?", v1);
+    const refused = await h.api("POST", `/v1/apps/${h.appId}/rollback`, { release_id: v1 });
     expect(refused.status).toBe(409);
     expect(((await refused.json()) as { error: string }).error).toBe("release_not_built");
   });
 
+  test("a rollback during a re-sync wins: the stale version is never swapped in", async () => {
+    const h = await harness();
+    const v1 = await h.deployLive({ "server.ts": SERVER_TS });
+    const v1Arn = (await h.app()).lambda_arn;
+    await h.deployLive({ "server.ts": `${SERVER_TS}// v2\n` });
+
+    await h.store.lambdaFunctions.bumpEnvGeneration(h.appId);
+    const started = deferred();
+    const gate = deferred();
+    h.aws.deployHook = async () => {
+      started.resolve();
+      await gate.promise;
+    };
+    await h.runtime.tick();
+    await started.promise; // republishing v2 with the new config
+    await h.api("POST", `/v1/apps/${h.appId}/rollback`, { release_id: v1 });
+    gate.resolve();
+    await h.runtime.idle();
+    expect((await h.app()).active_release_id).toBe(v1);
+    expect(h.aws.versions.get((await h.app()).lambda_arn)!.imageUri).toBe(`${ECR}:${h.appId}-${v1}`);
+    expect((await h.app()).lambda_arn).toBe(v1Arn);
+  });
+
   test("a static release stops routing to the function", async () => {
     const h = await harness();
-    const v1 = await h.deploy({ "server.ts": SERVER_TS });
-    h.aws.finish(v1.body["release"].id, "SUCCEEDED");
-    await h.reconcile();
+    await h.deployLive({ "server.ts": SERVER_TS });
     const { res } = await h.deploy({ "index.html": "<h1>static now</h1>" });
     expect(res.status).toBe(200);
     const route = h.store.dataplane.routeRecord(await h.app());
@@ -415,7 +640,7 @@ describe("lambdaEnvironment", () => {
     const env = lambdaEnvironment(
       "app_1",
       { MODE: "prod", SHARED: "config", AWS_REGION: "us-east-1", PORT: "1", X: "too-short", "bad-key": "1" },
-      { SHARED: "secret", AWS_LWA_READINESS_CHECK_PATH: "/health", LAMBDA_TASK_ROOT: "/x" },
+      { SHARED: "secret", AWS_LWA_READINESS_CHECK_PATH: "/health", LAMBDA_TASK_ROOT: "/x", EASIER_REDACT_KEYS: "x" },
     );
     expect(env).toEqual({
       MODE: "prod",
@@ -423,11 +648,40 @@ describe("lambdaEnvironment", () => {
       AWS_LWA_READINESS_CHECK_PATH: "/health",
       PORT: "8080",
       EASIER_APP_ID: "app_1",
+      EASIER_REDACT_KEYS: "AWS_LWA_READINESS_CHECK_PATH,SHARED",
     });
   });
 
-  test("refuses environments over Lambda's 4 KB limit", () => {
-    expect(() => lambdaEnvironment("app_1", {}, { BIG: "x".repeat(4_100) })).toThrow(DomainError);
+  test("measures the 4 KB limit on the serialized map, with a message that never quotes values", () => {
+    // 3,900 raw bytes fit, but JSON-escaping the quotes takes it over the limit.
+    const quoted = '"'.repeat(3_900);
+    let err: unknown;
+    try {
+      lambdaEnvironment("app_1", {}, { QUOTED: quoted });
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(DomainError);
+    expect((err as DomainError).status).toBe(413);
+    expect((err as DomainError).message).not.toContain('""');
+    expect(() => lambdaEnvironment("app_1", {}, { OK: "x".repeat(3_000) })).not.toThrow();
+  });
+});
+
+describe("redact", () => {
+  test("removes raw, JSON-escaped, base64 and per-line forms of multi-line and quoted secrets", () => {
+    const pem = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----";
+    const jsonKey = '{"type":"service_account","private_key":"abc\\ndef"}';
+    const text = [
+      `raw=${pem}`,
+      `json=${JSON.stringify({ pem, jsonKey })}`,
+      `b64=${Buffer.from(pem).toString("base64")}`,
+      "line=MIIEvQIBADANBgkqhkiG9w0BAQEFAASC",
+    ].join(" | ");
+    const out = redact(text, [pem, jsonKey]);
+    expect(out).not.toContain("MIIEvQ");
+    expect(out).not.toContain("service_account");
+    expect(out).not.toContain(Buffer.from(pem).toString("base64").slice(0, 20));
   });
 });
 

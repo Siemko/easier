@@ -134,6 +134,43 @@ and **generation + 1**, update the GitHub secret, then redeploy the control plan
 start; the new task revokes the old token). To disable: clear `SmokeTokenSecretArn` and redeploy; every token is
 revoked and the generation is kept, so re-enabling later needs a **higher** generation.
 
+### Server apps on AWS Lambda
+
+With `DynamicRuntime=lambda` on the control-plane stack, stateless server apps are built by the data plane's
+CodeBuild project and run on Lambda (`apps/control-plane/src/lambda-runtime.ts`); apps using SQLite are refused (422)
+until the ECS runtime exists. A deploy answers 202 while the release builds; the previous release keeps serving. Each
+rollout publishes an immutable Lambda version and the IAP invokes exactly the version ARN in the app's route, so
+nothing served changes until the activation transaction commits (which also writes the IAP sync events). Rollbacks to
+a server release switch to its version instantly; config/secret changes publish a new version.
+
+Every app image is wrapped by the runtime shim (`services/runtime-shim`), which starts the app and redacts the values
+of the variables listed in `EASIER_REDACT_KEYS` (set by the control plane to the app's secret keys) from its logs.
+The builder copies the shim from the image `<apps repo>:runtime-shim-<RuntimeShimVersion>`, which must be published
+before builds run, and again whenever the shim changes (bump `RuntimeShimVersion`; tags are immutable):
+
+```bash
+REPO=378529104742.dkr.ecr.eu-west-1.amazonaws.com/easier-hosted-dev/apps
+aws ecr get-login-password --profile private --region eu-west-1 | docker login --username AWS --password-stdin "${REPO%%/*}"
+docker buildx build --platform linux/arm64 -t "$REPO:runtime-shim-0.1.0" --push services/runtime-shim
+```
+
+Enabling it: store the data-plane stack's ExternalId as a plain-string secret (e.g. `easier/hosted-dev/env-external-id`),
+publish the shim image, update the data-plane stack, then the control-plane stack with `DynamicRuntime=lambda` and
+`EnvExternalIdSecretArn=<full secret ARN>`. `DynamicRuntime=disabled` turns it off again.
+
+Follow-ups (known gaps):
+
+- Secrets are Lambda environment variables: readable by anyone allowed `lambda:GetFunction*` in the account and
+  limited to 4 KB in total. Move them to Secrets Manager, read by the function's role (the permissions boundary
+  already allows `easier/<env>/apps/<app-id>/*`).
+- No per-app reserved concurrency: one app can use the account's whole Lambda concurrency.
+- Deleting an app leaves its function, versions, execution role and log group behind; old Lambda versions are never
+  deleted (needs `lambda:DeleteFunction` on qualified ARNs and a keep-active-plus-last-N policy).
+- ECR only expires untagged images; a control-plane GC should delete app images that back neither the live release
+  nor the last N releases of each app.
+- Builds share one CodeBuild project and role: a malicious build that obtained the build credentials could read other
+  apps' source archives under `_staging/builds/`. Isolate per build (per-build session policy or project).
+
 ---
 
 ## Shared Glossary

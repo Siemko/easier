@@ -55,6 +55,12 @@ Parameters:
     Description: >-
       Secrets Manager secret ARN (full ARN) whose plain-string value is the data plane stack's ExternalId; required
       when DynamicRuntime is "lambda". A customer-managed KMS key would also need kms:Decrypt on the execution role.
+  DynamicRuntimeAllowlist:
+    Type: String
+    Default: ""
+    Description: >-
+      Canary for DynamicRuntime=lambda: comma-separated app-owner emails allowed to deploy server apps. Empty allows
+      everyone.
 
 Rules:
   LambdaRuntimeNeedsExternalId:
@@ -335,6 +341,11 @@ Resources:
               - EnableLambdaRuntime
               - Name: EASIER_DYNAMIC_RUNTIME
                 Value: "lambda"
+              - !Ref AWS::NoValue
+            - !If
+              - EnableLambdaRuntime
+              - Name: EASIER_DYNAMIC_RUNTIME_ALLOWLIST
+                Value: !Ref DynamicRuntimeAllowlist
               - !Ref AWS::NoValue
             - !If
               - EnableLambdaRuntime

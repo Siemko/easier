@@ -4,13 +4,20 @@ import {
   CreateLogGroupCommand,
   PutRetentionPolicyCommand,
 } from "@aws-sdk/client-cloudwatch-logs";
-import { BatchGetBuildsCommand, CodeBuildClient, StartBuildCommand, type Build } from "@aws-sdk/client-codebuild";
+import {
+  BatchGetBuildsCommand,
+  CodeBuildClient,
+  StartBuildCommand,
+  StopBuildCommand,
+  type Build,
+} from "@aws-sdk/client-codebuild";
 import { CreateRoleCommand, GetRoleCommand, IAMClient, PutRolePolicyCommand, type Role } from "@aws-sdk/client-iam";
 import {
   CreateFunctionCommand,
   GetFunctionCommand,
   LambdaClient,
   UpdateFunctionCodeCommand,
+  PublishVersionCommand,
   UpdateFunctionConfigurationCommand,
   type FunctionConfiguration,
 } from "@aws-sdk/client-lambda";
@@ -82,6 +89,11 @@ export interface ContainerBuildStatus {
   readonly reason?: string;
 }
 
+export interface StopContainerBuildInput {
+  readonly env: EnvironmentCredentials;
+  readonly buildId: string;
+}
+
 export interface UploadBuildSourceInput {
   readonly env: EnvironmentCredentials;
   readonly bucketName: string;
@@ -97,6 +109,8 @@ export interface EnsureAppExecutionRoleInput {
   /** The app's CloudWatch log group (created here); the role may only write to it. */
   readonly logGroupName: string;
   readonly logRetentionDays?: number;
+  /** Called right before every AWS mutation; throwing aborts (e.g. the caller lost its lease). */
+  readonly beforeMutation?: () => Promise<void>;
 }
 
 export interface DeployLambdaImageInput {
@@ -110,6 +124,8 @@ export interface DeployLambdaImageInput {
   readonly logGroupName: string;
   /** How long to wait for the function to become ready after each change. */
   readonly waitTimeoutMs?: number;
+  /** Called right before every AWS mutation; throwing aborts (e.g. the caller lost its lease). */
+  readonly beforeMutation?: () => Promise<void>;
 }
 
 export interface AwsReconcilerService {
@@ -129,6 +145,11 @@ export interface AwsReconcilerService {
     input: TriggerContainerBuildInput,
   ) => Effect.Effect<{ readonly buildId: string }, ReconcileError | StsAssumeRoleError>;
 
+  /** Stops a running build; builds that already finished are left alone. */
+  readonly stopContainerBuild: (
+    input: StopContainerBuildInput,
+  ) => Effect.Effect<void, ReconcileError | StsAssumeRoleError>;
+
   readonly getContainerBuilds: (
     input: GetContainerBuildsInput,
   ) => Effect.Effect<readonly ContainerBuildStatus[], ReconcileError | StsAssumeRoleError>;
@@ -143,12 +164,12 @@ export interface AwsReconcilerService {
   ) => Effect.Effect<{ readonly roleArn: string }, ReconcileError | StsAssumeRoleError>;
 
   /**
-   * Creates the function, or brings an existing one to the given image and configuration (the environment is
-   * replaced as a whole), then waits until the change is live.
+   * Brings `$LATEST` to the given image and configuration (the environment is replaced as a whole), then publishes it
+   * as an immutable version and returns that version's ARN. Nothing invoking an existing version is affected.
    */
   readonly deployLambdaImage: (
     input: DeployLambdaImageInput,
-  ) => Effect.Effect<{ readonly lambdaArn: string }, ReconcileError | StsAssumeRoleError>;
+  ) => Effect.Effect<{ readonly versionArn: string }, ReconcileError | StsAssumeRoleError>;
 }
 
 export class AwsReconciler extends Context.Tag("@easier/AwsReconciler")<
@@ -300,9 +321,10 @@ function assertOwnedAppRole(role: Role, appId: string, boundaryArn: string): voi
 async function getFunction(
   lambda: LambdaClient,
   name: string,
+  qualifier?: string,
 ): Promise<{ readonly config: FunctionConfiguration; readonly imageUri?: string } | null> {
   try {
-    const res = await lambda.send(new GetFunctionCommand({ FunctionName: name }));
+    const res = await lambda.send(new GetFunctionCommand({ FunctionName: name, Qualifier: qualifier }));
     return { config: res.Configuration ?? {}, imageUri: res.Code?.ImageUri };
   } catch (err) {
     if (errorName(err) === "ResourceNotFoundException") return null;
@@ -312,20 +334,24 @@ async function getFunction(
 
 /**
  * Waits until no update is in progress. With `requireSuccess`, a failed state or update is an error (checked after our
- * own change); without it, a failure left over from an earlier change is ignored (our change supersedes it).
+ * own change); without it, a failure left over from an earlier change is ignored (our change supersedes it). Only
+ * Lambda's reason *codes* are reported: the free-text reasons may quote configuration values.
  */
 async function waitForFunction(
   lambda: LambdaClient,
   name: string,
   deadline: number,
   requireSuccess: boolean,
+  qualifier?: string,
 ): Promise<FunctionConfiguration> {
   for (;;) {
-    const cfg = (await getFunction(lambda, name))?.config;
+    const cfg = (await getFunction(lambda, name, qualifier))?.config;
     if (!cfg) throw new Error(`function ${name} disappeared`);
-    if (requireSuccess && cfg.State === "Failed") throw new Error(`function failed: ${cfg.StateReason ?? "unknown"}`);
+    if (requireSuccess && cfg.State === "Failed") {
+      throw new Error(`the function failed to start (${cfg.StateReasonCode ?? "unknown"})`);
+    }
     if (requireSuccess && cfg.LastUpdateStatus === "Failed") {
-      throw new Error(`function update failed: ${cfg.LastUpdateStatusReason ?? "unknown"}`);
+      throw new Error(`the function update failed (${cfg.LastUpdateStatusReasonCode ?? "unknown"})`);
     }
     if (cfg.State !== "Pending" && cfg.LastUpdateStatus !== "InProgress") return cfg;
     if (Date.now() > deadline) throw new Error(`timed out waiting for function ${name} to become ready`);
@@ -333,8 +359,21 @@ async function waitForFunction(
   }
 }
 
+/**
+ * Errors from calls carrying the function's configuration are replaced by a fixed message: Lambda's validation errors
+ * can quote environment variable values (secrets).
+ */
+export async function sendConfiguration<A>(fn: () => Promise<A>): Promise<A> {
+  try {
+    return await fn();
+  } catch (err) {
+    throw new Error(`AWS Lambda rejected the function configuration (${errorName(err) ?? "Error"})`);
+  }
+}
+
 async function deployFunction(input: DeployLambdaImageInput): Promise<string> {
   const { lambda } = envClients(input.env);
+  const fence = input.beforeMutation ?? (async () => {});
   const deadline = Date.now() + (input.waitTimeoutMs ?? 5 * 60_000);
   const config = {
     Role: input.roleArn,
@@ -347,6 +386,7 @@ async function deployFunction(input: DeployLambdaImageInput): Promise<string> {
   const existing = await getFunction(lambda, input.functionName);
   if (!existing) {
     for (let attempt = 1; ; attempt++) {
+      await fence();
       try {
         await lambda.send(
           new CreateFunctionCommand({
@@ -354,6 +394,7 @@ async function deployFunction(input: DeployLambdaImageInput): Promise<string> {
             PackageType: "Image",
             Code: { ImageUri: input.imageUri },
             Architectures: ["arm64"],
+            Publish: false,
             ...config,
           }),
         );
@@ -362,35 +403,59 @@ async function deployFunction(input: DeployLambdaImageInput): Promise<string> {
         // A freshly created execution role takes a few seconds to become assumable by Lambda.
         const propagating =
           errorName(err) === "InvalidParameterValueException" && /assume/i.test(String((err as Error).message));
-        if (!propagating || attempt >= 15) throw err;
+        if (!propagating || attempt >= 15) {
+          throw new Error(`AWS Lambda rejected the function configuration (${errorName(err) ?? "Error"})`);
+        }
         await sleep(2_000);
       }
     }
-    return (await waitForFunction(lambda, input.functionName, deadline, true)).FunctionArn ?? "";
+    await waitForFunction(lambda, input.functionName, deadline, true);
+  } else {
+    await waitForFunction(lambda, input.functionName, deadline, false);
+    if (existing.imageUri !== input.imageUri) {
+      await fence();
+      await lambda.send(
+        new UpdateFunctionCodeCommand({
+          FunctionName: input.functionName,
+          ImageUri: input.imageUri,
+          Architectures: ["arm64"],
+        }),
+      );
+      await waitForFunction(lambda, input.functionName, deadline, true);
+    }
+    await fence();
+    await sendConfiguration(() =>
+      lambda.send(new UpdateFunctionConfigurationCommand({ FunctionName: input.functionName, ...config })),
+    );
   }
 
-  await waitForFunction(lambda, input.functionName, deadline, false);
-  if (existing.imageUri !== input.imageUri) {
-    await lambda.send(
-      new UpdateFunctionCodeCommand({
-        FunctionName: input.functionName,
-        ImageUri: input.imageUri,
-        Architectures: ["arm64"],
-      }),
-    );
-    await waitForFunction(lambda, input.functionName, deadline, true);
-  }
-  await lambda.send(new UpdateFunctionConfigurationCommand({ FunctionName: input.functionName, ...config }));
-  return (await waitForFunction(lambda, input.functionName, deadline, true)).FunctionArn ?? "";
+  // Publish exactly the $LATEST we just configured: a concurrent change makes RevisionId mismatch and the call fail.
+  const latest = await waitForFunction(lambda, input.functionName, deadline, true);
+  await fence();
+  const published = await lambda.send(
+    new PublishVersionCommand({
+      FunctionName: input.functionName,
+      CodeSha256: latest.CodeSha256,
+      RevisionId: latest.RevisionId,
+    }),
+  );
+  if (!published.Version || !published.FunctionArn) throw new Error("AWS Lambda published no version");
+  await waitForFunction(lambda, input.functionName, deadline, true, published.Version);
+  return published.FunctionArn.endsWith(`:${published.Version}`)
+    ? published.FunctionArn
+    : `${published.FunctionArn}:${published.Version}`;
 }
 
 async function ensureAppExecutionRole(input: EnsureAppExecutionRoleInput): Promise<string> {
   const { iam, logs } = envClients(input.env);
+  const fence = input.beforeMutation ?? (async () => {});
+  await fence();
   try {
     await logs.send(new CreateLogGroupCommand({ logGroupName: input.logGroupName }));
   } catch (err) {
     if (errorName(err) !== "ResourceAlreadyExistsException") throw err;
   }
+  await fence();
   await logs.send(
     new PutRetentionPolicyCommand({ logGroupName: input.logGroupName, retentionInDays: input.logRetentionDays ?? 14 }),
   );
@@ -407,6 +472,7 @@ async function ensureAppExecutionRole(input: EnsureAppExecutionRoleInput): Promi
   if (role) {
     assertOwnedAppRole(role, input.appId, input.permissionsBoundaryArn);
   } else {
+    await fence();
     try {
       role =
         (
@@ -433,6 +499,7 @@ async function ensureAppExecutionRole(input: EnsureAppExecutionRoleInput): Promi
   if (!role?.Arn) throw new Error(`could not create role ${input.roleName}`);
 
   const logGroupArn = `arn:aws:logs:${input.env.region}:${input.env.accountId}:log-group:${input.logGroupName}`;
+  await fence();
   await iam.send(
     new PutRolePolicyCommand({
       RoleName: input.roleName,
@@ -555,7 +622,17 @@ export const AwsReconcilerLive = Layer.succeed(AwsReconciler, {
   ensureAppExecutionRole: (input) =>
     awsCall(input.appId, async () => ({ roleArn: await ensureAppExecutionRole(input) })),
 
-  deployLambdaImage: (input) => awsCall(input.functionName, async () => ({ lambdaArn: await deployFunction(input) })),
+  stopContainerBuild: (input) =>
+    awsCall("", async () => {
+      try {
+        await envClients(input.env).codebuild.send(new StopBuildCommand({ id: input.buildId }));
+      } catch (err) {
+        // Stopping a build that already finished is not an error for us.
+        if (errorName(err) !== "InvalidInputException") throw err;
+      }
+    }),
+
+  deployLambdaImage: (input) => awsCall(input.functionName, async () => ({ versionArn: await deployFunction(input) })),
 });
 
 export const AwsReconcilerStubLive = Layer.succeed(AwsReconciler, {
@@ -578,12 +655,13 @@ export const AwsReconcilerStubLive = Layer.succeed(AwsReconciler, {
     Effect.succeed({
       buildId: `${input.projectName}:stub-${input.releaseId}`,
     }),
+  stopContainerBuild: () => Effect.void,
   getContainerBuilds: (input) => Effect.succeed(input.buildIds.map((id) => ({ id, status: "SUCCEEDED" as const }))),
   uploadBuildSource: () => Effect.void,
   ensureAppExecutionRole: (input) =>
     Effect.succeed({ roleArn: `arn:aws:iam::${input.env.accountId}:role/${input.roleName}` }),
   deployLambdaImage: (input) =>
     Effect.succeed({
-      lambdaArn: `arn:aws:lambda:${input.env.region}:${input.env.accountId}:function:${input.functionName}`,
+      versionArn: `arn:aws:lambda:${input.env.region}:${input.env.accountId}:function:${input.functionName}:1`,
     }),
 });

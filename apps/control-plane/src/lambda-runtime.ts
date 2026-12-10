@@ -1,6 +1,8 @@
 import type { ContainerBuildStatus } from "@easier/aws-reconciler";
+import type { DbQueries } from "./db/adapter.ts";
 import { DomainError } from "./errors.ts";
 import type { DeployFiles } from "./files.ts";
+import { lambdaEnvironment, redact } from "./lambda-env.ts";
 import type { IapSseHub } from "./sse.ts";
 import {
   ControlDocs,
@@ -69,71 +71,34 @@ export interface FunctionSpec {
   readonly logGroupName: string;
 }
 
+/** Called right before every AWS write; throws when the caller no longer holds the app's function lease. */
+export type Fence = () => Promise<void>;
+
 /** The AWS operations the runtime needs, all performed as the environment role (faked in tests). */
 export interface RuntimeAws {
   uploadBuildSource(key: string, body: Uint8Array): Promise<void>;
   startBuild(input: { readonly appId: string; readonly releaseId: string; readonly sourceS3Key: string }): Promise<{
     readonly buildId: string;
   }>;
+  stopBuild(buildId: string): Promise<void>;
   getBuilds(buildIds: readonly string[]): Promise<readonly ContainerBuildStatus[]>;
-  ensureExecutionRole(input: {
-    readonly roleName: string;
-    readonly appId: string;
-    readonly logGroupName: string;
-  }): Promise<{ readonly roleArn: string }>;
-  /** Creates or updates the function and waits until the change is live. */
-  deployFunction(spec: FunctionSpec): Promise<{ readonly functionArn: string }>;
+  ensureExecutionRole(
+    input: { readonly roleName: string; readonly appId: string; readonly logGroupName: string },
+    fence: Fence,
+  ): Promise<{ readonly roleArn: string }>;
+  /**
+   * Brings `$LATEST` to `spec` and publishes it as an immutable version (pinned to the observed RevisionId), returning
+   * the version-qualified ARN. What existing versions serve never changes.
+   */
+  deployFunction(spec: FunctionSpec, fence: Fence): Promise<{ readonly versionArn: string }>;
 }
 
-const LAMBDA_ENV_KEY = /^[A-Za-z][A-Za-z0-9_]+$/;
-const LAMBDA_ENV_LIMIT_BYTES = 4 * 1024;
 const MEMORY_MB: Record<string, number> = { "128mb": 128, "256mb": 256, "512mb": 512, "1gb": 1024, "2gb": 2048 };
 const DEFAULT_MEMORY_MB = 512;
 const FUNCTION_TIMEOUT_SECONDS = 60;
 
-/** Keys Lambda reserves or the platform sets; the Lambda Web Adapter's own AWS_LWA_* settings stay configurable. */
-function isReservedKey(key: string): boolean {
-  if (key.startsWith("AWS_LWA_")) return false;
-  return key.startsWith("AWS_") || key.startsWith("LAMBDA_") || key === "PORT" || key === "EASIER_APP_ID";
-}
-
-/**
- * The function's environment: config, then secrets (secrets win), then the platform's values, mirroring the IAP's
- * local runtime. Keys Lambda would reject are skipped. The Lambda Web Adapter forwards requests to $PORT.
- */
-export function lambdaEnvironment(
-  appId: string,
-  config: Readonly<Record<string, string>>,
-  secrets: Readonly<Record<string, string>>,
-): Record<string, string> {
-  const vars: Record<string, string> = {};
-  for (const source of [config, secrets]) {
-    for (const [key, value] of Object.entries(source)) {
-      if (LAMBDA_ENV_KEY.test(key) && !isReservedKey(key)) vars[key] = value;
-    }
-  }
-  vars["PORT"] = "8080";
-  vars["EASIER_APP_ID"] = appId;
-  const size = Object.entries(vars).reduce((n, [k, v]) => n + Buffer.byteLength(k) + Buffer.byteLength(v), 0);
-  if (size > LAMBDA_ENV_LIMIT_BYTES) {
-    throw new DomainError(
-      "lambda_environment_too_large",
-      422,
-      `Config and secrets total ${size} bytes, but AWS Lambda allows at most 4 KB of environment variables`,
-    );
-  }
-  return vars;
-}
-
 function describeError(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
-}
-
-/** Error text from AWS is shown to users and audited; make sure no secret value can ride along. */
-function redact(text: string, secrets: readonly string[]): string {
-  let out = text;
-  for (const secret of secrets) if (secret.length >= 4) out = out.split(secret).join("***");
-  return out.slice(0, 500);
 }
 
 export interface LambdaRuntimeOptions {
@@ -144,17 +109,40 @@ export interface LambdaRuntimeOptions {
   readonly buildTimeoutMs?: number;
 }
 
-class LeaseLost extends Error {}
+class LeaseLost extends Error {
+  constructor() {
+    super("lost the function lease");
+  }
+}
+
+/** The rollout was overtaken (a rollback or newer activation changed the live release); nothing to commit. */
+class Overtaken extends Error {}
+
+interface Lease {
+  readonly appId: string;
+  readonly owner: string;
+  lost: boolean;
+}
+
+const SYSTEM_ACTOR: UserRecord = {
+  id: "system",
+  email: "system",
+  display_name: "system",
+  org_domain: "",
+  session_ver: 1,
+};
 
 /**
  * Runs dynamic releases on AWS Lambda. A deploy stages the release and starts a container build; a reconcile loop in
  * every control-plane task then drives builds to completion:
  *
  * - polls running builds and claims each finished one with a conditional UPDATE (building → deploying / failed);
- * - rolls a built image out under the app's function lease (one task at a time per function), then commits
- *   build succeeded + lambda_arn + release activation in one transaction, conditional on the build still deploying
- *   (a newer deploy or a rollback supersedes it) and on the lease still being held;
- * - re-syncs functions whose config/secrets changed or whose app was rolled back to another built release.
+ * - under the app's function lease (one task at a time per function, re-checked before every AWS write) it brings
+ *   `$LATEST` to the image and config, and publishes an immutable version. The IAP invokes exactly the version ARN in
+ *   `apps.lambda_arn`, so nothing served changes until one transaction commits build succeeded + `lambda_arn` +
+ *   activation + the IAP sync events, conditional on the build still deploying and the lease still being held;
+ * - republishes the live release when config/secrets change (or a rollback found no version) and swaps `lambda_arn`
+ *   the same way, conditional on that release still being live.
  *
  * All state lives in the database, so any task can resume work a crashed or restarted one left behind.
  */
@@ -186,7 +174,7 @@ export class LambdaRuntime {
     return `easier-${this.config.envId}-app-${app.short_id}`;
   }
 
-  /** Under `_staging/`, which the builder may read and which expires after a day. */
+  /** Under `_staging/builds/`, which the builder may read and which expires after a day. */
   static buildSourceKey(appId: string, releaseId: string): string {
     return `_staging/builds/${appId}/${releaseId}.zip`;
   }
@@ -213,14 +201,18 @@ export class LambdaRuntime {
     }
     const sourceS3Key = LambdaRuntime.buildSourceKey(app.id, release.id);
     await this.store.builds.create(app.id, release.id);
+    let marked: { readonly started: boolean; readonly superseded: readonly string[] };
+    let buildId: string;
     try {
       await this.aws.uploadBuildSource(sourceS3Key, createZip(files));
-      const { buildId } = await this.aws.startBuild({ appId: app.id, releaseId: release.id, sourceS3Key });
-      await this.store.builds.markBuilding(release, buildId);
+      buildId = (await this.aws.startBuild({ appId: app.id, releaseId: release.id, sourceS3Key })).buildId;
+      marked = await this.store.builds.markBuilding(release, buildId);
     } catch (err) {
       console.error(`[lambda-runtime] could not start the build of ${release.id}:`, err);
       throw new DomainError("build_start_failed", 502, "Could not start the build. Try again in a moment.");
     }
+    // One build in flight per app: stop the ones this release replaced, or this one if a newer deploy won the race.
+    await this.stopBuilds(marked.started ? marked.superseded : [buildId]);
     await this.store.audit.record(
       app.id,
       actor.email,
@@ -232,19 +224,45 @@ export class LambdaRuntime {
     return (await this.store.builds.get(release.id))!;
   }
 
-  /** Rollback guard: a server release can only go live again from its built image. Supersedes running builds. */
-  async beforeRollback(app: AppRecord, target: ReleaseRecord): Promise<void> {
-    if (target.runtime_tier !== "static") {
-      const build = await this.store.builds.get(target.id);
-      if (build?.status !== "succeeded" || !build.image_uri) {
-        throw new DomainError(
-          "release_not_built",
-          409,
-          "That release has no container image for AWS Lambda; redeploy it instead.",
+  /** A non-server release of `seqNum` goes live: older builds must not follow it, so they are failed and stopped. */
+  async supersedeOlder(appId: string, seqNum: number): Promise<void> {
+    await this.stopBuilds(
+      await this.store.builds.supersedeOlder(this.store.db, appId, seqNum, `Superseded by release #${seqNum}`),
+    );
+  }
+
+  /**
+   * Rollback hooks. A server release can only go live again from its built image; when its Lambda version still
+   * exists, the switch is part of the activation transaction (instant), otherwise the sync loop republishes it.
+   */
+  rollbackHooks(app: AppRecord): {
+    readonly beforeActivate: (target: ReleaseRecord) => Promise<void>;
+    readonly duringActivate: (tx: DbQueries, target: ReleaseRecord) => Promise<void>;
+  } {
+    return {
+      beforeActivate: async (target) => {
+        if (target.runtime_tier !== "static") {
+          const build = await this.store.builds.get(target.id);
+          if (build?.status !== "succeeded" || !build.image_uri) {
+            throw new DomainError(
+              "release_not_built",
+              409,
+              "That release has no container image for AWS Lambda; redeploy it instead.",
+            );
+          }
+        }
+        await this.stopBuilds(
+          await this.store.builds.supersedeAll(app.id, `Superseded by rollback to release #${target.seq_num}`),
         );
-      }
-    }
-    await this.store.builds.supersedeAll(app.id, `Superseded by rollback to release #${target.seq_num}`);
+      },
+      duringActivate: async (tx, target) => {
+        if (target.runtime_tier === "static") return;
+        const build = await this.store.builds.get(target.id, tx);
+        if (!build?.version_arn) return;
+        await this.store.apps.setLambdaArn(tx, app.id, build.version_arn);
+        await this.store.lambdaFunctions.setServing(tx, app.id, target.id, build.version_env_gen);
+      },
+    };
   }
 
   /** Asks for a reconcile pass soon (e.g. after secrets changed); a no-op unless the loop is running. */
@@ -330,11 +348,21 @@ export class LambdaRuntime {
     this.ops.set(appId, run);
   }
 
+  /** Best-effort: a build we no longer want only wastes builder time if it keeps running. */
+  private async stopBuilds(buildIds: readonly string[]): Promise<void> {
+    for (const buildId of buildIds) {
+      await this.aws.stopBuild(buildId).catch((err: unknown) => {
+        console.error(`[lambda-runtime] stopping build ${buildId} failed:`, describeError(err));
+      });
+    }
+  }
+
   private async expireStuckBuilds(): Promise<void> {
     const minutes = Math.round(this.buildTimeoutMs / 60_000);
     const cutoff = new Date(Date.now() - this.buildTimeoutMs).toISOString();
     for (const build of await this.store.builds.stuck(cutoff)) {
-      await this.failBuild(build, [build.status], `Build timed out after ${minutes} minutes`);
+      const failed = await this.failBuild(build, [build.status], `Build timed out after ${minutes} minutes`);
+      if (failed && build.status !== "deploying" && build.build_id) await this.stopBuilds([build.build_id]);
     }
   }
 
@@ -353,9 +381,21 @@ export class LambdaRuntime {
     }
   }
 
-  /** Fails the build if it is still in `from`; only the task whose update matched records the audit event. */
-  private async failBuild(build: BuildRecord, from: BuildRecord["status"][], reason: string): Promise<void> {
-    if (!(await this.store.builds.markFailed(build.release_id, from, reason))) return;
+  /**
+   * Fails the build if it is still in `from` and (when deploying) nobody else holds the app's function lease; only the
+   * task whose update matched records the audit event.
+   */
+  private async failBuild(
+    build: BuildRecord,
+    from: BuildRecord["status"][],
+    reason: string,
+    leaseOwner = "",
+  ): Promise<boolean> {
+    const failed = await this.store.builds.markFailed(build.release_id, from, reason, {
+      owner: leaseOwner,
+      now: Date.now(),
+    });
+    if (!failed) return false;
     const release = await this.store.releases.get(build.app_id, build.release_id);
     await this.store.audit.record(
       build.app_id,
@@ -365,43 +405,62 @@ export class LambdaRuntime {
       `Build of release #${release?.seq_num ?? "?"} failed: ${reason}`,
       { release_id: build.release_id, build_id: build.build_id },
     );
+    return true;
   }
 
-  private async withLease(appId: string, fn: (owner: string) => Promise<void>): Promise<void> {
-    const owner = makeId("lease");
-    if (!(await this.store.lambdaFunctions.acquireLease(appId, owner, Date.now(), this.leaseMs))) return;
+  private async withLease(appId: string, fn: (lease: Lease) => Promise<void>): Promise<void> {
+    const lease: Lease = { appId, owner: makeId("lease"), lost: false };
+    if (!(await this.store.lambdaFunctions.acquireLease(appId, lease.owner, Date.now(), this.leaseMs))) return;
+    // A failed renewal aborts the rollout at its next AWS write (see `fence`); it never just logs and carries on.
     const heartbeat = setInterval(
       () => {
-        this.store.lambdaFunctions.renewLease(appId, owner, Date.now() + this.leaseMs).then(
-          (held) => held || console.warn(`[lambda-runtime] lost the function lease of ${appId}`),
-          (err: unknown) => console.error(`[lambda-runtime] renewing the function lease of ${appId} failed:`, err),
+        this.store.lambdaFunctions.renewLease(appId, lease.owner, Date.now() + this.leaseMs).then(
+          (held) => {
+            if (!held) lease.lost = true;
+          },
+          (err: unknown) => {
+            lease.lost = true;
+            console.error(`[lambda-runtime] renewing the function lease of ${appId} failed:`, err);
+          },
         );
       },
       Math.max(1_000, Math.floor(this.leaseMs / 3)),
     );
     try {
-      await fn(owner);
+      await fn(lease);
+    } catch (err) {
+      if (!(err instanceof LeaseLost) && !(err instanceof Overtaken)) throw err;
+      if (err instanceof LeaseLost) console.warn(`[lambda-runtime] lost the function lease of ${appId}; aborted`);
     } finally {
       clearInterval(heartbeat);
-      await this.store.lambdaFunctions.releaseLease(appId, owner).catch((err: unknown) => {
+      await this.store.lambdaFunctions.releaseLease(appId, lease.owner).catch((err: unknown) => {
         console.error(`[lambda-runtime] releasing the function lease of ${appId} failed:`, err);
       });
     }
   }
 
+  private async fence(lease: Lease): Promise<void> {
+    if (!lease.lost && (await this.store.lambdaFunctions.holdsLease(lease.appId, lease.owner, Date.now()))) return;
+    lease.lost = true;
+    throw new LeaseLost();
+  }
+
   /**
-   * Brings the app's function to `release`'s image with the current config and secrets. Returns the env generation
-   * read BEFORE the config/secrets, so a change racing this call leaves the function marked out of sync.
+   * Publishes a Lambda version of `release`'s image with the current config and secrets. Returns the env generation
+   * read BEFORE the config/secrets, so a change racing this call leaves the function marked out of sync. Throws
+   * LeaseLost when the lease was lost on the way.
    */
-  private async applyFunction(
-    appId: string,
+  private async publishVersion(
+    lease: Lease,
     release: ReleaseRecord,
     imageUri: string,
-  ): Promise<{ readonly functionArn: string; readonly envGen: number }> {
+  ): Promise<{ readonly versionArn: string; readonly envGen: number }> {
+    const appId = lease.appId;
     const envGen = (await this.store.lambdaFunctions.get(appId))?.env_gen ?? 0;
     const app = await this.store.apps.getById(appId);
     if (!app) throw new Error("App not found");
     const secrets = await this.store.documents.read(ControlDocs.appSecrets(appId));
+    const fence = () => this.fence(lease);
     try {
       // The config the release will see once active: its own env schema with the app's current overrides.
       const config = this.store.appConfig.runtimeConfig({ ...app, env_schema_json: release.env_schema_json });
@@ -410,21 +469,41 @@ export class LambdaRuntime {
         ?.memory;
       const logGroupName = this.logGroupName(appId);
       const functionName = this.functionName(app);
-      const { roleArn } = await this.aws.ensureExecutionRole({ roleName: functionName, appId, logGroupName });
-      const { functionArn } = await this.aws.deployFunction({
-        functionName,
-        roleArn,
-        imageUri,
-        memoryMb: (memory && MEMORY_MB[memory]) || DEFAULT_MEMORY_MB,
-        timeoutSeconds: FUNCTION_TIMEOUT_SECONDS,
-        environment,
-        logGroupName,
-      });
-      if (!functionArn) throw new Error("AWS Lambda returned no function ARN");
-      return { functionArn, envGen };
+      const { roleArn } = await this.aws.ensureExecutionRole({ roleName: functionName, appId, logGroupName }, fence);
+      const { versionArn } = await this.aws.deployFunction(
+        {
+          functionName,
+          roleArn,
+          imageUri,
+          memoryMb: (memory && MEMORY_MB[memory]) || DEFAULT_MEMORY_MB,
+          timeoutSeconds: FUNCTION_TIMEOUT_SECONDS,
+          environment,
+          logGroupName,
+        },
+        fence,
+      );
+      if (!versionArn.startsWith("arn:aws:lambda:") || !/:\d+$/.test(versionArn)) {
+        throw new Error("AWS Lambda returned no version ARN");
+      }
+      return { versionArn, envGen };
     } catch (err) {
+      if (lease.lost) throw new LeaseLost();
       throw new Error(redact(describeError(err), Object.values(secrets)));
     }
+  }
+
+  /** The IAP sync events of a change to `appId`'s route, inserted through `tx` so they commit with it. */
+  private async publishRoute(tx: DbQueries, appId: string, withAcl: boolean): Promise<void> {
+    const app = (await this.store.apps.getById(appId, tx))!;
+    await this.sse.publishInTx(tx, { type: "route.upsert", route: this.store.dataplane.routeRecord(app) }, app.env_id);
+    if (withAcl) {
+      await this.sse.publishInTx(
+        tx,
+        { type: "acl.upsert", acl: await this.store.dataplane.aclRecord(app, tx) },
+        app.env_id,
+      );
+    }
+    await this.sse.publishInTx(tx, { type: "app.secrets", app_id: app.id }, app.env_id);
   }
 
   private async deployBuild(releaseId: string): Promise<void> {
@@ -436,81 +515,88 @@ export class LambdaRuntime {
       return;
     }
     await this.store.lambdaFunctions.ensure(app.id);
-    await this.withLease(app.id, async (owner) => {
+    await this.withLease(app.id, async (lease) => {
       // Re-read under the lease: another task may have finished it, or a newer deploy superseded it.
       const current = await this.store.builds.get(releaseId);
       const release = await this.store.releases.get(app.id, releaseId);
       if (current?.status !== "deploying" || !release) return;
+      const actor = (await this.store.users.getById(release.created_by)) ?? SYSTEM_ACTOR;
 
-      let result: { readonly functionArn: string; readonly envGen: number };
+      let published: { readonly versionArn: string; readonly envGen: number };
       try {
-        result = await this.applyFunction(app.id, release, current.image_uri);
+        published = await this.publishVersion(lease, release, current.image_uri);
       } catch (err) {
-        // The function may be half-updated: have the sync loop restore whatever release is live.
-        await this.store.lambdaFunctions.markDiverged(app.id, owner, "");
-        await this.failBuild(current, ["deploying"], `Deploying to AWS Lambda failed: ${describeError(err)}`);
+        if (err instanceof LeaseLost) throw err;
+        // Nothing served changed: the live release keeps its own version.
+        await this.failBuild(
+          current,
+          ["deploying"],
+          `Deploying to AWS Lambda failed: ${describeError(err)}`,
+          lease.owner,
+        );
         return;
       }
 
-      let activated: boolean;
-      try {
-        activated = await this.store.db.transaction(async (tx) => {
-          if (!(await this.store.builds.markSucceeded(tx, release.id))) return false;
-          if (!(await this.store.lambdaFunctions.markSynced(tx, app.id, owner, release.id, result.envGen))) {
-            throw new LeaseLost();
-          }
-          await this.store.apps.setLambdaArn(tx, app.id, result.functionArn);
-          await this.store.releases.markActive(tx, app, release);
-          return true;
-        });
-      } catch (err) {
-        // Whoever holds the lease now redeploys the build; nothing was committed.
-        if (err instanceof LeaseLost) return;
-        throw err;
-      }
-      if (!activated) {
-        // Superseded while rolling out: the function runs an image that isn't live; the sync loop restores it.
-        await this.store.lambdaFunctions.markDiverged(app.id, owner, release.id);
-        return;
-      }
-
-      const actor = (await this.store.users.getById(release.created_by)) ?? {
-        id: "system",
-        email: "system",
-        display_name: "system",
-        org_domain: "",
-        session_ver: 1,
-      };
-      const updated = await this.store.releases.afterActivate(app.id, release, actor, release.actor_type, "deployed");
-      this.sse.broadcast({ type: "route.upsert", route: this.store.dataplane.routeRecord(updated) }, updated.env_id);
-      this.sse.broadcast({ type: "acl.upsert", acl: await this.store.dataplane.aclRecord(updated) }, updated.env_id);
-      this.sse.broadcast({ type: "app.secrets", app_id: updated.id }, updated.env_id);
+      const updated = await this.store.db.transaction(async (tx) => {
+        if (!(await this.store.builds.markSucceeded(tx, release.id, published.versionArn, published.envGen))) {
+          return null; // superseded while rolling out
+        }
+        if (!(await this.store.lambdaFunctions.markSynced(tx, app.id, lease.owner, release.id, published.envGen))) {
+          throw new LeaseLost();
+        }
+        await this.store.apps.setLambdaArn(tx, app.id, published.versionArn);
+        const next = await this.store.releases.markActive(tx, app, release);
+        await this.store.releases.recordActivated(tx, next, release, actor, release.actor_type, "deployed");
+        await this.publishRoute(tx, app.id, true);
+        return next;
+      });
+      if (updated) await this.store.appConfig.writeRuntimeConfig(updated);
     });
   }
 
   private async syncFunction(appId: string): Promise<void> {
-    await this.withLease(appId, async (owner) => {
+    await this.withLease(appId, async (lease) => {
       const app = await this.store.apps.getById(appId);
       const fn = await this.store.lambdaFunctions.get(appId);
       if (!app || !fn || app.state === "deleted" || app.runtime_tier !== "serverless" || !app.lambda_arn) return;
       if (fn.deployed_release_id === app.active_release_id && fn.synced_env_gen >= fn.env_gen) return;
+      let published: { readonly versionArn: string; readonly envGen: number };
+      let release: ReleaseRecord;
       try {
-        const release = await this.store.releases.get(appId, app.active_release_id);
-        const build = release ? await this.store.builds.get(release.id) : null;
-        if (!release || build?.status !== "succeeded" || !build.image_uri) {
+        const live = await this.store.releases.get(appId, app.active_release_id);
+        const build = live ? await this.store.builds.get(live.id) : null;
+        if (!live || build?.status !== "succeeded" || !build.image_uri) {
           throw new Error("The live release has no container image; redeploy the app");
         }
-        const { envGen } = await this.applyFunction(appId, release, build.image_uri);
-        await this.store.lambdaFunctions.markSynced(this.store.db, appId, owner, release.id, envGen);
+        release = live;
+        published = await this.publishVersion(lease, live, build.image_uri);
       } catch (err) {
+        if (err instanceof LeaseLost) throw err;
         const attempts = fn.sync_attempts + 1;
         const retryAt = Date.now() + Math.min(10_000 * 2 ** (attempts - 1), 10 * 60_000);
-        await this.store.lambdaFunctions.markSyncFailed(appId, owner, describeError(err), retryAt);
+        await this.store.lambdaFunctions.markSyncFailed(appId, lease.owner, describeError(err), retryAt);
         console.error(
           `[lambda-runtime] syncing the function of ${appId} failed (attempt ${attempts}):`,
           describeError(err),
         );
+        return;
       }
+
+      await this.store.db.transaction(async (tx) => {
+        if (!(await this.store.lambdaFunctions.markSynced(tx, appId, lease.owner, release.id, published.envGen))) {
+          throw new LeaseLost();
+        }
+        // Only while the release is still live: a rollback meanwhile already chose what to serve.
+        const { changes } = await tx.run(
+          "UPDATE apps SET lambda_arn = ? WHERE id = ? AND active_release_id = ? AND runtime_tier = 'serverless'",
+          published.versionArn,
+          appId,
+          release.id,
+        );
+        if (changes !== 1) throw new Overtaken();
+        await this.store.builds.setVersion(tx, release.id, published.versionArn, published.envGen);
+        await this.publishRoute(tx, appId, false);
+      });
     });
   }
 }

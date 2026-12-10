@@ -159,3 +159,44 @@ Bun.serve({
   },
 });
 `;
+
+/** Build state of a server release (see the control plane's `release_builds`). */
+export interface BuildState {
+  readonly release_id: string;
+  readonly status: "queued" | "building" | "deploying" | "succeeded" | "failed";
+  readonly error?: string | null;
+}
+
+/** Deploy responses: 200 when live, 202 with `build` while a server release is built. */
+export interface DeployResponse {
+  readonly release: { readonly id: string; readonly seq_num: number };
+  readonly build?: BuildState;
+}
+
+export type BuildOutcome = { readonly ok: true } | { readonly ok: false; readonly message: string };
+
+/** Polls a server release's build until it succeeded, failed, or was replaced (by a newer deploy or a rollback). */
+export async function waitForBuild(
+  releaseId: string,
+  fetchBuild: () => Promise<BuildState | null | undefined>,
+  onProgress: (status: BuildState["status"]) => void,
+  options: { readonly intervalMs?: number; readonly timeoutMs?: number } = {},
+): Promise<BuildOutcome> {
+  const deadline = Date.now() + (options.timeoutMs ?? 20 * 60_000);
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, options.intervalMs ?? 3_000));
+    let build: BuildState | null | undefined;
+    try {
+      build = await fetchBuild();
+    } catch {
+      continue;
+    }
+    if (!build || build.release_id !== releaseId) {
+      return { ok: false, message: "it was superseded by a newer deploy or a rollback" };
+    }
+    if (build.status === "succeeded") return { ok: true };
+    if (build.status === "failed") return { ok: false, message: `build failed: ${build.error ?? "unknown error"}` };
+    onProgress(build.status);
+  }
+  return { ok: false, message: "still building after 20 minutes" };
+}

@@ -18,6 +18,12 @@ export interface BuildRecord {
   readonly image_uri: string;
   /** Short failure reason shown to users; never contains secret values. */
   readonly error: string;
+  /** Version-qualified ARN of the Lambda version serving this release ('' until published). */
+  readonly version_arn: string;
+  /** Config/secrets generation baked into `version_arn`. */
+  readonly version_env_gen: number;
+  /** 1 when a newer deploy or a rollback ended the build. */
+  readonly superseded: number;
   readonly created_at: string;
   readonly updated_at: string;
   readonly finished_at: string | null;
@@ -28,6 +34,20 @@ export type BuildSummary = Pick<BuildRecord, "release_id" | "status" | "error" |
 };
 
 const placeholders = (n: number) => Array.from({ length: n }, () => "?").join(", ");
+
+function mapBuild(row: Record<string, unknown>): BuildRecord {
+  return {
+    ...(row as unknown as BuildRecord),
+    version_env_gen: Number(row["version_env_gen"] ?? 0),
+    superseded: Number(row["superseded"] ?? 0),
+  };
+}
+
+/** Lease fencing for failing a deploying build: only its lease holder (or nobody, once the lease lapsed) may. */
+export interface LeaseFence {
+  readonly owner: string;
+  readonly now: number;
+}
 
 export class Builds {
   constructor(private readonly db: DbAdapter) {}
@@ -43,19 +63,27 @@ export class Builds {
     );
   }
 
-  get(releaseId: string): Promise<BuildRecord | null> {
-    return this.db.get<BuildRecord>("SELECT * FROM release_builds WHERE release_id = ?", releaseId);
+  async get(releaseId: string, q: DbQueries = this.db): Promise<BuildRecord | null> {
+    const row = await q.get<Record<string, unknown>>("SELECT * FROM release_builds WHERE release_id = ?", releaseId);
+    return row ? mapBuild(row) : null;
   }
 
-  listByStatus(statuses: readonly BuildStatus[]): Promise<BuildRecord[]> {
-    return this.db.all<BuildRecord>(
+  async listByStatus(statuses: readonly BuildStatus[]): Promise<BuildRecord[]> {
+    const rows = await this.db.all<Record<string, unknown>>(
       `SELECT * FROM release_builds WHERE status IN (${placeholders(statuses.length)}) ORDER BY created_at`,
       ...statuses,
     );
+    return rows.map(mapBuild);
   }
 
-  /** queued → building once CodeBuild accepted it; older in-flight builds of the app are superseded atomically. */
-  markBuilding(release: { readonly id: string; readonly app_id: string; readonly seq_num: number }, buildId: string) {
+  /**
+   * queued → building once CodeBuild accepted it; older in-flight builds of the app are superseded atomically.
+   * Returns whether this build is still wanted and the CodeBuild ids of the builds it superseded (to stop them).
+   */
+  markBuilding(
+    release: { readonly id: string; readonly app_id: string; readonly seq_num: number },
+    buildId: string,
+  ): Promise<{ readonly started: boolean; readonly superseded: readonly string[] }> {
     return this.db.transaction(async (tx) => {
       const { changes } = await tx.run(
         "UPDATE release_builds SET status = 'building', build_id = ?, updated_at = ? WHERE release_id = ? AND status = 'queued'",
@@ -63,25 +91,28 @@ export class Builds {
         new Date().toISOString(),
         release.id,
       );
-      if (changes === 1) {
-        await this.supersedeOlder(
-          tx,
-          release.app_id,
-          Number(release.seq_num),
-          `Superseded by release #${release.seq_num}`,
-        );
-      }
-      return changes === 1;
+      if (changes !== 1) return { started: false, superseded: [] };
+      const superseded = await this.supersedeOlder(
+        tx,
+        release.app_id,
+        Number(release.seq_num),
+        `Superseded by release #${release.seq_num}`,
+      );
+      return { started: true, superseded };
     });
   }
 
-  /** Fails in-flight builds of releases older than `seqNum`: the newer release wins even if it finishes first. */
-  async supersedeOlder(q: DbQueries, appId: string, seqNum: number, reason: string): Promise<void> {
+  /**
+   * Fails in-flight builds of releases older than `seqNum` (the newer release wins even if it finishes first).
+   * Returns their CodeBuild ids.
+   */
+  async supersedeOlder(q: DbQueries, appId: string, seqNum: number, reason: string): Promise<string[]> {
     const now = new Date().toISOString();
-    await q.run(
-      `UPDATE release_builds SET status = 'failed', error = ?, updated_at = ?, finished_at = ?
+    const rows = await q.all<{ build_id: string }>(
+      `UPDATE release_builds SET status = 'failed', superseded = 1, error = ?, updated_at = ?, finished_at = ?
        WHERE app_id = ? AND status IN (${placeholders(IN_FLIGHT.length)})
-         AND release_id IN (SELECT id FROM releases WHERE app_id = ? AND seq_num < ?)`,
+         AND release_id IN (SELECT id FROM releases WHERE app_id = ? AND seq_num < ?)
+       RETURNING build_id`,
       reason,
       now,
       now,
@@ -90,20 +121,23 @@ export class Builds {
       appId,
       seqNum,
     );
+    return rows.map((r) => r.build_id).filter(Boolean);
   }
 
-  /** Fails every in-flight build of the app (an explicit rollback decides what is live). */
-  async supersedeAll(appId: string, reason: string): Promise<void> {
+  /** Fails every in-flight build of the app (an explicit rollback decides what is live). Returns their CodeBuild ids. */
+  async supersedeAll(appId: string, reason: string): Promise<string[]> {
     const now = new Date().toISOString();
-    await this.db.run(
-      `UPDATE release_builds SET status = 'failed', error = ?, updated_at = ?, finished_at = ?
-       WHERE app_id = ? AND status IN (${placeholders(IN_FLIGHT.length)})`,
+    const rows = await this.db.all<{ build_id: string }>(
+      `UPDATE release_builds SET status = 'failed', superseded = 1, error = ?, updated_at = ?, finished_at = ?
+       WHERE app_id = ? AND status IN (${placeholders(IN_FLIGHT.length)})
+       RETURNING build_id`,
       reason,
       now,
       now,
       appId,
       ...IN_FLIGHT,
     );
+    return rows.map((r) => r.build_id).filter(Boolean);
   }
 
   /** building → deploying. Only the caller whose UPDATE matched owns the transition. */
@@ -117,11 +151,14 @@ export class Builds {
     return changes === 1;
   }
 
-  /** deploying → succeeded, inside the caller's activation transaction. */
-  async markSucceeded(q: DbQueries, releaseId: string): Promise<boolean> {
+  /** deploying → succeeded with the version now serving the release, inside the caller's activation transaction. */
+  async markSucceeded(q: DbQueries, releaseId: string, versionArn: string, envGen: number): Promise<boolean> {
     const now = new Date().toISOString();
     const { changes } = await q.run(
-      "UPDATE release_builds SET status = 'succeeded', updated_at = ?, finished_at = ? WHERE release_id = ? AND status = 'deploying'",
+      `UPDATE release_builds SET status = 'succeeded', version_arn = ?, version_env_gen = ?, updated_at = ?, finished_at = ?
+       WHERE release_id = ? AND status = 'deploying'`,
+      versionArn,
+      envGen,
       now,
       now,
       releaseId,
@@ -129,41 +166,70 @@ export class Builds {
     return changes === 1;
   }
 
-  /** Fails the build if it is still in `from`; true for exactly one caller, which then reports the failure. */
-  async markFailed(releaseId: string, from: readonly BuildStatus[], reason: string): Promise<boolean> {
+  /** Records a re-published version of a live release (new config/secrets, or a rollback without a version). */
+  async setVersion(q: DbQueries, releaseId: string, versionArn: string, envGen: number): Promise<void> {
+    await q.run(
+      "UPDATE release_builds SET version_arn = ?, version_env_gen = ?, updated_at = ? WHERE release_id = ?",
+      versionArn,
+      envGen,
+      new Date().toISOString(),
+      releaseId,
+    );
+  }
+
+  /**
+   * Fails the build if it is still in `from`; true for exactly one caller, which then reports the failure. A deploying
+   * build is never failed while someone other than `fence.owner` holds the app's function lease.
+   */
+  async markFailed(
+    releaseId: string,
+    from: readonly BuildStatus[],
+    reason: string,
+    fence: LeaseFence = { owner: "", now: Date.now() },
+  ): Promise<boolean> {
     const now = new Date().toISOString();
     const { changes } = await this.db.run(
       `UPDATE release_builds SET status = 'failed', error = ?, updated_at = ?, finished_at = ?
-       WHERE release_id = ? AND status IN (${placeholders(from.length)})`,
+       WHERE release_id = ? AND status IN (${placeholders(from.length)})
+         AND (status != 'deploying' OR NOT EXISTS (
+           SELECT 1 FROM lambda_functions f
+           WHERE f.app_id = release_builds.app_id AND f.lease_until >= ? AND f.lease_owner != ?))`,
       reason.slice(0, 500),
       now,
       now,
       releaseId,
       ...from,
+      fence.now,
+      fence.owner,
     );
     return changes === 1;
   }
 
   /** Builds queued/building since before `cutoff`, or deploying since before `cutoff`. */
-  stuck(cutoff: string): Promise<BuildRecord[]> {
-    return this.db.all<BuildRecord>(
+  async stuck(cutoff: string): Promise<BuildRecord[]> {
+    const rows = await this.db.all<Record<string, unknown>>(
       `SELECT * FROM release_builds
        WHERE (status IN ('queued', 'building') AND created_at < ?) OR (status = 'deploying' AND updated_at < ?)`,
       cutoff,
       cutoff,
     );
+    return rows.map(mapBuild);
   }
 
-  /** The build of the app's latest release, or null when that release needed none (e.g. static). */
+  /**
+   * The build of the app's latest release, or null when that release needed none (e.g. static) or its build was
+   * deliberately ended by a newer deploy or a rollback.
+   */
   async latestForApp(appId: string): Promise<BuildSummary | null> {
-    const row = await this.db.get<BuildSummary & { readonly has_build: string | null }>(
-      `SELECT r.id AS release_id, r.seq_num, b.release_id AS has_build, b.status, b.error, b.created_at, b.finished_at
+    const row = await this.db.get<BuildSummary & { readonly has_build: string | null; readonly superseded: unknown }>(
+      `SELECT r.id AS release_id, r.seq_num, b.release_id AS has_build, b.status, b.error, b.superseded,
+              b.created_at, b.finished_at
        FROM releases r LEFT JOIN release_builds b ON b.release_id = r.id
        WHERE r.app_id = ? ORDER BY r.seq_num DESC LIMIT 1`,
       appId,
     );
-    if (!row?.has_build) return null;
-    const { has_build: _, ...summary } = row;
+    if (!row?.has_build || Number(row.superseded) === 1) return null;
+    const { has_build: _, superseded: __, ...summary } = row;
     return { ...summary, seq_num: Number(summary.seq_num) };
   }
 }

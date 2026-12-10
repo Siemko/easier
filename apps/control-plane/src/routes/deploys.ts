@@ -104,11 +104,11 @@ export function registerDeployRoutes(router: AppRouter, ctx: AppContext): void {
       session.user,
       session.actorType,
       releaseId,
-      runtime && ((target) => runtime.beforeRollback(app, target)),
+      runtime?.rollbackHooks(app),
     );
     sse.broadcast({ type: "route.upsert", route: store.dataplane.routeRecord(updated) }, updated.env_id);
     sse.broadcast({ type: "app.secrets", app_id: updated.id }, updated.env_id);
-    // A server release rolled back to is redeployed to the app's function by the reconcile loop.
+    // Without a Lambda version for that release, the reconcile loop republishes it from its image.
     runtime?.kick();
     return jsonResponse({ app: { ...updated, url: ctx.appUrl(updated.hostname) }, release });
   });

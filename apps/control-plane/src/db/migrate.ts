@@ -216,6 +216,12 @@ export async function migrate(db: DbAdapter, options: { readonly defaultEnvId: s
     );
   `);
 
+  // The immutable Lambda version serving the release, and the config/secrets generation baked into it.
+  await ensureColumn(db, "release_builds", "version_arn", "TEXT NOT NULL DEFAULT ''");
+  await ensureColumn(db, "release_builds", "version_env_gen", "BIGINT NOT NULL DEFAULT 0");
+  // 1 when a newer deploy or a rollback ended the build (not a build failure worth showing).
+  await ensureColumn(db, "release_builds", "superseded", "INTEGER NOT NULL DEFAULT 0");
+
   // 1 for tokens provisioned from configuration (service accounts), see Sessions.ensureServiceToken.
   await ensureColumn(db, "tokens", "service", "INTEGER NOT NULL DEFAULT 0");
   await ensureColumn(db, "tokens", "service_generation", "BIGINT NOT NULL DEFAULT 0");

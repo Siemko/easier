@@ -2,8 +2,9 @@ import type { DbAdapter, DbQueries } from "../db/adapter.ts";
 
 /**
  * Per-app state of the app's Lambda function. Every change to a function happens under the row's lease, so control
- * plane tasks never update the same function concurrently. `env_gen` counts runtime config/secrets changes; the
- * function is in sync once `synced_env_gen` caught up with it and `deployed_release_id` is the app's active release.
+ * plane tasks never update the same function concurrently. `deployed_release_id` and `synced_env_gen` describe the
+ * published version `apps.lambda_arn` points at; `env_gen` counts runtime config/secrets changes. The function is in
+ * sync once that version is of the app's active release and `synced_env_gen` caught up with `env_gen`.
  */
 export interface LambdaFunctionRecord {
   readonly app_id: string;
@@ -38,8 +39,8 @@ export class LambdaFunctions {
     await this.db.run("INSERT INTO lambda_functions (app_id) VALUES (?) ON CONFLICT (app_id) DO NOTHING", appId);
   }
 
-  async get(appId: string): Promise<LambdaFunctionRecord | null> {
-    const row = await this.db.get<Record<string, unknown>>("SELECT * FROM lambda_functions WHERE app_id = ?", appId);
+  async get(appId: string, q: DbQueries = this.db): Promise<LambdaFunctionRecord | null> {
+    const row = await q.get<Record<string, unknown>>("SELECT * FROM lambda_functions WHERE app_id = ?", appId);
     return row ? mapRow(row) : null;
   }
 
@@ -78,7 +79,7 @@ export class LambdaFunctions {
   }
 
   /**
-   * Records what the function now runs, if `owner` still holds the lease. `envGen` is the generation read before the
+   * Records the version now served, if `owner` still holds the lease. `envGen` is the generation read before the
    * config/secrets were read, so changes made meanwhile keep the function marked out of sync.
    */
   async markSynced(q: DbQueries, appId: string, owner: string, releaseId: string, envGen: number): Promise<boolean> {
@@ -96,14 +97,28 @@ export class LambdaFunctions {
     return changes === 1;
   }
 
-  /** Records that the function no longer runs what was last marked synced ('' when its state is unknown). */
-  async markDiverged(appId: string, owner: string, releaseId: string): Promise<void> {
-    await this.db.run(
-      "UPDATE lambda_functions SET deployed_release_id = ? WHERE app_id = ? AND lease_owner = ?",
+  /**
+   * What `apps.lambda_arn` serves after a rollback switched it to `releaseId`'s existing version, regardless of who
+   * holds the lease: a rollout still running elsewhere targets the previous release and won't be committed.
+   */
+  async setServing(q: DbQueries, appId: string, releaseId: string, envGen: number): Promise<void> {
+    await q.run(
+      "UPDATE lambda_functions SET deployed_release_id = ?, synced_env_gen = ? WHERE app_id = ?",
       releaseId,
+      envGen,
+      appId,
+    );
+  }
+
+  /** Whether `owner` still holds a live lease (checked right before every AWS write). */
+  async holdsLease(appId: string, owner: string, now: number): Promise<boolean> {
+    const row = await this.db.get<{ app_id: string }>(
+      "SELECT app_id FROM lambda_functions WHERE app_id = ? AND lease_owner = ? AND lease_until >= ?",
       appId,
       owner,
+      now,
     );
+    return row !== null;
   }
 
   async markSyncFailed(appId: string, owner: string, error: string, retryAt: number): Promise<void> {

@@ -111,11 +111,17 @@ describe.skipIf(!databaseUrl)("ControlPlaneStore on Postgres", () => {
         uploadBuildSource: async () => {},
         startBuild: async ({ releaseId }) => ({ buildId: `b:${releaseId}` }),
         getBuilds: async (ids) => ids.map((id): ContainerBuildStatus => ({ id, status: "SUCCEEDED" })),
-        ensureExecutionRole: async ({ roleName }) => ({ roleArn: `arn:aws:iam::1:role/${roleName}` }),
-        deployFunction: async (spec) => {
+        ensureExecutionRole: async ({ roleName }, fence) => {
+          await fence();
+          return { roleArn: `arn:aws:iam::1:role/${roleName}` };
+        },
+        stopBuild: async () => {},
+        deployFunction: async (spec, fence) => {
+          await fence();
           deploys.push(spec);
           await Bun.sleep(50);
-          return { functionArn: `arn:aws:lambda:eu-west-1:1:function:${spec.functionName}` };
+          await fence();
+          return { versionArn: `arn:aws:lambda:eu-west-1:1:function:${spec.functionName}:${deploys.length}` };
         },
       };
       const config = { envId: "pg-env", ecrRepositoryUri: "ecr/apps" };
@@ -134,7 +140,11 @@ describe.skipIf(!databaseUrl)("ControlPlaneStore on Postgres", () => {
       expect(deploys).toHaveLength(1);
       const live = (await b.apps.getById(app.id))!;
       expect(live.active_release_id).toBe(release.id);
-      expect(live.lambda_arn).toContain(":function:easier-pg-env-app-");
+      expect(live.lambda_arn).toMatch(/:function:easier-pg-env-app-[0-9a-f]+:1$/);
+      const routes = (await b.db.all<{ event_json: string }>("SELECT event_json FROM iap_events")).map(
+        (r) => JSON.parse(r.event_json) as { type: string; route?: { lambda_arn?: string } },
+      );
+      expect(routes.find((e) => e.type === "route.upsert")?.route?.lambda_arn).toBe(live.lambda_arn);
       expect((await a.builds.get(release.id))!.status).toBe("succeeded");
       expect((await a.audit.listAppLogs(app.id, 50)).filter((e) => e.event_type === "app.deployed")).toHaveLength(1);
 
@@ -154,6 +164,8 @@ describe.skipIf(!databaseUrl)("ControlPlaneStore on Postgres", () => {
       await Promise.all(runtimes.map((r) => r.idle()));
       expect(deploys).toHaveLength(2);
       expect(deploys[1]!.environment["KEY"]).toBe("value");
+      expect((await a.apps.getById(app.id))!.lambda_arn).toMatch(/:2$/);
+      expect((await a.builds.get(release.id))!.version_arn).toMatch(/:2$/);
       expect(await a.lambdaFunctions.dueForSync(Date.now())).toEqual([]);
       expect(await a.builds.latestForApp(app.id)).toMatchObject({
         release_id: release.id,
