@@ -8,6 +8,8 @@ export { createControlPlaneHandler } from "./server.ts";
 export { IapSseHub } from "./sse.ts";
 export { ControlPlaneStore } from "./store/index.ts";
 
+const SMOKE_EMAIL = "smoke@easier.sh";
+
 if (import.meta.main) {
   const port = Number(process.env["CONTROL_PLANE_PORT"] ?? 4000);
   const iapPort = Number(process.env["IAP_PORT"] ?? 8080);
@@ -24,6 +26,16 @@ if (import.meta.main) {
     defaultEnvId: process.env["EASIER_DEFAULT_ENV_ID"] ?? "local",
     s3Bucket,
   });
+  const smokeToken = process.env["EASIER_SMOKE_TOKEN"];
+  if (smokeToken) {
+    try {
+      const smokeUser = await store.sessions.ensureServiceToken(SMOKE_EMAIL, smokeToken);
+      console.log(`smoke service account ready (${smokeUser.email})`);
+    } catch (err) {
+      console.error(`refusing to start: EASIER_SMOKE_TOKEN: ${(err as Error).message}`);
+      process.exit(1);
+    }
+  }
   const sse = new IapSseHub(store.db);
   await sse.start();
   const handler = createControlPlaneHandler(store, sse, { iapPort, webOrigin });

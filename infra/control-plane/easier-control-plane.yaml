@@ -31,9 +31,16 @@ Parameters:
     NoEcho: true
     Default: ""
     Description: Shared bearer token authenticating Data Plane IAPs to the Control Plane.
+  SmokeTokenSecretArn:
+    Type: String
+    Default: ""
+    Description: >-
+      Optional Secrets Manager secret ARN holding {"token":"eas_..."}; bootstraps the smoke@easier.sh
+      service account used by the production smoke test.
 
 Conditions:
   HasHttpsCert: !Not [!Equals [!Ref CertificateArn, ""]]
+  HasSmokeToken: !Not [!Equals [!Ref SmokeTokenSecretArn, ""]]
 
 Resources:
   CpLogGroup:
@@ -186,6 +193,16 @@ Resources:
             Action: sts:AssumeRole
       ManagedPolicyArns:
         - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies: !If
+        - HasSmokeToken
+        - - PolicyName: EasierCpSmokeTokenSecret
+            PolicyDocument:
+              Version: "2012-10-17"
+              Statement:
+                - Effect: Allow
+                  Action: secretsmanager:GetSecretValue
+                  Resource: !Ref SmokeTokenSecretArn
+        - !Ref AWS::NoValue
 
   CpTaskRole:
     Type: AWS::IAM::Role
@@ -280,6 +297,11 @@ Resources:
               Value: "ses"
             - Name: EASIER_FROM_EMAIL
               Value: "Easier <auth@easier.sh>"
+          Secrets: !If
+            - HasSmokeToken
+            - - Name: EASIER_SMOKE_TOKEN
+                ValueFrom: !Sub "${SmokeTokenSecretArn}:token::"
+            - !Ref AWS::NoValue
           LogConfiguration:
             LogDriver: awslogs
             Options:

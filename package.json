@@ -14,6 +14,7 @@
     "typecheck": "turbo run typecheck",
     "test": "turbo run test",
     "infra:preflight": "bun infra/alchemy/preflight.ts",
+    "smoke": "bun scripts/smoke.ts",
     "clean": "turbo run clean && rm -rf .turbo"
   },
   "devDependencies": {

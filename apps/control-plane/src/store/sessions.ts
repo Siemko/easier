@@ -17,6 +17,8 @@ interface MagicLinkRow {
   used_at: number | string | null;
 }
 
+const SERVICE_TOKEN_RE = /^eas_[0-9a-f]{40,}$/;
+
 function hashToken(rawToken: string): string {
   return createHash("sha256").update(rawToken).digest("hex");
 }
@@ -37,6 +39,36 @@ export class Sessions {
       new Date().toISOString(),
     );
     return token;
+  }
+
+  /**
+   * Makes `token` a human token for the user `email` (created if missing). Idempotent and safe to run from several
+   * tasks at once. Throws if the token is malformed or already belongs to another user. Never include the token in
+   * errors or logs.
+   */
+  async ensureServiceToken(email: string, token: string): Promise<UserRecord> {
+    if (!SERVICE_TOKEN_RE.test(token)) {
+      throw new Error("service token must be 'eas_' followed by at least 40 lowercase hex characters");
+    }
+    const user = await this.users.upsert(email);
+    await this.db.run(
+      `INSERT INTO tokens (token, user_id, actor_type, created_at) VALUES (?, ?, 'human', ?)
+       ON CONFLICT (token) DO NOTHING`,
+      token,
+      user.id,
+      new Date().toISOString(),
+    );
+    const row = await this.db.get<{ user_id: string; actor_type: string }>(
+      "SELECT user_id, actor_type FROM tokens WHERE token = ?",
+      token,
+    );
+    if (row?.user_id !== user.id) {
+      throw new Error(`service token for ${user.email} is already assigned to another user`);
+    }
+    if (row.actor_type !== "human") {
+      await this.db.run("UPDATE tokens SET actor_type = 'human' WHERE token = ?", token);
+    }
+    return user;
   }
 
   async resolveToken(token: string): Promise<{ readonly user: UserRecord; readonly actorType: "human" | "agent" } | null> {

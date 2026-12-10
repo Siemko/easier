@@ -94,6 +94,34 @@ For local development (`bun run dev`), point it at the local control plane inste
 
 ---
 
+## Operations
+
+### Production smoke test
+
+`scripts/smoke.ts` checks production end to end, as the `smoke@easier.sh` service account:
+
+1. `GET https://api.easier.sh/healthz` is ok and at least one IAP is connected (`iap_subscribers >= 1`).
+2. Ensures the public app `easier-smoke` and deploys an `index.html` containing a fresh nonce.
+3. Polls `https://easier-smoke.apps.easier.sh/` (up to 90s) until it serves the nonce, proving
+   CP → S3 → sync stream → IAP → static serving.
+4. `GET https://easier-smoke.apps.easier.sh/healthz` (IAP health).
+
+It runs from `.github/workflows/smoke.yml` every 15 minutes, on demand, and after each successful `Deploy` workflow;
+a failed run triggers GitHub's default failure notification. To run it locally:
+
+```bash
+EASIER_SMOKE_TOKEN=eas_… bun run smoke
+# Against a local control plane started with the same EASIER_SMOKE_TOKEN (no IAP locally):
+EASIER_API_URL=http://localhost:4000 SMOKE_SKIP_IAP=1 EASIER_SMOKE_TOKEN=eas_… bun run smoke
+```
+
+The token lives in AWS Secrets Manager (`easier/hosted-dev/smoke-token`, JSON `{"token":"eas_…"}`) and in the
+GitHub Actions secret `EASIER_SMOKE_TOKEN`. The control plane bootstraps it at startup: when `EASIER_SMOKE_TOKEN` is
+set (CloudFormation parameter `SmokeTokenSecretArn` injects it from the secret), it ensures the `smoke@easier.sh`
+user exists and the token is a valid human token for it, and refuses to start if the token belongs to another user.
+
+---
+
 ## Shared Glossary
 
 | Term | Definition |
