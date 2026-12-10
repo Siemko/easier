@@ -873,7 +873,7 @@ describe("ContainerRuntime", () => {
     h.ecs.advance();
     h.ecs.advance();
     expect(h.ecs.running(name)).toHaveLength(1);
-    h.clock.now += 60_000;
+    h.clock.now += 10 * 60_000; // the longest idle poll interval
     await h.reconcile();
     expect(h.ecs.calls.slice(-2)).toEqual([`UpdateService ${name} desired=0`, expect.stringMatching(/^StopTask /)]);
     let row = await h.service();
@@ -902,6 +902,12 @@ describe("ContainerRuntime", () => {
     h.ecs.applyUpdate({ serviceName: name, taskDefinitionArn: oldArn });
     h.ecs.advance();
     const before = h.ecs.calls.length;
+    // Seen once: maybe ECS's read lag, so nothing happens yet; seen on the next pass too: drift.
+    h.clock.now += 5_000;
+    await h.reconcile();
+    row = await h.service();
+    expect([row.phase, row.start_drift_seen]).toEqual(["starting", 1]);
+    expect(h.ecs.calls.slice(before)).toEqual([]);
     h.clock.now += 5_000;
     await h.reconcile();
     row = await h.service();
@@ -911,6 +917,112 @@ describe("ContainerRuntime", () => {
     const now = await tokens(h);
     expect(now.route).toBe(now.task);
     expect(h.ecs.revision(h.ecs.running(name)[0]!.taskDefinitionArn).releaseId).toBe((await h.app()).active_release_id);
+  });
+
+  // Council round 2 (GPT's reproduction): ECS accepted the forced start, but the control plane never learnt its id.
+  test("a lost start response never forces another deployment before confirmed STOPPED", async () => {
+    const h = await harness();
+    await h.deployLive();
+    const name = await h.serviceName();
+    let armed = false;
+    let crashed = false;
+    const forcedWhileRunning: string[] = [];
+    h.ecs.hooks.set("updateService", async () => {
+      const call = h.ecs.calls.at(-1)!;
+      if (!armed || !call.endsWith("force")) return;
+      if (!crashed) {
+        crashed = true;
+        throw new Error("the control plane crashed before recording the deployment"); // ECS applied it already
+      }
+      if (h.ecs.running(name).length > 0) forcedWhileRunning.push(call);
+    });
+    const release2 = await built(h);
+    armed = true;
+    for (let i = 0; i < 10 && !crashed; i++) {
+      await h.reconcile();
+      if (crashed) break;
+      h.ecs.advance();
+      h.clock.now += 5_000;
+    }
+    expect(crashed).toBe(true);
+    let row = await h.service();
+    expect(row.start_requested_at).toBeGreaterThan(0);
+    expect(row.deployment_id).toBe("");
+    // Meanwhile ECS runs the task it was asked for.
+    h.ecs.advance();
+    h.ecs.advance();
+    expect(h.ecs.running(name)).toHaveLength(1);
+
+    const before = h.ecs.calls.length;
+    h.clock.now += 5_000;
+    await h.reconcile();
+    expect(h.ecs.calls.slice(before)).toEqual([`UpdateService ${name} desired=0`]);
+    row = await h.service();
+    expect([row.phase, row.start_requested_at]).toEqual(["stopping", 0]);
+    await h.settle();
+    expect(forcedWhileRunning).toEqual([]);
+    expect((await h.app()).active_release_id).toBe(release2);
+  });
+
+  test("starting: a single mismatching read (ECS lag) is not drift", async () => {
+    const h = await harness();
+    await h.deployLive();
+    const name = await h.serviceName();
+    const release2 = await built(h);
+    await h.rounds(2);
+    expect((await h.service()).deployment_id).not.toBe("");
+    const before = h.ecs.calls.length;
+    h.ecs.lagOnce = (observed) => ({
+      ...observed,
+      desiredCount: 0,
+      deployments: observed.deployments.map((d) => ({ ...d, id: "ecs-svc/previous" })),
+    });
+    h.clock.now += 5_000;
+    await h.reconcile();
+    expect((await h.service()).start_drift_seen).toBe(1);
+    h.clock.now += 5_000;
+    await h.reconcile();
+    expect((await h.service()).start_drift_seen).toBe(0);
+    await h.settle();
+    expect(h.ecs.calls.slice(before).some((c) => c.endsWith("desired=0"))).toBe(false);
+    expect((await h.app()).active_release_id).toBe(release2);
+    expect(name).toContain("easier-test-env-app-");
+  });
+
+  test("idle checks back off to 10 minutes; any change makes the next pass immediate", async () => {
+    const h = await harness();
+    await h.deployLive();
+    expect((await h.api("POST", `/v1/apps/${h.appId}/quarantine`)).status).toBe(200);
+    await h.settle();
+    expect((await h.service()).idle_checks).toBe(1); // the first clean check: next one in 1 minute
+    const intervals: number[] = [];
+    for (let i = 0; i < 6; i++) {
+      const row = await h.service();
+      h.clock.now = Math.max(h.clock.now, row.retry_at);
+      await h.reconcile();
+      const next = await h.service();
+      intervals.push((next.retry_at - h.clock.now) / 60_000);
+    }
+    expect(intervals).toEqual([2, 4, 8, 10, 10, 10]);
+    expect((await h.api("POST", `/v1/apps/${h.appId}/resume`)).status).toBe(200);
+    const row = await h.service();
+    expect([row.retry_at, row.idle_checks]).toEqual([0, 0]);
+  });
+
+  test("a deleted app is checked until confirmed STOPPED (and its slot is free), then no longer polled", async () => {
+    const h = await harness();
+    await h.deployLive();
+    const name = await h.serviceName();
+    expect((await h.api("DELETE", `/v1/apps/${h.appId}`)).status).toBe(200);
+    await h.settle();
+    await h.afterGrace();
+    await h.rounds(2, 10 * 60_000);
+    const row = await h.service();
+    expect([row.phase, row.capacity_reserved]).toEqual(["idle", 0]);
+    expect(row.retry_at).toBeGreaterThan(h.clock.now + 365 * 24 * 3_600_000);
+    const describes = h.ecs.describes.get(name);
+    await h.rounds(5, 24 * 3_600_000);
+    expect(h.ecs.describes.get(name)).toBe(describes);
   });
 
   // Council round 1 (GPT's reproduction): a FAILED deployment must not block the retry.

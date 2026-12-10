@@ -186,7 +186,21 @@ export class FakeEcs implements ContainerAws {
     }
   }
 
+  /** DescribeServices calls, by service. */
+  readonly describes = new Map<string, number>();
+  /** Answers the next DescribeServices through this (e.g. a stale read), once. */
+  lagOnce: ((observed: ServiceObservation) => ServiceObservation) | null = null;
+
   async describeService(serviceName: string): Promise<ServiceObservation | null> {
+    this.describes.set(serviceName, (this.describes.get(serviceName) ?? 0) + 1);
+    const observed = this.observe(serviceName);
+    const lag = this.lagOnce;
+    if (!observed || !lag) return observed;
+    this.lagOnce = null;
+    return lag(observed);
+  }
+
+  private observe(serviceName: string): ServiceObservation | null {
     const svc = this.services.get(serviceName);
     if (!svc) return null;
     const tasks = this.tasks.get(serviceName)!;

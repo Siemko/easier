@@ -32,6 +32,12 @@ export interface ContainerServiceRecord {
   readonly force_new_deployment: number;
   /** The ECS deployment this start forced ('' until it did); only its tasks and rollout count for fast-fail. */
   readonly deployment_id: string;
+  /** Set right before the start's forced UpdateService; with no deployment id recorded, its response was lost. */
+  readonly start_requested_at: number;
+  /** 1 when the previous pass saw the service drift while starting (acted on when seen twice in a row). */
+  readonly start_drift_seen: number;
+  /** Consecutive clean checks while idle (the poll interval backs off with them). */
+  readonly idle_checks: number;
   readonly next_op_kind: QueuedOpKind | "";
   readonly next_release_id: string;
   readonly next_env_gen: number;
@@ -98,6 +104,9 @@ const NUMERIC = new Set([
   "restarting_since",
   "capacity_reserved",
   "capacity_reserved_at",
+  "start_requested_at",
+  "start_drift_seen",
+  "idle_checks",
   "maintenance_hold",
   "lease_until",
   "attempts",
@@ -201,7 +210,7 @@ export class ContainerServices {
   ): Promise<boolean> {
     const { changes } = await q.run(
       `UPDATE container_services SET next_op_kind = ?, next_release_id = ?, next_env_gen = 0, next_task_def_id = '',
-         next_actor_id = ?, next_actor_type = ?, next_gen = next_gen + 1, retry_at = 0, updated_at = ?
+         next_actor_id = ?, next_actor_type = ?, next_gen = next_gen + 1, retry_at = 0, idle_checks = 0, updated_at = ?
        WHERE app_id = ?${op.kind === "config" ? " AND next_op_kind IN ('', 'config')" : ""}`,
       op.kind,
       op.releaseId,
@@ -223,7 +232,8 @@ export class ContainerServices {
       `UPDATE container_services SET desired_count = 0, op_gen = op_gen + 1, op_kind = 'stop', op_actor_id = ?,
          op_actor_type = ?, phase = 'stopping', phase_started_at = ?, force_new_deployment = 0, restore_reason = '',
          next_op_kind = '', next_release_id = '', next_env_gen = 0, next_task_def_id = '', next_actor_id = '',
-         next_actor_type = '', next_gen = next_gen + 1, state = 'stopped', attempts = 0, retry_at = 0, updated_at = ?
+         next_actor_type = '', next_gen = next_gen + 1, state = 'stopped', attempts = 0, retry_at = 0, idle_checks = 0,
+         updated_at = ?
        WHERE app_id = ?`,
       actor.id,
       actor.type,
@@ -240,8 +250,8 @@ export class ContainerServices {
   async setHold(appId: string, on: boolean): Promise<boolean> {
     const { changes } = await this.db.run(
       on
-        ? "UPDATE container_services SET maintenance_hold = 1, retry_at = 0, updated_at = ? WHERE app_id = ?"
-        : `UPDATE container_services SET maintenance_hold = 0, retry_at = 0, updated_at = ?,
+        ? "UPDATE container_services SET maintenance_hold = 1, retry_at = 0, idle_checks = 0, updated_at = ? WHERE app_id = ?"
+        : `UPDATE container_services SET maintenance_hold = 0, retry_at = 0, idle_checks = 0, updated_at = ?,
              next_op_kind = CASE WHEN next_op_kind = '' THEN 'restore' ELSE next_op_kind END,
              next_gen = next_gen + 1
            WHERE app_id = ?`,
@@ -254,7 +264,7 @@ export class ContainerServices {
   /** Records a runtime config/secrets change; a no-op for apps that never ran in a container. */
   async bumpEnvGeneration(appId: string): Promise<void> {
     await this.db.run(
-      "UPDATE container_services SET env_gen = env_gen + 1, retry_at = 0, updated_at = ? WHERE app_id = ?",
+      "UPDATE container_services SET env_gen = env_gen + 1, retry_at = 0, idle_checks = 0, updated_at = ? WHERE app_id = ?",
       Date.now(),
       appId,
     );

@@ -239,8 +239,11 @@ starting fails the deploy.
 - caps: 25 apps with persistent storage per environment and 3 per owner (409 `container_capacity_reached`); a slot is
   reserved before the first boot and released once the task is confirmed STOPPED at desired 0 (and the reservation
   is at least 2 minutes old);
-- every start is a forced new ECS deployment; only its own tasks and rollout state count for fast-fail. ECS is also
-  checked while an app is stopped: a late or stale change that starts it again is undone and reported.
+- every start is a forced new ECS deployment, marked in the database before it is sent (if its outcome is lost, the
+  app goes back through confirmed STOPPED instead of being started again blind); only its own tasks and rollout state
+  count for fast-fail, and the service counts as changed behind the control plane's back only when seen on two passes
+  in a row. ECS is also checked while an app is stopped (every 1 to 10 minutes; a deleted app no longer once
+  confirmed stopped): a late or stale change that starts it again is undone and reported.
 
 SQLite's default rollback journal is supported; WAL is not (4b.1). Migrations must be backward-compatible: a failed
 deploy or a rollback runs the previous release against a possibly newer schema.
@@ -287,7 +290,10 @@ Restoring an app's data from AWS Backup (daily, kept 35 days):
    (and `ClientRootAccess` for the ops role only) is decided by the restore drill; app roles never get it.
 4. Delete the ops access point (and its role and task definition), `hold <app> --off`, and check the app.
 
-Follow-ups (known gaps): apps never sleep yet (4b.2, every container app costs ≈ $11/month); secrets are task
+Always on (4b.1), a container app costs about $11 per month at 0.25 vCPU / 512 MiB, $20 at 0.5 vCPU / 1 GB and $35 at
+1 vCPU / 2 GB (eu-west-1, ARM, including the sidecar and the public IPv4 address), plus EFS storage.
+
+Follow-ups (known gaps): apps never sleep yet (4b.2); secrets are task
 definition environment variables (readable with `ecs:DescribeTaskDefinition` in the account, 4 KB in total); deleting
 an app leaves its ECS service (at 0), task definitions, access point and data, task role, Cloud Map service and log
 group behind; task definition revisions are never deregistered (one per deploy, config change, rollback and restore);

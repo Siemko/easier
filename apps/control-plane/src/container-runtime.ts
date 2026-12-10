@@ -214,6 +214,9 @@ const RESTART_CEILING_MS = 10 * MINUTE;
 const TRANSITION_POLL_MS = 5_000;
 const STEADY_POLL_MS = 30_000;
 const IDLE_POLL_MS = 60_000;
+const MAX_IDLE_POLL_MS = 10 * MINUTE;
+/** retry_at of a deleted app's row once it is confirmed stopped: never polled again (until something changes it). */
+const NEVER = 8_640_000_000_000_000;
 const MAX_APPLY_ATTEMPTS = 5;
 const MAX_STEPS_PER_PASS = 10;
 const SLOW_STOP_ERROR = "The app's previous task is taking more than 10 minutes to stop";
@@ -1063,7 +1066,14 @@ export class ContainerRuntime {
         await this.transition(
           lease,
           row,
-          { ...cleared, phase: "idle", phase_started_at: this.now(), task_baseline_at: baseline, retry_at: 0 },
+          {
+            ...cleared,
+            phase: "idle",
+            phase_started_at: this.now(),
+            task_baseline_at: baseline,
+            idle_checks: 0,
+            retry_at: 0,
+          },
           { state },
         );
       } else {
@@ -1074,6 +1084,8 @@ export class ContainerRuntime {
           task_baseline_at: baseline,
           deployment_attempt: row.deployment_attempt + 1,
           deployment_id: "",
+          start_requested_at: 0,
+          start_drift_seen: 0,
           retry_at: 0,
         });
       }
@@ -1117,7 +1129,25 @@ export class ContainerRuntime {
       );
       return this.scheduleNext(lease, row, TRANSITION_POLL_MS);
     }
+    const backToStopping = () =>
+      this.transition(lease, row, {
+        phase: "stopping",
+        phase_started_at: this.now(),
+        deployment_id: "",
+        start_requested_at: 0,
+        start_drift_seen: 0,
+        retry_at: 0,
+      });
     if (!row.deployment_id) {
+      // A start was requested but its deployment never recorded (the response or the write was lost): ECS may already
+      // run a task. Never force again blind: back through confirmed STOPPED, then a fresh start.
+      if (row.start_requested_at) {
+        console.warn(`[container-runtime] ${app.id}: the start's UpdateService outcome was lost; stopping first`);
+        await backToStopping();
+        return true;
+      }
+      // The marker is committed before the request is sent.
+      await this.transition(lease, row, { start_requested_at: this.now() });
       let { deploymentId } = await this.aws.updateService(
         { serviceName: name, taskDefinitionArn: target, desiredCount: 1, forceNewDeployment: true },
         fence,
@@ -1125,7 +1155,8 @@ export class ContainerRuntime {
       deploymentId ||=
         (await this.aws.describeService(name))?.deployments.find((d) => d.status === "PRIMARY")?.id ?? "";
       if (!deploymentId) throw new Error(`Amazon ECS reported no deployment for ${name}`);
-      await this.transition(lease, row, {
+      const current = (await this.store.containerServices.get(row.app_id))!;
+      await this.transition(lease, current, {
         deployment_id: deploymentId,
         force_new_deployment: 0,
         retry_at: this.now() + TRANSITION_POLL_MS,
@@ -1135,20 +1166,21 @@ export class ContainerRuntime {
     const tasks = await this.aws.listTasks(name);
     const primary = svc.deployments.find((d) => d.status === "PRIMARY");
     const live = tasks.filter((t) => t.lastStatus !== "STOPPED");
-    if (
+    const drift =
       svc.taskDefinition !== target ||
       svc.desiredCount !== 1 ||
       primary?.id !== row.deployment_id ||
-      live.some((t) => t.taskDefinitionArn !== target)
-    ) {
-      await this.transition(lease, row, {
-        phase: "stopping",
-        phase_started_at: this.now(),
-        deployment_id: "",
-        retry_at: 0,
-      });
-      return true;
+      live.some((t) => t.taskDefinitionArn !== target);
+    if (drift) {
+      // One mismatch right after the forced update may be ECS's read lag: act when seen on two passes in a row.
+      if (row.start_drift_seen) {
+        await backToStopping();
+        return true;
+      }
+      await this.transition(lease, row, { start_drift_seen: 1, retry_at: this.now() + TRANSITION_POLL_MS });
+      return false;
     }
+    if (row.start_drift_seen) await this.transition(lease, row, { start_drift_seen: 0 });
     const ours = tasks.filter((t) => t.startedBy === row.deployment_id);
     const stopped = ours.filter((t) => t.lastStatus === "STOPPED");
     const unpullable = stopped.find((t) => PULL_OR_INIT_FAILURE.test(stopReasons(t)));
@@ -1165,6 +1197,7 @@ export class ContainerRuntime {
       await this.failStart(lease, row, app, reason, svc, ours);
       return true;
     }
+    if (!primary) return this.scheduleNext(lease, row, TRANSITION_POLL_MS);
     if (primary.rolloutState === "FAILED") {
       const reason = `Amazon ECS failed the deployment: ${primary.rolloutStateReason}`;
       await this.failStart(lease, row, app, reason, svc, ours);
@@ -1287,7 +1320,9 @@ export class ContainerRuntime {
   /**
    * Desired 0, confirmed STOPPED. ECS is still checked: a late or stale write (desired > 0, a task running) is undone
    * at once and reported, back through confirmed STOPPED. The capacity slot goes back unless held, still wanted (an op
-   * or build ahead), or just reserved (a deploy about to create its build row).
+   * or build ahead), or just reserved (a deploy about to create its build row). Clean checks back off from 1 to 10
+   * minutes; a deleted app is not polled again once its slot is free. Any op or queue change makes the next pass
+   * immediate again (see ContainerServices).
    */
   private async stepIdle(lease: Lease, row: ContainerServiceRecord, app: AppRecord): Promise<boolean> {
     const name = this.serviceName(app);
@@ -1307,23 +1342,32 @@ export class ContainerRuntime {
           phase: "stopping",
           phase_started_at: this.now(),
           last_error: IDLE_DRIFT_ERROR,
+          idle_checks: 0,
           retry_at: 0,
         });
         return true;
       }
     }
-    if (
+    // A clean check: release the capacity slot if it can go, then back off (a deleted app stops being polled).
+    const release =
       row.capacity_reserved &&
       !row.maintenance_hold &&
       row.desired_count === 0 &&
       !row.next_op_kind &&
       this.now() - row.capacity_reserved_at >= RESERVATION_GRACE_MS &&
-      !(await this.store.containerServices.hasBuildInFlight(row.app_id))
-    ) {
-      await this.transition(lease, row, { capacity_reserved: 0, retry_at: this.now() + IDLE_POLL_MS });
-      return false;
-    }
-    return this.scheduleNext(lease, row, IDLE_POLL_MS);
+      !(await this.store.containerServices.hasBuildInFlight(row.app_id));
+    const checks = row.idle_checks + 1;
+    const reserved = row.capacity_reserved && !release;
+    const retryAt =
+      app.state === "deleted" && !reserved
+        ? NEVER
+        : this.now() + Math.min(IDLE_POLL_MS * 2 ** (checks - 1), MAX_IDLE_POLL_MS);
+    await this.transition(lease, row, {
+      ...(release ? { capacity_reserved: 0 } : {}),
+      idle_checks: checks,
+      retry_at: retryAt,
+    });
+    return false;
   }
 
   private async secretsOf(appId: string): Promise<string[]> {

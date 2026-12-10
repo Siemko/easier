@@ -298,6 +298,11 @@ export async function migrate(db: DbAdapter, options: { readonly defaultEnvId: s
   // was last reserved (a fresh reservation is in use even before its build row exists).
   await ensureColumn(db, "container_services", "deployment_id", "TEXT NOT NULL DEFAULT ''");
   await ensureColumn(db, "container_services", "capacity_reserved_at", "BIGINT NOT NULL DEFAULT 0");
+  // When the current start's forced UpdateService was about to be sent (written first: a lost response is detectable);
+  // whether the previous pass already saw the service drift while starting; consecutive clean checks while idle.
+  await ensureColumn(db, "container_services", "start_requested_at", "BIGINT NOT NULL DEFAULT 0");
+  await ensureColumn(db, "container_services", "start_drift_seen", "INTEGER NOT NULL DEFAULT 0");
+  await ensureColumn(db, "container_services", "idle_checks", "INTEGER NOT NULL DEFAULT 0");
   // The runtime shim version a build wrapped the app image with (the CP's EASIER_RUNTIME_SHIM_VERSION at the time).
   await ensureColumn(db, "release_builds", "shim_version", "TEXT NOT NULL DEFAULT ''");
   // What the IAP needs for a container app's route: its state and the serving task definition's token.
