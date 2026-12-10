@@ -2,6 +2,7 @@ import { createHmac } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { publishAppChangeInTx } from "../app-events.ts";
 import { buildProjectIfNeeded, cloneRepo } from "../deploy.ts";
 import { collectDirFiles, decodeDeployFiles } from "../files.ts";
 import { readBody, readJson } from "../http/body.ts";
@@ -99,15 +100,15 @@ export function registerDeployRoutes(router: AppRouter, ctx: AppContext): void {
     const body = await readJson<{ release_id: string }>(req);
     const releaseId = typeof body?.release_id === "string" ? body.release_id : undefined;
     const runtime = ctx.lambdaRuntime;
-    const { app: updated, release } = await store.releases.rollback(
-      app,
-      session.user,
-      session.actorType,
-      releaseId,
-      runtime?.rollbackHooks(app),
-    );
-    sse.broadcast({ type: "route.upsert", route: store.dataplane.routeRecord(updated) }, updated.env_id);
-    sse.broadcast({ type: "app.secrets", app_id: updated.id }, updated.env_id);
+    const lambdaHooks = runtime?.rollbackHooks(app);
+    const { app: updated, release } = await store.releases.rollback(app, session.user, session.actorType, releaseId, {
+      beforeActivate: lambdaHooks?.beforeActivate,
+      // The IAP sync events commit with the activation (and the Lambda version switch), never after it.
+      duringActivate: async (tx, target) => {
+        await lambdaHooks?.duringActivate(tx, target);
+        await publishAppChangeInTx(store, sse, tx, app.id, { acl: true });
+      },
+    });
     // Without a Lambda version for that release, the reconcile loop republishes it from its image.
     runtime?.kick();
     return jsonResponse({ app: { ...updated, url: ctx.appUrl(updated.hostname) }, release });

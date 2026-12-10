@@ -41,3 +41,21 @@ func TestRedactorScrubsMultiLineAndJSONEscapedSecrets(t *testing.T) {
 		t.Fatalf("short values must not be redacted: %q", got)
 	}
 }
+
+func TestSafeCutNeverSplitsAnOccurrence(t *testing.T) {
+	r := New(map[string]string{"K": "abcdefghij"})
+	text := []byte("0123abcdefghij456")
+	// The longest redacted form is the base64 encoding.
+	if want := len(base64.StdEncoding.EncodeToString([]byte("abcdefghij"))); r.MaxLen() != want {
+		t.Fatalf("MaxLen = %d, want %d", r.MaxLen(), want)
+	}
+	for pos := 0; pos <= len(text); pos++ {
+		cut := r.SafeCut(text, pos)
+		if cut > 4 && cut < 14 {
+			t.Fatalf("SafeCut(%d) = %d splits the occurrence at [4,14)", pos, cut)
+		}
+		if cut < pos {
+			t.Fatalf("SafeCut(%d) = %d moved backwards", pos, cut)
+		}
+	}
+}

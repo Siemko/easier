@@ -8,6 +8,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/Siemko/easier/services/runtime-shim/internal/redact"
 )
 
 // syncBuffer is a bytes.Buffer safe to read while the shim writes to it.
@@ -127,4 +129,31 @@ func TestLineWriterSplitsVeryLongLines(t *testing.T) {
 		t.Fatalf("buffered %d bytes past the limit", maxLine+1-out.Len())
 	}
 	w.Flush()
+}
+
+// A secret straddling the forced split of a line longer than maxLine is still redacted, however the output arrives.
+func TestLineWriterRedactsSecretsStraddlingTheForcedSplit(t *testing.T) {
+	r := redact.New(map[string]string{"STRIPE_KEY": secret})
+	for _, offset := range []int{1, 5, len(secret) - 1} {
+		for _, chunkSize := range []int{maxLine + 64, 64 << 10, 4096} {
+			var out bytes.Buffer
+			w := &lineWriter{out: &out, r: r}
+			line := []byte(strings.Repeat("x", maxLine-offset) + secret + " tail\n")
+			for len(line) > 0 {
+				n := min(chunkSize, len(line))
+				if _, err := w.Write(line[:n]); err != nil {
+					t.Fatal(err)
+				}
+				line = line[n:]
+			}
+			w.Flush()
+			got := out.String()
+			if strings.Contains(got, secret[:len(secret)/2]) || strings.Contains(got, secret[len(secret)/2:]) {
+				t.Fatalf("offset %d, chunks of %d: part of the secret leaked", offset, chunkSize)
+			}
+			if !strings.HasSuffix(got, "[REDACTED:STRIPE_KEY] tail\n") || len(got) != maxLine-offset+len("[REDACTED:STRIPE_KEY] tail\n") {
+				t.Fatalf("offset %d, chunks of %d: unexpected output tail %q", offset, chunkSize, got[max(0, len(got)-40):])
+			}
+		}
+	}
 }

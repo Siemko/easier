@@ -2,6 +2,7 @@ import { extname, normalize } from "node:path";
 import {
   CloudWatchLogsClient,
   CreateLogGroupCommand,
+  GetLogEventsCommand,
   PutRetentionPolicyCommand,
 } from "@aws-sdk/client-cloudwatch-logs";
 import {
@@ -87,6 +88,16 @@ export interface ContainerBuildStatus {
   readonly status: "IN_PROGRESS" | "SUCCEEDED" | "FAILED";
   /** Short failure description (the failed phase and its message); never contains build environment values. */
   readonly reason?: string;
+  /** Where CodeBuild wrote the build's log. */
+  readonly logGroupName?: string;
+  readonly logStreamName?: string;
+}
+
+export interface GetBuildLogTailInput {
+  readonly env: EnvironmentCredentials;
+  readonly logGroupName: string;
+  readonly logStreamName: string;
+  readonly lines: number;
 }
 
 export interface StopContainerBuildInput {
@@ -153,6 +164,11 @@ export interface AwsReconcilerService {
   readonly getContainerBuilds: (
     input: GetContainerBuildsInput,
   ) => Effect.Effect<readonly ContainerBuildStatus[], ReconcileError | StsAssumeRoleError>;
+
+  /** The last `lines` log events of a build (oldest first). */
+  readonly getBuildLogTail: (
+    input: GetBuildLogTailInput,
+  ) => Effect.Effect<readonly string[], ReconcileError | StsAssumeRoleError>;
 
   readonly uploadBuildSource: (
     input: UploadBuildSourceInput,
@@ -318,11 +334,22 @@ function assertOwnedAppRole(role: Role, appId: string, boundaryArn: string): voi
   }
 }
 
-async function getFunction(
-  lambda: LambdaClient,
-  name: string,
-  qualifier?: string,
-): Promise<{ readonly config: FunctionConfiguration; readonly imageUri?: string } | null> {
+/** The part of `LambdaClient` the rollout uses (lets tests simulate Lambda's revision semantics). */
+export interface LambdaApi {
+  send(command: any): Promise<any>;
+}
+
+/** Message of errors meaning another writer changed the function mid-rollout; the caller retries later. */
+export const CONCURRENT_CHANGE = "the function was changed concurrently";
+
+const CONCURRENCY_ERRORS = new Set(["PreconditionFailedException", "ResourceConflictException"]);
+
+interface FunctionState {
+  readonly config: FunctionConfiguration;
+  readonly imageUri?: string;
+}
+
+async function getFunction(lambda: LambdaApi, name: string, qualifier?: string): Promise<FunctionState | null> {
   try {
     const res = await lambda.send(new GetFunctionCommand({ FunctionName: name, Qualifier: qualifier }));
     return { config: res.Configuration ?? {}, imageUri: res.Code?.ImageUri };
@@ -338,24 +365,35 @@ async function getFunction(
  * Lambda's reason *codes* are reported: the free-text reasons may quote configuration values.
  */
 async function waitForFunction(
-  lambda: LambdaClient,
+  lambda: LambdaApi,
   name: string,
   deadline: number,
   requireSuccess: boolean,
   qualifier?: string,
-): Promise<FunctionConfiguration> {
+): Promise<FunctionState> {
   for (;;) {
-    const cfg = (await getFunction(lambda, name, qualifier))?.config;
-    if (!cfg) throw new Error(`function ${name} disappeared`);
+    const fn = await getFunction(lambda, name, qualifier);
+    if (!fn) throw new Error(`function ${name} disappeared`);
+    const cfg = fn.config;
     if (requireSuccess && cfg.State === "Failed") {
       throw new Error(`the function failed to start (${cfg.StateReasonCode ?? "unknown"})`);
     }
     if (requireSuccess && cfg.LastUpdateStatus === "Failed") {
       throw new Error(`the function update failed (${cfg.LastUpdateStatusReasonCode ?? "unknown"})`);
     }
-    if (cfg.State !== "Pending" && cfg.LastUpdateStatus !== "InProgress") return cfg;
+    if (cfg.State !== "Pending" && cfg.LastUpdateStatus !== "InProgress") return fn;
     if (Date.now() > deadline) throw new Error(`timed out waiting for function ${name} to become ready`);
     await sleep(2_000);
+  }
+}
+
+/** A revision precondition failed or another update was in progress: someone else is writing this function. */
+async function conditional<A>(fn: () => Promise<A>): Promise<A> {
+  try {
+    return await fn();
+  } catch (err) {
+    if (CONCURRENCY_ERRORS.has(errorName(err) ?? "")) throw new Error(CONCURRENT_CHANGE);
+    throw err;
   }
 }
 
@@ -364,80 +402,135 @@ async function waitForFunction(
  * can quote environment variable values (secrets).
  */
 export async function sendConfiguration<A>(fn: () => Promise<A>): Promise<A> {
-  try {
-    return await fn();
-  } catch (err) {
-    throw new Error(`AWS Lambda rejected the function configuration (${errorName(err) ?? "Error"})`);
-  }
+  return conditional(async () => {
+    try {
+      return await fn();
+    } catch (err) {
+      if (CONCURRENCY_ERRORS.has(errorName(err) ?? "")) throw err;
+      throw new Error(`AWS Lambda rejected the function configuration (${errorName(err) ?? "Error"})`);
+    }
+  });
 }
 
-async function deployFunction(input: DeployLambdaImageInput): Promise<string> {
-  const { lambda } = envClients(input.env);
+type DesiredConfiguration = {
+  readonly Role: string;
+  readonly MemorySize: number;
+  readonly Timeout: number;
+  readonly Environment: { readonly Variables: Record<string, string> };
+  readonly LoggingConfig: { readonly LogFormat: "Text"; readonly LogGroup: string };
+};
+
+/** Whether `$LATEST` holds exactly what this rollout wrote: its code and its configuration. */
+function isOurs(fn: FunctionState, imageUri: string, codeSha256: string, desired: DesiredConfiguration): boolean {
+  const cfg = fn.config;
+  const vars = cfg.Environment?.Variables ?? {};
+  const want = desired.Environment.Variables;
+  return (
+    fn.imageUri === imageUri &&
+    cfg.CodeSha256 === codeSha256 &&
+    cfg.Role === desired.Role &&
+    cfg.MemorySize === desired.MemorySize &&
+    cfg.Timeout === desired.Timeout &&
+    cfg.LoggingConfig?.LogGroup === desired.LoggingConfig.LogGroup &&
+    Object.keys(vars).length === Object.keys(want).length &&
+    Object.entries(want).every(([k, v]) => vars[k] === v)
+  );
+}
+
+/**
+ * The rollout, with every write conditional so a concurrent writer (e.g. a worker that lost its lease) can never get
+ * its change published by us:
+ *
+ * - UpdateFunctionCode / UpdateFunctionConfiguration carry the RevisionId this rollout observed (at its start, then
+ *   after its own previous update completed); any change in between fails them with a precondition error.
+ * - PublishVersion carries the CodeSha256 returned by this rollout's own code update (or create), and the RevisionId
+ *   read once its configuration update completed, after checking `$LATEST` holds exactly its code and configuration.
+ *   (Lambda assigns a new RevisionId when an update *completes*, so the one an update call returns can't be used.)
+ *
+ * Any concurrent change surfaces as an error with message CONCURRENT_CHANGE and nothing is published.
+ */
+export async function deployFunctionWith(lambda: LambdaApi, input: DeployLambdaImageInput): Promise<string> {
   const fence = input.beforeMutation ?? (async () => {});
   const deadline = Date.now() + (input.waitTimeoutMs ?? 5 * 60_000);
-  const config = {
+  const desired: DesiredConfiguration = {
     Role: input.roleArn,
     MemorySize: input.memoryMb,
     Timeout: input.timeoutSeconds,
     Environment: { Variables: { ...input.environment } },
-    LoggingConfig: { LogFormat: "Text" as const, LogGroup: input.logGroupName },
+    LoggingConfig: { LogFormat: "Text", LogGroup: input.logGroupName },
   };
 
+  let codeSha256: string | undefined;
   const existing = await getFunction(lambda, input.functionName);
   if (!existing) {
     for (let attempt = 1; ; attempt++) {
       await fence();
       try {
-        await lambda.send(
+        const created = await lambda.send(
           new CreateFunctionCommand({
             FunctionName: input.functionName,
             PackageType: "Image",
             Code: { ImageUri: input.imageUri },
             Architectures: ["arm64"],
             Publish: false,
-            ...config,
+            ...desired,
           }),
         );
+        codeSha256 = created.CodeSha256;
         break;
       } catch (err) {
         // A freshly created execution role takes a few seconds to become assumable by Lambda.
         const propagating =
           errorName(err) === "InvalidParameterValueException" && /assume/i.test(String((err as Error).message));
+        if (errorName(err) === "ResourceConflictException") throw new Error(CONCURRENT_CHANGE);
         if (!propagating || attempt >= 15) {
           throw new Error(`AWS Lambda rejected the function configuration (${errorName(err) ?? "Error"})`);
         }
         await sleep(2_000);
       }
     }
-    await waitForFunction(lambda, input.functionName, deadline, true);
   } else {
-    await waitForFunction(lambda, input.functionName, deadline, false);
-    if (existing.imageUri !== input.imageUri) {
+    const start = await waitForFunction(lambda, input.functionName, deadline, false);
+    let revision = start.config.RevisionId;
+    codeSha256 = start.config.CodeSha256;
+    if (start.imageUri !== input.imageUri) {
       await fence();
-      await lambda.send(
-        new UpdateFunctionCodeCommand({
-          FunctionName: input.functionName,
-          ImageUri: input.imageUri,
-          Architectures: ["arm64"],
-        }),
+      const updated = await conditional(() =>
+        lambda.send(
+          new UpdateFunctionCodeCommand({
+            FunctionName: input.functionName,
+            ImageUri: input.imageUri,
+            Architectures: ["arm64"],
+            RevisionId: revision,
+          }),
+        ),
       );
-      await waitForFunction(lambda, input.functionName, deadline, true);
+      codeSha256 = updated.CodeSha256;
+      const afterCode = await waitForFunction(lambda, input.functionName, deadline, true);
+      if (afterCode.imageUri !== input.imageUri || afterCode.config.CodeSha256 !== codeSha256) {
+        throw new Error(CONCURRENT_CHANGE);
+      }
+      revision = afterCode.config.RevisionId;
     }
     await fence();
     await sendConfiguration(() =>
-      lambda.send(new UpdateFunctionConfigurationCommand({ FunctionName: input.functionName, ...config })),
+      lambda.send(
+        new UpdateFunctionConfigurationCommand({ FunctionName: input.functionName, ...desired, RevisionId: revision }),
+      ),
     );
   }
 
-  // Publish exactly the $LATEST we just configured: a concurrent change makes RevisionId mismatch and the call fail.
   const latest = await waitForFunction(lambda, input.functionName, deadline, true);
+  if (!codeSha256 || !isOurs(latest, input.imageUri, codeSha256, desired)) throw new Error(CONCURRENT_CHANGE);
   await fence();
-  const published = await lambda.send(
-    new PublishVersionCommand({
-      FunctionName: input.functionName,
-      CodeSha256: latest.CodeSha256,
-      RevisionId: latest.RevisionId,
-    }),
+  const published = await conditional(() =>
+    lambda.send(
+      new PublishVersionCommand({
+        FunctionName: input.functionName,
+        CodeSha256: codeSha256,
+        RevisionId: latest.config.RevisionId,
+      }),
+    ),
   );
   if (!published.Version || !published.FunctionArn) throw new Error("AWS Lambda published no version");
   await waitForFunction(lambda, input.functionName, deadline, true, published.Version);
@@ -596,15 +689,29 @@ export const AwsReconcilerLive = Layer.succeed(AwsReconciler, {
         for (const build of res.builds ?? []) {
           if (!build.id) continue;
           const status = build.buildStatus;
+          const log = { logGroupName: build.logs?.groupName, logStreamName: build.logs?.streamName };
           out.push(
             status === "IN_PROGRESS" || status === "SUCCEEDED"
               ? { id: build.id, status }
-              : { id: build.id, status: "FAILED", reason: buildFailureReason(build) },
+              : { id: build.id, status: "FAILED", reason: buildFailureReason(build), ...log },
           );
         }
         for (const id of res.buildsNotFound ?? []) out.push({ id, status: "FAILED", reason: "Build not found" });
       }
       return out;
+    }),
+
+  getBuildLogTail: (input) =>
+    awsCall("", async () => {
+      const res = await envClients(input.env).logs.send(
+        new GetLogEventsCommand({
+          logGroupName: input.logGroupName,
+          logStreamName: input.logStreamName,
+          limit: input.lines,
+          startFromHead: false,
+        }),
+      );
+      return (res.events ?? []).map((e) => (e.message ?? "").replace(/\r?\n$/, ""));
     }),
 
   uploadBuildSource: (input) =>
@@ -632,7 +739,10 @@ export const AwsReconcilerLive = Layer.succeed(AwsReconciler, {
       }
     }),
 
-  deployLambdaImage: (input) => awsCall(input.functionName, async () => ({ versionArn: await deployFunction(input) })),
+  deployLambdaImage: (input) =>
+    awsCall(input.functionName, async () => ({
+      versionArn: await deployFunctionWith(envClients(input.env).lambda, input),
+    })),
 });
 
 export const AwsReconcilerStubLive = Layer.succeed(AwsReconciler, {
@@ -657,6 +767,7 @@ export const AwsReconcilerStubLive = Layer.succeed(AwsReconciler, {
     }),
   stopContainerBuild: () => Effect.void,
   getContainerBuilds: (input) => Effect.succeed(input.buildIds.map((id) => ({ id, status: "SUCCEEDED" as const }))),
+  getBuildLogTail: () => Effect.succeed([]),
   uploadBuildSource: () => Effect.void,
   ensureAppExecutionRole: (input) =>
     Effect.succeed({ roleArn: `arn:aws:iam::${input.env.accountId}:role/${input.roleName}` }),

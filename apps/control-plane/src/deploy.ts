@@ -152,13 +152,15 @@ export function createDeployPipeline(
   const s3 = s3Bucket ? new S3Client({ region: process.env["AWS_REGION"] ?? "eu-west-1" }) : null;
   const dynamicRuntimeEnabled =
     process.env["EASIER_DYNAMIC_RUNTIME"] === "true" || process.env["NODE_ENV"] !== "production";
-  // Canary: when set, only apps owned by these emails may deploy server releases to Lambda.
+  // App owners allowed to deploy server releases to Lambda: `*` is everyone; empty or unset is nobody.
   const lambdaAllowlist = new Set(
     (process.env["EASIER_DYNAMIC_RUNTIME_ALLOWLIST"] ?? "")
       .split(",")
       .map((e) => e.trim().toLowerCase())
       .filter(Boolean),
   );
+  const lambdaAllowed = (app: AppRecord) =>
+    lambdaAllowlist.has("*") || lambdaAllowlist.has(app.owner_email.toLowerCase());
 
   const uploadRelease = async (appId: string, release: ReleaseRecord, files: DeployFiles) => {
     if (!s3) return;
@@ -180,7 +182,7 @@ export function createDeployPipeline(
       scanFilesForSecrets(files);
       const manifest = parseManifest(files);
       const dynamic = isDynamicRelease(files);
-      if (dynamic && lambdaRuntime && lambdaAllowlist.size > 0 && !lambdaAllowlist.has(app.owner_email.toLowerCase())) {
+      if (dynamic && lambdaRuntime && !lambdaAllowed(app)) {
         throw new DomainError(
           "dynamic_runtime_unavailable",
           422,

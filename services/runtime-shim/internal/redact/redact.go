@@ -1,6 +1,7 @@
 package redact
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"net/url"
@@ -15,6 +16,8 @@ const minSecretLen = 8
 // of multi-line values) from app stdout/stderr before it reaches CloudWatch Logs (RFC-003).
 type Redactor struct {
 	replacer *strings.Replacer
+	// forms are the matched strings, longest first.
+	forms []string
 }
 
 func New(secrets map[string]string) *Redactor {
@@ -57,7 +60,36 @@ func New(secrets map[string]string) *Redactor {
 	for _, form := range keys {
 		pairs = append(pairs, form, forms[form])
 	}
-	return &Redactor{replacer: strings.NewReplacer(pairs...)}
+	return &Redactor{replacer: strings.NewReplacer(pairs...), forms: keys}
+}
+
+// MaxLen is the length of the longest string redacted (0 when nothing is).
+func (r *Redactor) MaxLen() int {
+	if r == nil || len(r.forms) == 0 {
+		return 0
+	}
+	return len(r.forms[0])
+}
+
+// SafeCut returns the smallest position >= pos where text can be split without cutting through an occurrence of any
+// redacted string, so redacting each part separately redacts everything the whole would have.
+func (r *Redactor) SafeCut(text []byte, pos int) int {
+	if r == nil {
+		return pos
+	}
+	for moved := true; moved; {
+		moved = false
+		for _, form := range r.forms {
+			for start := max(0, pos-len(form)+1); start < pos; start++ {
+				if bytes.HasPrefix(text[start:], []byte(form)) {
+					pos = start + len(form)
+					moved = true
+					break
+				}
+			}
+		}
+	}
+	return pos
 }
 
 func (r *Redactor) Line(input string) string {

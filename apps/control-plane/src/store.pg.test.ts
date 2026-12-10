@@ -111,6 +111,7 @@ describe.skipIf(!databaseUrl)("ControlPlaneStore on Postgres", () => {
         uploadBuildSource: async () => {},
         startBuild: async ({ releaseId }) => ({ buildId: `b:${releaseId}` }),
         getBuilds: async (ids) => ids.map((id): ContainerBuildStatus => ({ id, status: "SUCCEEDED" })),
+        getBuildLogTail: async () => [],
         ensureExecutionRole: async ({ roleName }, fence) => {
           await fence();
           return { roleArn: `arn:aws:iam::1:role/${roleName}` };

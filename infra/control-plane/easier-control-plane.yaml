@@ -18,6 +18,9 @@ Parameters:
     Default: easier-hosted-dev
   ControlPlaneImageUri:
     Type: String
+    Description: >-
+      Control-plane image; push it to the data plane's platform repository (its output PlatformRepositoryUri). The
+      execution role's AmazonECSTaskExecutionRolePolicy may pull from any repository in the account.
   DbMasterPassword:
     Type: String
     NoEcho: true
@@ -59,8 +62,8 @@ Parameters:
     Type: String
     Default: ""
     Description: >-
-      Canary for DynamicRuntime=lambda: comma-separated app-owner emails allowed to deploy server apps. Empty allows
-      everyone.
+      With DynamicRuntime=lambda: comma-separated app-owner emails allowed to deploy server apps, or "*" for everyone.
+      Empty allows nobody (and is rejected when DynamicRuntime=lambda).
 
 Rules:
   LambdaRuntimeNeedsExternalId:
@@ -68,6 +71,11 @@ Rules:
     Assertions:
       - Assert: !Not [!Equals [!Ref EnvExternalIdSecretArn, ""]]
         AssertDescription: DynamicRuntime=lambda requires EnvExternalIdSecretArn
+  LambdaRuntimeNeedsAllowlist:
+    RuleCondition: !Equals [!Ref DynamicRuntime, "lambda"]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref DynamicRuntimeAllowlist, ""]]
+        AssertDescription: DynamicRuntime=lambda requires DynamicRuntimeAllowlist (owner emails, or "*" for everyone)
 
 Conditions:
   HasHttpsCert: !Not [!Equals [!Ref CertificateArn, ""]]

@@ -133,6 +133,8 @@ interface BuildState {
   readonly release_id: string;
   readonly status: "queued" | "building" | "deploying" | "succeeded" | "failed";
   readonly error?: string | null;
+  /** End of the build log (failed builds). */
+  readonly log_tail?: string | null;
 }
 
 const BUILD_WAIT_MS = 20 * 60_000;
@@ -156,7 +158,10 @@ async function waitForBuild(
       return { ok: false, message: "It was superseded by a newer deploy or a rollback." };
     }
     if (build.status === "succeeded") return { ok: true };
-    if (build.status === "failed") return { ok: false, message: `Build failed: ${build.error ?? "unknown error"}` };
+    if (build.status === "failed") {
+      const log = build.log_tail ? `\n\nLast lines of the build log:\n${build.log_tail}` : "";
+      return { ok: false, message: `Build failed: ${build.error ?? "unknown error"}${log}` };
+    }
     if (build.status !== last) {
       cfg.onProgress?.(build.status === "deploying" ? "Deploying to AWS Lambda…" : "Building…");
     }

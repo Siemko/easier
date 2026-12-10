@@ -32,7 +32,9 @@ Parameters:
   IapImageUri:
     Type: String
     Default: ""
-    Description: Optional ECR image URI for easier-iap (when set, deploys ALB + ARM64 ECS Fargate IAP service).
+    Description: >-
+      Optional ECR image URI for easier-iap (when set, deploys ALB + ARM64 ECS Fargate IAP service). Push it to the
+      platform repository (output PlatformRepositoryUri), not the apps repository app builds write to.
   ControlPlaneUrl:
     Type: String
     Default: "none"
@@ -53,7 +55,7 @@ Parameters:
     AllowedPattern: "^[0-9]+\\.[0-9]+\\.[0-9]+$"
     Description: >-
       Version of the runtime shim image (services/runtime-shim) the builder wraps every app image with; it must be
-      pushed to the apps repository as `runtime-shim-<version>` before builds run.
+      pushed to the platform repository (output PlatformRepositoryUri) as `runtime-shim-<version>` before builds run.
 
 Conditions:
   DeployIapService: !Not [!Equals [!Ref IapImageUri, ""]]
@@ -145,6 +147,38 @@ Resources:
               {
                 "rulePriority": 1,
                 "description": "Expire untagged images only: tagged ones may back a live or rollback-able Lambda version",
+                "selection": {
+                  "tagStatus": "untagged",
+                  "countType": "sinceImagePushed",
+                  "countUnit": "days",
+                  "countNumber": 14
+                },
+                "action": { "type": "expire" }
+              }
+            ]
+          }
+      Tags:
+        - Key: easier:managed
+          Value: "true"
+        - Key: easier:env-id
+          Value: !Ref EnvId
+
+  # 3b. Platform images (runtime shim, control plane, IAP), kept apart from app images: app builds may only read the
+  # runtime shim from here and only push to the apps repository.
+  PlatformEcrRepository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Sub "easier-${EnvId}/platform"
+      ImageTagMutability: IMMUTABLE
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {
+            "rules": [
+              {
+                "rulePriority": 1,
+                "description": "Expire untagged images only",
                 "selection": {
                   "tagStatus": "untagged",
                   "countType": "sinceImagePushed",
@@ -445,6 +479,7 @@ Resources:
                 Action:
                   - ecr:GetAuthorizationToken
                 Resource: "*"
+              # Push-only to the apps repository: a build can't base an image on (or read) another app's image.
               - Effect: Allow
                 Action:
                   - ecr:BatchCheckLayerAvailability
@@ -452,10 +487,13 @@ Resources:
                   - ecr:InitiateLayerUpload
                   - ecr:PutImage
                   - ecr:UploadLayerPart
-                  # Pulls the runtime shim image.
+                Resource: !GetAtt AppsEcrRepository.Arn
+              # Pulls the runtime shim; the builder can't push there.
+              - Effect: Allow
+                Action:
                   - ecr:BatchGetImage
                   - ecr:GetDownloadUrlForLayer
-                Resource: !GetAtt AppsEcrRepository.Arn
+                Resource: !GetAtt PlatformEcrRepository.Arn
               - Effect: Allow
                 Action:
                   - logs:CreateLogStream
@@ -486,7 +524,7 @@ Resources:
           - Name: ECR_URI
             Value: !GetAtt AppsEcrRepository.RepositoryUri
           - Name: SHIM_IMAGE
-            Value: !Sub "${AppsEcrRepository.RepositoryUri}:runtime-shim-${RuntimeShimVersion}"
+            Value: !Sub "${PlatformEcrRepository.RepositoryUri}:runtime-shim-${RuntimeShimVersion}"
       Source:
         Type: NO_SOURCE
         # Base images come from the public ECR mirror of Docker's official images (no Docker Hub rate limits). Bun has
@@ -499,6 +537,15 @@ Resources:
             pre_build:
               commands:
                 - aws ecr get-login-password --region $AWS_DEFAULT_REGION | docker login --username AWS --password-stdin ${ECR_URI%%/*}
+                - |
+                  # Containers of the app's build (its Dockerfile's RUN steps) must not reach the CodeBuild credentials
+                  # endpoint or the instance metadata service. Their traffic is forwarded from the docker bridge, so it
+                  # passes FORWARD (and DOCKER-USER); this agent's own calls (aws s3 cp, docker push) are local output.
+                  for target in 169.254.170.2 169.254.169.254; do
+                    iptables -I FORWARD 1 -d "$target" -j DROP
+                    if iptables -n -L DOCKER-USER >/dev/null 2>&1; then iptables -I DOCKER-USER 1 -d "$target" -j DROP; fi
+                  done
+                  iptables -n -L FORWARD | grep -q "169.254.170.2"
                 - mkdir -p /tmp/app /tmp/wrap && aws s3 cp "s3://${DATA_BUCKET}/${SOURCE_S3_KEY}" /tmp/source.zip
                 - unzip -q /tmp/source.zip -d /tmp/app
                 - cd /tmp/app
@@ -965,6 +1012,12 @@ Resources:
                   - ecr:GetDownloadUrlForLayer
                   - ecr:GetRepositoryPolicy
                 Resource: !GetAtt AppsEcrRepository.Arn
+              # The end of a failed build's log, shown to the app's editors.
+              - Sid: ReadBuildLogs
+                Effect: Allow
+                Action:
+                  - logs:GetLogEvents
+                Resource: !GetAtt BuildsLogGroup.Arn
               - Sid: ManageEnvAppLogGroups
                 Effect: Allow
                 Action:
@@ -1041,6 +1094,9 @@ Outputs:
     Value: !GetAtt EnvKmsKey.Arn
   EcrRepositoryUri:
     Value: !GetAtt AppsEcrRepository.RepositoryUri
+  PlatformRepositoryUri:
+    Description: Where the runtime shim, control-plane and IAP images are pushed (IapImageUri should point here).
+    Value: !GetAtt PlatformEcrRepository.RepositoryUri
   EfsFileSystemId:
     Value: !Ref EnvEfsFileSystem
   EcsClusterName:

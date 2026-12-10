@@ -185,6 +185,13 @@ describe("@easier/cli", () => {
       const failed = await run([{ release_id: "rel_1", status: "failed", error: "BUILD phase failed" }]);
       expect(failed.exitCode).toBe(1);
       expect(failed.output).toBe("Release #2 is not live. Build failed: BUILD phase failed");
+
+      const withLog = await run([
+        { release_id: "rel_1", status: "failed", error: "BUILD phase failed", log_tail: "npm ERR! missing script" },
+      ]);
+      expect(withLog.output).toBe(
+        "Release #2 is not live. Build failed: BUILD phase failed\n\nLast lines of the build log:\nnpm ERR! missing script",
+      );
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

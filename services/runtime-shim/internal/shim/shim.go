@@ -19,7 +19,7 @@ import (
 // RedactKeysVar names the environment variable listing (comma-separated) the variables whose values are secrets.
 const RedactKeysVar = "EASIER_REDACT_KEYS"
 
-// maxLine bounds buffering of output without newlines; longer lines are split (and redacted per chunk).
+// maxLine bounds buffering of output without newlines; longer lines are split (see lineWriter.Write).
 const maxLine = 1 << 20
 
 // SecretsFromEnv returns the values of the variables listed in EASIER_REDACT_KEYS, by name.
@@ -118,8 +118,11 @@ func (w *lineWriter) Write(p []byte) (int, error) {
 	}
 	w.buf = append(w.buf[:0], w.buf[start:]...)
 	if len(w.buf) >= maxLine {
-		err := w.emit(w.buf)
-		w.buf = w.buf[:0]
+		// Hold back enough of the line that a secret straddling the split is still seen whole, and never split
+		// through one.
+		cut := w.r.SafeCut(w.buf, len(w.buf)-max(0, w.r.MaxLen()-1))
+		err := w.emit(w.buf[:cut])
+		w.buf = append(w.buf[:0], w.buf[cut:]...)
 		if err != nil {
 			return 0, err
 		}

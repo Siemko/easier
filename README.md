@@ -143,20 +143,48 @@ rollout publishes an immutable Lambda version and the IAP invokes exactly the ve
 nothing served changes until the activation transaction commits (which also writes the IAP sync events). Rollbacks to
 a server release switch to its version instantly; config/secret changes publish a new version.
 
+Who may deploy server apps is `DynamicRuntimeAllowlist` (comma-separated app-owner emails, or `*` for everyone; empty
+means nobody and is rejected by the stack while `DynamicRuntime=lambda`). A failed build's status carries the last ~50
+lines of its CodeBuild log (`build.log_tail`, the app's secrets redacted, at most 8 KB), shown by the dashboard and CLI.
+
+Images live in two ECR repositories of the data plane:
+
+- `easier-<env>/apps` (output `EcrRepositoryUri`): app images only. The builder may push there but not read; Lambda
+  and the control-plane role read them.
+- `easier-<env>/platform` (output `PlatformRepositoryUri`): the runtime shim and the control-plane and IAP images.
+  The builder may only pull the shim from here; ECS task execution roles pull the CP/IAP images. Push CP/IAP images
+  here and pass these URIs as `ControlPlaneImageUri` / `IapImageUri`.
+
 Every app image is wrapped by the runtime shim (`services/runtime-shim`), which starts the app and redacts the values
 of the variables listed in `EASIER_REDACT_KEYS` (set by the control plane to the app's secret keys) from its logs.
-The builder copies the shim from the image `<apps repo>:runtime-shim-<RuntimeShimVersion>`, which must be published
-before builds run, and again whenever the shim changes (bump `RuntimeShimVersion`; tags are immutable):
+The builder copies the shim from `<platform repo>:runtime-shim-<RuntimeShimVersion>`, which must be published before
+builds run, and again whenever the shim changes (bump `RuntimeShimVersion`; tags are immutable):
 
 ```bash
-REPO=378529104742.dkr.ecr.eu-west-1.amazonaws.com/easier-hosted-dev/apps
-aws ecr get-login-password --profile private --region eu-west-1 | docker login --username AWS --password-stdin "${REPO%%/*}"
-docker buildx build --platform linux/arm64 -t "$REPO:runtime-shim-0.1.0" --push services/runtime-shim
+PLATFORM=378529104742.dkr.ecr.eu-west-1.amazonaws.com/easier-hosted-dev/platform
+aws ecr get-login-password --profile private --region eu-west-1 | docker login --username AWS --password-stdin "${PLATFORM%%/*}"
+docker buildx build --platform linux/arm64 -t "$PLATFORM:runtime-shim-0.1.0" --push services/runtime-shim
+docker buildx build --platform linux/arm64 -f apps/control-plane/Dockerfile -t "$PLATFORM:cp-<tag>" --push .
+docker buildx build --platform linux/arm64 -f services/iap/Dockerfile -t "$PLATFORM:iap-<tag>" --push services/iap
+```
+
+Before building, the builder drops traffic from build containers to the CodeBuild credentials endpoint
+(`169.254.170.2`) and the instance metadata service (`169.254.169.254`) in iptables `FORWARD`/`DOCKER-USER`; the
+CodeBuild agent itself keeps access. To verify it in an environment, deploy a server app with this `Dockerfile`; the
+build must succeed (it fails if either endpoint answers):
+
+```dockerfile
+FROM public.ecr.aws/docker/library/alpine:3.21
+RUN apk add --no-cache curl
+RUN if curl -s -m 5 -o /dev/null http://169.254.170.2/; then echo "credentials endpoint reachable" && exit 1; fi
+RUN if curl -s -m 5 -o /dev/null http://169.254.169.254/latest/meta-data/; then echo "IMDS reachable" && exit 1; fi
+COPY server.js /app/server.js
+CMD ["sh", "-c", "echo up; sleep 3600"]
 ```
 
 Enabling it: store the data-plane stack's ExternalId as a plain-string secret (e.g. `easier/hosted-dev/env-external-id`),
-publish the shim image, update the data-plane stack, then the control-plane stack with `DynamicRuntime=lambda` and
-`EnvExternalIdSecretArn=<full secret ARN>`. `DynamicRuntime=disabled` turns it off again.
+update the data-plane stack, publish the shim image, then update the control-plane stack with `DynamicRuntime=lambda`,
+`EnvExternalIdSecretArn=<full secret ARN>` and `DynamicRuntimeAllowlist`. `DynamicRuntime=disabled` turns it off.
 
 Follow-ups (known gaps):
 
@@ -168,8 +196,10 @@ Follow-ups (known gaps):
   deleted (needs `lambda:DeleteFunction` on qualified ARNs and a keep-active-plus-last-N policy).
 - ECR only expires untagged images; a control-plane GC should delete app images that back neither the live release
   nor the last N releases of each app.
-- Builds share one CodeBuild project and role: a malicious build that obtained the build credentials could read other
-  apps' source archives under `_staging/builds/`. Isolate per build (per-build session policy or project).
+- Builds share one CodeBuild project and role. Build containers can't reach the credentials endpoints, but a build
+  that escaped its container could read other apps' source archives under `_staging/builds/` and push to the apps
+  repository; isolate per build (per-build session policy or project). Builds can also pull the CP/IAP images from the
+  platform repository (no secrets in them; a shim-only repository would close that).
 
 ---
 

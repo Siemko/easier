@@ -1,8 +1,9 @@
 import type { ContainerBuildStatus } from "@easier/aws-reconciler";
+import { publishAppChangeInTx } from "./app-events.ts";
 import type { DbQueries } from "./db/adapter.ts";
 import { DomainError } from "./errors.ts";
 import type { DeployFiles } from "./files.ts";
-import { lambdaEnvironment, redact } from "./lambda-env.ts";
+import { lambdaEnvironment, redact, redactSecrets } from "./lambda-env.ts";
 import type { IapSseHub } from "./sse.ts";
 import {
   ControlDocs,
@@ -82,6 +83,8 @@ export interface RuntimeAws {
   }>;
   stopBuild(buildId: string): Promise<void>;
   getBuilds(buildIds: readonly string[]): Promise<readonly ContainerBuildStatus[]>;
+  /** The last lines of a finished build's log (oldest first); [] when it has none. */
+  getBuildLogTail(build: ContainerBuildStatus): Promise<readonly string[]>;
   ensureExecutionRole(
     input: { readonly roleName: string; readonly appId: string; readonly logGroupName: string },
     fence: Fence,
@@ -96,6 +99,8 @@ export interface RuntimeAws {
 const MEMORY_MB: Record<string, number> = { "128mb": 128, "256mb": 256, "512mb": 512, "1gb": 1024, "2gb": 2048 };
 const DEFAULT_MEMORY_MB = 512;
 const FUNCTION_TIMEOUT_SECONDS = 60;
+const LOG_TAIL_MAX_LINE = 1_000;
+const LOG_TAIL_MAX_BYTES = 8 * 1024;
 
 function describeError(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
@@ -117,6 +122,16 @@ class LeaseLost extends Error {
 
 /** The rollout was overtaken (a rollback or newer activation changed the live release); nothing to commit. */
 class Overtaken extends Error {}
+
+/**
+ * Another writer changed the function mid-rollout (a Lambda precondition failed); nothing was published. Not a build
+ * failure: the reconciler retries (a deploying build until the build timeout, a sync with backoff).
+ */
+export class ConcurrentChange extends Error {
+  constructor() {
+    super("the function was changed concurrently; retrying");
+  }
+}
 
 interface Lease {
   readonly appId: string;
@@ -376,8 +391,31 @@ export class LambdaRuntime {
       if (status.status === "SUCCEEDED") {
         await this.store.builds.markImageReady(build.release_id, this.imageUri(build));
       } else {
-        await this.failBuild(build, ["building"], status.reason ?? "Build failed");
+        const logTail = await this.buildLogTail(build, status);
+        await this.failBuild(build, ["building"], status.reason ?? "Build failed", "", logTail);
       }
+    }
+  }
+
+  /**
+   * The end of a failed build's log for its editors: best-effort, the app's secrets redacted (a build has no access
+   * to them, but its output may echo them), each line and the whole capped (the newest lines kept).
+   */
+  private async buildLogTail(build: BuildRecord, status: ContainerBuildStatus): Promise<string> {
+    try {
+      const lines = await this.aws.getBuildLogTail(status);
+      const secrets = Object.values(await this.store.documents.read(ControlDocs.appSecrets(build.app_id)));
+      const text = redactSecrets(lines.map((l) => l.slice(0, LOG_TAIL_MAX_LINE)).join("\n"), secrets);
+      const bytes = Buffer.from(text);
+      return bytes.byteLength <= LOG_TAIL_MAX_BYTES
+        ? text
+        : bytes
+            .subarray(bytes.byteLength - LOG_TAIL_MAX_BYTES)
+            .toString()
+            .replace(/^[^\n]*\n/, "");
+    } catch (err) {
+      console.error(`[lambda-runtime] reading the log of build ${build.build_id} failed:`, describeError(err));
+      return "";
     }
   }
 
@@ -390,11 +428,15 @@ export class LambdaRuntime {
     from: BuildRecord["status"][],
     reason: string,
     leaseOwner = "",
+    logTail = "",
   ): Promise<boolean> {
-    const failed = await this.store.builds.markFailed(build.release_id, from, reason, {
-      owner: leaseOwner,
-      now: Date.now(),
-    });
+    const failed = await this.store.builds.markFailed(
+      build.release_id,
+      from,
+      reason,
+      { owner: leaseOwner, now: Date.now() },
+      logTail,
+    );
     if (!failed) return false;
     const release = await this.store.releases.get(build.app_id, build.release_id);
     await this.store.audit.record(
@@ -488,22 +530,9 @@ export class LambdaRuntime {
       return { versionArn, envGen };
     } catch (err) {
       if (lease.lost) throw new LeaseLost();
+      if (err instanceof ConcurrentChange) throw err;
       throw new Error(redact(describeError(err), Object.values(secrets)));
     }
-  }
-
-  /** The IAP sync events of a change to `appId`'s route, inserted through `tx` so they commit with it. */
-  private async publishRoute(tx: DbQueries, appId: string, withAcl: boolean): Promise<void> {
-    const app = (await this.store.apps.getById(appId, tx))!;
-    await this.sse.publishInTx(tx, { type: "route.upsert", route: this.store.dataplane.routeRecord(app) }, app.env_id);
-    if (withAcl) {
-      await this.sse.publishInTx(
-        tx,
-        { type: "acl.upsert", acl: await this.store.dataplane.aclRecord(app, tx) },
-        app.env_id,
-      );
-    }
-    await this.sse.publishInTx(tx, { type: "app.secrets", app_id: app.id }, app.env_id);
   }
 
   private async deployBuild(releaseId: string): Promise<void> {
@@ -527,6 +556,10 @@ export class LambdaRuntime {
         published = await this.publishVersion(lease, release, current.image_uri);
       } catch (err) {
         if (err instanceof LeaseLost) throw err;
+        if (err instanceof ConcurrentChange) {
+          console.warn(`[lambda-runtime] the function of ${app.id} changed during a rollout; retrying`);
+          return;
+        }
         // Nothing served changed: the live release keeps its own version.
         await this.failBuild(
           current,
@@ -547,7 +580,7 @@ export class LambdaRuntime {
         await this.store.apps.setLambdaArn(tx, app.id, published.versionArn);
         const next = await this.store.releases.markActive(tx, app, release);
         await this.store.releases.recordActivated(tx, next, release, actor, release.actor_type, "deployed");
-        await this.publishRoute(tx, app.id, true);
+        await publishAppChangeInTx(this.store, this.sse, tx, app.id, { acl: true });
         return next;
       });
       if (updated) await this.store.appConfig.writeRuntimeConfig(updated);
@@ -595,7 +628,7 @@ export class LambdaRuntime {
         );
         if (changes !== 1) throw new Overtaken();
         await this.store.builds.setVersion(tx, release.id, published.versionArn, published.envGen);
-        await this.publishRoute(tx, appId, false);
+        await publishAppChangeInTx(this.store, this.sse, tx, appId, { acl: false });
       });
     });
   }

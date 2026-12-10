@@ -63,9 +63,14 @@ function secretForms(secret: string): string[] {
   return [...forms].filter((f) => f.length >= 4).sort((a, b) => b.length - a.length);
 }
 
-/** Error text from AWS is shown to users and audited; make sure no secret value can ride along. */
-export function redact(text: string, secrets: readonly string[]): string {
+/** Removes every form of every secret from `text`. */
+export function redactSecrets(text: string, secrets: readonly string[]): string {
   let out = text;
   for (const secret of secrets) for (const form of secretForms(secret)) out = out.split(form).join("***");
-  return out.slice(0, 500);
+  return out;
+}
+
+/** Error text from AWS is shown to users and audited; make sure no secret value can ride along. */
+export function redact(text: string, secrets: readonly string[]): string {
+  return redactSecrets(text, secrets).slice(0, 500);
 }

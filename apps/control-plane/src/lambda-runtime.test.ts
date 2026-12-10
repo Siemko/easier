@@ -6,6 +6,7 @@ import type { ContainerBuildStatus } from "@easier/aws-reconciler";
 import { DomainError } from "./errors.ts";
 import { lambdaEnvironment, redact } from "./lambda-env.ts";
 import {
+  ConcurrentChange,
   LambdaRuntime,
   loadLambdaRuntimeConfig,
   type Fence,
@@ -57,6 +58,13 @@ class FakeAws implements RuntimeAws {
     return buildIds.flatMap((id) => this.builds.get(id) ?? []);
   }
 
+  /** CodeBuild log lines by build id. */
+  readonly logs = new Map<string, readonly string[]>();
+
+  async getBuildLogTail(build: ContainerBuildStatus): Promise<readonly string[]> {
+    return this.logs.get(build.id) ?? [];
+  }
+
   async ensureExecutionRole(input: { readonly roleName: string }, fence: Fence): Promise<{ readonly roleArn: string }> {
     await fence();
     this.roles.push(input.roleName);
@@ -94,7 +102,8 @@ afterEach(() => {
   for (const fn of cleanups.splice(0)) fn();
 });
 
-async function harness() {
+/** `allowlist` is EASIER_DYNAMIC_RUNTIME_ALLOWLIST as the deploy pipeline sees it (undefined: unset). */
+async function harness(options: { readonly allowlist?: string } = { allowlist: "*" }) {
   process.env["EASIER_DEV_AUTH"] = "true";
   process.env["EASIER_DEV_MODE"] = "true";
   const dir = mkdtempSync(join(tmpdir(), "easier-lambda-test-"));
@@ -109,7 +118,13 @@ async function harness() {
   const aws = new FakeAws();
   const config = { envId: "test-env", ecrRepositoryUri: ECR };
   const runtime = new LambdaRuntime(store, sse, aws, config);
+  // The deploy pipeline reads the allowlist when the handler is created.
+  const previousAllowlist = process.env["EASIER_DYNAMIC_RUNTIME_ALLOWLIST"];
+  if (options.allowlist === undefined) delete process.env["EASIER_DYNAMIC_RUNTIME_ALLOWLIST"];
+  else process.env["EASIER_DYNAMIC_RUNTIME_ALLOWLIST"] = options.allowlist;
   const handle = createControlPlaneHandler(store, sse, { iapPort: 8080, webOrigin: "http://localhost:3000" }, runtime);
+  if (previousAllowlist === undefined) delete process.env["EASIER_DYNAMIC_RUNTIME_ALLOWLIST"];
+  else process.env["EASIER_DYNAMIC_RUNTIME_ALLOWLIST"] = previousAllowlist;
 
   const login = await handle(
     new Request(`${BASE}/v1/auth/login`, { method: "POST", body: JSON.stringify({ email: "alice@acme.com" }) }),
@@ -458,28 +473,20 @@ describe("LambdaRuntime", () => {
     expect(h.aws.uploads.size).toBe(0);
   });
 
-  test("the canary allowlist limits Lambda deploys to listed app owners", async () => {
-    const previous = process.env["EASIER_DYNAMIC_RUNTIME_ALLOWLIST"];
-    process.env["EASIER_DYNAMIC_RUNTIME_ALLOWLIST"] = "smoke@smoke.invalid, Bob@acme.com";
-    try {
-      const h = await harness(); // the app is owned by alice@acme.com
-      const { res, body } = await h.deploy({ "server.ts": "Bun.serve({ fetch: () => new Response('hi') })" });
+  test("the allowlist decides who may deploy server apps: listed owners, `*` for everyone, nobody when empty", async () => {
+    const serverApp = { "server.ts": "Bun.serve({ fetch: () => new Response('hi') })" };
+    for (const allowlist of [undefined, "", " , ", "smoke@smoke.invalid, Bob@acme.com"]) {
+      const h = await harness({ allowlist }); // the app is owned by alice@acme.com
+      const { res, body } = await h.deploy(serverApp);
       expect(res.status).toBe(422);
       expect(body["error"]).toBe("dynamic_runtime_unavailable");
       expect(h.aws.uploads.size).toBe(0);
       // Static deploys are unaffected.
       expect((await h.deploy({ "index.html": "<p>static</p>" })).res.status).toBe(200);
-    } finally {
-      if (previous === undefined) delete process.env["EASIER_DYNAMIC_RUNTIME_ALLOWLIST"];
-      else process.env["EASIER_DYNAMIC_RUNTIME_ALLOWLIST"] = previous;
     }
-    process.env["EASIER_DYNAMIC_RUNTIME_ALLOWLIST"] = "alice@acme.com";
-    try {
-      const h = await harness();
-      expect((await h.deploy({ "server.ts": "Bun.serve({ fetch: () => new Response('hi') })" })).res.status).toBe(202);
-    } finally {
-      if (previous === undefined) delete process.env["EASIER_DYNAMIC_RUNTIME_ALLOWLIST"];
-      else process.env["EASIER_DYNAMIC_RUNTIME_ALLOWLIST"] = previous;
+    for (const allowlist of ["Alice@acme.com", "*", "bob@acme.com,*"]) {
+      const h = await harness({ allowlist });
+      expect((await h.deploy(serverApp)).res.status).toBe(202);
     }
   });
 
@@ -622,6 +629,62 @@ describe("LambdaRuntime", () => {
     expect((await h.app()).active_release_id).toBe(v1);
     expect(h.aws.versions.get((await h.app()).lambda_arn)!.imageUri).toBe(`${ECR}:${h.appId}-${v1}`);
     expect((await h.app()).lambda_arn).toBe(v1Arn);
+  });
+
+  test("a failed build exposes the redacted, capped end of its log", async () => {
+    const h = await harness();
+    await h.store.appConfig.setSecrets(await h.app(), await h.alice(), { NPM_TOKEN: "npm_supersecret_123" });
+    const { body } = await h.deploy({ "server.ts": SERVER_TS });
+    const releaseId = body["release"].id as string;
+    h.aws.logs.set(h.aws.buildId(releaseId), [
+      ...Array.from({ length: 48 }, (_, i) => `step ${i} ${"x".repeat(1_500)}`),
+      "npm ERR! 401 Unauthorized: token npm_supersecret_123",
+      "npm ERR! A complete log of this run can be found in /root/.npm/_logs",
+    ]);
+    h.aws.finish(releaseId, "FAILED", "BUILD phase failed: exit status 1");
+    await h.reconcile();
+
+    const build = (await h.status())["build"];
+    expect(build.status).toBe("failed");
+    expect(build.log_tail).toContain("npm ERR! 401 Unauthorized: token ***");
+    expect(build.log_tail).not.toContain("npm_supersecret_123");
+    expect(build.log_tail.endsWith("/root/.npm/_logs")).toBe(true);
+    expect(Buffer.byteLength(build.log_tail)).toBeLessThanOrEqual(8 * 1024);
+    expect(build.log_tail).not.toContain("x".repeat(1_001));
+  });
+
+  test("a concurrent change to the function during a rollout is retried, not a build failure", async () => {
+    const h = await harness();
+    const { body } = await h.deploy({ "server.ts": SERVER_TS });
+    h.aws.deployHook = async () => {
+      h.aws.deployHook = null;
+      throw new ConcurrentChange();
+    };
+    h.aws.finish(body["release"].id, "SUCCEEDED");
+    await h.reconcile();
+    expect((await h.store.builds.get(body["release"].id))!.status).toBe("deploying");
+    expect(h.aws.versions.size).toBe(0);
+    expect(await h.auditCount("app.build.failed")).toBe(0);
+
+    await h.reconcile();
+    expect((await h.store.builds.get(body["release"].id))!.status).toBe("succeeded");
+    expect((await h.app()).active_release_id).toBe(body["release"].id);
+  });
+
+  test("rollback notifications are committed with the rollback, not broadcast after it", async () => {
+    const h = await harness();
+    const v1 = await h.deployLive({ "server.ts": SERVER_TS });
+    const v1Arn = (await h.app()).lambda_arn;
+    await h.deployLive({ "server.ts": `${SERVER_TS}// v2\n` });
+    h.sse.broadcast = () => {
+      throw new Error("broadcast() must not be used for rollbacks");
+    };
+    const before = (await h.outbox()).length;
+    const res = await h.api("POST", `/v1/apps/${h.appId}/rollback`, { release_id: v1 });
+    expect(res.status).toBe(200);
+    const events = (await h.outbox()).slice(before);
+    expect(events.map((e) => e["type"])).toEqual(["route.upsert", "acl.upsert", "app.secrets"]);
+    expect(events[0]!["route"]).toMatchObject({ active_release_id: v1, lambda_arn: v1Arn });
   });
 
   test("a static release stops routing to the function", async () => {

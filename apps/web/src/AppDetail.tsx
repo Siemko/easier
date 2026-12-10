@@ -14,6 +14,7 @@ interface BuildState {
   readonly seq_num: number;
   readonly status: "queued" | "building" | "deploying" | "succeeded" | "failed";
   readonly error?: string | null;
+  readonly log_tail?: string | null;
 }
 
 interface LogItem {
@@ -275,6 +276,14 @@ export function AppDetail(props: {
               : b().status === "deploying"
                 ? `Deploying release #${b().seq_num}…`
                 : `Building release #${b().seq_num}…`}
+            <Show when={b().status === "failed" && b().log_tail}>
+              <details style={{ "margin-top": "0.5rem" }}>
+                <summary style={{ cursor: "pointer" }}>Build log (last lines)</summary>
+                <pre style={{ "max-height": "280px", overflow: "auto", "font-size": "0.75rem", "white-space": "pre-wrap", margin: "0.4rem 0 0" }}>
+                  {b().log_tail}
+                </pre>
+              </details>
+            </Show>
           </div>
         )}
       </Show>

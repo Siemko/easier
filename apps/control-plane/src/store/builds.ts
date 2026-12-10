@@ -24,6 +24,8 @@ export interface BuildRecord {
   readonly version_env_gen: number;
   /** 1 when a newer deploy or a rollback ended the build. */
   readonly superseded: number;
+  /** Last lines of a failed build's log, with the app's secrets redacted ('' when unavailable). */
+  readonly log_tail: string;
   readonly created_at: string;
   readonly updated_at: string;
   readonly finished_at: string | null;
@@ -31,6 +33,7 @@ export interface BuildRecord {
 
 export type BuildSummary = Pick<BuildRecord, "release_id" | "status" | "error" | "created_at" | "finished_at"> & {
   readonly seq_num: number;
+  readonly log_tail: string | null;
 };
 
 const placeholders = (n: number) => Array.from({ length: n }, () => "?").join(", ");
@@ -186,15 +189,17 @@ export class Builds {
     from: readonly BuildStatus[],
     reason: string,
     fence: LeaseFence = { owner: "", now: Date.now() },
+    logTail = "",
   ): Promise<boolean> {
     const now = new Date().toISOString();
     const { changes } = await this.db.run(
-      `UPDATE release_builds SET status = 'failed', error = ?, updated_at = ?, finished_at = ?
+      `UPDATE release_builds SET status = 'failed', error = ?, log_tail = ?, updated_at = ?, finished_at = ?
        WHERE release_id = ? AND status IN (${placeholders(from.length)})
          AND (status != 'deploying' OR NOT EXISTS (
            SELECT 1 FROM lambda_functions f
            WHERE f.app_id = release_builds.app_id AND f.lease_until >= ? AND f.lease_owner != ?))`,
       reason.slice(0, 500),
+      logTail,
       now,
       now,
       releaseId,
@@ -223,13 +228,13 @@ export class Builds {
   async latestForApp(appId: string): Promise<BuildSummary | null> {
     const row = await this.db.get<BuildSummary & { readonly has_build: string | null; readonly superseded: unknown }>(
       `SELECT r.id AS release_id, r.seq_num, b.release_id AS has_build, b.status, b.error, b.superseded,
-              b.created_at, b.finished_at
+              b.log_tail, b.created_at, b.finished_at
        FROM releases r LEFT JOIN release_builds b ON b.release_id = r.id
        WHERE r.app_id = ? ORDER BY r.seq_num DESC LIMIT 1`,
       appId,
     );
     if (!row?.has_build || Number(row.superseded) === 1) return null;
     const { has_build: _, superseded: __, ...summary } = row;
-    return { ...summary, seq_num: Number(summary.seq_num) };
+    return { ...summary, seq_num: Number(summary.seq_num), log_tail: summary.log_tail || null };
   }
 }
