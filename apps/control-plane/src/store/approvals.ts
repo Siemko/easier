@@ -1,0 +1,190 @@
+import type { Visibility } from "@easier/schema";
+import type { DbAdapter } from "../db/adapter.ts";
+import { DomainError } from "../errors.ts";
+import type { Apps } from "./apps.ts";
+import type { AuditLog } from "./audit.ts";
+import { makeId, parseJsonOr, type AppRecord, type ApprovalRecord, type UserRecord } from "./records.ts";
+
+export class Approvals {
+  constructor(
+    private readonly db: DbAdapter,
+    private readonly apps: Apps,
+    private readonly audit: AuditLog,
+  ) {}
+
+  async createAccessRequest(app: AppRecord, requester: UserRecord): Promise<ApprovalRecord> {
+    const existing = await this.db.get<ApprovalRecord>(
+      "SELECT * FROM approval_requests WHERE app_id = ? AND requested_by = ? AND action_kind = 'access_request' AND status = 'pending'",
+      app.id,
+      requester.id,
+    );
+    if (existing) return existing;
+
+    const id = makeId("apr");
+    const now = new Date().toISOString();
+    const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+    const record: ApprovalRecord = {
+      id,
+      app_id: app.id,
+      app_slug: app.slug,
+      requested_by: requester.id,
+      requested_by_email: requester.email,
+      actor_type: "human",
+      action_kind: "access_request",
+      payload_json: JSON.stringify({ email: requester.email, requested_role: "user" }),
+      status: "pending",
+      expires_at: expiresAt,
+      created_at: now,
+    };
+
+    await this.db.run(
+      `INSERT INTO approval_requests (id, app_id, app_slug, requested_by, requested_by_email, actor_type, action_kind, payload_json, status, expires_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+      record.id,
+      record.app_id,
+      record.app_slug,
+      record.requested_by,
+      record.requested_by_email,
+      record.actor_type,
+      record.action_kind,
+      record.payload_json,
+      expiresAt,
+      now,
+    );
+    await this.audit.record(
+      app.id,
+      requester.email,
+      "human",
+      "approval.requested",
+      `${requester.email} requested access to ${app.slug}`,
+      { approval_id: id },
+    );
+    return record;
+  }
+
+  async createShareWiden(
+    app: AppRecord,
+    requester: UserRecord,
+    targetVisibility: Visibility,
+    grant?: { readonly email: string; readonly role: "user" | "editor" },
+  ): Promise<ApprovalRecord> {
+    const id = makeId("apr");
+    const now = new Date().toISOString();
+    const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+    const record: ApprovalRecord = {
+      id,
+      app_id: app.id,
+      app_slug: app.slug,
+      requested_by: requester.id,
+      requested_by_email: requester.email,
+      actor_type: "agent",
+      action_kind: "share_widen",
+      payload_json: JSON.stringify({ current_visibility: app.visibility, target_visibility: targetVisibility, grant }),
+      status: "pending",
+      expires_at: expiresAt,
+      created_at: now,
+    };
+
+    await this.db.run(
+      `INSERT INTO approval_requests (id, app_id, app_slug, requested_by, requested_by_email, actor_type, action_kind, payload_json, status, expires_at, created_at)
+       VALUES (?, ?, ?, ?, ?, 'agent', 'share_widen', ?, 'pending', ?, ?)`,
+      record.id,
+      record.app_id,
+      record.app_slug,
+      record.requested_by,
+      record.requested_by_email,
+      record.payload_json,
+      expiresAt,
+      now,
+    );
+    await this.audit.record(
+      app.id,
+      requester.email,
+      "agent",
+      "approval.requested",
+      `Agent requested widening ${app.slug} visibility to '${targetVisibility}' (requires human approval)`,
+      { approval_id: id, target_visibility: targetVisibility },
+    );
+    return record;
+  }
+
+  async listPendingForOwner(owner: UserRecord): Promise<readonly ApprovalRecord[]> {
+    return this.db.all<ApprovalRecord>(
+      `SELECT ar.* FROM approval_requests ar
+       JOIN apps a ON a.id = ar.app_id
+       WHERE a.owner_user_id = ? AND ar.status = 'pending'
+       ORDER BY ar.created_at DESC`,
+      owner.id,
+    );
+  }
+
+  async decide(
+    approvalId: string,
+    decider: UserRecord,
+    decision: "approved" | "denied",
+    grantRole: "user" | "editor" = "user",
+  ): Promise<{ readonly approval: ApprovalRecord; readonly updatedApp: AppRecord | null }> {
+    const req = await this.db.get<ApprovalRecord>("SELECT * FROM approval_requests WHERE id = ?", approvalId);
+    if (!req) throw new DomainError("approval_not_found", 404, "Approval request not found");
+
+    const app = await this.apps.getById(req.app_id);
+    if (!app || !(await this.apps.canEdit(app, decider))) {
+      throw new DomainError("forbidden", 403);
+    }
+    if (req.status !== "pending") throw new DomainError("approval_already_decided", 409, "Approval request already decided");
+
+    if (req.expires_at && Date.parse(req.expires_at) < Date.now()) {
+      await this.db.run("UPDATE approval_requests SET status = 'expired' WHERE id = ? AND status = 'pending'", approvalId);
+      throw new DomainError("approval_expired", 410, "Approval request has expired");
+    }
+
+    const payload = parseJsonOr<{
+      target_visibility?: Visibility;
+      grant?: { email: string; role: "user" | "editor" };
+    }>(req.payload_json, {});
+
+    // Conditional update: only one concurrent decision can win.
+    const decided = await this.db.run(
+      "UPDATE approval_requests SET status = ?, decided_by = ? WHERE id = ? AND status = 'pending'",
+      decision,
+      decider.id,
+      approvalId,
+    );
+    if (decided.changes !== 1) throw new DomainError("approval_already_decided", 409, "Approval request already decided");
+
+    let updatedApp: AppRecord | null = null;
+    if (decision === "approved") {
+      if (req.action_kind === "access_request") {
+        updatedApp = await this.apps.updateSharing(
+          app.id,
+          decider,
+          { upsertGrant: { email: req.requested_by_email, role: grantRole } },
+          "human",
+        );
+      } else if (req.action_kind === "share_widen") {
+        updatedApp = await this.apps.updateSharing(
+          app.id,
+          decider,
+          { visibility: payload.target_visibility, upsertGrant: payload.grant },
+          "human",
+        );
+      }
+    }
+
+    await this.audit.record(
+      app.id,
+      decider.email,
+      "human",
+      `approval.${decision}`,
+      `Human ${decision} ${req.action_kind} (${approvalId})`,
+      { approval_id: approvalId, action_kind: req.action_kind },
+    );
+
+    const updatedApproval = (await this.db.get<ApprovalRecord>(
+      "SELECT * FROM approval_requests WHERE id = ?",
+      approvalId,
+    ))!;
+
+    return { approval: updatedApproval, updatedApp };
+  }
+}

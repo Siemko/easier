@@ -1,0 +1,166 @@
+import { randomBytes } from "node:crypto";
+import type { AppState, IapConnectorRecord, Visibility } from "@easier/schema";
+
+export interface UserRecord {
+  readonly id: string;
+  readonly email: string;
+  readonly display_name: string;
+  readonly org_domain: string;
+  readonly session_ver: number;
+}
+
+export interface AppRecord {
+  readonly id: string;
+  readonly short_id: string;
+  readonly slug: string;
+  readonly hostname: string;
+  readonly owner_user_id: string;
+  readonly owner_email: string;
+  readonly runtime_tier: "static" | "serverless" | "container";
+  readonly db_engine: "none" | "sqlite" | "postgres";
+  readonly spa_fallback: boolean;
+  readonly visibility: Visibility;
+  readonly org_domain: string;
+  readonly state: AppState;
+  readonly active_release_id: string;
+  readonly acl_epoch: number;
+  readonly env_schema_json: string | null;
+  readonly env_config_json: string;
+  readonly env_keys_set_json: string;
+  readonly manifest_json: string;
+  readonly git_repo_url: string;
+  readonly lambda_arn: string;
+  readonly env_id: string;
+  readonly created_at: string;
+}
+
+export interface ReleaseRecord {
+  readonly id: string;
+  readonly app_id: string;
+  readonly seq_num: number;
+  readonly created_by: string;
+  readonly actor_type: "human" | "agent" | "git";
+  readonly source_hash: string;
+  readonly file_count: number;
+  /** Null for releases created before per-release metadata was recorded. */
+  readonly runtime_tier: AppRecord["runtime_tier"] | null;
+  readonly db_engine: AppRecord["db_engine"] | null;
+  readonly manifest_json: string | null;
+  readonly env_schema_json: string | null;
+  /** Null until the release has been successfully published; unpublished releases are never rollback targets. */
+  readonly activated_at: string | null;
+  readonly created_at: string;
+}
+
+export interface ApprovalRecord {
+  readonly id: string;
+  readonly app_id: string;
+  readonly app_slug: string;
+  readonly requested_by: string;
+  readonly requested_by_email: string;
+  readonly actor_type: "human" | "agent";
+  readonly action_kind: "share_widen" | "connector_attach" | "access_request" | "app_delete" | "budget_raise";
+  readonly payload_json: string;
+  readonly status: "pending" | "approved" | "denied" | "expired";
+  readonly expires_at: string | null;
+  readonly created_at: string;
+}
+
+export interface AuditEventRecord {
+  readonly id: string;
+  readonly app_id: string;
+  readonly actor_email: string;
+  readonly actor_type: string;
+  readonly event_type: string;
+  readonly message: string;
+  readonly metadata_json: string;
+  readonly created_at: string;
+}
+
+export type ConnectorRecord = IapConnectorRecord;
+
+export interface EnvironmentRecord {
+  readonly id: string;
+  readonly owner_user_id: string;
+  readonly slug: string;
+  readonly ownership: string;
+  readonly aws_account_id: string;
+  readonly aws_region: string;
+  readonly role_arn: string;
+  readonly external_id: string;
+  readonly data_bucket: string;
+  readonly app_domain: string;
+  readonly default_runtime: string;
+  readonly status: string;
+  readonly last_verified_at: string | null;
+  readonly created_at: string;
+}
+
+export interface IntegrationRequestRecord {
+  readonly id: string;
+  readonly requested_by_email: string;
+  readonly name: string;
+  readonly category: string;
+  readonly notes: string;
+  readonly votes: number;
+  readonly created_at: string;
+}
+
+export function makeId(prefix: string): string {
+  return `${prefix}_${randomBytes(8).toString("hex")}`;
+}
+
+export function slugify(input: string): string {
+  const cleaned = input
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 42);
+  return cleaned || `app-${randomBytes(3).toString("hex")}`;
+}
+
+export function parseJsonOr<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+export function mapUserRow(row: Record<string, unknown>): UserRecord {
+  return {
+    id: String(row["id"]),
+    email: String(row["email"]),
+    display_name: String(row["display_name"]),
+    org_domain: String(row["org_domain"]),
+    session_ver: Number(row["session_ver"]),
+  };
+}
+
+export function mapAppRow(row: Record<string, unknown>): AppRecord {
+  return {
+    id: String(row["id"]),
+    short_id: String(row["short_id"]),
+    slug: String(row["slug"]),
+    hostname: String(row["hostname"]),
+    owner_user_id: String(row["owner_user_id"]),
+    owner_email: String(row["owner_email"]),
+    runtime_tier: row["runtime_tier"] as AppRecord["runtime_tier"],
+    db_engine: row["db_engine"] as AppRecord["db_engine"],
+    spa_fallback: Boolean(Number(row["spa_fallback"])),
+    visibility: row["visibility"] as Visibility,
+    org_domain: String(row["org_domain"]),
+    state: row["state"] as AppState,
+    active_release_id: String(row["active_release_id"]),
+    acl_epoch: Number(row["acl_epoch"]),
+    env_schema_json: row["env_schema_json"] ? String(row["env_schema_json"]) : null,
+    env_config_json: String(row["env_config_json"] ?? "{}"),
+    env_keys_set_json: String(row["env_keys_set_json"] ?? "[]"),
+    manifest_json: String(row["manifest_json"] ?? "{}"),
+    git_repo_url: String(row["git_repo_url"] ?? ""),
+    lambda_arn: String(row["lambda_arn"] ?? ""),
+    env_id: String(row["env_id"] ?? "local"),
+    created_at: String(row["created_at"]),
+  };
+}

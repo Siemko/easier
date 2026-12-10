@@ -5,17 +5,17 @@ import { PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { EasierManifest } from "@easier/schema";
 import { parseEnvSchema, scanTextForSecrets } from "@easier/varlock-bridge";
 import { Either, ParseResult, Schema } from "effect";
+import { DomainError } from "./errors.ts";
 import { fileText, mimeFor, type DeployFiles } from "./files.ts";
 import { runCommand } from "./process.ts";
 import type { IapSseHub } from "./sse.ts";
 import {
-  DomainError,
   isDynamicRelease,
   type AppRecord,
   type ControlPlaneStore,
   type ReleaseRecord,
   type UserRecord,
-} from "./store.ts";
+} from "./store/index.ts";
 
 const CLONE_TIMEOUT_MS = 60_000;
 const INSTALL_TIMEOUT_MS = 180_000;
@@ -164,19 +164,19 @@ export function createDeployPipeline(store: ControlPlaneStore, sse: IapSseHub): 
       const parsedEnvSchema = envSchemaText ? parseEnvSchema(envSchemaText) : undefined;
 
       // Stage → upload → activate: the app never points at a release whose artifacts are missing.
-      const release = await store.createRelease(app, actor, files, { actorType, parsedEnvSchema, manifest });
+      const release = await store.releases.create(app, actor, files, { actorType, parsedEnvSchema, manifest });
       let updated: AppRecord;
       try {
         await uploadRelease(app.id, release, files);
-        updated = await store.activateRelease(app, release, actor, actorType, "deployed");
+        updated = await store.releases.activate(app, release, actor, actorType, "deployed");
       } catch (err) {
         // Never leave a half-published release behind as a rollback target.
-        await store.discardRelease(release).catch((cleanupErr) => console.error("[deploy] discard failed:", cleanupErr));
+        await store.releases.discard(release).catch((cleanupErr) => console.error("[deploy] discard failed:", cleanupErr));
         throw err;
       }
 
-      sse.broadcast({ type: "route.upsert", route: store.buildRouteRecord(updated) }, updated.env_id);
-      sse.broadcast({ type: "acl.upsert", acl: await store.buildAclRecord(updated) }, updated.env_id);
+      sse.broadcast({ type: "route.upsert", route: store.dataplane.routeRecord(updated) }, updated.env_id);
+      sse.broadcast({ type: "acl.upsert", acl: await store.dataplane.aclRecord(updated) }, updated.env_id);
       return { app: updated, release };
     },
   };

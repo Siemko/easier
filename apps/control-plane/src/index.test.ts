@@ -4,11 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createControlPlaneHandler, ControlPlaneStore, IapSseHub } from "./index.ts";
 
-function makeTestHarness() {
+async function makeTestHarness() {
   process.env["EASIER_DEV_AUTH"] = "true";
   process.env["EASIER_DEV_MODE"] = "true";
   const dir = mkdtempSync(join(tmpdir(), "easier-cp-test-"));
-  const store = new ControlPlaneStore({
+  const store = await ControlPlaneStore.open({
     dbPath: ":memory:",
     storageDir: join(dir, "storage"),
     appDomain: "localhost",
@@ -49,7 +49,7 @@ const PNG_BYTES = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a
 
 describe("@easier/control-plane", () => {
   test("full deploy -> share -> auth exchange -> quarantine lifecycle", async () => {
-    const { handle, cleanup } = makeTestHarness();
+    const { handle, cleanup } = await makeTestHarness();
     try {
       // 1. Alice logs in
       const loginRes = await handle(
@@ -134,13 +134,13 @@ describe("@easier/control-plane", () => {
   });
 
   test("agents cannot self-approve access requests", async () => {
-    const { store, handle, cleanup } = makeTestHarness();
+    const { store, handle, cleanup } = await makeTestHarness();
     try {
-      const alice = await store.upsertUser("alice@acme.com");
-      const bob = await store.upsertUser("bob@acme.com");
-      const { app } = await store.createOrGetApp(alice, "finance-tool");
-      const apr = await store.createAccessRequest(app, bob);
-      const agentToken = await store.createToken(alice.id, "agent");
+      const alice = await store.users.upsert("alice@acme.com");
+      const bob = await store.users.upsert("bob@acme.com");
+      const { app } = await store.apps.createOrGet(alice, "finance-tool");
+      const apr = await store.approvals.createAccessRequest(app, bob);
+      const agentToken = await store.sessions.createToken(alice.id, "agent");
 
       const res = await handle(
         new Request(`http://localhost:4000/v1/approvals/${apr.id}/decide`, {
@@ -156,7 +156,7 @@ describe("@easier/control-plane", () => {
   });
 
   test("hardened magic link: SHA-256 hashed, Safe-Links GET does not consume, single-use POST, rate-limited", async () => {
-    const { store, handle, cleanup } = makeTestHarness();
+    const { store, handle, cleanup } = await makeTestHarness();
     try {
       // 1. Request magic link
       const reqRes = await handle(
@@ -223,7 +223,7 @@ describe("@easier/control-plane", () => {
   });
 
   test("binary files survive deploy byte-for-byte", async () => {
-    const { store, handle, cleanup } = makeTestHarness();
+    const { store, handle, cleanup } = await makeTestHarness();
     try {
       const token = await loginAs(handle, "alice@acme.com");
       const created = await handle(api(token, "POST", "/v1/apps", { name: "pics" }));
@@ -252,7 +252,7 @@ describe("@easier/control-plane", () => {
   });
 
   test("rollback steps back one release at a time and restores the release's runtime tier", async () => {
-    const { handle, cleanup } = makeTestHarness();
+    const { handle, cleanup } = await makeTestHarness();
     try {
       const token = await loginAs(handle, "alice@acme.com");
       const created = await handle(api(token, "POST", "/v1/apps", { name: "tiers" }));
@@ -285,7 +285,7 @@ describe("@easier/control-plane", () => {
   });
 
   test("invalid easier.toml is rejected before anything is published", async () => {
-    const { handle, cleanup } = makeTestHarness();
+    const { handle, cleanup } = await makeTestHarness();
     try {
       const token = await loginAs(handle, "alice@acme.com");
       const created = await handle(api(token, "POST", "/v1/apps", { name: "manifest" }));
@@ -305,7 +305,7 @@ describe("@easier/control-plane", () => {
   });
 
   test("dynamic releases are refused in production when no server runtime is configured", async () => {
-    const { store, sse, handle, cleanup } = makeTestHarness();
+    const { store, sse, handle, cleanup } = await makeTestHarness();
     const prev = process.env["NODE_ENV"];
     try {
       const token = await loginAs(handle, "alice@acme.com");
@@ -323,18 +323,18 @@ describe("@easier/control-plane", () => {
   });
 
   test("auth codes and approvals are single-use under concurrency", async () => {
-    const { store, handle, cleanup } = makeTestHarness();
+    const { store, handle, cleanup } = await makeTestHarness();
     try {
-      const alice = await store.upsertUser("alice@acme.com");
-      const bob = await store.upsertUser("bob@acme.com");
-      const { app } = await store.createOrGetApp(alice, "single-use");
+      const alice = await store.users.upsert("alice@acme.com");
+      const bob = await store.users.upsert("bob@acme.com");
+      const { app } = await store.apps.createOrGet(alice, "single-use");
 
-      const code = await store.createAuthCode(app.id, alice.id);
-      const results = await Promise.all([store.consumeAuthCode(code, app.id), store.consumeAuthCode(code, app.id)]);
+      const code = await store.sessions.createAuthCode(app.id, alice.id);
+      const results = await Promise.all([store.sessions.consumeAuthCode(code, app.id), store.sessions.consumeAuthCode(code, app.id)]);
       expect(results.filter(Boolean)).toHaveLength(1);
 
-      const apr = await store.createAccessRequest(app, bob);
-      const token = await store.createToken(alice.id, "human");
+      const apr = await store.approvals.createAccessRequest(app, bob);
+      const token = await store.sessions.createToken(alice.id, "human");
       const decide = () => handle(api(token, "POST", `/v1/approvals/${apr.id}/decide`, { decision: "approved" }));
       const statuses = (await Promise.all([decide(), decide()])).map((r) => r.status).sort();
       expect(statuses).toEqual([200, 409]);
@@ -347,7 +347,7 @@ describe("@easier/control-plane", () => {
   });
 
   test("CLI tokens are human-typed; agent tokens cannot mint either kind", async () => {
-    const { handle, cleanup } = makeTestHarness();
+    const { handle, cleanup } = await makeTestHarness();
     try {
       const human = await loginAs(handle, "alice@acme.com");
       const cli = await handle(api(human, "POST", "/v1/auth/cli-tokens"));
@@ -365,44 +365,44 @@ describe("@easier/control-plane", () => {
   });
 
   test("discarded releases are removed and never become rollback targets", async () => {
-    const { store, cleanup } = makeTestHarness();
+    const { store, cleanup } = await makeTestHarness();
     try {
-      const alice = await store.upsertUser("alice@acme.com");
-      const { app } = await store.createOrGetApp(alice, "discard");
+      const alice = await store.users.upsert("alice@acme.com");
+      const { app } = await store.apps.createOrGet(alice, "discard");
       const files = { "index.html": new TextEncoder().encode("v") };
-      const r1 = await store.createRelease(app, alice, files, { actorType: "human" });
-      const active = await store.activateRelease(app, r1, alice, "human", "deployed");
-      const broken = await store.createRelease(active, alice, files, { actorType: "human" });
-      await store.discardRelease(broken);
-      expect(await store.getRelease(app.id, broken.id)).toBeNull();
-      await store.discardRelease(r1); // active releases are never discarded
-      expect(await store.getRelease(app.id, r1.id)).not.toBeNull();
+      const r1 = await store.releases.create(app, alice, files, { actorType: "human" });
+      const active = await store.releases.activate(app, r1, alice, "human", "deployed");
+      const broken = await store.releases.create(active, alice, files, { actorType: "human" });
+      await store.releases.discard(broken);
+      expect(await store.releases.get(app.id, broken.id)).toBeNull();
+      await store.releases.discard(r1); // active releases are never discarded
+      expect(await store.releases.get(app.id, r1.id)).not.toBeNull();
     } finally {
       cleanup();
     }
   });
 
   test("rollback skips unpublished releases and resolves legacy release tiers from artifacts", async () => {
-    const { store, cleanup } = makeTestHarness();
+    const { store, cleanup } = await makeTestHarness();
     try {
-      const alice = await store.upsertUser("alice@acme.com");
-      const { app } = await store.createOrGetApp(alice, "legacy-rb");
+      const alice = await store.users.upsert("alice@acme.com");
+      const { app } = await store.apps.createOrGet(alice, "legacy-rb");
       const html = { "index.html": new TextEncoder().encode("v") };
-      const r1 = await store.createRelease(app, alice, html, { actorType: "human" });
-      let current = await store.activateRelease(app, r1, alice, "human", "deployed");
-      const unpublished = await store.createRelease(current, alice, html, { actorType: "human" }); // e.g. crash mid-upload
-      const r3 = await store.createRelease(current, alice, html, { actorType: "human" });
-      current = await store.activateRelease(current, r3, alice, "human", "deployed");
+      const r1 = await store.releases.create(app, alice, html, { actorType: "human" });
+      let current = await store.releases.activate(app, r1, alice, "human", "deployed");
+      const unpublished = await store.releases.create(current, alice, html, { actorType: "human" }); // e.g. crash mid-upload
+      const r3 = await store.releases.create(current, alice, html, { actorType: "human" });
+      current = await store.releases.activate(current, r3, alice, "human", "deployed");
 
-      const back = await store.rollbackRelease(current, alice, "human");
+      const back = await store.releases.rollback(current, alice, "human");
       expect(back.release.id).toBe(r1.id);
-      await expect(store.rollbackRelease(back.app, alice, "human", unpublished.id)).rejects.toMatchObject({
+      await expect(store.releases.rollback(back.app, alice, "human", unpublished.id)).rejects.toMatchObject({
         code: "release_not_published",
       });
 
       // Simulate a pre-metadata release: tier unknown in the DB, artifacts under static/.
       await store.db.run("UPDATE releases SET runtime_tier = NULL, db_engine = NULL WHERE id = ?", r3.id);
-      const legacy = await store.rollbackRelease(back.app, alice, "human", r3.id);
+      const legacy = await store.releases.rollback(back.app, alice, "human", r3.id);
       expect(legacy.app.runtime_tier).toBe("static");
       expect(legacy.app.active_release_id).toBe(r3.id);
     } finally {
@@ -411,7 +411,7 @@ describe("@easier/control-plane", () => {
   });
 
   test("index.html + index.js is a static site, not a server", async () => {
-    const { isDynamicRelease } = await import("./store.ts");
+    const { isDynamicRelease } = await import("./store/index.ts");
     const enc = (s: string) => new TextEncoder().encode(s);
     expect(isDynamicRelease({ "index.html": enc("<script src=index.js>"), "index.js": enc("1") })).toBe(false);
     expect(isDynamicRelease({ "index.js": enc("Bun.serve({})") })).toBe(true);
@@ -419,7 +419,7 @@ describe("@easier/control-plane", () => {
   });
 
   test("malformed input yields 4xx JSON instead of crashing", async () => {
-    const { handle, cleanup } = makeTestHarness();
+    const { handle, cleanup } = await makeTestHarness();
     try {
       const res = await handle(
         new Request("http://localhost:4000/v1/me", { headers: { cookie: "easier_cp_sess=%E0%A4%A" } }),

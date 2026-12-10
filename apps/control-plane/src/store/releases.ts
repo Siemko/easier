@@ -1,0 +1,241 @@
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import type { EasierManifest } from "@easier/schema";
+import type { ParsedEnvSchema } from "@easier/varlock-bridge";
+import type { DbAdapter } from "../db/adapter.ts";
+import { DomainError } from "../errors.ts";
+import { fileText, type DeployFiles } from "../files.ts";
+import type { AppConfig } from "./app-config.ts";
+import type { Apps } from "./apps.ts";
+import type { AuditLog } from "./audit.ts";
+import { makeId, type AppRecord, type ReleaseRecord, type UserRecord } from "./records.ts";
+
+export const DYNAMIC_ENTRYPOINTS = ["server.ts", "index.ts", "server.js", "index.js", "app.py"] as const;
+
+export function isDynamicRelease(files: DeployFiles): boolean {
+  // A root index.html means index.js/index.ts are browser scripts, not server entrypoints.
+  const entrypoints = "index.html" in files ? DYNAMIC_ENTRYPOINTS.filter((ep) => !ep.startsWith("index.")) : DYNAMIC_ENTRYPOINTS;
+  return entrypoints.some((ep) => ep in files);
+}
+
+export class Releases {
+  constructor(
+    private readonly db: DbAdapter,
+    private readonly apps: Apps,
+    private readonly appConfig: AppConfig,
+    private readonly audit: AuditLog,
+    private readonly storageDir: string,
+  ) {}
+
+  async list(appId: string): Promise<readonly ReleaseRecord[]> {
+    return this.db.all<ReleaseRecord>(
+      "SELECT * FROM releases WHERE app_id = ? ORDER BY seq_num DESC LIMIT 20",
+      appId,
+    );
+  }
+
+  async get(appId: string, releaseId: string): Promise<ReleaseRecord | null> {
+    return this.db.get<ReleaseRecord>("SELECT * FROM releases WHERE app_id = ? AND id = ?", appId, releaseId);
+  }
+
+  dir(appId: string, release: Pick<ReleaseRecord, "id" | "runtime_tier">): string {
+    return join(this.storageDir, "apps", appId, release.runtime_tier === "static" ? "static" : "releases", release.id);
+  }
+
+  /**
+   * Stages a release (files on disk + release row) WITHOUT activating it.
+   * Callers publish artifacts (e.g. S3) and then call `activate`.
+   */
+  async create(
+    app: AppRecord,
+    actor: UserRecord,
+    files: DeployFiles,
+    options: {
+      readonly actorType: "human" | "agent" | "git";
+      readonly parsedEnvSchema?: ParsedEnvSchema;
+      readonly manifest?: EasierManifest;
+    },
+  ): Promise<ReleaseRecord> {
+    const isDynamic = isDynamicRelease(files);
+    const usesSqlite =
+      isDynamic &&
+      Object.values(files).some((bytes) => {
+        const text = fileText(bytes);
+        return text !== null && (text.includes("EASIER_DB_PATH") || text.includes("bun:sqlite") || text.includes("sqlite3"));
+      });
+    const runtimeTier: AppRecord["runtime_tier"] = isDynamic ? "serverless" : "static";
+    const dbEngine: AppRecord["db_engine"] = usesSqlite ? "sqlite" : app.db_engine;
+    const releaseId = makeId("rel");
+    const releaseDir = this.dir(app.id, { id: releaseId, runtime_tier: runtimeTier });
+
+    const hash = createHash("sha256");
+    const entries = Object.entries(files).sort(([a], [b]) => a.localeCompare(b));
+    for (const [relPath, bytes] of entries) {
+      const dest = join(releaseDir, relPath);
+      mkdirSync(dirname(dest), { recursive: true });
+      writeFileSync(dest, bytes);
+      hash.update(relPath);
+      hash.update("\0");
+      hash.update(bytes);
+    }
+
+    const base = {
+      id: releaseId,
+      app_id: app.id,
+      created_by: actor.id,
+      actor_type: options.actorType,
+      source_hash: hash.digest("hex"),
+      file_count: entries.length,
+      runtime_tier: runtimeTier,
+      db_engine: dbEngine,
+      manifest_json: JSON.stringify(options.manifest ?? {}),
+      env_schema_json: options.parsedEnvSchema ? JSON.stringify(options.parsedEnvSchema) : null,
+      created_at: new Date().toISOString(),
+    };
+
+    try {
+      // Atomic per-app counter: the row update serializes concurrent deploys on both SQLite and Postgres.
+      const seq = await this.db.get<{ release_seq: number | string }>(
+        "UPDATE apps SET release_seq = release_seq + 1 WHERE id = ? RETURNING release_seq",
+        app.id,
+      );
+      if (!seq) throw new DomainError("app_not_found", 404);
+      await this.db.run(
+        `INSERT INTO releases (id, app_id, seq_num, created_by, actor_type, source_hash, file_count, runtime_tier, db_engine, manifest_json, env_schema_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        base.id,
+        base.app_id,
+        Number(seq.release_seq),
+        base.created_by,
+        base.actor_type,
+        base.source_hash,
+        base.file_count,
+        base.runtime_tier,
+        base.db_engine,
+        base.manifest_json,
+        base.env_schema_json,
+        base.created_at,
+      );
+    } catch (err) {
+      rmSync(releaseDir, { recursive: true, force: true });
+      throw err;
+    }
+    return (await this.get(app.id, releaseId))!;
+  }
+
+  /** Removes a staged release that was never activated (e.g. its artifact upload failed). */
+  async discard(release: ReleaseRecord): Promise<void> {
+    const deleted = await this.db.run(
+      "DELETE FROM releases WHERE id = ? AND id NOT IN (SELECT active_release_id FROM apps WHERE id = ?)",
+      release.id,
+      release.app_id,
+    );
+    // Keep the artifacts of a release the app already points at.
+    if (deleted.changes === 1) rmSync(this.dir(release.app_id, release), { recursive: true, force: true });
+  }
+
+  /** Points the app at `release`, restoring that release's runtime tier, db engine, manifest and env schema. */
+  async activate(
+    app: AppRecord,
+    release: ReleaseRecord,
+    actor: UserRecord,
+    actorType: "human" | "agent" | "git",
+    kind: "deployed" | "rolled_back",
+  ): Promise<AppRecord> {
+    // Only the active release is backfilled for legacy rows; it already matches the app's values.
+    const legacy = release.runtime_tier === null;
+    await this.db.run(
+      "UPDATE releases SET activated_at = COALESCE(activated_at, ?) WHERE id = ?",
+      new Date().toISOString(),
+      release.id,
+    );
+    await this.db.run(
+      `UPDATE apps SET active_release_id = ?, runtime_tier = ?, db_engine = ?, manifest_json = ?, env_schema_json = ?,
+         state = CASE WHEN state = 'creating' THEN 'active' ELSE state END
+       WHERE id = ?`,
+      release.id,
+      legacy ? app.runtime_tier : release.runtime_tier,
+      legacy ? app.db_engine : release.db_engine,
+      legacy ? app.manifest_json : (release.manifest_json ?? "{}"),
+      legacy ? app.env_schema_json : release.env_schema_json,
+      app.id,
+    );
+    const updated = (await this.apps.getById(app.id))!;
+    this.appConfig.writeRuntimeConfig(updated);
+
+    const tier = updated.runtime_tier;
+    await this.audit.record(
+      app.id,
+      actor.email,
+      actorType,
+      kind === "deployed" ? "app.deployed" : "app.rolled_back",
+      kind === "deployed"
+        ? `Deployed ${tier} release #${release.seq_num} (${release.file_count} files${updated.db_engine === "sqlite" ? ", sqlite" : ""}) via ${actorType}`
+        : `Rolled back to release #${release.seq_num} (${release.id})`,
+      {
+        release_id: release.id,
+        seq_num: release.seq_num,
+        file_count: release.file_count,
+        runtime_tier: tier,
+        db_engine: updated.db_engine,
+      },
+    );
+    return updated;
+  }
+
+  async rollback(
+    app: AppRecord,
+    actor: UserRecord,
+    actorType: "human" | "agent",
+    targetReleaseId?: string,
+  ): Promise<{ readonly app: AppRecord; readonly release: ReleaseRecord }> {
+    let target: ReleaseRecord | null;
+    if (targetReleaseId) {
+      target = await this.get(app.id, targetReleaseId);
+      if (target && target.activated_at === null) {
+        throw new DomainError("release_not_published", 409, "That release was never successfully published");
+      }
+    } else {
+      const active = app.active_release_id ? await this.get(app.id, app.active_release_id) : null;
+      target = await this.db.get<ReleaseRecord>(
+        "SELECT * FROM releases WHERE app_id = ? AND seq_num < ? AND activated_at IS NOT NULL ORDER BY seq_num DESC LIMIT 1",
+        app.id,
+        active ? Number(active.seq_num) : Number.MAX_SAFE_INTEGER,
+      );
+    }
+    if (!target || target.id === app.active_release_id) {
+      throw new DomainError("no_previous_release", 400, "No previous release available to roll back to");
+    }
+    if (target.runtime_tier === null) {
+      target = this.inferLegacyReleaseTier(target, app);
+    }
+    const updated = await this.activate(app, target, actor, actorType, "rolled_back");
+    return { app: updated, release: target };
+  }
+
+  /**
+   * Releases created before per-release metadata only reveal their tier through where their
+   * artifacts were written. Refuse rather than guess when that can't be determined locally.
+   */
+  private inferLegacyReleaseTier(release: ReleaseRecord, app: AppRecord): ReleaseRecord {
+    const appDir = join(this.storageDir, "apps", release.app_id);
+    const isStatic = existsSync(join(appDir, "static", release.id));
+    const isDynamic = existsSync(join(appDir, "releases", release.id));
+    if (isStatic === isDynamic) {
+      throw new DomainError(
+        "release_metadata_unknown",
+        409,
+        "This release predates rollback metadata and its runtime can't be determined; redeploy it instead.",
+      );
+    }
+    // Manifest/env schema of legacy releases weren't recorded; keep the app's current ones.
+    return {
+      ...release,
+      runtime_tier: isStatic ? "static" : "serverless",
+      db_engine: isStatic ? "none" : app.db_engine,
+      manifest_json: app.manifest_json,
+      env_schema_json: app.env_schema_json,
+    };
+  }
+}

@@ -1,0 +1,218 @@
+import type { DbAdapter } from "./adapter.ts";
+
+async function ensureColumn(db: DbAdapter, table: string, col: string, ddl: string): Promise<void> {
+  if (db.kind === "postgres") {
+    await db.exec(`ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS ${col} ${ddl}`);
+    return;
+  }
+  const cols = await db.all<{ name: string }>(`PRAGMA table_info(${table})`);
+  if (!cols.some((c) => c.name === col)) {
+    await db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${ddl}`);
+  }
+}
+
+export async function migrate(db: DbAdapter, options: { readonly defaultEnvId: string }): Promise<void> {
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS users (
+      id TEXT PRIMARY KEY,
+      email TEXT NOT NULL UNIQUE,
+      display_name TEXT NOT NULL,
+      org_domain TEXT NOT NULL,
+      session_ver BIGINT NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS tokens (
+      token TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      actor_type TEXT NOT NULL DEFAULT 'human',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS auth_codes (
+      code TEXT PRIMARY KEY,
+      app_id TEXT NOT NULL,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      expires_at BIGINT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS magic_links (
+      token_hash TEXT PRIMARY KEY,
+      email TEXT NOT NULL,
+      app_id TEXT NOT NULL DEFAULT '',
+      return_to TEXT NOT NULL DEFAULT '/',
+      expires_at BIGINT NOT NULL,
+      used_at BIGINT,
+      created_at BIGINT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS apps (
+      id TEXT PRIMARY KEY,
+      short_id TEXT NOT NULL UNIQUE,
+      slug TEXT NOT NULL UNIQUE,
+      hostname TEXT NOT NULL UNIQUE,
+      owner_user_id TEXT NOT NULL REFERENCES users(id),
+      owner_email TEXT NOT NULL,
+      runtime_tier TEXT NOT NULL DEFAULT 'static',
+      db_engine TEXT NOT NULL DEFAULT 'none',
+      spa_fallback INTEGER NOT NULL DEFAULT 1,
+      visibility TEXT NOT NULL DEFAULT 'restricted',
+      org_domain TEXT NOT NULL,
+      state TEXT NOT NULL DEFAULT 'active',
+      active_release_id TEXT NOT NULL DEFAULT '',
+      acl_epoch BIGINT NOT NULL DEFAULT 1,
+      env_schema_json TEXT,
+      env_config_json TEXT NOT NULL DEFAULT '{}',
+      env_keys_set_json TEXT NOT NULL DEFAULT '[]',
+      manifest_json TEXT NOT NULL DEFAULT '{}',
+      git_repo_url TEXT NOT NULL DEFAULT '',
+      lambda_arn TEXT NOT NULL DEFAULT '',
+      env_id TEXT NOT NULL DEFAULT 'local',
+      release_seq BIGINT NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS releases (
+      id TEXT PRIMARY KEY,
+      app_id TEXT NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
+      seq_num INTEGER NOT NULL,
+      created_by TEXT NOT NULL REFERENCES users(id),
+      actor_type TEXT NOT NULL DEFAULT 'human',
+      source_hash TEXT NOT NULL,
+      file_count INTEGER NOT NULL,
+      runtime_tier TEXT,
+      db_engine TEXT,
+      manifest_json TEXT,
+      env_schema_json TEXT,
+      activated_at TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS app_acl_grants (
+      app_id TEXT NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
+      principal_type TEXT NOT NULL,
+      principal_id TEXT NOT NULL,
+      role TEXT NOT NULL,
+      granted_by TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (app_id, principal_type, principal_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS approval_requests (
+      id TEXT PRIMARY KEY,
+      app_id TEXT NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
+      app_slug TEXT NOT NULL,
+      requested_by TEXT NOT NULL REFERENCES users(id),
+      requested_by_email TEXT NOT NULL,
+      actor_type TEXT NOT NULL,
+      action_kind TEXT NOT NULL,
+      payload_json TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      decided_by TEXT,
+      expires_at TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS audit_events (
+      id TEXT PRIMARY KEY,
+      app_id TEXT NOT NULL,
+      actor_email TEXT NOT NULL,
+      actor_type TEXT NOT NULL,
+      event_type TEXT NOT NULL,
+      message TEXT NOT NULL,
+      metadata_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS connectors (
+      name TEXT PRIMARY KEY,
+      owner_user_id TEXT NOT NULL DEFAULT '',
+      env_id TEXT NOT NULL DEFAULT 'local',
+      kind TEXT NOT NULL DEFAULT 'http-proxy',
+      target_base_url TEXT NOT NULL,
+      allowed_methods_json TEXT NOT NULL DEFAULT '["GET"]',
+      allowed_path_prefixes_json TEXT NOT NULL DEFAULT '["/"]',
+      auth_header_name TEXT NOT NULL DEFAULT 'Authorization',
+      auth_header_prefix TEXT NOT NULL DEFAULT 'Bearer ',
+      docs TEXT NOT NULL DEFAULT '',
+      revoked INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS integration_requests (
+      id TEXT PRIMARY KEY,
+      requested_by_email TEXT NOT NULL,
+      name TEXT NOT NULL,
+      category TEXT NOT NULL DEFAULT 'connector',
+      notes TEXT NOT NULL DEFAULT '',
+      votes INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS environments (
+      id TEXT PRIMARY KEY,
+      owner_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      slug TEXT NOT NULL,
+      ownership TEXT NOT NULL DEFAULT 'byoc',
+      aws_account_id TEXT NOT NULL DEFAULT '',
+      aws_region TEXT NOT NULL DEFAULT 'eu-west-1',
+      role_arn TEXT NOT NULL DEFAULT '',
+      external_id TEXT NOT NULL,
+      data_bucket TEXT NOT NULL DEFAULT '',
+      app_domain TEXT NOT NULL,
+      default_runtime TEXT NOT NULL DEFAULT 'auto',
+      status TEXT NOT NULL DEFAULT 'pending_bootstrap',
+      last_verified_at TEXT,
+      created_at TEXT NOT NULL
+    );
+  `);
+
+  await ensureColumn(db, "apps", "env_schema_json", "TEXT");
+  await ensureColumn(db, "apps", "env_config_json", "TEXT NOT NULL DEFAULT '{}'");
+  await ensureColumn(db, "apps", "env_keys_set_json", "TEXT NOT NULL DEFAULT '[]'");
+  await ensureColumn(db, "apps", "manifest_json", "TEXT NOT NULL DEFAULT '{}'");
+  await ensureColumn(db, "apps", "git_repo_url", "TEXT NOT NULL DEFAULT ''");
+  await ensureColumn(db, "apps", "lambda_arn", "TEXT NOT NULL DEFAULT ''");
+  await ensureColumn(db, "apps", "env_id", "TEXT NOT NULL DEFAULT 'local'");
+  await ensureColumn(db, "apps", "release_seq", "BIGINT NOT NULL DEFAULT 0");
+  await ensureColumn(db, "connectors", "owner_user_id", "TEXT NOT NULL DEFAULT ''");
+  await ensureColumn(db, "connectors", "env_id", "TEXT NOT NULL DEFAULT 'local'");
+  await ensureColumn(db, "releases", "actor_type", "TEXT NOT NULL DEFAULT 'human'");
+  await ensureColumn(db, "releases", "runtime_tier", "TEXT");
+  await ensureColumn(db, "releases", "db_engine", "TEXT");
+  await ensureColumn(db, "releases", "manifest_json", "TEXT");
+  await ensureColumn(db, "releases", "env_schema_json", "TEXT");
+  await ensureColumn(db, "releases", "activated_at", "TEXT");
+  await ensureColumn(db, "approval_requests", "expires_at", "TEXT");
+
+  // Before staged publishing, every release row was activated on creation.
+  await db.run("UPDATE releases SET activated_at = created_at WHERE activated_at IS NULL AND runtime_tier IS NULL");
+  await db.run(
+    "UPDATE releases SET activated_at = created_at WHERE activated_at IS NULL AND id IN (SELECT active_release_id FROM apps)",
+  );
+  // Active releases predating per-release metadata inherit it from their app.
+  await db.run(
+    `UPDATE releases SET
+       runtime_tier = (SELECT a.runtime_tier FROM apps a WHERE a.active_release_id = releases.id),
+       db_engine = (SELECT a.db_engine FROM apps a WHERE a.active_release_id = releases.id),
+       manifest_json = (SELECT a.manifest_json FROM apps a WHERE a.active_release_id = releases.id),
+       env_schema_json = (SELECT a.env_schema_json FROM apps a WHERE a.active_release_id = releases.id)
+     WHERE runtime_tier IS NULL AND id IN (SELECT active_release_id FROM apps)`,
+  );
+  // The release counter must never fall behind existing releases.
+  await db.run(
+    `UPDATE apps SET release_seq = (SELECT MAX(r.seq_num) FROM releases r WHERE r.app_id = apps.id)
+     WHERE release_seq < (SELECT COALESCE(MAX(r.seq_num), 0) FROM releases r WHERE r.app_id = apps.id)`,
+  );
+  try {
+    await db.exec("CREATE UNIQUE INDEX IF NOT EXISTS releases_app_seq_uq ON releases (app_id, seq_num)");
+  } catch (err) {
+    console.warn("[store] could not create unique (app_id, seq_num) index:", err);
+  }
+
+  // Rows created before env scoping defaulted to 'local'; adopt them into this deployment's environment.
+  if (options.defaultEnvId !== "local") {
+    await db.run("UPDATE apps SET env_id = ? WHERE env_id = 'local'", options.defaultEnvId);
+    await db.run("UPDATE connectors SET env_id = ? WHERE env_id = 'local'", options.defaultEnvId);
+  }
+}
