@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -366,5 +368,105 @@ func TestManagedConnectorProxyAllowlistAndRevocation(t *testing.T) {
 	srv.ServeHTTP(rec4, req4)
 	if rec4.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 after connector revocation, got %d", rec4.Code)
+	}
+}
+
+type stubSecrets struct {
+	mu         sync.Mutex
+	app        map[string]string
+	connectors map[string]string
+	err        error
+}
+
+func (s *stubSecrets) AppSecrets(context.Context, string) (map[string]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.app, s.err
+}
+
+func (s *stubSecrets) ConnectorSecrets(context.Context) (map[string]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.connectors, s.err
+}
+
+func TestSecretsSourceIsUsedAndFailsClosed(t *testing.T) {
+	upstreamHits := 0
+	var seenAuth string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits++
+		seenAuth = r.Header.Get("Authorization")
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer upstream.Close()
+
+	storageDir := t.TempDir()
+	relDir := filepath.Join(storageDir, "apps", "app_wh", "static", "rel_1")
+	_ = os.MkdirAll(relDir, 0o755)
+	_ = os.WriteFile(filepath.Join(relDir, "index.html"), []byte("ok"), 0o644)
+
+	st := state.NewStore()
+	st.ApplySnapshot(state.Snapshot{
+		EnvID: "local",
+		Routes: []state.RouteRecord{{
+			AppID: "app_wh", Slug: "wh-app", Hostname: "wh-app.localhost", RuntimeTier: "static",
+			ActiveReleaseID: "rel_1", SPAFallback: true, State: "active",
+			Webhooks: []state.WebhookRule{{
+				Path: "/webhooks/github", Methods: []string{"POST"},
+				Verify: &state.WebhookVerify{Type: "hmac-sha256", Header: "X-Hub-Signature-256", SecretEnv: "GITHUB_SECRET", Prefix: "sha256="},
+			}},
+		}},
+		Connectors: []state.ConnectorRecord{{
+			Name: "corp-api", Kind: "http-proxy", TargetBaseURL: upstream.URL,
+			AllowedMethods: []string{"GET"}, AllowedPathPrefixes: []string{"/"}, AuthHeaderName: "Authorization", AuthHeaderPrefix: "Bearer ",
+		}},
+	})
+
+	secrets := &stubSecrets{err: fmt.Errorf("s3 unavailable")}
+	kr, _ := iapcrypto.NewKeyring("test-key")
+	srv := NewServer(Config{
+		EnvID:             "local",
+		StorageDir:        storageDir,
+		Secrets:           secrets,
+		ConnectorSecret:   "con-secret-123",
+		AllowPrivateProxy: true,
+	}, st, kr)
+
+	body := `{"event":"push"}`
+	mac := hmac.New(sha256.New, []byte("whsec_from_source"))
+	mac.Write([]byte(body))
+	webhook := func() int {
+		req := httptest.NewRequest(http.MethodPost, "http://wh-app.localhost:8080/webhooks/github", strings.NewReader(body))
+		req.Header.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	connector := func() int {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/__easier/connectors/corp-api/v1/items", nil)
+		req.Header.Set("X-Easier-Connector-Token", "con-secret-123")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	if code := webhook(); code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when webhook secrets cannot be fetched, got %d", code)
+	}
+	if code := connector(); code != http.StatusServiceUnavailable || upstreamHits != 0 {
+		t.Fatalf("expected 503 and no upstream call when connector secrets cannot be fetched, got %d hits=%d", code, upstreamHits)
+	}
+
+	secrets.mu.Lock()
+	secrets.err = nil
+	secrets.app = map[string]string{"GITHUB_SECRET": "whsec_from_source"}
+	secrets.connectors = map[string]string{"corp-api": "tok_from_source"}
+	secrets.mu.Unlock()
+
+	if code := webhook(); code != http.StatusOK {
+		t.Fatalf("expected 200 with secret from the source, got %d", code)
+	}
+	if code := connector(); code != http.StatusOK || seenAuth != "Bearer tok_from_source" {
+		t.Fatalf("expected injected auth from the source, got %d auth=%q", code, seenAuth)
 	}
 }

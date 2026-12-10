@@ -116,9 +116,18 @@ func (s *EnvState) clone() *EnvState {
 	return c
 }
 
+// SecretsInvalidator drops cached control documents when sync events say they
+// may have changed. Implemented by docs.Cache; defined here to avoid an import.
+type SecretsInvalidator interface {
+	InvalidateApp(appID string)
+	InvalidateConnectors()
+	InvalidateAll()
+}
+
 type Store struct {
-	mu  sync.Mutex
-	ptr atomic.Pointer[EnvState]
+	mu          sync.Mutex
+	ptr         atomic.Pointer[EnvState]
+	invalidator SecretsInvalidator
 }
 
 func NewStore() *Store {
@@ -127,11 +136,27 @@ func NewStore() *Store {
 	return s
 }
 
+// SetSecretsInvalidator registers the cache to notify on snapshot,
+// app.secrets, route.delete and connector.upsert events.
+func (s *Store) SetSecretsInvalidator(inv SecretsInvalidator) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.invalidator = inv
+}
+
 func (s *Store) Load() *EnvState {
 	return s.ptr.Load()
 }
 
+// ApplySnapshot replaces the whole state. Events may have been missed while
+// disconnected, so every cached control document is invalidated too.
 func (s *Store) ApplySnapshot(snap Snapshot) {
+	if inv := s.applySnapshot(snap); inv != nil {
+		inv.InvalidateAll()
+	}
+}
+
+func (s *Store) applySnapshot(snap Snapshot) SecretsInvalidator {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -151,6 +176,7 @@ func (s *Store) ApplySnapshot(snap Snapshot) {
 		next.RevokedUsers[uid] = ver
 	}
 	s.ptr.Store(next)
+	return s.invalidator
 }
 
 // ApplyEvent decodes a control-plane sync event and applies it atomically.
@@ -165,63 +191,78 @@ func (s *Store) ApplyEvent(eventType string, raw json.RawMessage) error {
 		return nil
 	}
 
-	mutate, err := decodeEvent(eventType, raw)
-	if err != nil || mutate == nil {
+	ev, err := decodeEvent(eventType, raw)
+	if err != nil {
 		return err
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	next := s.ptr.Load().clone()
-	mutate(next)
-	s.ptr.Store(next)
+	if ev.mutate != nil {
+		next := s.ptr.Load().clone()
+		ev.mutate(next)
+		s.ptr.Store(next)
+	}
+	inv := s.invalidator
+	s.mu.Unlock()
+
+	if ev.invalidate != nil && inv != nil {
+		ev.invalidate(inv)
+	}
 	return nil
 }
 
-// decodeEvent parses an incremental event payload and returns the mutation to
-// apply to a cloned EnvState, or nil for unknown event types.
-func decodeEvent(eventType string, raw json.RawMessage) (func(*EnvState), error) {
+type decodedEvent struct {
+	mutate     func(*EnvState)
+	invalidate func(SecretsInvalidator)
+}
+
+// decodeEvent parses an incremental event payload into the mutation to apply
+// to a cloned EnvState and/or the cached documents to invalidate. Both are nil
+// for unknown event types.
+func decodeEvent(eventType string, raw json.RawMessage) (decodedEvent, error) {
 	switch eventType {
 	case "route.upsert":
 		var payload struct {
 			Route RouteRecord `json:"route"`
 		}
 		if err := json.Unmarshal(raw, &payload); err != nil {
-			return nil, err
+			return decodedEvent{}, err
 		}
-		return func(next *EnvState) {
+		return decodedEvent{mutate: func(next *EnvState) {
 			if prev, ok := next.RoutesByID[payload.Route.AppID]; ok {
 				delete(next.RoutesByHost, strings.ToLower(prev.Hostname))
 			}
 			next.RoutesByHost[strings.ToLower(payload.Route.Hostname)] = payload.Route
 			next.RoutesByID[payload.Route.AppID] = payload.Route
-		}, nil
+		}}, nil
 
 	case "route.delete":
 		var payload struct {
 			AppID string `json:"app_id"`
 		}
 		if err := json.Unmarshal(raw, &payload); err != nil {
-			return nil, err
+			return decodedEvent{}, err
 		}
-		return func(next *EnvState) {
+		return decodedEvent{mutate: func(next *EnvState) {
 			if prev, ok := next.RoutesByID[payload.AppID]; ok {
 				delete(next.RoutesByHost, strings.ToLower(prev.Hostname))
 				delete(next.RoutesByID, payload.AppID)
 				delete(next.ACLsByApp, payload.AppID)
 			}
-		}, nil
+		}, invalidate: func(inv SecretsInvalidator) {
+			inv.InvalidateApp(payload.AppID)
+		}}, nil
 
 	case "acl.upsert":
 		var payload struct {
 			ACL ACLRecord `json:"acl"`
 		}
 		if err := json.Unmarshal(raw, &payload); err != nil {
-			return nil, err
+			return decodedEvent{}, err
 		}
-		return func(next *EnvState) {
+		return decodedEvent{mutate: func(next *EnvState) {
 			next.ACLsByApp[payload.ACL.AppID] = payload.ACL
-		}, nil
+		}}, nil
 
 	case "app.state":
 		var payload struct {
@@ -229,15 +270,15 @@ func decodeEvent(eventType string, raw json.RawMessage) (func(*EnvState), error)
 			State string `json:"state"`
 		}
 		if err := json.Unmarshal(raw, &payload); err != nil {
-			return nil, err
+			return decodedEvent{}, err
 		}
-		return func(next *EnvState) {
+		return decodedEvent{mutate: func(next *EnvState) {
 			if r, ok := next.RoutesByID[payload.AppID]; ok {
 				r.State = payload.State
 				next.RoutesByID[payload.AppID] = r
 				next.RoutesByHost[strings.ToLower(r.Hostname)] = r
 			}
-		}, nil
+		}}, nil
 
 	case "user.revoked":
 		var payload struct {
@@ -245,24 +286,37 @@ func decodeEvent(eventType string, raw json.RawMessage) (func(*EnvState), error)
 			MinSessionVer int64  `json:"min_session_ver"`
 		}
 		if err := json.Unmarshal(raw, &payload); err != nil {
-			return nil, err
+			return decodedEvent{}, err
 		}
-		return func(next *EnvState) {
+		return decodedEvent{mutate: func(next *EnvState) {
 			next.RevokedUsers[payload.UserID] = payload.MinSessionVer
-		}, nil
+		}}, nil
 
 	case "connector.upsert":
 		var payload struct {
 			Connector ConnectorRecord `json:"connector"`
 		}
 		if err := json.Unmarshal(raw, &payload); err != nil {
-			return nil, err
+			return decodedEvent{}, err
 		}
-		return func(next *EnvState) {
+		return decodedEvent{mutate: func(next *EnvState) {
 			next.Connectors[payload.Connector.Name] = payload.Connector
-		}, nil
+		}, invalidate: func(inv SecretsInvalidator) {
+			inv.InvalidateConnectors()
+		}}, nil
+
+	case "app.secrets":
+		var payload struct {
+			AppID string `json:"app_id"`
+		}
+		if err := json.Unmarshal(raw, &payload); err != nil {
+			return decodedEvent{}, err
+		}
+		return decodedEvent{invalidate: func(inv SecretsInvalidator) {
+			inv.InvalidateApp(payload.AppID)
+		}}, nil
 	}
-	return nil, nil
+	return decodedEvent{}, nil
 }
 
 func (s *Store) ConnectorByName(name string) (ConnectorRecord, bool) {

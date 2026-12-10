@@ -178,6 +178,11 @@ export const IapSyncEvent = Schema.Union(
     type: Schema.Literal("connector.upsert"),
     connector: IapConnectorRecord,
   }),
+  // The app's secrets/runtime config changed; the data plane drops any cached copy.
+  Schema.Struct({
+    type: Schema.Literal("app.secrets"),
+    app_id: Schema.String,
+  }),
 );
 export type IapSyncEvent = typeof IapSyncEvent.Type;
 

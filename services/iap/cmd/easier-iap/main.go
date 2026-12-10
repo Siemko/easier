@@ -13,6 +13,7 @@ import (
 	"time"
 
 	iapcrypto "github.com/Siemko/easier/services/iap/internal/crypto"
+	"github.com/Siemko/easier/services/iap/internal/docs"
 	"github.com/Siemko/easier/services/iap/internal/proxy"
 	"github.com/Siemko/easier/services/iap/internal/state"
 	iapsync "github.com/Siemko/easier/services/iap/internal/sync"
@@ -83,6 +84,14 @@ func main() {
 	}
 
 	st := state.NewStore()
+	// Production: the control plane is a separate task, so its documents are shared via S3.
+	var secrets docs.Source = docs.NewFileSource(storageDir)
+	if s3Client != nil {
+		cache := docs.NewCache(docs.NewS3Source(s3Client, s3Bucket), docs.DefaultTTL)
+		st.SetSecretsInvalidator(cache)
+		secrets = cache
+	}
+
 	kr, err := iapcrypto.NewKeyring(masterSecret)
 	if err != nil {
 		log.Fatal(err)
@@ -106,6 +115,7 @@ func main() {
 		StorageDir:        storageDir,
 		S3Bucket:          s3Bucket,
 		S3Client:          s3Client,
+		Secrets:           secrets,
 		LambdaClient:      lambdaClient,
 		CronSecret:        cronSecret,
 		ConnectorSecret:   connectorSecret,

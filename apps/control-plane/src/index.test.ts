@@ -1,8 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { GetObjectCommand, PutObjectCommand } from "@aws-sdk/client-s3";
+import type { IapSyncEvent } from "@easier/schema";
 import { createControlPlaneHandler, ControlPlaneStore, IapSseHub } from "./index.ts";
+import { ControlDocs } from "./store/index.ts";
 
 async function makeTestHarness() {
   process.env["EASIER_DEV_AUTH"] = "true";
@@ -435,6 +438,82 @@ describe("@easier/control-plane", () => {
       expect(form.status).toBe(400);
     } finally {
       cleanup();
+    }
+  });
+
+  test("secrets and config writes reach the control documents and notify the app's environment", async () => {
+    const { store, sse, handle, cleanup } = await makeTestHarness();
+    const events: Array<{ event: IapSyncEvent; envId: string }> = [];
+    const broadcast = sse.broadcast.bind(sse);
+    sse.broadcast = (event, envId) => {
+      events.push({ event, envId });
+      broadcast(event, envId);
+    };
+    try {
+      const token = await loginAs(handle, "alice@acme.com");
+      const created = await handle(api(token, "POST", "/v1/apps", { name: "secretive" }));
+      const { app } = (await created.json()) as { app: { id: string } };
+      const envId = (await store.apps.getById(app.id))!.env_id;
+
+      const res = await handle(api(token, "POST", `/v1/apps/${app.id}/secrets`, { secrets: { GITHUB_SECRET: "s1" } }));
+      expect(res.status).toBe(200);
+      expect(await store.documents.read(ControlDocs.appSecrets(app.id))).toEqual({ GITHUB_SECRET: "s1" });
+      expect(events).toContainEqual({ event: { type: "app.secrets", app_id: app.id }, envId });
+
+      events.length = 0;
+      const refused = await handle(api(token, "PUT", `/v1/apps/${app.id}/config`, { vars: { GREETING: "hi" } }));
+      expect(refused.status).toBe(403); // no schema: keys default to sensitive
+      expect(events).toEqual([]);
+
+      const greeting = { key: "GREETING", type: "string", sensitive: false, required: false, buildArg: false };
+      const schema = { defaultSensitive: true, defaultRequired: false, entries: [greeting] };
+      await store.db.run("UPDATE apps SET env_schema_json = ? WHERE id = ?", JSON.stringify(schema), app.id);
+      const cfg = await handle(api(token, "PUT", `/v1/apps/${app.id}/config`, { vars: { GREETING: "hi" } }));
+      expect(cfg.status).toBe(200);
+      expect(await store.documents.read(ControlDocs.appConfig(app.id))).toEqual({ GREETING: "hi" });
+      expect(events).toEqual([{ event: { type: "app.secrets", app_id: app.id }, envId }]);
+      events.length = 0;
+
+      const conn = await handle(
+        api(token, "POST", "/v1/connectors", { name: "corp", target_base_url: "https://api.example.com", secret_value: "t" }),
+      );
+      expect(conn.status).toBe(201);
+      expect(await store.documents.read(ControlDocs.connectorSecrets())).toEqual({ corp: "t" });
+      expect(events.map((e) => e.event.type)).toEqual(["connector.upsert"]);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("with an S3 bucket configured, control documents go to S3 under control/", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "easier-cp-s3-test-"));
+    const objects = new Map<string, string>();
+    const s3Client = {
+      async send(command: GetObjectCommand | PutObjectCommand): Promise<unknown> {
+        const key = `${command.input.Bucket}/${command.input.Key}`;
+        if (command instanceof PutObjectCommand) {
+          objects.set(key, String(command.input.Body));
+          return {};
+        }
+        const body = objects.get(key);
+        if (body === undefined) throw Object.assign(new Error("missing"), { name: "NoSuchKey" });
+        return { ETag: '"1"', Body: { transformToString: async () => body } };
+      },
+    };
+    try {
+      const store = await ControlPlaneStore.open({
+        dbPath: ":memory:",
+        storageDir: join(dir, "storage"),
+        s3Bucket: "env-data",
+        s3Client,
+      });
+      const alice = await store.users.upsert("alice@acme.com");
+      const { app } = await store.apps.createOrGet(alice, "s3-secrets");
+      await store.appConfig.setSecrets(app, alice, { TOKEN: "x" });
+      expect(JSON.parse(objects.get(`env-data/control/apps/${app.id}/secrets.json`)!)).toEqual({ TOKEN: "x" });
+      expect(existsSync(join(dir, "storage", "apps", app.id, "secrets.json"))).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 

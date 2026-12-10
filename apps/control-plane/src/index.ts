@@ -14,6 +14,7 @@ if (import.meta.main) {
   const webOrigin = process.env["WEB_ORIGIN"] ?? "http://localhost:3000";
   const devDir = resolve(process.env["EASIER_DEV_DIR"] ?? join(process.cwd(), "../../.easier-dev"));
   const appDomain = process.env["EASIER_APP_DOMAIN"] ?? "localhost";
+  const s3Bucket = process.env["EASIER_S3_BUCKET"] || undefined;
 
   const store = await ControlPlaneStore.open({
     dbPath: join(devDir, "control-plane.db"),
@@ -21,6 +22,7 @@ if (import.meta.main) {
     storageDir: join(devDir, "storage"),
     appDomain,
     defaultEnvId: process.env["EASIER_DEFAULT_ENV_ID"] ?? "local",
+    s3Bucket,
   });
   const sse = new IapSseHub();
   const handler = createControlPlaneHandler(store, sse, { iapPort, webOrigin });
@@ -32,6 +34,6 @@ if (import.meta.main) {
     maxRequestBodySize: LIMITS.serverRequestBytes,
   });
   console.log(
-    `easier control-plane listening on http://localhost:${port} (db=${store.db.kind}, storage=${store.storageDir})`,
+    `easier control-plane listening on http://localhost:${port} (db=${store.db.kind}, storage=${store.storageDir}, control_docs=${s3Bucket ? `s3://${s3Bucket}/control` : "fs"})`,
   );
 }

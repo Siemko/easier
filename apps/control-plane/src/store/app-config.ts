@@ -1,10 +1,9 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
 import type { ParsedEnvSchema } from "@easier/varlock-bridge";
 import type { DbAdapter } from "../db/adapter.ts";
 import { DomainError } from "../errors.ts";
 import type { Apps } from "./apps.ts";
 import type { AuditLog } from "./audit.ts";
+import { ControlDocs, type ControlDocuments } from "./documents.ts";
 import { parseJsonOr, type AppRecord, type UserRecord } from "./records.ts";
 
 export class AppConfig {
@@ -12,7 +11,7 @@ export class AppConfig {
     private readonly db: DbAdapter,
     private readonly apps: Apps,
     private readonly audit: AuditLog,
-    private readonly storageDir: string,
+    private readonly documents: ControlDocuments,
   ) {}
 
   envSchemaSummary(app: AppRecord) {
@@ -94,7 +93,8 @@ export class AppConfig {
       JSON.stringify([...keysSet]),
       app.id,
     );
-    this.writeRuntimeConfig((await this.apps.getById(app.id))!);
+    // An explicit config change must not report success if the runtime never sees it (deploys stay best-effort).
+    await this.writeRuntimeConfigOrThrow((await this.apps.getById(app.id))!);
 
     const updatedKeys = Object.keys(vars);
     await this.audit.record(
@@ -109,17 +109,7 @@ export class AppConfig {
   }
 
   async setSecrets(app: AppRecord, actor: UserRecord, secrets: Record<string, string>): Promise<readonly string[]> {
-    const secretsPath = join(this.storageDir, "apps", app.id, "secrets.json");
-    mkdirSync(dirname(secretsPath), { recursive: true });
-    let existing: Record<string, string> = {};
-    if (existsSync(secretsPath)) {
-      try {
-        existing = JSON.parse(readFileSync(secretsPath, "utf8")) as Record<string, string>;
-      } catch {
-        existing = {};
-      }
-    }
-    writeFileSync(secretsPath, JSON.stringify({ ...existing, ...secrets }, null, 2), { mode: 0o600 });
+    await this.documents.update(ControlDocs.appSecrets(app.id), (current) => ({ ...current, ...secrets }));
 
     const keysSet = new Set<string>([...parseJsonOr<string[]>(app.env_keys_set_json, []), ...Object.keys(secrets)]);
     await this.db.run("UPDATE apps SET env_keys_set_json = ? WHERE id = ?", JSON.stringify([...keysSet]), app.id);
@@ -137,22 +127,20 @@ export class AppConfig {
   }
 
   /** Best-effort: a failed write is logged, never thrown. */
-  writeRuntimeConfig(app: AppRecord): void {
+  async writeRuntimeConfig(app: AppRecord): Promise<void> {
     try {
-      this.writeRuntimeConfigOrThrow(app);
+      await this.writeRuntimeConfigOrThrow(app);
     } catch (err) {
       console.error(`[store] failed writing runtime config for ${app.id}:`, err);
     }
   }
 
-  /** Effective non-sensitive config (schema defaults + overrides) for the local runtime, read by the IAP. */
-  private writeRuntimeConfigOrThrow(app: AppRecord): void {
+  /** Effective non-sensitive config (schema defaults + overrides) for the app runtime, read by the IAP. */
+  private async writeRuntimeConfigOrThrow(app: AppRecord): Promise<void> {
     const config: Record<string, string> = {};
     for (const entry of this.envSchemaSummary(app).entries) {
       if (!entry.sensitive && entry.value !== undefined) config[entry.key] = String(entry.value);
     }
-    const path = join(this.storageDir, "apps", app.id, "config.json");
-    mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, JSON.stringify(config, null, 2), { mode: 0o600 });
+    await this.documents.write(ControlDocs.appConfig(app.id), config);
   }
 }

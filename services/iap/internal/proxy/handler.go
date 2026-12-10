@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -25,6 +26,7 @@ import (
 	"time"
 
 	iapcrypto "github.com/Siemko/easier/services/iap/internal/crypto"
+	"github.com/Siemko/easier/services/iap/internal/docs"
 	iapruntime "github.com/Siemko/easier/services/iap/internal/runtime"
 	"github.com/Siemko/easier/services/iap/internal/state"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -37,6 +39,7 @@ type Config struct {
 	StorageDir        string
 	S3Bucket          string
 	S3Client          *s3.Client
+	Secrets           docs.Source
 	LambdaClient      iapruntime.LambdaInvoker
 	CronSecret        string
 	ConnectorSecret   string
@@ -67,13 +70,17 @@ type Server struct {
 
 // NewServer builds the IAP handler. An empty CronSecret or ConnectorSecret
 // disables the corresponding gate (all requests rejected); main.go is
-// responsible for supplying dev defaults.
+// responsible for supplying dev defaults. A nil Secrets source reads the
+// control documents from files under StorageDir.
 func NewServer(cfg Config, store *state.Store, keyring *iapcrypto.Keyring) *Server {
 	if cfg.EnvID == "" {
 		cfg.EnvID = "local"
 	}
 	if cfg.HTTPClient == nil {
 		cfg.HTTPClient = &http.Client{Timeout: 5 * time.Second}
+	}
+	if cfg.Secrets == nil {
+		cfg.Secrets = docs.NewFileSource(cfg.StorageDir)
 	}
 	return &Server{
 		cfg:                cfg,
@@ -206,6 +213,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 2. Proxy-layer Webhook Gate (RFC-002 §7 — verifies HMAC/Slack BEFORE waking app compute!)
 	if whRule, matched := matchWebhook(route.Webhooks, r.Method, cleanPath); matched {
 		if err := s.verifyWebhook(r, route.AppID, whRule); err != nil {
+			if errors.Is(err, errSecretsUnavailable) {
+				http.Error(w, "webhook verification temporarily unavailable", http.StatusServiceUnavailable)
+				return
+			}
 			http.Error(w, "webhook verification failed", http.StatusUnauthorized)
 			return
 		}
@@ -343,18 +354,7 @@ func matchCron(rules []state.CronRule, path string) (state.CronRule, bool) {
 	return state.CronRule{}, false
 }
 
-func (s *Server) readAppSecret(appID, key string) (string, bool) {
-	raw, err := os.ReadFile(filepath.Join(s.cfg.StorageDir, "apps", appID, "secrets.json"))
-	if err != nil {
-		return "", false
-	}
-	var m map[string]string
-	if err := json.Unmarshal(raw, &m); err != nil {
-		return "", false
-	}
-	v, ok := m[key]
-	return v, ok && v != ""
-}
+var errSecretsUnavailable = errors.New("secrets unavailable")
 
 func (s *Server) verifyWebhook(r *http.Request, appID string, rule state.WebhookRule) error {
 	if rule.Verify == nil {
@@ -370,8 +370,13 @@ func (s *Server) verifyWebhook(r *http.Request, appID string, rule state.Webhook
 	}
 	r.Body = io.NopCloser(bytes.NewReader(body))
 
-	secret, ok := s.readAppSecret(appID, rule.Verify.SecretEnv)
-	if !ok {
+	secrets, err := s.cfg.Secrets.AppSecrets(r.Context(), appID)
+	if err != nil {
+		log.Printf("[iap] webhook secrets for app %s unavailable: %v", appID, err)
+		return errSecretsUnavailable
+	}
+	secret := secrets[rule.Verify.SecretEnv]
+	if secret == "" {
 		return fmt.Errorf("secret %s not configured", rule.Verify.SecretEnv)
 	}
 
@@ -460,19 +465,6 @@ func abs64(v int64) int64 {
 		return -v
 	}
 	return v
-}
-
-func (s *Server) readConnectorSecret(name string) (string, bool) {
-	raw, err := os.ReadFile(filepath.Join(s.cfg.StorageDir, "_control", "connector-secrets.json"))
-	if err != nil {
-		return "", false
-	}
-	var m map[string]string
-	if err := json.Unmarshal(raw, &m); err != nil {
-		return "", false
-	}
-	v, ok := m[name]
-	return v, ok && v != ""
 }
 
 var (
@@ -594,6 +586,14 @@ func (s *Server) handleConnectorProxy(w http.ResponseWriter, r *http.Request, co
 		return
 	}
 
+	connectorSecrets, err := s.cfg.Secrets.ConnectorSecrets(r.Context())
+	if err != nil {
+		log.Printf("[iap] connector secrets unavailable (connector %s): %v", name, err)
+		http.Error(w, "connector credentials unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	secret := connectorSecrets[name]
+
 	// ReverseProxy never follows upstream redirects; they are relayed to the caller.
 	rp := &httputil.ReverseProxy{
 		Transport: s.connectorTransport,
@@ -609,7 +609,7 @@ func (s *Server) handleConnectorProxy(w http.ResponseWriter, r *http.Request, co
 			req.Header["X-Forwarded-For"] = nil
 			req.Header.Del("X-Forwarded-Host")
 			req.Header.Del("X-Forwarded-Proto")
-			if secret, ok := s.readConnectorSecret(name); ok {
+			if secret != "" {
 				hdrName := con.AuthHeaderName
 				if hdrName == "" {
 					hdrName = "Authorization"

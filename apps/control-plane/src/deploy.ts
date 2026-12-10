@@ -177,6 +177,8 @@ export function createDeployPipeline(store: ControlPlaneStore, sse: IapSseHub): 
 
       sse.broadcast({ type: "route.upsert", route: store.dataplane.routeRecord(updated) }, updated.env_id);
       sse.broadcast({ type: "acl.upsert", acl: await store.dataplane.aclRecord(updated) }, updated.env_id);
+      // Activation rewrote the runtime config from the release's env schema.
+      sse.broadcast({ type: "app.secrets", app_id: updated.id }, updated.env_id);
       return { app: updated, release };
     },
   };

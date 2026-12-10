@@ -78,6 +78,7 @@ export function registerDeployRoutes(router: AppRouter, ctx: AppContext): void {
     const releaseId = typeof body?.release_id === "string" ? body.release_id : undefined;
     const { app: updated, release } = await store.releases.rollback(app, session.user, session.actorType, releaseId);
     sse.broadcast({ type: "route.upsert", route: store.dataplane.routeRecord(updated) }, updated.env_id);
+    sse.broadcast({ type: "app.secrets", app_id: updated.id }, updated.env_id);
     return jsonResponse({ app: { ...updated, url: ctx.appUrl(updated.hostname) }, release });
   });
 

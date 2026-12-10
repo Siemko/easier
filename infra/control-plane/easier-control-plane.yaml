@@ -136,6 +136,10 @@ Resources:
       HealthCheckPath: /healthz
       HealthCheckIntervalSeconds: 15
       HealthyThresholdCount: 2
+      TargetGroupAttributes:
+        # Long-lived IAP sync streams would otherwise pin a draining task for the 300s default.
+        - Key: deregistration_delay.timeout_seconds
+          Value: "30"
 
   CpHttpListener:
     Type: AWS::ElasticLoadBalancingV2::Listener

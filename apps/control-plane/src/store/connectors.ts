@@ -1,7 +1,6 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
 import type { DbAdapter } from "../db/adapter.ts";
 import { DomainError } from "../errors.ts";
+import { ControlDocs, type ControlDocuments } from "./documents.ts";
 import { parseJsonOr, slugify, type ConnectorRecord } from "./records.ts";
 
 function mapConnectorRow(r: Record<string, unknown>): ConnectorRecord {
@@ -24,7 +23,7 @@ function mapConnectorRow(r: Record<string, unknown>): ConnectorRecord {
 export class Connectors {
   constructor(
     private readonly db: DbAdapter,
-    private readonly options: { readonly storageDir: string; readonly defaultEnvId: string },
+    private readonly options: { readonly documents: ControlDocuments; readonly defaultEnvId: string },
   ) {}
 
   async list(ownerUserId?: string): Promise<readonly ConnectorRecord[]> {
@@ -93,19 +92,12 @@ export class Connectors {
       now,
     );
 
-    if (input.secret_value) {
-      const secretsPath = join(this.options.storageDir, "_control", "connector-secrets.json");
-      mkdirSync(dirname(secretsPath), { recursive: true });
-      let existing: Record<string, string> = {};
-      if (existsSync(secretsPath)) {
-        try {
-          existing = JSON.parse(readFileSync(secretsPath, "utf8")) as Record<string, string>;
-        } catch {
-          existing = {};
-        }
-      }
-      existing[name] = input.secret_value;
-      writeFileSync(secretsPath, JSON.stringify(existing, null, 2), { mode: 0o600 });
+    const secretValue = input.secret_value;
+    if (secretValue) {
+      await this.options.documents.update(ControlDocs.connectorSecrets(), (current) => ({
+        ...current,
+        [name]: secretValue,
+      }));
     }
 
     return (await this.get(name))!;

@@ -35,5 +35,9 @@ describe("@easier/schema", () => {
     });
 
     expect(evt.type).toBe("app.state");
+    expect(Schema.decodeUnknownSync(IapSyncEvent)({ type: "app.secrets", app_id: "app_1" })).toEqual({
+      type: "app.secrets",
+      app_id: "app_1",
+    });
   });
 });

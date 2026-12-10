@@ -1,4 +1,5 @@
 import { mkdirSync } from "node:fs";
+import { S3Client } from "@aws-sdk/client-s3";
 import { PostgresAdapter, SqliteAdapter, type DbAdapter } from "../db/adapter.ts";
 import { migrate } from "../db/migrate.ts";
 import { AppConfig } from "./app-config.ts";
@@ -7,6 +8,7 @@ import { Approvals } from "./approvals.ts";
 import { AuditLog } from "./audit.ts";
 import { Connectors } from "./connectors.ts";
 import { DataPlane } from "./dataplane.ts";
+import { FsControlDocuments, S3ControlDocuments, type ControlDocuments, type S3Sender } from "./documents.ts";
 import { Environments } from "./environments.ts";
 import { IntegrationRequests } from "./integrations.ts";
 import { Releases } from "./releases.ts";
@@ -15,6 +17,7 @@ import { Users } from "./users.ts";
 
 export { DomainError } from "../errors.ts";
 export type { AppWithRole } from "./apps.ts";
+export { ControlDocs, type ControlDocument, type ControlDocuments } from "./documents.ts";
 export { DYNAMIC_ENTRYPOINTS, isDynamicRelease } from "./releases.ts";
 export {
   makeId,
@@ -35,6 +38,10 @@ export interface ControlPlaneStoreOptions {
   readonly storageDir: string;
   readonly appDomain?: string;
   readonly defaultEnvId?: string;
+  /** When set, control documents (app secrets/config, connector secrets) live in this bucket instead of `storageDir`. */
+  readonly s3Bucket?: string;
+  /** Overrides the S3 client used for `s3Bucket` (tests). */
+  readonly s3Client?: S3Sender;
 }
 
 /** Composition root: owns the database connection and wires the domain modules together. */
@@ -50,6 +57,7 @@ export class ControlPlaneStore {
   readonly environments: Environments;
   readonly integrations: IntegrationRequests;
   readonly dataplane: DataPlane;
+  readonly documents: ControlDocuments;
 
   /** Opens the database (Postgres when `databaseUrl` is a postgres URL, SQLite otherwise) and runs migrations. */
   static async open(options: ControlPlaneStoreOptions): Promise<ControlPlaneStore> {
@@ -60,7 +68,18 @@ export class ControlPlaneStore {
         : new SqliteAdapter(options.dbPath);
     const defaultEnvId = options.defaultEnvId ?? "local";
     await migrate(db, { defaultEnvId });
-    return new ControlPlaneStore(db, options.storageDir, options.appDomain ?? "localhost", defaultEnvId);
+    const documents = options.s3Bucket
+      ? new S3ControlDocuments(
+          options.s3Client ??
+            new S3Client({
+              region: process.env["AWS_REGION"] ?? "eu-west-1",
+              // The SDK has no default timeout; a hung call would block that document's update queue forever.
+              requestHandler: { connectionTimeout: 3_000, requestTimeout: 10_000 },
+            }),
+          options.s3Bucket,
+        )
+      : new FsControlDocuments(options.storageDir);
+    return new ControlPlaneStore(db, options.storageDir, options.appDomain ?? "localhost", defaultEnvId, documents);
   }
 
   private constructor(
@@ -68,15 +87,17 @@ export class ControlPlaneStore {
     readonly storageDir: string,
     readonly appDomain: string,
     readonly defaultEnvId: string,
+    documents: ControlDocuments,
   ) {
+    this.documents = documents;
     this.users = new Users(db);
     this.sessions = new Sessions(db, this.users);
     this.audit = new AuditLog(db, storageDir);
     this.apps = new Apps(db, this.audit, { appDomain, defaultEnvId });
-    this.appConfig = new AppConfig(db, this.apps, this.audit, storageDir);
+    this.appConfig = new AppConfig(db, this.apps, this.audit, documents);
     this.releases = new Releases(db, this.apps, this.appConfig, this.audit, storageDir);
     this.approvals = new Approvals(db, this.apps, this.audit);
-    this.connectors = new Connectors(db, { storageDir, defaultEnvId });
+    this.connectors = new Connectors(db, { documents, defaultEnvId });
     this.environments = new Environments(db);
     this.integrations = new IntegrationRequests(db);
     this.dataplane = new DataPlane(db, this.apps, this.connectors);

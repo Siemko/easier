@@ -7,9 +7,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	gosync "sync"
 	"testing"
 	"time"
 
+	"github.com/Siemko/easier/services/iap/internal/docs"
 	"github.com/Siemko/easier/services/iap/internal/state"
 )
 
@@ -95,5 +97,70 @@ func TestRunLoopResetsBackoffAfterSuccessfulConnection(t *testing.T) {
 	}
 	if !reflect.DeepEqual(waits, want) {
 		t.Fatalf("backoff sequence = %v, want %v", waits, want)
+	}
+}
+
+type countingSource struct {
+	mu         gosync.Mutex
+	app        map[string]int
+	connectors int
+}
+
+func (c *countingSource) AppSecrets(_ context.Context, appID string) (map[string]string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.app[appID]++
+	return map[string]string{"K": fmt.Sprint(c.app[appID])}, nil
+}
+
+func (c *countingSource) ConnectorSecrets(context.Context) (map[string]string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.connectors++
+	return map[string]string{"gh": fmt.Sprint(c.connectors)}, nil
+}
+
+func TestStreamedEventsInvalidateSecretsCache(t *testing.T) {
+	ctx := context.Background()
+	src := &countingSource{app: map[string]int{}}
+	cache := docs.NewCache(src, time.Hour)
+	store := state.NewStore()
+	store.SetSecretsInvalidator(cache)
+
+	// Warm the cache, then stream events that must drop the cached copies.
+	if _, err := cache.AppSecrets(ctx, "app_1"); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = cache.AppSecrets(ctx, "app_2")
+	_, _ = cache.ConnectorSecrets(ctx)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "event: app.secrets\n")
+		fmt.Fprint(w, `data: {"type":"app.secrets","app_id":"app_1"}`+"\n\n")
+		fmt.Fprint(w, "event: connector.upsert\n")
+		fmt.Fprint(w, `data: {"type":"connector.upsert","connector":{"name":"gh","target_base_url":"https://api.github.com"}}`+"\n\n")
+	}))
+	defer srv.Close()
+	if _, err := streamOnce(ctx, srv.URL, "env_1", "", store); err != nil {
+		t.Fatal(err)
+	}
+
+	if m, _ := cache.AppSecrets(ctx, "app_1"); m["K"] != "2" {
+		t.Fatalf("app.secrets should force a refetch of app_1, got %v", m)
+	}
+	if m, _ := cache.AppSecrets(ctx, "app_2"); m["K"] != "1" {
+		t.Fatalf("app_2 should still be cached, got %v", m)
+	}
+	if m, _ := cache.ConnectorSecrets(ctx); m["gh"] != "2" {
+		t.Fatalf("connector.upsert should force a refetch of connector secrets, got %v", m)
+	}
+
+	// A (re)connect snapshot may follow missed events: everything is refetched.
+	if err := store.ApplyEvent("snapshot", []byte(`{"env_id":"env_1","routes":[],"acls":[],"revoked_users":{}}`)); err != nil {
+		t.Fatal(err)
+	}
+	if m, _ := cache.AppSecrets(ctx, "app_2"); m["K"] != "2" {
+		t.Fatalf("snapshot should invalidate app_2, got %v", m)
 	}
 }

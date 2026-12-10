@@ -8,7 +8,7 @@ import { jsonResponse } from "../http/respond.ts";
 
 /** Per-app configuration, secrets, logs and the read-only SQLite inspector. */
 export function registerAppDataRoutes(router: AppRouter, ctx: AppContext): void {
-  const { store, config } = ctx;
+  const { store, sse, config } = ctx;
   const appDbPath = (appId: string) => join(store.storageDir, "apps", appId, "data", "app.db");
 
   router.get("/v1/apps/:id/env-schema", "session", async ({ params, session }) => {
@@ -27,6 +27,7 @@ export function registerAppDataRoutes(router: AppRouter, ctx: AppContext): void 
     }
     try {
       const result = await store.appConfig.setNonSensitive(app, session.user, session.actorType, vars);
+      sse.broadcast({ type: "app.secrets", app_id: app.id }, app.env_id);
       return jsonResponse({ ok: true, updated_keys: result.updatedKeys });
     } catch (err) {
       if (err instanceof DomainError && err.code === "sensitive_keys_require_human_channel") {
@@ -60,6 +61,7 @@ export function registerAppDataRoutes(router: AppRouter, ctx: AppContext): void 
       return jsonResponse({ error: "secrets map of strings required" }, 400);
     }
     const updatedKeys = await store.appConfig.setSecrets(app, session.user, secrets);
+    sse.broadcast({ type: "app.secrets", app_id: app.id }, app.env_id);
     return jsonResponse({ ok: true, updated_keys: updatedKeys });
   });
 

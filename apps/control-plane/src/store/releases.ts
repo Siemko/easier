@@ -162,7 +162,7 @@ export class Releases {
       app.id,
     );
     const updated = (await this.apps.getById(app.id))!;
-    this.appConfig.writeRuntimeConfig(updated);
+    await this.appConfig.writeRuntimeConfig(updated);
 
     const tier = updated.runtime_tier;
     await this.audit.record(

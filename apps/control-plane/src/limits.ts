@@ -17,6 +17,8 @@ export const LIMITS = {
   releaseBytes: 50 * MiB,
   /** Number of files in a release. */
   releaseFiles: 5_000,
+  /** Serialized size of a shared control document (secrets, config); must match the IAP's maxDocumentBytes. */
+  controlDocumentBytes: 1 * MiB,
   /** Hard cap enforced by Bun.serve before any handler runs; must exceed every per-route limit. */
   serverRequestBytes: 26 * MiB,
 } as const;

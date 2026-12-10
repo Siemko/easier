@@ -73,3 +73,40 @@ func TestApplyEventSnapshotAndIncrementalUpdates(t *testing.T) {
 	}
 	mustApply(t, s, "some.future.event", `{}`)
 }
+
+type recordingInvalidator struct {
+	calls []string
+}
+
+func (r *recordingInvalidator) InvalidateApp(appID string) { r.calls = append(r.calls, "app:"+appID) }
+func (r *recordingInvalidator) InvalidateConnectors()      { r.calls = append(r.calls, "connectors") }
+func (r *recordingInvalidator) InvalidateAll()             { r.calls = append(r.calls, "all") }
+
+func TestSyncEventsInvalidateCachedSecrets(t *testing.T) {
+	s := NewStore()
+	inv := &recordingInvalidator{}
+	s.SetSecretsInvalidator(inv)
+
+	mustApply(t, s, "snapshot", `{"env_id":"local","routes":[{"app_id":"app_1","hostname":"one.example.com","state":"active"}],"acls":[],"revoked_users":{}}`)
+	before := s.Load()
+	mustApply(t, s, "app.secrets", `{"type":"app.secrets","app_id":"app_1"}`)
+	if s.Load() != before {
+		t.Fatal("app.secrets must not change routing state")
+	}
+	mustApply(t, s, "connector.upsert", `{"type":"connector.upsert","connector":{"name":"gh","target_base_url":"https://api.github.com"}}`)
+	mustApply(t, s, "route.delete", `{"type":"route.delete","app_id":"app_1"}`)
+	mustApply(t, s, "acl.upsert", `{"type":"acl.upsert","acl":{"app_id":"app_2","visibility":"public"}}`)
+
+	want := []string{"all", "app:app_1", "connectors", "app:app_1"}
+	if len(inv.calls) != len(want) {
+		t.Fatalf("invalidations = %v, want %v", inv.calls, want)
+	}
+	for i := range want {
+		if inv.calls[i] != want[i] {
+			t.Fatalf("invalidations = %v, want %v", inv.calls, want)
+		}
+	}
+	if err := s.ApplyEvent("app.secrets", json.RawMessage(`{not json`)); err == nil {
+		t.Fatal("expected decode error for malformed app.secrets payload")
+	}
+}
