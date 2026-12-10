@@ -258,7 +258,7 @@ describe("IapSseHub outbox", () => {
     const dir = tempDir();
     const [storeA, storeB] = [await openStore(dir), await openStore(dir)];
     const hubA = hub(storeA.db);
-    const hubB = hub(storeB.db, { publishAttempts: 2, publishBackoffMs: 0 });
+    const hubB = hub(storeB.db, { resyncRetryWindowMs: 0, publishBackoffMs: 0 });
     await hubA.poll();
     await hubB.poll();
     const remote = sseReader(hubA.subscribe("env-a", emptySnapshot("env-a")));
@@ -366,6 +366,54 @@ describe("IapSseHub outbox", () => {
     expect(h.subscriberCount()).toBe(0);
   });
 
+  test("a failed payload is never retried (a late copy could overtake newer state); a resync marker is written instead", async () => {
+    const store = await openStore(tempDir());
+    let failNextPayload = true;
+    const flaky: DbAdapter = {
+      kind: store.db.kind,
+      exec: (sql) => store.db.exec(sql),
+      get: (sql, ...params) => store.db.get(sql, ...params),
+      all: (sql, ...params) => store.db.all(sql, ...params),
+      run: (sql, ...params) => {
+        if (failNextPayload && String(params[1]).includes("route.delete")) {
+          failNextPayload = false;
+          return Promise.reject(new Error("connection reset"));
+        }
+        return store.db.run(sql, ...params);
+      },
+    };
+    const h = new IapSseHub(flaky, { publishBackoffMs: 0 });
+    const original = console.error;
+    console.error = () => {};
+    try {
+      await h.broadcast(del("stale"), "env-a");
+    } finally {
+      console.error = original;
+    }
+    const rows = await store.db.all<{ env_id: string; event_json: string }>(
+      "SELECT env_id, event_json FROM iap_events ORDER BY seq",
+    );
+    expect(rows).toEqual([{ env_id: "env-a", event_json: JSON.stringify({ type: "control.resync" }) }]);
+  });
+
+  test("flush() during shutdown still writes pending resync markers once the database recovers", async () => {
+    const store = await openStore(tempDir());
+    const h = new IapSseHub(store.db, { resyncRetryWindowMs: 0, publishBackoffMs: 10 });
+    await h.stop(10);
+    await store.db.exec("ALTER TABLE iap_events RENAME TO iap_events_offline");
+    const original = console.error;
+    console.error = () => {};
+    try {
+      await h.broadcast(del("lost"), "env-a");
+    } finally {
+      console.error = original;
+    }
+    setTimeout(() => void store.db.exec("ALTER TABLE iap_events_offline RENAME TO iap_events"), 50);
+    await h.flush(2_000);
+    const rows = await store.db.all<{ event_json: string }>("SELECT event_json FROM iap_events");
+    expect(rows.map((r) => JSON.parse(r.event_json).type)).toEqual(["control.resync"]);
+  });
+
   test("stop() is bounded even if the database hangs", async () => {
     const store = await openStore(tempDir());
     const hanging: DbAdapter = {
@@ -389,7 +437,7 @@ describe("IapSseHub outbox", () => {
   test("a failed publish is logged, not thrown", async () => {
     const store = await openStore(tempDir());
     await store.db.exec("DROP TABLE iap_events");
-    const h = hub(store.db, { publishAttempts: 2, publishBackoffMs: 0 });
+    const h = hub(store.db, { resyncRetryWindowMs: 0, publishBackoffMs: 0 });
     const errors: unknown[] = [];
     const original = console.error;
     console.error = (...args: unknown[]) => void errors.push(args);

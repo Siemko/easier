@@ -21,8 +21,8 @@ export interface IapSseHubOptions {
   readonly retentionMs?: number;
   readonly pruneIntervalMs?: number;
   readonly batchSize?: number;
-  /** Insert attempts per published event before falling back to a resync marker. */
-  readonly publishAttempts?: number;
+  /** How long a failed publish keeps retrying its resync marker inline (the poll loop retries after that). */
+  readonly resyncRetryWindowMs?: number;
   readonly publishBackoffMs?: number;
   /** A gap this long between successful polls means events may have been missed: everyone resyncs. */
   readonly stallResyncMs?: number;
@@ -121,7 +121,7 @@ export class IapSseHub {
   private readonly retentionMs: number;
   private readonly pruneIntervalMs: number;
   private readonly batchSize: number;
-  private readonly publishAttempts: number;
+  private readonly resyncRetryWindowMs: number;
   private readonly publishBackoffMs: number;
   private readonly stallResyncMs: number;
   private cursor: OutboxCursor | null = null;
@@ -132,8 +132,13 @@ export class IapSseHub {
   private stopped = false;
   private lastPruneAt = 0;
   private lastPollOkAt = 0;
-  /** Envs whose events were lost to publish failures; a resync marker is written for each once the DB is back. */
+  /**
+   * Envs whose events were lost to publish failures; a resync marker is written for each once the DB is back.
+   * Known limits: this set lives in memory (a task that dies while the DB is down never writes its markers), and an
+   * insert whose commit outcome was ambiguous may be retried and stored twice (a full-state replay, normally harmless).
+   */
   private readonly pendingResyncs = new Set<string>();
+  private resyncWriteQueued = false;
 
   constructor(
     private readonly db: DbAdapter,
@@ -144,7 +149,7 @@ export class IapSseHub {
     this.retentionMs = options.retentionMs ?? 60 * 60_000;
     this.pruneIntervalMs = options.pruneIntervalMs ?? 60_000;
     this.batchSize = options.batchSize ?? 500;
-    this.publishAttempts = options.publishAttempts ?? 4;
+    this.resyncRetryWindowMs = options.resyncRetryWindowMs ?? 1_000;
     this.publishBackoffMs = options.publishBackoffMs ?? 100;
     this.stallResyncMs = options.stallResyncMs ?? 30_000;
   }
@@ -247,20 +252,17 @@ export class IapSseHub {
    */
   broadcast(event: IapSyncEvent, envId: string): Promise<void> {
     return this.enqueuePublish(async () => {
-      for (let attempt = 1; ; attempt++) {
-        try {
-          await this.writePendingResyncs();
-          await this.insert(envId, JSON.stringify(event));
-          return;
-        } catch (err) {
-          if (attempt >= this.publishAttempts || this.stopped) {
-            console.error(`[sse] failed to publish ${event.type} for env ${envId}; forcing a resync:`, err);
-            this.pendingResyncs.add(envId);
-            this.resyncLocal((sub) => sub.envId === envId, `lost ${event.type}`);
-            return;
-          }
-          await Bun.sleep(this.publishBackoffMs * 2 ** (attempt - 1));
-        }
+      try {
+        await this.writePendingResyncs();
+        await this.insert(envId, JSON.stringify(event));
+      } catch (err) {
+        // Never retry the payload: while we back off, another task may publish newer state for the same entity, and a
+        // late retry would land after it with a higher seq (no gap to catch it). Resync the env instead: its IAPs
+        // reload a snapshot, which already contains this change.
+        console.error(`[sse] failed to publish ${event.type} for env ${envId}; forcing a resync:`, err);
+        this.pendingResyncs.add(envId);
+        this.resyncLocal((sub) => sub.envId === envId, `lost ${event.type}`);
+        await this.retryPendingResyncs(Date.now() + this.resyncRetryWindowMs);
       }
     });
   }
@@ -291,9 +293,27 @@ export class IapSseHub {
     await Promise.race([Promise.all([this.publishChain, this.pollChain]), Bun.sleep(timeoutMs)]);
   }
 
-  /** Waits up to `timeoutMs` for queued publishes (e.g. from requests that finished during shutdown). */
+  /**
+   * Waits up to `timeoutMs` for queued publishes (e.g. from requests that finished during shutdown) and keeps trying
+   * to write pending resync markers, so a failure during the drain still reaches the other tasks if the DB recovers.
+   */
   async flush(timeoutMs = 5_000): Promise<void> {
-    await Promise.race([this.publishChain, Bun.sleep(timeoutMs)]);
+    const deadline = Date.now() + timeoutMs;
+    const task = this.enqueuePublish(() => this.retryPendingResyncs(deadline));
+    await Promise.race([task, Bun.sleep(timeoutMs)]);
+  }
+
+  /** Writes pending resync markers, retrying with backoff until they are written or `deadline` passes. */
+  private async retryPendingResyncs(deadline: number): Promise<void> {
+    for (let attempt = 0; this.pendingResyncs.size > 0; attempt++) {
+      try {
+        await this.writePendingResyncs();
+      } catch {
+        const wait = Math.min(this.publishBackoffMs * 2 ** attempt, deadline - Date.now());
+        if (wait <= 0) return; // the poll loop keeps retrying while the process runs
+        await Bun.sleep(wait);
+      }
+    }
   }
 
   private enqueuePublish(task: () => Promise<void>): Promise<void> {
@@ -380,9 +400,11 @@ export class IapSseHub {
         )
       : [];
 
-    // Events may have been published (and even pruned) while this process wasn't polling.
-    if (now - this.lastPollOkAt > this.stallResyncMs) this.resyncLocal(() => true, "outbox poller stalled");
-    this.lastPollOkAt = now;
+    // Events may have been published (and even pruned) while this process wasn't polling. Measured after the reads,
+    // so a single query that hung for a long time counts as a stall too.
+    const readDoneAt = Date.now();
+    if (readDoneAt - this.lastPollOkAt > this.stallResyncMs) this.resyncLocal(() => true, "outbox poller stalled");
+    this.lastPollOkAt = readDoneAt;
 
     const normalized = [...gapRows, ...rows].map((r) => ({ ...r, seq: Number(r.seq) }));
     const batch = this.cursor.accept(normalized, now);
@@ -394,7 +416,17 @@ export class IapSseHub {
       this.resyncLocal(() => true, batch.overflow ? "too many outbox gaps" : `${batch.expired} outbox gap(s) expired`);
     }
 
-    if (this.pendingResyncs.size > 0) void this.enqueuePublish(() => this.writePendingResyncs());
+    if (this.pendingResyncs.size > 0 && !this.resyncWriteQueued) {
+      // One queued write at a time: during a failover reads may work while writes fail for a while.
+      this.resyncWriteQueued = true;
+      void this.enqueuePublish(async () => {
+        try {
+          await this.writePendingResyncs();
+        } finally {
+          this.resyncWriteQueued = false;
+        }
+      });
+    }
     await this.maybePrune(now);
     return rows.length >= this.batchSize;
   }
