@@ -344,6 +344,7 @@ describe("IapSseHub outbox", () => {
       get: (sql, ...params) => (queries++, store.db.get(sql, ...params)),
       all: (sql, ...params) => (queries++, store.db.all(sql, ...params)),
       run: (sql, ...params) => store.db.run(sql, ...params),
+      transaction: (fn) => store.db.transaction(fn),
     };
     const h = new IapSseHub(counting, { pollIntervalMs: 5 });
     await h.start();
@@ -381,6 +382,7 @@ describe("IapSseHub outbox", () => {
         }
         return store.db.run(sql, ...params);
       },
+      transaction: (fn) => store.db.transaction(fn),
     };
     const h = new IapSseHub(flaky, { publishBackoffMs: 0 });
     const original = console.error;
@@ -422,6 +424,7 @@ describe("IapSseHub outbox", () => {
       get: (sql, ...params) => store.db.get(sql, ...params),
       all: () => new Promise(() => {}),
       run: (sql, ...params) => store.db.run(sql, ...params),
+      transaction: (fn) => store.db.transaction(fn),
     };
     const h = new IapSseHub(hanging);
     await h.poll(); // positions the cursor (uses get)

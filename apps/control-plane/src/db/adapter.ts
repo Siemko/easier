@@ -3,17 +3,31 @@ import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 
-export interface DbAdapter {
-  readonly kind: "sqlite" | "postgres";
+export interface DbQueries {
   exec(sql: string): Promise<void>;
   get<T = Record<string, unknown>>(sql: string, ...params: unknown[]): Promise<T | null>;
   all<T = Record<string, unknown>>(sql: string, ...params: unknown[]): Promise<T[]>;
   run(sql: string, ...params: unknown[]): Promise<{ readonly changes: number }>;
 }
 
+export interface DbAdapter extends DbQueries {
+  readonly kind: "sqlite" | "postgres";
+  /**
+   * Runs `fn` in one transaction: committed if it resolves, rolled back if it throws. Statements inside must go
+   * through the `tx` handle. Row locks taken by UPDATEs (Postgres) or the database write lock (SQLite) are held
+   * until commit, so concurrent transactions touching the same rows are serialized. Not reentrant.
+   */
+  transaction<T>(fn: (tx: DbQueries) => Promise<T>): Promise<T>;
+}
+
 export class SqliteAdapter implements DbAdapter {
   readonly kind = "sqlite" as const;
   readonly raw: Database;
+  /**
+   * One connection is shared by every caller, so while a transaction is open other operations wait for it instead of
+   * silently joining it between its awaits.
+   */
+  private txGate: Promise<void> = Promise.resolve();
 
   constructor(dbPath: string) {
     if (dbPath !== ":memory:") {
@@ -23,21 +37,55 @@ export class SqliteAdapter implements DbAdapter {
     this.raw.exec("PRAGMA foreign_keys = ON;");
   }
 
+  private readonly direct: DbQueries = {
+    exec: async (sql) => {
+      this.raw.exec(sql);
+    },
+    get: async <T>(sql: string, ...params: unknown[]) =>
+      (this.raw.query(sql).get(...(params as never[])) as T | null) ?? null,
+    all: async <T>(sql: string, ...params: unknown[]) => this.raw.query(sql).all(...(params as never[])) as T[],
+    run: async (sql, ...params) => ({ changes: this.raw.query(sql).run(...(params as never[])).changes }),
+  };
+
   async exec(sql: string): Promise<void> {
-    this.raw.exec(sql);
+    await this.txGate;
+    return this.direct.exec(sql);
   }
 
   async get<T = Record<string, unknown>>(sql: string, ...params: unknown[]): Promise<T | null> {
-    return (this.raw.query(sql).get(...(params as never[])) as T | null) ?? null;
+    await this.txGate;
+    return this.direct.get<T>(sql, ...params);
   }
 
   async all<T = Record<string, unknown>>(sql: string, ...params: unknown[]): Promise<T[]> {
-    return this.raw.query(sql).all(...(params as never[])) as T[];
+    await this.txGate;
+    return this.direct.all<T>(sql, ...params);
   }
 
   async run(sql: string, ...params: unknown[]): Promise<{ readonly changes: number }> {
-    const res = this.raw.query(sql).run(...(params as never[]));
-    return { changes: res.changes };
+    await this.txGate;
+    return this.direct.run(sql, ...params);
+  }
+
+  async transaction<T>(fn: (tx: DbQueries) => Promise<T>): Promise<T> {
+    // Queue behind any open transaction, then hold the gate until this one finishes.
+    let release!: () => void;
+    const previous = this.txGate;
+    this.txGate = previous.then(() => new Promise<void>((r) => (release = r)));
+    await previous;
+    try {
+      this.raw.exec("BEGIN IMMEDIATE");
+      try {
+        const result = await fn(this.direct);
+        this.raw.exec("COMMIT");
+        return result;
+      } catch (err) {
+        this.raw.exec("ROLLBACK");
+        throw err;
+      }
+    } finally {
+      release();
+    }
   }
 }
 
@@ -46,39 +94,65 @@ function toPgPlaceholders(sql: string): string {
   return sql.replace(/\?/g, () => `$${++idx}`);
 }
 
+type PgRunner = Pick<SQL, "unsafe">;
+
+function pgQueries(sql: PgRunner): DbQueries {
+  return {
+    async exec(statement) {
+      // Execute multi-statement DDL cleanly one statement at a time
+      const parts = statement
+        .split(";")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      for (const part of parts) {
+        await sql.unsafe(part);
+      }
+    },
+    async get<T>(statement: string, ...params: unknown[]) {
+      const rows = (await sql.unsafe(toPgPlaceholders(statement), params)) as T[];
+      return rows[0] ?? null;
+    },
+    async all<T>(statement: string, ...params: unknown[]) {
+      return (await sql.unsafe(toPgPlaceholders(statement), params)) as T[];
+    },
+    async run(statement, ...params) {
+      const res = (await sql.unsafe(toPgPlaceholders(statement), params)) as {
+        count?: number | null;
+        affectedRows?: number | null;
+      };
+      return { changes: res.count ?? res.affectedRows ?? 0 };
+    },
+  };
+}
+
 export class PostgresAdapter implements DbAdapter {
   readonly kind = "postgres" as const;
   private readonly sql: SQL;
+  private readonly queries: DbQueries;
 
   constructor(databaseUrl: string) {
     this.sql = new SQL(databaseUrl);
+    this.queries = pgQueries(this.sql);
   }
 
-  async exec(statement: string): Promise<void> {
-    // Execute multi-statement DDL cleanly one statement at a time
-    const parts = statement
-      .split(";")
-      .map((s) => s.trim())
-      .filter(Boolean);
-    for (const part of parts) {
-      await this.sql.unsafe(part);
-    }
+  exec(statement: string): Promise<void> {
+    return this.queries.exec(statement);
   }
 
-  async get<T = Record<string, unknown>>(statement: string, ...params: unknown[]): Promise<T | null> {
-    const rows = (await this.sql.unsafe(toPgPlaceholders(statement), params)) as T[];
-    return rows[0] ?? null;
+  get<T = Record<string, unknown>>(statement: string, ...params: unknown[]): Promise<T | null> {
+    return this.queries.get<T>(statement, ...params);
   }
 
-  async all<T = Record<string, unknown>>(statement: string, ...params: unknown[]): Promise<T[]> {
-    return (await this.sql.unsafe(toPgPlaceholders(statement), params)) as T[];
+  all<T = Record<string, unknown>>(statement: string, ...params: unknown[]): Promise<T[]> {
+    return this.queries.all<T>(statement, ...params);
   }
 
-  async run(statement: string, ...params: unknown[]): Promise<{ readonly changes: number }> {
-    const res = (await this.sql.unsafe(toPgPlaceholders(statement), params)) as {
-      count?: number | null;
-      affectedRows?: number | null;
-    };
-    return { changes: res.count ?? res.affectedRows ?? 0 };
+  run(statement: string, ...params: unknown[]): Promise<{ readonly changes: number }> {
+    return this.queries.run(statement, ...params);
+  }
+
+  /** BEGIN/COMMIT on a dedicated pooled connection (Bun.SQL `begin`). */
+  transaction<T>(fn: (tx: DbQueries) => Promise<T>): Promise<T> {
+    return this.sql.begin((tx) => fn(pgQueries(tx))) as Promise<T>;
   }
 }

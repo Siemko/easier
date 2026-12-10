@@ -126,6 +126,10 @@ describe("Sessions.ensureServiceToken", () => {
     expect(err).toBeInstanceOf(Error);
     expect((err as Error).message).not.toContain(TOKEN);
     expect(await tokensOf(other.id)).toEqual([TOKEN]);
+    // The failed install is rolled back as a whole: the generation claim didn't stick either.
+    expect(
+      await store.db.get<{ generation: unknown }>("SELECT generation FROM service_accounts WHERE email = ?", EMAIL),
+    ).toMatchObject({ generation: 0 });
   });
 
   test("rejects malformed tokens and generations", async () => {

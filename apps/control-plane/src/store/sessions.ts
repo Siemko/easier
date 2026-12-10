@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import type { DbAdapter } from "../db/adapter.ts";
+import type { DbAdapter, DbQueries } from "../db/adapter.ts";
 import { mapUserRow, type UserRecord } from "./records.ts";
 import type { Users } from "./users.ts";
 
@@ -67,47 +67,52 @@ export class Sessions {
       throw new Error("service token generation must be a positive integer");
     }
     const user = await this.users.upsert(email);
-    const now = new Date().toISOString();
     await this.db.run(
       `INSERT INTO service_accounts (email, generation, enabled, updated_at) VALUES (?, 0, 1, ?)
        ON CONFLICT (email) DO NOTHING`,
       user.email,
-      now,
+      new Date().toISOString(),
     );
-    const claimed = await this.db.run(
-      `UPDATE service_accounts SET generation = ?, enabled = 1, updated_at = ?
-       WHERE email = ? AND (generation < ? OR (generation = ? AND enabled = 1))`,
-      generation,
-      now,
-      user.email,
-      generation,
-      generation,
-    );
-    if (claimed.changes === 1) {
-      await this.db.run(
-        `INSERT INTO tokens (token, user_id, actor_type, created_at, service, service_generation)
-         VALUES (?, ?, ?, ?, 1, ?) ON CONFLICT (token) DO NOTHING`,
-        token,
-        user.id,
-        actorType,
+    // Claim, install and prune commit together, under the account-row lock: a crash or a concurrent rotation /
+    // disable can never leave a token from a superseded generation behind.
+    return this.db.transaction(async (tx) => {
+      const now = new Date().toISOString();
+      await tx.run("UPDATE service_accounts SET updated_at = ? WHERE email = ?", now, user.email); // row lock
+      const claimed = await tx.run(
+        `UPDATE service_accounts SET generation = ?, enabled = 1, updated_at = ?
+         WHERE email = ? AND (generation < ? OR (generation = ? AND enabled = 1))`,
+        generation,
         now,
+        user.email,
+        generation,
         generation,
       );
-      const row = await this.db.get<{ user_id: string }>("SELECT user_id FROM tokens WHERE token = ?", token);
-      if (row && row.user_id !== user.id) {
-        throw new Error(`service token for ${user.email} is already assigned to another user`);
+      if (claimed.changes === 1) {
+        await tx.run(
+          `INSERT INTO tokens (token, user_id, actor_type, created_at, service, service_generation)
+           VALUES (?, ?, ?, ?, 1, ?) ON CONFLICT (token) DO NOTHING`,
+          token,
+          user.id,
+          actorType,
+          now,
+          generation,
+        );
+        const row = await tx.get<{ user_id: string }>("SELECT user_id FROM tokens WHERE token = ?", token);
+        if (row && row.user_id !== user.id) {
+          throw new Error(`service token for ${user.email} is already assigned to another user`);
+        }
+        await tx.run(
+          "UPDATE tokens SET actor_type = ?, service = 1, service_generation = ? WHERE token = ? AND user_id = ?",
+          actorType,
+          generation,
+          token,
+          user.id,
+        );
       }
-      await this.db.run(
-        "UPDATE tokens SET actor_type = ?, service = 1, service_generation = ? WHERE token = ? AND user_id = ?",
-        actorType,
-        generation,
-        token,
-        user.id,
-      );
-    }
-    await this.pruneServiceTokens(user);
-    const active = await this.db.get("SELECT 1 AS ok FROM tokens WHERE token = ? AND user_id = ?", token, user.id);
-    return { user, active: Boolean(active) };
+      await pruneServiceTokens(tx, user);
+      const active = await tx.get("SELECT 1 AS ok FROM tokens WHERE token = ? AND user_id = ?", token, user.id);
+      return { user, active: Boolean(active) };
+    });
   }
 
   /**
@@ -116,28 +121,16 @@ export class Sessions {
    */
   async disableServiceAccount(emailRaw: string): Promise<void> {
     const email = emailRaw.trim().toLowerCase();
-    await this.db.run(
-      `INSERT INTO service_accounts (email, generation, enabled, updated_at) VALUES (?, 0, 0, ?)
-       ON CONFLICT (email) DO UPDATE SET enabled = 0, updated_at = excluded.updated_at`,
-      email,
-      new Date().toISOString(),
-    );
     const user = await this.users.getByEmail(email);
-    if (user) await this.pruneServiceTokens(user);
-  }
-
-  /** Deletes every token of the account except the configured one at its current generation (none if disabled). */
-  private async pruneServiceTokens(user: UserRecord): Promise<void> {
-    await this.db.run(
-      `DELETE FROM tokens WHERE user_id = ? AND token <> COALESCE((
-         SELECT t.token FROM tokens t JOIN service_accounts s ON s.email = ?
-         WHERE t.user_id = ? AND t.service = 1 AND s.enabled = 1 AND t.service_generation = s.generation
-         ORDER BY t.token DESC LIMIT 1
-       ), '')`,
-      user.id,
-      user.email,
-      user.id,
-    );
+    await this.db.transaction(async (tx) => {
+      await tx.run(
+        `INSERT INTO service_accounts (email, generation, enabled, updated_at) VALUES (?, 0, 0, ?)
+         ON CONFLICT (email) DO UPDATE SET enabled = 0, updated_at = excluded.updated_at`,
+        email,
+        new Date().toISOString(),
+      );
+      if (user) await pruneServiceTokens(tx, user);
+    });
   }
 
   /** Revokes every token of `userId`. */
@@ -247,4 +240,18 @@ export class Sessions {
       tokenHash,
     );
   }
+}
+
+/** Deletes every token of the account except the configured one at its current generation (none if disabled). */
+async function pruneServiceTokens(tx: DbQueries, user: UserRecord): Promise<void> {
+  await tx.run(
+    `DELETE FROM tokens WHERE user_id = ? AND token <> COALESCE((
+       SELECT t.token FROM tokens t JOIN service_accounts s ON s.email = ?
+       WHERE t.user_id = ? AND t.service = 1 AND s.enabled = 1 AND t.service_generation = s.generation
+       ORDER BY t.token DESC LIMIT 1
+     ), '')`,
+    user.id,
+    user.email,
+    user.id,
+  );
 }
