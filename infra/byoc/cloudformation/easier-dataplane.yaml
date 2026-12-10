@@ -116,6 +116,20 @@ Resources:
       ImageTagMutability: IMMUTABLE
       ImageScanningConfiguration:
         ScanOnPush: true
+      # Lambda pulls app images itself; only for this environment's app functions.
+      RepositoryPolicyText:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: LambdaPullForEnvAppFunctions
+            Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action:
+              - ecr:BatchGetImage
+              - ecr:GetDownloadUrlForLayer
+            Condition:
+              StringLike:
+                aws:sourceArn: !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:easier-${EnvId}-app-*"
       LifecyclePolicy:
         LifecyclePolicyText: |
           {
@@ -902,10 +916,14 @@ Resources:
                   - lambda:CreateFunction
                   - lambda:UpdateFunctionCode
                   - lambda:UpdateFunctionConfiguration
-                  - lambda:DeleteFunction
                   - lambda:GetFunction
-                  - lambda:InvokeFunction
                 Resource: !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:easier-${EnvId}-app-*"
+              - Sid: ManageEnvAppLogGroups
+                Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:PutRetentionPolicy
+                Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/easier/${EnvId}/apps/*"
               - Sid: ManageEnvEcsAndBuilds
                 Effect: Allow
                 Action:
@@ -921,6 +939,11 @@ Resources:
                 Condition:
                   StringEquals:
                     "iam:PermissionsBoundary": !Ref AppPermissionsBoundary
+              - Sid: ReadScopedAppRoles
+                Effect: Allow
+                Action:
+                  - iam:GetRole
+                Resource: !Sub "arn:aws:iam::${AWS::AccountId}:role/easier-${EnvId}-app-*"
               - Sid: PassScopedAppRolesToLambda
                 Effect: Allow
                 Action:
@@ -934,6 +957,11 @@ Resources:
                 Action:
                   - iam:TagRole
                 Resource: !Sub "arn:aws:iam::${AWS::AccountId}:role/easier-${EnvId}-app-*"
+                Condition:
+                  ForAllValues:StringEquals:
+                    aws:TagKeys:
+                      - easier-app-id
+                      - easier:managed
               - Sid: DenyControlPlaneReadingAppSecrets
                 Effect: Deny
                 Action:

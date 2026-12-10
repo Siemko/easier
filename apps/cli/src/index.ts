@@ -15,6 +15,10 @@ export interface CliConfig {
   readonly apiUrlExplicit?: boolean;
   readonly configDir: string;
   readonly fetchImpl?: typeof fetch;
+  /** How often `deploy` polls a server app's build (default 3s). */
+  readonly buildPollIntervalMs?: number;
+  /** Progress lines for long operations (stderr by default; silent when unset). */
+  readonly onProgress?: (line: string) => void;
 }
 
 interface SavedCredentials {
@@ -34,6 +38,7 @@ export function defaultCliConfig(): CliConfig {
     apiUrl: (envApiUrl || DEFAULT_API_URL).replace(/\/$/, ""),
     apiUrlExplicit: Boolean(envApiUrl),
     configDir: process.env["EASIER_CONFIG_DIR"] ?? join(homedir(), ".config", "easier"),
+    onProgress: (line) => process.stderr.write(`${line}\n`),
   };
 }
 
@@ -101,7 +106,7 @@ export function formatHelp(): string {
     "Commands:",
     "  easier login --token <token>                       Sign in with a token from the dashboard (or EASIER_TOKEN)",
     "  easier login --email <email> [--name <name>]       Dev-only sign in (local Control Plane)",
-    "  easier deploy [dir|file] [--name <slug>]           Varlock scan + deploy static app (Private by default)",
+    "  easier deploy [dir|file] [--name <slug>]           Varlock scan + deploy (static, or a server app) (Private by default)",
     "  easier apps                                        List your apps and shared apps",
     "  easier share <app> <email> [--role user|editor]    Share app with a colleague",
     "  easier share <app> --org|--public|--private        Change general access level",
@@ -122,6 +127,40 @@ function flagValue(args: readonly string[], flag: string): string | undefined {
   const idx = args.indexOf(flag);
   if (idx >= 0 && idx + 1 < args.length) return args[idx + 1];
   return undefined;
+}
+
+interface BuildState {
+  readonly release_id: string;
+  readonly status: "queued" | "building" | "deploying" | "succeeded" | "failed";
+  readonly error?: string | null;
+}
+
+const BUILD_WAIT_MS = 20 * 60_000;
+
+/** Polls the app's status until the build of `releaseId` succeeded or failed (or another deploy replaced it). */
+async function waitForBuild(
+  doFetch: typeof fetch,
+  statusUrl: string,
+  headers: Record<string, string>,
+  releaseId: string,
+  cfg: CliConfig,
+): Promise<{ readonly ok: boolean; readonly message?: string }> {
+  const deadline = Date.now() + BUILD_WAIT_MS;
+  let last = "";
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, cfg.buildPollIntervalMs ?? 3_000));
+    const res = await doFetch(statusUrl, { headers });
+    if (!res.ok) continue;
+    const build = ((await res.json()) as { build?: BuildState | null }).build;
+    if (!build || build.release_id !== releaseId) return { ok: false, message: "A newer deploy replaced this one." };
+    if (build.status === "succeeded") return { ok: true };
+    if (build.status === "failed") return { ok: false, message: `Build failed: ${build.error ?? "unknown error"}` };
+    if (build.status !== last) {
+      cfg.onProgress?.(build.status === "deploying" ? "Deploying to AWS Lambda…" : "Building…");
+    }
+    last = build.status;
+  }
+  return { ok: false, message: "Still building after 20 minutes; check the dashboard for progress." };
 }
 
 function parseErrorCode(text: string): string | undefined {
@@ -278,7 +317,22 @@ export async function runCli(
     const depData = (await depRes.json()) as {
       app: { slug: string; url: string; visibility: string };
       release: { id: string; seq_num: number; file_count: number };
+      build?: BuildState;
     };
+    // Server apps are built first (202); the previous release stays live until the new one is deployed.
+    if (depData.build && depData.build.status !== "succeeded") {
+      cfg.onProgress?.(`Building release #${depData.release.seq_num} for AWS Lambda…`);
+      const outcome = await waitForBuild(
+        doFetch,
+        `${apiUrl}/v1/apps/${app.id}/status`,
+        authHeaders,
+        depData.release.id,
+        cfg,
+      );
+      if (!outcome.ok) {
+        return { exitCode: 1, output: `Release #${depData.release.seq_num} is not live. ${outcome.message}` };
+      }
+    }
 
     return {
       exitCode: 0,

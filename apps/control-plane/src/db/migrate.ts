@@ -187,6 +187,35 @@ export async function migrate(db: DbAdapter, options: { readonly defaultEnvId: s
       updated_at TEXT NOT NULL
     )
   `);
+  // Container builds of dynamic releases and the Lambda functions serving them (see lambda-runtime.ts).
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS release_builds (
+      release_id TEXT PRIMARY KEY REFERENCES releases(id) ON DELETE CASCADE,
+      app_id TEXT NOT NULL,
+      status TEXT NOT NULL,
+      build_id TEXT NOT NULL DEFAULT '',
+      image_uri TEXT NOT NULL DEFAULT '',
+      error TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      finished_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS release_builds_status_idx ON release_builds (status);
+    CREATE INDEX IF NOT EXISTS release_builds_app_idx ON release_builds (app_id);
+
+    CREATE TABLE IF NOT EXISTS lambda_functions (
+      app_id TEXT PRIMARY KEY REFERENCES apps(id) ON DELETE CASCADE,
+      deployed_release_id TEXT NOT NULL DEFAULT '',
+      env_gen BIGINT NOT NULL DEFAULT 0,
+      synced_env_gen BIGINT NOT NULL DEFAULT 0,
+      lease_owner TEXT NOT NULL DEFAULT '',
+      lease_until BIGINT NOT NULL DEFAULT 0,
+      sync_attempts INTEGER NOT NULL DEFAULT 0,
+      retry_at BIGINT NOT NULL DEFAULT 0,
+      last_error TEXT NOT NULL DEFAULT ''
+    );
+  `);
+
   // 1 for tokens provisioned from configuration (service accounts), see Sessions.ensureServiceToken.
   await ensureColumn(db, "tokens", "service", "INTEGER NOT NULL DEFAULT 0");
   await ensureColumn(db, "tokens", "service_generation", "BIGINT NOT NULL DEFAULT 0");

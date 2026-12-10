@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import type { AclGrant, AppRole, AppState, EasierManifest, Visibility } from "@easier/schema";
-import type { DbAdapter } from "../db/adapter.ts";
+import type { DbAdapter, DbQueries } from "../db/adapter.ts";
 import { DomainError } from "../errors.ts";
 import type { AuditLog } from "./audit.ts";
 import { makeId, mapAppRow, parseJsonOr, slugify, type AppRecord, type UserRecord } from "./records.ts";
@@ -236,6 +236,10 @@ export class Apps {
     );
     await this.audit.record(appId, actor.email, "human", "app.renamed", `Renamed app to ${newSlug} (${hostname})`);
     return (await this.getById(appId))!;
+  }
+
+  async setLambdaArn(q: DbQueries, appId: string, lambdaArn: string): Promise<void> {
+    await q.run("UPDATE apps SET lambda_arn = ? WHERE id = ?", lambdaArn, appId);
   }
 
   async setGitRepo(appId: string, repoUrl: string): Promise<void> {

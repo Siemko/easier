@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { deflateRawSync } from "node:zlib";
 import { ReleaseBudget } from "./files.ts";
 import { LIMITS } from "./limits.ts";
-import { extractZip } from "./zip.ts";
+import { createZip, extractZip } from "./zip.ts";
 
 interface Entry {
   readonly name: string;
@@ -125,5 +125,18 @@ describe("extractZip", () => {
     const cdOffset = view.getUint32(truncated.byteLength - 6, true);
     view.setUint32(cdOffset + 20, 10_000, true); // compressed size past the end of the archive
     expect(() => extractZip(truncated)).toThrow(/Truncated/);
+  });
+});
+
+describe("createZip", () => {
+  test("round-trips through extractZip (stored, deflated, empty and non-ASCII entries)", () => {
+    const enc = new TextEncoder();
+    const files = {
+      "server.ts": enc.encode("Bun.serve({ port: 8080 });\n".repeat(40)),
+      "public/ü.txt": enc.encode("x"),
+      "empty.txt": new Uint8Array(0),
+      "bin.dat": new Uint8Array([0, 255, 1, 254]),
+    };
+    expect(extractZip(createZip(files))).toEqual(files);
   });
 });

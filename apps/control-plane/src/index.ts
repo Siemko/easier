@@ -1,11 +1,14 @@
 import { join, resolve } from "node:path";
+import { LambdaRuntime, loadLambdaRuntimeConfig } from "./lambda-runtime.ts";
 import { LIMITS } from "./limits.ts";
+import { createRuntimeAws } from "./runtime-aws.ts";
 import { createControlPlaneHandler } from "./server.ts";
 import { parseSmokeCredential, SMOKE_EMAIL, syncSmokeAccount } from "./smoke-account.ts";
 import { IapSseHub } from "./sse.ts";
 import { ControlPlaneStore } from "./store/index.ts";
 
 export { createControlPlaneHandler } from "./server.ts";
+export { LambdaRuntime } from "./lambda-runtime.ts";
 export { IapSseHub } from "./sse.ts";
 export { ControlPlaneStore } from "./store/index.ts";
 
@@ -16,6 +19,13 @@ if (import.meta.main) {
   const devDir = resolve(process.env["EASIER_DEV_DIR"] ?? join(process.cwd(), "../../.easier-dev"));
   const appDomain = process.env["EASIER_APP_DOMAIN"] ?? "localhost";
   const s3Bucket = process.env["EASIER_S3_BUCKET"] || undefined;
+  let lambdaConfig: ReturnType<typeof loadLambdaRuntimeConfig>;
+  try {
+    lambdaConfig = loadLambdaRuntimeConfig(process.env);
+  } catch (err) {
+    console.error(`refusing to start: ${(err as Error).message}`);
+    process.exit(1);
+  }
 
   const store = await ControlPlaneStore.open({
     dbPath: join(devDir, "control-plane.db"),
@@ -35,7 +45,11 @@ if (import.meta.main) {
     console.error(`refusing to start: EASIER_SMOKE_CREDENTIAL: ${(err as Error).message}`);
     process.exit(1);
   }
-  const handler = createControlPlaneHandler(store, sse, { iapPort, webOrigin });
+  const lambdaRuntime = lambdaConfig
+    ? new LambdaRuntime(store, sse, createRuntimeAws(lambdaConfig), lambdaConfig)
+    : undefined;
+  lambdaRuntime?.start();
+  const handler = createControlPlaneHandler(store, sse, { iapPort, webOrigin }, lambdaRuntime);
 
   const server = Bun.serve({
     port,
@@ -44,7 +58,7 @@ if (import.meta.main) {
     maxRequestBodySize: LIMITS.serverRequestBytes,
   });
   console.log(
-    `easier control-plane listening on http://localhost:${port} (db=${store.db.kind}, storage=${store.storageDir}, control_docs=${s3Bucket ? `s3://${s3Bucket}/control` : "fs"})`,
+    `easier control-plane listening on http://localhost:${port} (db=${store.db.kind}, storage=${store.storageDir}, control_docs=${s3Bucket ? `s3://${s3Bucket}/control` : "fs"}, server_runtime=${lambdaConfig ? "lambda" : "local"})`,
   );
 
   let shuttingDown = false;
@@ -56,6 +70,8 @@ if (import.meta.main) {
       // Every step is time-bounded so the task exits well within ECS's stop timeout (30s by default).
       // 1. Close IAP streams first so they reconnect right away, to a task that is not draining.
       await sse.stop(2_000);
+      // Stop starting build/function work; leases of work cut short expire and another task resumes it.
+      await lambdaRuntime?.stop(3_000);
       // 2. Let in-flight requests finish.
       const drained = await Promise.race([server.stop().then(() => true), Bun.sleep(10_000).then(() => false)]);
       if (!drained) await server.stop(true);

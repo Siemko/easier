@@ -8,7 +8,17 @@ import { readBody, readJson } from "../http/body.ts";
 import type { AppContext, AppRouter } from "../http/context.ts";
 import { jsonResponse } from "../http/respond.ts";
 import { LIMITS } from "../limits.ts";
+import type { BuildRecord } from "../store/index.ts";
 import { extractZip } from "../zip.ts";
+
+function buildPayload(build: BuildRecord) {
+  return {
+    release_id: build.release_id,
+    status: build.status,
+    error: build.error || null,
+    created_at: build.created_at,
+  };
+}
 
 export function registerDeployRoutes(router: AppRouter, ctx: AppContext): void {
   const { store, sse, deploys } = ctx;
@@ -22,12 +32,18 @@ export function registerDeployRoutes(router: AppRouter, ctx: AppContext): void {
       const files = decodeDeployFiles(body?.files);
       if ("error" in files) return jsonResponse({ error: files.error }, 400);
 
-      const { app: updated, release } = await deploys.publish(app, session.user, session.actorType, files);
-      return jsonResponse({
-        app: await ctx.appPayload(updated),
-        release,
-        missing_required_env: store.appConfig.envSchemaSummary(updated).missing_required,
-      });
+      const { app: updated, release, build } = await deploys.publish(app, session.user, session.actorType, files);
+      // While building, the app still runs its previous release: report what the new release will need.
+      const envSchema = build ? { ...updated, env_schema_json: release.env_schema_json } : updated;
+      return jsonResponse(
+        {
+          app: await ctx.appPayload(updated),
+          release,
+          ...(build ? { build: buildPayload(build) } : {}),
+          missing_required_env: store.appConfig.envSchemaSummary(envSchema).missing_required,
+        },
+        build ? 202 : 200,
+      );
     });
   }
 
@@ -39,8 +55,11 @@ export function registerDeployRoutes(router: AppRouter, ctx: AppContext): void {
 
     const files = extractZip(bytes);
     if (Object.keys(files).length === 0) return jsonResponse({ error: "no_deployable_files_in_zip" }, 400);
-    const { app: updated, release } = await deploys.publish(app, session.user, session.actorType, files);
-    return jsonResponse({ app: await ctx.appPayload(updated), release });
+    const { app: updated, release, build } = await deploys.publish(app, session.user, session.actorType, files);
+    return jsonResponse(
+      { app: await ctx.appPayload(updated), release, ...(build ? { build: buildPayload(build) } : {}) },
+      build ? 202 : 200,
+    );
   });
 
   router.post("/v1/apps/:id/deploy-github", "session", async ({ req, params, session }) => {
@@ -63,9 +82,12 @@ export function registerDeployRoutes(router: AppRouter, ctx: AppContext): void {
       const files = collectDirFiles(await buildProjectIfNeeded(repoDir));
       if (Object.keys(files).length === 0) return jsonResponse({ error: "no_deployable_files_in_repo" }, 400);
 
-      const { app: updated, release } = await deploys.publish(app, session.user, "git", files);
+      const { app: updated, release, build } = await deploys.publish(app, session.user, "git", files);
       await store.apps.setGitRepo(app.id, repoUrl);
-      return jsonResponse({ app: await ctx.appPayload(updated), release });
+      return jsonResponse(
+        { app: await ctx.appPayload(updated), release, ...(build ? { build: buildPayload(build) } : {}) },
+        build ? 202 : 200,
+      );
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -76,9 +98,18 @@ export function registerDeployRoutes(router: AppRouter, ctx: AppContext): void {
     if (app instanceof Response) return app;
     const body = await readJson<{ release_id: string }>(req);
     const releaseId = typeof body?.release_id === "string" ? body.release_id : undefined;
-    const { app: updated, release } = await store.releases.rollback(app, session.user, session.actorType, releaseId);
+    const runtime = ctx.lambdaRuntime;
+    const { app: updated, release } = await store.releases.rollback(
+      app,
+      session.user,
+      session.actorType,
+      releaseId,
+      runtime && ((target) => runtime.beforeRollback(app, target)),
+    );
     sse.broadcast({ type: "route.upsert", route: store.dataplane.routeRecord(updated) }, updated.env_id);
     sse.broadcast({ type: "app.secrets", app_id: updated.id }, updated.env_id);
+    // A server release rolled back to is redeployed to the app's function by the reconcile loop.
+    runtime?.kick();
     return jsonResponse({ app: { ...updated, url: ctx.appUrl(updated.hostname) }, release });
   });
 

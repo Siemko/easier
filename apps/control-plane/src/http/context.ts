@@ -1,6 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
 import type { AclGrant } from "@easier/schema";
 import { createDeployPipeline, type DeployPipeline } from "../deploy.ts";
+import type { LambdaRuntime } from "../lambda-runtime.ts";
 import type { IapSseHub } from "../sse.ts";
 import type { AppRecord, ControlPlaneStore, UserRecord } from "../store/index.ts";
 import { clearSessionCookie, jsonResponse, parseCookies, SESSION_COOKIE, sessionCookie } from "./respond.ts";
@@ -22,6 +23,8 @@ export interface AppContext {
   readonly store: ControlPlaneStore;
   readonly sse: IapSseHub;
   readonly deploys: DeployPipeline;
+  /** Present when server apps run on AWS Lambda (`EASIER_DYNAMIC_RUNTIME=lambda`). */
+  readonly lambdaRuntime?: LambdaRuntime;
   readonly config: ControlPlaneConfig;
   readonly isProduction: boolean;
   /** Browser origins allowed to make credentialed CORS requests and cookie-authenticated mutations. */
@@ -45,7 +48,12 @@ export interface AppContext {
   isDevAuthEnabled(): boolean;
 }
 
-export function createAppContext(store: ControlPlaneStore, sse: IapSseHub, config: ControlPlaneConfig): AppContext {
+export function createAppContext(
+  store: ControlPlaneStore,
+  sse: IapSseHub,
+  config: ControlPlaneConfig,
+  lambdaRuntime?: LambdaRuntime,
+): AppContext {
   const isProduction = process.env["NODE_ENV"] === "production";
   const appUrl = (hostname: string) =>
     hostname.endsWith(".localhost") ? `http://${hostname}:${config.iapPort}` : `https://${hostname}`;
@@ -53,7 +61,8 @@ export function createAppContext(store: ControlPlaneStore, sse: IapSseHub, confi
   return {
     store,
     sse,
-    deploys: createDeployPipeline(store, sse),
+    deploys: createDeployPipeline(store, sse, lambdaRuntime),
+    lambdaRuntime,
     config,
     isProduction,
     allowedOrigins: new Set([config.webOrigin, "https://easier.sh", "https://www.easier.sh"]),

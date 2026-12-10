@@ -10,6 +10,12 @@ interface ReleaseItem {
   readonly created_at: string;
 }
 
+interface BuildState {
+  readonly seq_num: number;
+  readonly status: "queued" | "building" | "deploying" | "succeeded" | "failed";
+  readonly error?: string | null;
+}
+
 interface LogItem {
   readonly id: string;
   readonly event_type: string;
@@ -60,6 +66,8 @@ export function AppDetail(props: {
   const [crons, setCrons] = createSignal<readonly CronItem[]>([]);
   const [dbInitialized, setDbInitialized] = createSignal(false);
   const [dbTables, setDbTables] = createSignal<readonly DbTableInfo[]>([]);
+  const [build, setBuild] = createSignal<BuildState | null>(null);
+  const [runtimeError, setRuntimeError] = createSignal<string | null>(null);
 
   const [secretKey, setSecretKey] = createSignal("");
   const [secretVal, setSecretVal] = createSignal("");
@@ -85,6 +93,8 @@ export function AppDetail(props: {
         env_schema: { entries: EnvEntry[] };
         webhooks?: WebhookItem[];
         crons?: CronItem[];
+        build?: BuildState | null;
+        runtime_sync?: { pending: boolean; error: string | null } | null;
       }>(`/v1/apps/${id}/status`),
       apiRequest<{ logs: LogItem[] }>(`/v1/apps/${id}/logs?limit=60`),
       apiRequest<{ initialized: boolean; tables: DbTableInfo[] }>(`/v1/apps/${id}/db`),
@@ -95,6 +105,8 @@ export function AppDetail(props: {
       setEnvEntries(s.env_schema?.entries ?? []);
       setWebhooks(s.webhooks ?? []);
       setCrons(s.crons ?? []);
+      setBuild(s.build ?? null);
+      setRuntimeError(s.runtime_sync?.error ?? null);
     }
     if (logsRes.status === "fulfilled") {
       setLogs(logsRes.value.logs ?? []);
@@ -255,6 +267,22 @@ export function AppDetail(props: {
         </div>
       </div>
 
+      <Show when={build() && build()!.status !== "succeeded" ? build() : null}>
+        {(b) => (
+          <div class={b().status === "failed" ? "banner banner-err" : "banner"} style={{ "margin-bottom": "0.85rem" }}>
+            {b().status === "failed"
+              ? `Build failed (release #${b().seq_num}): ${b().error ?? "unknown error"}`
+              : b().status === "deploying"
+                ? `Deploying release #${b().seq_num}…`
+                : `Building release #${b().seq_num}…`}
+          </div>
+        )}
+      </Show>
+      <Show when={runtimeError()}>
+        <div class="banner banner-err" style={{ "margin-bottom": "0.85rem" }}>
+          Updating the app's runtime failed (retrying): {runtimeError()}
+        </div>
+      </Show>
       <Show when={localMsg()}>
         <div style={{ background: "#0b2e26", border: "1px solid #10b981", color: "#a7f3d0", padding: "0.55rem 0.85rem", "border-radius": "8px", "margin-bottom": "0.85rem", "font-size": "0.85rem" }}>
           {localMsg()}

@@ -4,6 +4,7 @@ import { DomainError } from "../errors.ts";
 import type { Apps } from "./apps.ts";
 import type { AuditLog } from "./audit.ts";
 import { ControlDocs, type ControlDocuments } from "./documents.ts";
+import type { LambdaFunctions } from "./lambda-functions.ts";
 import { parseJsonOr, type AppRecord, type UserRecord } from "./records.ts";
 
 export class AppConfig {
@@ -12,6 +13,7 @@ export class AppConfig {
     private readonly apps: Apps,
     private readonly audit: AuditLog,
     private readonly documents: ControlDocuments,
+    private readonly lambdaFunctions: LambdaFunctions,
   ) {}
 
   envSchemaSummary(app: AppRecord) {
@@ -98,6 +100,7 @@ export class AppConfig {
       envKeysSetJson,
       app.id,
     );
+    await this.lambdaFunctions.bumpEnvGeneration(app.id);
 
     const updatedKeys = Object.keys(vars);
     await this.audit.record(
@@ -116,6 +119,7 @@ export class AppConfig {
 
     const keysSet = new Set<string>([...parseJsonOr<string[]>(app.env_keys_set_json, []), ...Object.keys(secrets)]);
     await this.db.run("UPDATE apps SET env_keys_set_json = ? WHERE id = ?", JSON.stringify([...keysSet]), app.id);
+    await this.lambdaFunctions.bumpEnvGeneration(app.id);
 
     const updatedKeys = Object.keys(secrets);
     await this.audit.record(
@@ -138,12 +142,17 @@ export class AppConfig {
     }
   }
 
-  /** Effective non-sensitive config (schema defaults + overrides) for the app runtime, read by the IAP. */
-  private async writeRuntimeConfigOrThrow(app: AppRecord): Promise<void> {
+  /** Effective non-sensitive config (schema defaults + overrides) for the app runtime. */
+  runtimeConfig(app: AppRecord): Record<string, string> {
     const config: Record<string, string> = {};
     for (const entry of this.envSchemaSummary(app).entries) {
       if (!entry.sensitive && entry.value !== undefined) config[entry.key] = String(entry.value);
     }
-    await this.documents.write(ControlDocs.appConfig(app.id), config);
+    return config;
+  }
+
+  /** The runtime config document, read by the IAP. */
+  private async writeRuntimeConfigOrThrow(app: AppRecord): Promise<void> {
+    await this.documents.write(ControlDocs.appConfig(app.id), this.runtimeConfig(app));
   }
 }

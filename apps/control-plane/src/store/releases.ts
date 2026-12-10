@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { EasierManifest } from "@easier/schema";
 import type { ParsedEnvSchema } from "@easier/varlock-bridge";
-import type { DbAdapter } from "../db/adapter.ts";
+import type { DbAdapter, DbQueries } from "../db/adapter.ts";
 import { DomainError } from "../errors.ts";
 import { fileText, type DeployFiles } from "../files.ts";
 import type { AppConfig } from "./app-config.ts";
@@ -17,6 +17,19 @@ export function isDynamicRelease(files: DeployFiles): boolean {
   // A root index.html means index.js/index.ts are browser scripts, not server entrypoints.
   const entrypoints = "index.html" in files ? DYNAMIC_ENTRYPOINTS.filter((ep) => !ep.startsWith("index.")) : DYNAMIC_ENTRYPOINTS;
   return entrypoints.some((ep) => ep in files);
+}
+
+/** The database engine a release of `app` made of `files` uses. */
+export function releaseDbEngine(app: Pick<AppRecord, "db_engine">, files: DeployFiles): AppRecord["db_engine"] {
+  const usesSqlite =
+    isDynamicRelease(files) &&
+    Object.values(files).some((bytes) => {
+      const text = fileText(bytes);
+      return (
+        text !== null && (text.includes("EASIER_DB_PATH") || text.includes("bun:sqlite") || text.includes("sqlite3"))
+      );
+    });
+  return usesSqlite ? "sqlite" : app.db_engine;
 }
 
 export class Releases {
@@ -57,15 +70,8 @@ export class Releases {
       readonly manifest?: EasierManifest;
     },
   ): Promise<ReleaseRecord> {
-    const isDynamic = isDynamicRelease(files);
-    const usesSqlite =
-      isDynamic &&
-      Object.values(files).some((bytes) => {
-        const text = fileText(bytes);
-        return text !== null && (text.includes("EASIER_DB_PATH") || text.includes("bun:sqlite") || text.includes("sqlite3"));
-      });
-    const runtimeTier: AppRecord["runtime_tier"] = isDynamic ? "serverless" : "static";
-    const dbEngine: AppRecord["db_engine"] = usesSqlite ? "sqlite" : app.db_engine;
+    const runtimeTier: AppRecord["runtime_tier"] = isDynamicRelease(files) ? "serverless" : "static";
+    const dbEngine = releaseDbEngine(app, files);
     const releaseId = makeId("rel");
     const releaseDir = this.dir(app.id, { id: releaseId, runtime_tier: runtimeTier });
 
@@ -143,14 +149,20 @@ export class Releases {
     actorType: "human" | "agent" | "git",
     kind: "deployed" | "rolled_back",
   ): Promise<AppRecord> {
+    await this.markActive(this.db, app, release);
+    return this.afterActivate(app.id, release, actor, actorType, kind);
+  }
+
+  /** The database half of `activate`, for callers committing it atomically with their own changes. */
+  async markActive(q: DbQueries, app: AppRecord, release: ReleaseRecord): Promise<void> {
     // Only the active release is backfilled for legacy rows; it already matches the app's values.
     const legacy = release.runtime_tier === null;
-    await this.db.run(
+    await q.run(
       "UPDATE releases SET activated_at = COALESCE(activated_at, ?) WHERE id = ?",
       new Date().toISOString(),
       release.id,
     );
-    await this.db.run(
+    await q.run(
       `UPDATE apps SET active_release_id = ?, runtime_tier = ?, db_engine = ?, manifest_json = ?, env_schema_json = ?,
          state = CASE WHEN state = 'creating' THEN 'active' ELSE state END
        WHERE id = ?`,
@@ -161,12 +173,22 @@ export class Releases {
       legacy ? app.env_schema_json : release.env_schema_json,
       app.id,
     );
-    const updated = (await this.apps.getById(app.id))!;
+  }
+
+  /** What follows a committed `markActive`: the runtime config document and the audit event. */
+  async afterActivate(
+    appId: string,
+    release: ReleaseRecord,
+    actor: UserRecord,
+    actorType: "human" | "agent" | "git",
+    kind: "deployed" | "rolled_back",
+  ): Promise<AppRecord> {
+    const updated = (await this.apps.getById(appId))!;
     await this.appConfig.writeRuntimeConfig(updated);
 
     const tier = updated.runtime_tier;
     await this.audit.record(
-      app.id,
+      appId,
       actor.email,
       actorType,
       kind === "deployed" ? "app.deployed" : "app.rolled_back",
@@ -189,6 +211,8 @@ export class Releases {
     actor: UserRecord,
     actorType: "human" | "agent",
     targetReleaseId?: string,
+    /** Runs before the target is activated; throwing refuses the rollback. */
+    beforeActivate?: (target: ReleaseRecord) => Promise<void>,
   ): Promise<{ readonly app: AppRecord; readonly release: ReleaseRecord }> {
     let target: ReleaseRecord | null;
     if (targetReleaseId) {
@@ -210,6 +234,7 @@ export class Releases {
     if (target.runtime_tier === null) {
       target = this.inferLegacyReleaseTier(target, app);
     }
+    await beforeActivate?.(target);
     const updated = await this.activate(app, target, actor, actorType, "rolled_back");
     return { app: updated, release: target };
   }

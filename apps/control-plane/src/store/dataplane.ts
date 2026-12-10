@@ -24,7 +24,8 @@ export class DataPlane {
       spa_fallback: app.spa_fallback,
       state: app.state,
       owner_email: app.owner_email,
-      lambda_arn: app.lambda_arn || undefined,
+      // The IAP invokes the function whenever an ARN is present; a static release must be served from S3 instead.
+      lambda_arn: app.runtime_tier !== "static" && app.lambda_arn ? app.lambda_arn : undefined,
       webhooks: manifest.webhooks ?? [],
       crons: manifest.crons ?? [],
     };

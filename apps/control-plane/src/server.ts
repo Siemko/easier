@@ -18,6 +18,7 @@ import { registerEnvironmentRoutes } from "./routes/environments.ts";
 import { registerGithubWebhookRoutes } from "./routes/github-webhook.ts";
 import { registerHealthRoutes } from "./routes/health.ts";
 import { registerIntegrationRoutes } from "./routes/integrations.ts";
+import type { LambdaRuntime } from "./lambda-runtime.ts";
 import { registerSharingRoutes } from "./routes/sharing.ts";
 import type { IapSseHub } from "./sse.ts";
 import type { ControlPlaneStore } from "./store/index.ts";
@@ -50,8 +51,9 @@ export function createControlPlaneHandler(
   store: ControlPlaneStore,
   sse: IapSseHub,
   config: ControlPlaneConfig = { iapPort: 8080, webOrigin: "http://localhost:3000" },
+  lambdaRuntime?: LambdaRuntime,
 ): (req: Request) => Promise<Response> {
-  const ctx = createAppContext(store, sse, config);
+  const ctx = createAppContext(store, sse, config, lambdaRuntime);
   const router: AppRouter = new Router<Session>();
   for (const register of ROUTE_MODULES) register(router, ctx);
 

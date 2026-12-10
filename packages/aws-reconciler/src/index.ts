@@ -1,14 +1,22 @@
 import { extname, normalize } from "node:path";
-import { CodeBuildClient, StartBuildCommand } from "@aws-sdk/client-codebuild";
+import {
+  CloudWatchLogsClient,
+  CreateLogGroupCommand,
+  PutRetentionPolicyCommand,
+} from "@aws-sdk/client-cloudwatch-logs";
+import { BatchGetBuildsCommand, CodeBuildClient, StartBuildCommand, type Build } from "@aws-sdk/client-codebuild";
+import { CreateRoleCommand, GetRoleCommand, IAMClient, PutRolePolicyCommand, type Role } from "@aws-sdk/client-iam";
 import {
   CreateFunctionCommand,
   GetFunctionCommand,
   LambdaClient,
   UpdateFunctionCodeCommand,
+  UpdateFunctionConfigurationCommand,
+  type FunctionConfiguration,
 } from "@aws-sdk/client-lambda";
 import { PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { AssumeRoleCommand, STSClient } from "@aws-sdk/client-sts";
-import { fromIni } from "@aws-sdk/credential-providers";
+import { fromIni, fromTemporaryCredentials } from "@aws-sdk/credential-providers";
 import { Context, Data, Effect, Layer } from "effect";
 import type { DatabaseEngine, RuntimeTier } from "@easier/schema";
 
@@ -61,12 +69,47 @@ export interface TriggerContainerBuildInput {
   readonly sourceS3Key: string;
 }
 
+export interface GetContainerBuildsInput {
+  readonly env: EnvironmentCredentials;
+  readonly buildIds: readonly string[];
+}
+
+export interface ContainerBuildStatus {
+  readonly id: string;
+  /** Builds CodeBuild no longer knows about are reported as FAILED. */
+  readonly status: "IN_PROGRESS" | "SUCCEEDED" | "FAILED";
+  /** Short failure description (the failed phase and its message); never contains build environment values. */
+  readonly reason?: string;
+}
+
+export interface UploadBuildSourceInput {
+  readonly env: EnvironmentCredentials;
+  readonly bucketName: string;
+  readonly key: string;
+  readonly body: Uint8Array;
+}
+
+export interface EnsureAppExecutionRoleInput {
+  readonly env: EnvironmentCredentials;
+  readonly roleName: string;
+  readonly appId: string;
+  readonly permissionsBoundaryArn: string;
+  /** The app's CloudWatch log group (created here); the role may only write to it. */
+  readonly logGroupName: string;
+  readonly logRetentionDays?: number;
+}
+
 export interface DeployLambdaImageInput {
   readonly env: EnvironmentCredentials;
   readonly functionName: string;
   readonly roleArn: string;
   readonly imageUri: string;
-  readonly memoryMb?: number;
+  readonly memoryMb: number;
+  readonly timeoutSeconds: number;
+  readonly environment: Readonly<Record<string, string>>;
+  readonly logGroupName: string;
+  /** How long to wait for the function to become ready after each change. */
+  readonly waitTimeoutMs?: number;
 }
 
 export interface AwsReconcilerService {
@@ -86,6 +129,23 @@ export interface AwsReconcilerService {
     input: TriggerContainerBuildInput,
   ) => Effect.Effect<{ readonly buildId: string }, ReconcileError | StsAssumeRoleError>;
 
+  readonly getContainerBuilds: (
+    input: GetContainerBuildsInput,
+  ) => Effect.Effect<readonly ContainerBuildStatus[], ReconcileError | StsAssumeRoleError>;
+
+  readonly uploadBuildSource: (
+    input: UploadBuildSourceInput,
+  ) => Effect.Effect<void, ReconcileError | StsAssumeRoleError>;
+
+  /** Creates (or verifies) the app's Lambda execution role under the permissions boundary, plus its log group. */
+  readonly ensureAppExecutionRole: (
+    input: EnsureAppExecutionRoleInput,
+  ) => Effect.Effect<{ readonly roleArn: string }, ReconcileError | StsAssumeRoleError>;
+
+  /**
+   * Creates the function, or brings an existing one to the given image and configuration (the environment is
+   * replaced as a whole), then waits until the change is live.
+   */
   readonly deployLambdaImage: (
     input: DeployLambdaImageInput,
   ) => Effect.Effect<{ readonly lambdaArn: string }, ReconcileError | StsAssumeRoleError>;
@@ -151,6 +211,243 @@ function assumeRoleCredentials(env: EnvironmentCredentials, sessionName: string)
   });
 }
 
+interface EnvClients {
+  readonly codebuild: CodeBuildClient;
+  readonly lambda: LambdaClient;
+  readonly iam: IAMClient;
+  readonly logs: CloudWatchLogsClient;
+  readonly s3: S3Client;
+}
+
+const envClientCache = new Map<string, EnvClients>();
+
+/** Clients acting as the environment role; the assumed-role credentials are cached and refreshed by the SDK. */
+function envClients(env: EnvironmentCredentials): EnvClients {
+  const key = JSON.stringify([env.roleArn, env.externalId, env.region, env.awsProfile ?? ""]);
+  let clients = envClientCache.get(key);
+  if (!clients) {
+    const credentials = fromTemporaryCredentials({
+      params: {
+        RoleArn: env.roleArn,
+        ExternalId: env.externalId,
+        RoleSessionName: "easier-control-plane",
+        DurationSeconds: 900,
+      },
+      masterCredentials: env.awsProfile ? fromIni({ profile: env.awsProfile }) : undefined,
+      clientConfig: { region: env.region },
+    });
+    // The SDK has no default timeout; a hung call would stall the reconciler.
+    const config = {
+      region: env.region,
+      credentials,
+      requestHandler: { connectionTimeout: 5_000, requestTimeout: 60_000 },
+    };
+    clients = {
+      codebuild: new CodeBuildClient(config),
+      lambda: new LambdaClient(config),
+      iam: new IAMClient(config),
+      logs: new CloudWatchLogsClient(config),
+      s3: new S3Client(config),
+    };
+    envClientCache.set(key, clients);
+  }
+  return clients;
+}
+
+function errorName(err: unknown): string | undefined {
+  return (err as { name?: string } | null)?.name;
+}
+
+function describeAwsError(err: unknown): string {
+  if (!(err instanceof Error)) return String(err);
+  return err.name && err.name !== "Error" ? `${err.name}: ${err.message}` : err.message;
+}
+
+function awsCall<A>(appId: string, fn: () => Promise<A>): Effect.Effect<A, ReconcileError> {
+  return Effect.tryPromise({ try: fn, catch: (err) => new ReconcileError({ appId, reason: describeAwsError(err) }) });
+}
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+function buildFailureReason(build: Build): string {
+  const failed = build.phases?.find(
+    (p) => p.phaseStatus && p.phaseStatus !== "SUCCEEDED" && p.phaseStatus !== "IN_PROGRESS",
+  );
+  const message = failed?.contexts?.find((c) => c.message)?.message;
+  const status = build.buildStatus ?? "FAILED";
+  if (!failed) return `Build ${status.toLowerCase()}`;
+  return `${failed.phaseType ?? "BUILD"} phase ${failed.phaseStatus?.toLowerCase()}${message ? `: ${message}` : ""}`.slice(
+    0,
+    500,
+  );
+}
+
+const LAMBDA_TRUST_POLICY = JSON.stringify({
+  Version: "2012-10-17",
+  Statement: [{ Effect: "Allow", Principal: { Service: "lambda.amazonaws.com" }, Action: "sts:AssumeRole" }],
+});
+
+/** Throws unless an existing role is one this control plane created for `appId`. */
+function assertOwnedAppRole(role: Role, appId: string, boundaryArn: string): void {
+  if (role.PermissionsBoundary?.PermissionsBoundaryArn !== boundaryArn) {
+    throw new Error(`role ${role.RoleName} exists without the app permissions boundary`);
+  }
+  if (role.Tags?.find((t) => t.Key === "easier-app-id")?.Value !== appId) {
+    throw new Error(`role ${role.RoleName} belongs to a different app`);
+  }
+}
+
+async function getFunction(
+  lambda: LambdaClient,
+  name: string,
+): Promise<{ readonly config: FunctionConfiguration; readonly imageUri?: string } | null> {
+  try {
+    const res = await lambda.send(new GetFunctionCommand({ FunctionName: name }));
+    return { config: res.Configuration ?? {}, imageUri: res.Code?.ImageUri };
+  } catch (err) {
+    if (errorName(err) === "ResourceNotFoundException") return null;
+    throw err;
+  }
+}
+
+/**
+ * Waits until no update is in progress. With `requireSuccess`, a failed state or update is an error (checked after our
+ * own change); without it, a failure left over from an earlier change is ignored (our change supersedes it).
+ */
+async function waitForFunction(
+  lambda: LambdaClient,
+  name: string,
+  deadline: number,
+  requireSuccess: boolean,
+): Promise<FunctionConfiguration> {
+  for (;;) {
+    const cfg = (await getFunction(lambda, name))?.config;
+    if (!cfg) throw new Error(`function ${name} disappeared`);
+    if (requireSuccess && cfg.State === "Failed") throw new Error(`function failed: ${cfg.StateReason ?? "unknown"}`);
+    if (requireSuccess && cfg.LastUpdateStatus === "Failed") {
+      throw new Error(`function update failed: ${cfg.LastUpdateStatusReason ?? "unknown"}`);
+    }
+    if (cfg.State !== "Pending" && cfg.LastUpdateStatus !== "InProgress") return cfg;
+    if (Date.now() > deadline) throw new Error(`timed out waiting for function ${name} to become ready`);
+    await sleep(2_000);
+  }
+}
+
+async function deployFunction(input: DeployLambdaImageInput): Promise<string> {
+  const { lambda } = envClients(input.env);
+  const deadline = Date.now() + (input.waitTimeoutMs ?? 5 * 60_000);
+  const config = {
+    Role: input.roleArn,
+    MemorySize: input.memoryMb,
+    Timeout: input.timeoutSeconds,
+    Environment: { Variables: { ...input.environment } },
+    LoggingConfig: { LogFormat: "Text" as const, LogGroup: input.logGroupName },
+  };
+
+  const existing = await getFunction(lambda, input.functionName);
+  if (!existing) {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await lambda.send(
+          new CreateFunctionCommand({
+            FunctionName: input.functionName,
+            PackageType: "Image",
+            Code: { ImageUri: input.imageUri },
+            Architectures: ["arm64"],
+            ...config,
+          }),
+        );
+        break;
+      } catch (err) {
+        // A freshly created execution role takes a few seconds to become assumable by Lambda.
+        const propagating =
+          errorName(err) === "InvalidParameterValueException" && /assume/i.test(String((err as Error).message));
+        if (!propagating || attempt >= 15) throw err;
+        await sleep(2_000);
+      }
+    }
+    return (await waitForFunction(lambda, input.functionName, deadline, true)).FunctionArn ?? "";
+  }
+
+  await waitForFunction(lambda, input.functionName, deadline, false);
+  if (existing.imageUri !== input.imageUri) {
+    await lambda.send(
+      new UpdateFunctionCodeCommand({
+        FunctionName: input.functionName,
+        ImageUri: input.imageUri,
+        Architectures: ["arm64"],
+      }),
+    );
+    await waitForFunction(lambda, input.functionName, deadline, true);
+  }
+  await lambda.send(new UpdateFunctionConfigurationCommand({ FunctionName: input.functionName, ...config }));
+  return (await waitForFunction(lambda, input.functionName, deadline, true)).FunctionArn ?? "";
+}
+
+async function ensureAppExecutionRole(input: EnsureAppExecutionRoleInput): Promise<string> {
+  const { iam, logs } = envClients(input.env);
+  try {
+    await logs.send(new CreateLogGroupCommand({ logGroupName: input.logGroupName }));
+  } catch (err) {
+    if (errorName(err) !== "ResourceAlreadyExistsException") throw err;
+  }
+  await logs.send(
+    new PutRetentionPolicyCommand({ logGroupName: input.logGroupName, retentionInDays: input.logRetentionDays ?? 14 }),
+  );
+
+  const getRole = async (): Promise<Role | null> => {
+    try {
+      return (await iam.send(new GetRoleCommand({ RoleName: input.roleName }))).Role ?? null;
+    } catch (err) {
+      if (errorName(err) === "NoSuchEntity" || errorName(err) === "NoSuchEntityException") return null;
+      throw err;
+    }
+  };
+  let role = await getRole();
+  if (role) {
+    assertOwnedAppRole(role, input.appId, input.permissionsBoundaryArn);
+  } else {
+    try {
+      role =
+        (
+          await iam.send(
+            new CreateRoleCommand({
+              RoleName: input.roleName,
+              AssumeRolePolicyDocument: LAMBDA_TRUST_POLICY,
+              PermissionsBoundary: input.permissionsBoundaryArn,
+              Description: `Easier app ${input.appId} (Lambda execution role)`,
+              // The permissions boundary scopes the app's access by this tag.
+              Tags: [
+                { Key: "easier-app-id", Value: input.appId },
+                { Key: "easier:managed", Value: "true" },
+              ],
+            }),
+          )
+        ).Role ?? null;
+    } catch (err) {
+      if (errorName(err) !== "EntityAlreadyExists" && errorName(err) !== "EntityAlreadyExistsException") throw err;
+      role = await getRole();
+      if (role) assertOwnedAppRole(role, input.appId, input.permissionsBoundaryArn);
+    }
+  }
+  if (!role?.Arn) throw new Error(`could not create role ${input.roleName}`);
+
+  const logGroupArn = `arn:aws:logs:${input.env.region}:${input.env.accountId}:log-group:${input.logGroupName}`;
+  await iam.send(
+    new PutRolePolicyCommand({
+      RoleName: input.roleName,
+      PolicyName: "easier-app-logs",
+      PolicyDocument: JSON.stringify({
+        Version: "2012-10-17",
+        Statement: [
+          { Effect: "Allow", Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: `${logGroupArn}:*` },
+        ],
+      }),
+    }),
+  );
+  return role.Arn;
+}
+
 export const AwsReconcilerLive = Layer.succeed(AwsReconciler, {
   verifyEnvironmentRole: (env) =>
     Effect.map(assumeRoleCredentials(env, "easier-verify-env"), (creds) => ({
@@ -208,84 +505,57 @@ export const AwsReconcilerLive = Layer.succeed(AwsReconciler, {
     }),
 
   triggerContainerBuild: (input) =>
-    Effect.gen(function* () {
-      const creds = yield* assumeRoleCredentials(input.env, `easier-build-${input.appId.slice(0, 12)}`);
-      const cb = new CodeBuildClient({
-        region: input.env.region,
-        credentials: {
-          accessKeyId: creds.accessKeyId,
-          secretAccessKey: creds.secretAccessKey,
-          sessionToken: creds.sessionToken,
-        },
-      });
-      const res = yield* Effect.tryPromise({
-        try: () =>
-          cb.send(
-            new StartBuildCommand({
-              projectName: input.projectName,
-              environmentVariablesOverride: [
-                { name: "APP_ID", value: input.appId, type: "PLAINTEXT" },
-                { name: "RELEASE_ID", value: input.releaseId, type: "PLAINTEXT" },
-                { name: "SOURCE_S3_KEY", value: input.sourceS3Key, type: "PLAINTEXT" },
-              ],
-            }),
-          ),
-        catch: (err) =>
-          new ReconcileError({
-            appId: input.appId,
-            reason: err instanceof Error ? err.message : String(err),
-          }),
-      });
-      return { buildId: res.build?.id ?? "" };
+    awsCall(input.appId, async () => {
+      const res = await envClients(input.env).codebuild.send(
+        new StartBuildCommand({
+          projectName: input.projectName,
+          environmentVariablesOverride: [
+            { name: "APP_ID", value: input.appId, type: "PLAINTEXT" },
+            { name: "RELEASE_ID", value: input.releaseId, type: "PLAINTEXT" },
+            { name: "SOURCE_S3_KEY", value: input.sourceS3Key, type: "PLAINTEXT" },
+          ],
+        }),
+      );
+      if (!res.build?.id) throw new Error("CodeBuild returned no build id");
+      return { buildId: res.build.id };
     }),
 
-  deployLambdaImage: (input) =>
-    Effect.gen(function* () {
-      const creds = yield* assumeRoleCredentials(input.env, `easier-lambda-${input.functionName.slice(-12)}`);
-      const lc = new LambdaClient({
-        region: input.env.region,
-        credentials: {
-          accessKeyId: creds.accessKeyId,
-          secretAccessKey: creds.secretAccessKey,
-          sessionToken: creds.sessionToken,
-        },
-      });
-
-      const arn = yield* Effect.tryPromise({
-        try: async () => {
-          try {
-            await lc.send(new GetFunctionCommand({ FunctionName: input.functionName }));
-            const updated = await lc.send(
-              new UpdateFunctionCodeCommand({
-                FunctionName: input.functionName,
-                ImageUri: input.imageUri,
-                Architectures: ["arm64"],
-              }),
-            );
-            return updated.FunctionArn ?? "";
-          } catch {
-            const created = await lc.send(
-              new CreateFunctionCommand({
-                FunctionName: input.functionName,
-                Role: input.roleArn,
-                PackageType: "Image",
-                Code: { ImageUri: input.imageUri },
-                Architectures: ["arm64"],
-                MemorySize: input.memoryMb ?? 512,
-                Timeout: 60,
-              }),
-            );
-            return created.FunctionArn ?? "";
-          }
-        },
-        catch: (err) =>
-          new ReconcileError({
-            appId: input.functionName,
-            reason: err instanceof Error ? err.message : String(err),
-          }),
-      });
-      return { lambdaArn: arn };
+  getContainerBuilds: (input) =>
+    awsCall("", async () => {
+      const out: ContainerBuildStatus[] = [];
+      for (let i = 0; i < input.buildIds.length; i += 100) {
+        const ids = input.buildIds.slice(i, i + 100);
+        const res = await envClients(input.env).codebuild.send(new BatchGetBuildsCommand({ ids }));
+        for (const build of res.builds ?? []) {
+          if (!build.id) continue;
+          const status = build.buildStatus;
+          out.push(
+            status === "IN_PROGRESS" || status === "SUCCEEDED"
+              ? { id: build.id, status }
+              : { id: build.id, status: "FAILED", reason: buildFailureReason(build) },
+          );
+        }
+        for (const id of res.buildsNotFound ?? []) out.push({ id, status: "FAILED", reason: "Build not found" });
+      }
+      return out;
     }),
+
+  uploadBuildSource: (input) =>
+    awsCall("", async () => {
+      await envClients(input.env).s3.send(
+        new PutObjectCommand({
+          Bucket: input.bucketName,
+          Key: input.key,
+          Body: input.body,
+          ContentType: "application/zip",
+        }),
+      );
+    }),
+
+  ensureAppExecutionRole: (input) =>
+    awsCall(input.appId, async () => ({ roleArn: await ensureAppExecutionRole(input) })),
+
+  deployLambdaImage: (input) => awsCall(input.functionName, async () => ({ lambdaArn: await deployFunction(input) })),
 });
 
 export const AwsReconcilerStubLive = Layer.succeed(AwsReconciler, {
@@ -308,6 +578,10 @@ export const AwsReconcilerStubLive = Layer.succeed(AwsReconciler, {
     Effect.succeed({
       buildId: `${input.projectName}:stub-${input.releaseId}`,
     }),
+  getContainerBuilds: (input) => Effect.succeed(input.buildIds.map((id) => ({ id, status: "SUCCEEDED" as const }))),
+  uploadBuildSource: () => Effect.void,
+  ensureAppExecutionRole: (input) =>
+    Effect.succeed({ roleArn: `arn:aws:iam::${input.env.accountId}:role/${input.roleName}` }),
   deployLambdaImage: (input) =>
     Effect.succeed({
       lambdaArn: `arn:aws:lambda:${input.env.region}:${input.env.accountId}:function:${input.functionName}`,

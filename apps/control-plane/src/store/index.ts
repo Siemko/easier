@@ -6,19 +6,23 @@ import { AppConfig } from "./app-config.ts";
 import { Apps } from "./apps.ts";
 import { Approvals } from "./approvals.ts";
 import { AuditLog } from "./audit.ts";
+import { Builds } from "./builds.ts";
 import { Connectors } from "./connectors.ts";
 import { DataPlane } from "./dataplane.ts";
 import { FsControlDocuments, S3ControlDocuments, type ControlDocuments, type S3Sender } from "./documents.ts";
 import { Environments } from "./environments.ts";
 import { IntegrationRequests } from "./integrations.ts";
+import { LambdaFunctions } from "./lambda-functions.ts";
 import { Releases } from "./releases.ts";
 import { Sessions } from "./sessions.ts";
 import { Users } from "./users.ts";
 
 export { DomainError } from "../errors.ts";
 export type { AppWithRole } from "./apps.ts";
+export type { BuildRecord, BuildStatus, BuildSummary } from "./builds.ts";
 export { ControlDocs, type ControlDocument, type ControlDocuments } from "./documents.ts";
-export { DYNAMIC_ENTRYPOINTS, isDynamicRelease } from "./releases.ts";
+export type { LambdaFunctionRecord } from "./lambda-functions.ts";
+export { DYNAMIC_ENTRYPOINTS, isDynamicRelease, releaseDbEngine } from "./releases.ts";
 export {
   makeId,
   slugify,
@@ -52,6 +56,8 @@ export class ControlPlaneStore {
   readonly apps: Apps;
   readonly appConfig: AppConfig;
   readonly releases: Releases;
+  readonly builds: Builds;
+  readonly lambdaFunctions: LambdaFunctions;
   readonly approvals: Approvals;
   readonly connectors: Connectors;
   readonly environments: Environments;
@@ -94,8 +100,10 @@ export class ControlPlaneStore {
     this.sessions = new Sessions(db, this.users);
     this.audit = new AuditLog(db, storageDir);
     this.apps = new Apps(db, this.audit, { appDomain, defaultEnvId });
-    this.appConfig = new AppConfig(db, this.apps, this.audit, documents);
+    this.lambdaFunctions = new LambdaFunctions(db);
+    this.appConfig = new AppConfig(db, this.apps, this.audit, documents, this.lambdaFunctions);
     this.releases = new Releases(db, this.apps, this.appConfig, this.audit, storageDir);
+    this.builds = new Builds(db);
     this.approvals = new Approvals(db, this.apps, this.audit);
     this.connectors = new Connectors(db, { documents, defaultEnvId });
     this.environments = new Environments(db);

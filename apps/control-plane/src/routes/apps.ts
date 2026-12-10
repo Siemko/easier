@@ -26,10 +26,21 @@ export function registerAppRoutes(router: AppRouter, ctx: AppContext): void {
     const app = await ctx.loadApp(params["id"]!, session, "view");
     if (app instanceof Response) return app;
     const manifest = store.apps.manifest(app);
+    const fn = app.lambda_arn ? await store.lambdaFunctions.get(app.id) : null;
     return jsonResponse({
       app: { ...app, url: ctx.appUrl(app.hostname) },
       grants: await store.apps.grants(app.id),
       releases: await store.releases.list(app.id),
+      // Build of the latest release (null when it needed none); the deploy is live once it has succeeded.
+      build: await store.builds.latestForApp(app.id),
+      // Whether the app's Lambda function still has to pick up a config/secrets change or a rollback.
+      runtime_sync:
+        fn && app.runtime_tier === "serverless"
+          ? {
+              pending: fn.deployed_release_id !== app.active_release_id || fn.synced_env_gen < fn.env_gen,
+              error: fn.last_error || null,
+            }
+          : null,
       env_schema: store.appConfig.envSchemaSummary(app),
       webhooks: manifest.webhooks ?? [],
       crons: manifest.crons ?? [],

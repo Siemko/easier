@@ -136,6 +136,60 @@ describe("@easier/cli", () => {
     }
   });
 
+  test("deploying a server app waits for its build and reports failures", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "easier-cli-build-"));
+    try {
+      writeFileSync(join(dir, "server.ts"), "Bun.serve({ fetch: () => new Response('hi') });\n");
+      const run = async (builds: ReadonlyArray<Record<string, unknown>>) => {
+        const states = [...builds];
+        const progress: string[] = [];
+        const mockFetch = (async (input: string | URL | Request) => {
+          const url = String(input);
+          if (url.endsWith("/v1/auth/login")) {
+            return Response.json({ token: "t", user: { email: "alice@acme.com", display_name: "Alice" } });
+          }
+          if (url.endsWith("/v1/apps")) return Response.json({ app: { id: "app_1", slug: "srv" } }, { status: 201 });
+          if (url.endsWith("/deploy-static")) {
+            return Response.json(
+              {
+                app: { slug: "srv", url: "https://srv.example.test", visibility: "restricted" },
+                release: { id: "rel_1", seq_num: 2, file_count: 1 },
+                build: { release_id: "rel_1", status: "building" },
+              },
+              { status: 202 },
+            );
+          }
+          if (url.endsWith("/v1/apps/app_1/status")) return Response.json({ build: states.shift() });
+          throw new Error(`Unexpected network call: ${url}`);
+        }) as typeof fetch;
+        const cfg = {
+          apiUrl: "https://cp.example.test",
+          configDir: dir,
+          fetchImpl: mockFetch,
+          buildPollIntervalMs: 1,
+          onProgress: (line: string) => progress.push(line),
+        };
+        await runCli(["login", "--email", "alice@acme.com"], cfg);
+        return { ...(await runCli(["deploy", dir, "--name", "srv"], cfg)), progress };
+      };
+
+      const ok = await run([
+        { release_id: "rel_1", status: "building" },
+        { release_id: "rel_1", status: "deploying" },
+        { release_id: "rel_1", status: "succeeded" },
+      ]);
+      expect(ok.exitCode).toBe(0);
+      expect(ok.output).toContain("Live (restricted): https://srv.example.test");
+      expect(ok.progress).toEqual(["Building release #2 for AWS Lambda…", "Building…", "Deploying to AWS Lambda…"]);
+
+      const failed = await run([{ release_id: "rel_1", status: "failed", error: "BUILD phase failed" }]);
+      expect(failed.exitCode).toBe(1);
+      expect(failed.output).toBe("Release #2 is not live. Build failed: BUILD phase failed");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("version comes from package.json", async () => {
     const res = await runCli(["version"]);
     expect(res.output).toBe(`easier v${pkg.version}`);

@@ -7,11 +7,14 @@ import { parseEnvSchema, scanTextForSecrets } from "@easier/varlock-bridge";
 import { Either, ParseResult, Schema } from "effect";
 import { DomainError } from "./errors.ts";
 import { fileText, mimeFor, type DeployFiles } from "./files.ts";
+import type { LambdaRuntime } from "./lambda-runtime.ts";
 import { runCommand } from "./process.ts";
 import type { IapSseHub } from "./sse.ts";
 import {
   isDynamicRelease,
+  releaseDbEngine,
   type AppRecord,
+  type BuildRecord,
   type ControlPlaneStore,
   type ReleaseRecord,
   type UserRecord,
@@ -118,16 +121,28 @@ export async function buildProjectIfNeeded(repoDir: string): Promise<string> {
   return repoDir;
 }
 
+export interface PublishResult {
+  readonly app: AppRecord;
+  readonly release: ReleaseRecord;
+  /** Set when the release is being built for the server runtime; it goes live once the build is deployed. */
+  readonly build?: BuildRecord;
+}
+
 export interface DeployPipeline {
   publish(
     app: AppRecord,
     actor: UserRecord,
     actorType: "human" | "agent" | "git",
     files: DeployFiles,
-  ): Promise<{ readonly app: AppRecord; readonly release: ReleaseRecord }>;
+  ): Promise<PublishResult>;
 }
 
-export function createDeployPipeline(store: ControlPlaneStore, sse: IapSseHub): DeployPipeline {
+/** With `lambdaRuntime`, server releases are built and run on AWS Lambda; otherwise they activate right away. */
+export function createDeployPipeline(
+  store: ControlPlaneStore,
+  sse: IapSseHub,
+  lambdaRuntime?: LambdaRuntime,
+): DeployPipeline {
   const s3Bucket = process.env["EASIER_S3_BUCKET"] ?? "";
   const s3 = s3Bucket ? new S3Client({ region: process.env["AWS_REGION"] ?? "eu-west-1" }) : null;
   const dynamicRuntimeEnabled =
@@ -152,7 +167,15 @@ export function createDeployPipeline(store: ControlPlaneStore, sse: IapSseHub): 
     async publish(app, actor, actorType, files) {
       scanFilesForSecrets(files);
       const manifest = parseManifest(files);
-      if (isDynamicRelease(files) && !dynamicRuntimeEnabled) {
+      const dynamic = isDynamicRelease(files);
+      if (dynamic && lambdaRuntime && releaseDbEngine(app, files) === "sqlite") {
+        throw new DomainError(
+          "persistent_storage_unavailable",
+          422,
+          "This app uses SQLite, which needs persistent storage. Apps using SQLite will run on ECS with persistent storage soon; for now only stateless server apps can be deployed here.",
+        );
+      }
+      if (dynamic && !lambdaRuntime && !dynamicRuntimeEnabled) {
         throw new DomainError(
           "dynamic_runtime_unavailable",
           422,
@@ -165,9 +188,27 @@ export function createDeployPipeline(store: ControlPlaneStore, sse: IapSseHub): 
 
       // Stage → upload → activate: the app never points at a release whose artifacts are missing.
       const release = await store.releases.create(app, actor, files, { actorType, parsedEnvSchema, manifest });
+      if (dynamic && lambdaRuntime) {
+        try {
+          // The app keeps serving its current release until the build is deployed (see LambdaRuntime).
+          return { app, release, build: await lambdaRuntime.startBuild(app, release, files, actor, actorType) };
+        } catch (err) {
+          await store.releases
+            .discard(release)
+            .catch((cleanupErr) => console.error("[deploy] discard failed:", cleanupErr));
+          throw err;
+        }
+      }
       let updated: AppRecord;
       try {
         await uploadRelease(app.id, release, files);
+        // An older release still building must not go live after this one.
+        await store.builds.supersedeOlder(
+          store.db,
+          app.id,
+          Number(release.seq_num),
+          `Superseded by release #${release.seq_num}`,
+        );
         updated = await store.releases.activate(app, release, actor, actorType, "deployed");
       } catch (err) {
         // Never leave a half-published release behind as a rollback target.

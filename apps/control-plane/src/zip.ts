@@ -1,4 +1,4 @@
-import { inflateRawSync } from "node:zlib";
+import { deflateRawSync, inflateRawSync } from "node:zlib";
 import { DomainError } from "./errors.ts";
 import { isIgnoredPath, ReleaseBudget, sanitizeRelPath, unwrapSingleRoot, type DeployFiles } from "./files.ts";
 
@@ -8,6 +8,8 @@ const LOCAL_SIGNATURE = 0x04034b50;
 const METHOD_STORE = 0;
 const METHOD_DEFLATE = 8;
 const FLAG_ENCRYPTED = 0x1;
+const FLAG_UTF8 = 0x800;
+const DOS_DATE_1980 = 0x21; // 1980-01-01, the earliest DOS date (entries carry no meaningful mtime)
 
 const invalid = (message: string) => new DomainError("invalid_zip_archive", 400, message);
 
@@ -80,4 +82,69 @@ export function extractZip(zip: Uint8Array, budget: ReleaseBudget = new ReleaseB
     files[path] = bytes;
   }
   return unwrapSingleRoot(files);
+}
+
+/** Builds a zip archive (deflated entries, UTF-8 names) of `files`; the inverse of `extractZip`. */
+export function createZip(files: DeployFiles): Uint8Array {
+  const encoder = new TextEncoder();
+  const locals: Uint8Array[] = [];
+  const centrals: Uint8Array[] = [];
+  let offset = 0;
+  for (const [path, data] of Object.entries(files).sort(([a], [b]) => a.localeCompare(b))) {
+    const name = encoder.encode(path);
+    const deflated = deflateRawSync(data);
+    const stored = deflated.byteLength >= data.byteLength;
+    const body = stored ? data : deflated;
+    const crc = Bun.hash.crc32(data);
+    if (offset + 30 + name.byteLength + body.byteLength > 0xffffffff) throw new Error("archive too large for zip32");
+
+    const local = new Uint8Array(30 + name.byteLength);
+    const lv = new DataView(local.buffer);
+    lv.setUint32(0, LOCAL_SIGNATURE, true);
+    lv.setUint16(4, 20, true); // version needed
+    lv.setUint16(6, FLAG_UTF8, true);
+    lv.setUint16(8, stored ? METHOD_STORE : METHOD_DEFLATE, true);
+    lv.setUint16(12, DOS_DATE_1980, true);
+    lv.setUint32(14, crc, true);
+    lv.setUint32(18, body.byteLength, true);
+    lv.setUint32(22, data.byteLength, true);
+    lv.setUint16(26, name.byteLength, true);
+    local.set(name, 30);
+
+    const central = new Uint8Array(46 + name.byteLength);
+    const cv = new DataView(central.buffer);
+    cv.setUint32(0, CENTRAL_SIGNATURE, true);
+    cv.setUint16(4, (3 << 8) | 20, true); // made by Unix, so the external attributes carry file permissions
+    cv.setUint16(6, 20, true);
+    cv.setUint16(8, FLAG_UTF8, true);
+    cv.setUint16(10, stored ? METHOD_STORE : METHOD_DEFLATE, true);
+    cv.setUint16(14, DOS_DATE_1980, true);
+    cv.setUint32(16, crc, true);
+    cv.setUint32(20, body.byteLength, true);
+    cv.setUint32(24, data.byteLength, true);
+    cv.setUint16(28, name.byteLength, true);
+    cv.setUint32(38, (0o100644 << 16) >>> 0, true);
+    cv.setUint32(42, offset, true);
+    central.set(name, 46);
+
+    locals.push(local, body);
+    centrals.push(central);
+    offset += local.byteLength + body.byteLength;
+  }
+  const cdSize = centrals.reduce((n, c) => n + c.byteLength, 0);
+  const eocd = new Uint8Array(22);
+  const ev = new DataView(eocd.buffer);
+  ev.setUint32(0, EOCD_SIGNATURE, true);
+  ev.setUint16(8, centrals.length, true);
+  ev.setUint16(10, centrals.length, true);
+  ev.setUint32(12, cdSize, true);
+  ev.setUint32(16, offset, true);
+
+  const out = new Uint8Array(offset + cdSize + eocd.byteLength);
+  let pos = 0;
+  for (const part of [...locals, ...centrals, eocd]) {
+    out.set(part, pos);
+    pos += part.byteLength;
+  }
+  return out;
 }

@@ -3,6 +3,9 @@ import { SQL } from "bun";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { ContainerBuildStatus } from "@easier/aws-reconciler";
+import { LambdaRuntime, type FunctionSpec, type RuntimeAws } from "./lambda-runtime.ts";
+import { IapSseHub } from "./sse.ts";
 import { ControlPlaneStore, type UserRecord } from "./store/index.ts";
 
 // Opt-in: runs the store against a disposable Postgres, e.g.
@@ -87,6 +90,76 @@ describe.skipIf(!databaseUrl)("ControlPlaneStore on Postgres", () => {
         );
         for (const a of listed) expect(a.grants).toEqual(await store.apps.grants(a.id));
       }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("two control-plane processes racing on one finished build deploy and activate it once", async () => {
+    const admin = new SQL(databaseUrl!);
+    await admin.unsafe("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+    await admin.close();
+
+    const dir = mkdtempSync(join(tmpdir(), "easier-pg-test-"));
+    try {
+      // Two stores = two connection pools, like two ECS tasks.
+      const open = () =>
+        ControlPlaneStore.open({ dbPath: ":memory:", databaseUrl, storageDir: dir, defaultEnvId: "pg-env" });
+      const [a, b] = [await open(), await open()];
+      const deploys: FunctionSpec[] = [];
+      const aws: RuntimeAws = {
+        uploadBuildSource: async () => {},
+        startBuild: async ({ releaseId }) => ({ buildId: `b:${releaseId}` }),
+        getBuilds: async (ids) => ids.map((id): ContainerBuildStatus => ({ id, status: "SUCCEEDED" })),
+        ensureExecutionRole: async ({ roleName }) => ({ roleArn: `arn:aws:iam::1:role/${roleName}` }),
+        deployFunction: async (spec) => {
+          deploys.push(spec);
+          await Bun.sleep(50);
+          return { functionArn: `arn:aws:lambda:eu-west-1:1:function:${spec.functionName}` };
+        },
+      };
+      const config = { envId: "pg-env", ecrRepositoryUri: "ecr/apps" };
+      const runtimes = [a, b].map((s) => new LambdaRuntime(s, new IapSseHub(s.db), aws, config));
+
+      const alice = await a.users.upsert("alice@acme.com");
+      const { app } = await a.apps.createOrGet(alice, "pg-server");
+      const files = { "server.ts": new TextEncoder().encode("Bun.serve({ fetch: () => new Response('hi') })") };
+      const release = await a.releases.create(app, alice, files, { actorType: "human" });
+      await runtimes[0]!.startBuild(app, release, files, alice, "human");
+
+      for (let round = 0; round < 3; round++) {
+        await Promise.all(runtimes.map((r) => r.tick()));
+        await Promise.all(runtimes.map((r) => r.idle()));
+      }
+      expect(deploys).toHaveLength(1);
+      const live = (await b.apps.getById(app.id))!;
+      expect(live.active_release_id).toBe(release.id);
+      expect(live.lambda_arn).toContain(":function:easier-pg-env-app-");
+      expect((await a.builds.get(release.id))!.status).toBe("succeeded");
+      expect((await a.audit.listAppLogs(app.id, 50)).filter((e) => e.event_type === "app.deployed")).toHaveLength(1);
+
+      // Lease exclusion and env generations on Postgres.
+      const fn = (await a.lambdaFunctions.get(app.id))!;
+      expect(fn.deployed_release_id).toBe(release.id);
+      const now = Date.now();
+      const leases = await Promise.all([
+        a.lambdaFunctions.acquireLease(app.id, "x", now, 60_000),
+        b.lambdaFunctions.acquireLease(app.id, "y", now, 60_000),
+      ]);
+      expect(leases.filter(Boolean)).toHaveLength(1);
+      await a.lambdaFunctions.releaseLease(app.id, leases[0] ? "x" : "y");
+      await a.appConfig.setSecrets(live, alice, { KEY: "value" });
+      expect(await b.lambdaFunctions.dueForSync(Date.now())).toEqual([app.id]);
+      await Promise.all(runtimes.map((r) => r.tick()));
+      await Promise.all(runtimes.map((r) => r.idle()));
+      expect(deploys).toHaveLength(2);
+      expect(deploys[1]!.environment["KEY"]).toBe("value");
+      expect(await a.lambdaFunctions.dueForSync(Date.now())).toEqual([]);
+      expect(await a.builds.latestForApp(app.id)).toMatchObject({
+        release_id: release.id,
+        seq_num: 1,
+        status: "succeeded",
+      });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

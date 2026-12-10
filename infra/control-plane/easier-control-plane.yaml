@@ -40,10 +40,34 @@ Parameters:
       Optional Secrets Manager secret ARN (full ARN) holding {"token":"eas_..."}; provisions the smoke@smoke.invalid
       agent service account used by the production smoke test. Unset it to revoke the account's tokens. A secret
       encrypted with a customer-managed KMS key would also need kms:Decrypt on the execution role.
+  DynamicRuntime:
+    Type: String
+    Default: disabled
+    AllowedValues: ["disabled", "lambda"]
+    Description: >-
+      "lambda" builds stateless server apps with the data plane's CodeBuild project and runs them on AWS Lambda,
+      acting through the data plane's EasierControlPlaneRole-<EnvId> (same account). "disabled" refuses server apps.
+  EnvExternalIdSecretArn:
+    Type: String
+    Default: ""
+    AllowedPattern: '^$|^arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+-[A-Za-z0-9]{6}$'
+    ConstraintDescription: must be empty or a FULL secret ARN (including the 6-character random suffix)
+    Description: >-
+      Secrets Manager secret ARN (full ARN) whose plain-string value is the data plane stack's ExternalId; required
+      when DynamicRuntime is "lambda". A customer-managed KMS key would also need kms:Decrypt on the execution role.
+
+Rules:
+  LambdaRuntimeNeedsExternalId:
+    RuleCondition: !Equals [!Ref DynamicRuntime, "lambda"]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref EnvExternalIdSecretArn, ""]]
+        AssertDescription: DynamicRuntime=lambda requires EnvExternalIdSecretArn
 
 Conditions:
   HasHttpsCert: !Not [!Equals [!Ref CertificateArn, ""]]
   HasSmokeToken: !Not [!Equals [!Ref SmokeTokenSecretArn, ""]]
+  EnableLambdaRuntime: !Equals [!Ref DynamicRuntime, "lambda"]
+  HasTaskSecrets: !Or [!Condition HasSmokeToken, !Condition EnableLambdaRuntime]
 
 Resources:
   CpLogGroup:
@@ -197,14 +221,16 @@ Resources:
       ManagedPolicyArns:
         - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
       Policies: !If
-        - HasSmokeToken
-        - - PolicyName: EasierCpSmokeTokenSecret
+        - HasTaskSecrets
+        - - PolicyName: EasierCpTaskSecrets
             PolicyDocument:
               Version: "2012-10-17"
               Statement:
                 - Effect: Allow
                   Action: secretsmanager:GetSecretValue
-                  Resource: !Ref SmokeTokenSecretArn
+                  Resource:
+                    - !If [HasSmokeToken, !Ref SmokeTokenSecretArn, !Ref AWS::NoValue]
+                    - !If [EnableLambdaRuntime, !Ref EnvExternalIdSecretArn, !Ref AWS::NoValue]
         - !Ref AWS::NoValue
 
   CpTaskRole:
@@ -240,11 +266,15 @@ Resources:
                 Resource:
                   - !Sub "arn:aws:s3:::easier-${EnvId}-${AWS::AccountId}-data"
                   - !Sub "arn:aws:s3:::easier-${EnvId}-${AWS::AccountId}-data/*"
+              # The data bucket's SSE-KMS key, only through S3.
               - Effect: Allow
                 Action:
                   - kms:GenerateDataKey
                   - kms:Decrypt
                 Resource: "*"
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub "s3.${AWS::Region}.amazonaws.com"
 
   CpTaskDefinition:
     Type: AWS::ECS::TaskDefinition
@@ -300,11 +330,45 @@ Resources:
               Value: "ses"
             - Name: EASIER_FROM_EMAIL
               Value: "Easier <auth@easier.sh>"
+            # Server apps on AWS Lambda, built and deployed through the data plane's role (see lambda-runtime.ts).
+            - !If
+              - EnableLambdaRuntime
+              - Name: EASIER_DYNAMIC_RUNTIME
+                Value: "lambda"
+              - !Ref AWS::NoValue
+            - !If
+              - EnableLambdaRuntime
+              - Name: EASIER_ENV_ROLE_ARN
+                Value: !Sub "arn:aws:iam::${AWS::AccountId}:role/EasierControlPlaneRole-${EnvId}"
+              - !Ref AWS::NoValue
+            - !If
+              - EnableLambdaRuntime
+              - Name: EASIER_BUILD_PROJECT
+                Value: !Sub "easier-${EnvId}-builder"
+              - !Ref AWS::NoValue
+            - !If
+              - EnableLambdaRuntime
+              - Name: EASIER_ECR_REPOSITORY_URI
+                Value: !Sub "${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/easier-${EnvId}/apps"
+              - !Ref AWS::NoValue
+            - !If
+              - EnableLambdaRuntime
+              - Name: EASIER_APP_BOUNDARY_ARN
+                Value: !Sub "arn:aws:iam::${AWS::AccountId}:policy/EasierAppPermissionsBoundary-${EnvId}"
+              - !Ref AWS::NoValue
           Secrets: !If
-            - HasSmokeToken
-            # The whole JSON secret as ONE value: token and generation always come from the same secret version.
-            - - Name: EASIER_SMOKE_CREDENTIAL
-                ValueFrom: !Ref SmokeTokenSecretArn
+            - HasTaskSecrets
+            - - !If
+                - HasSmokeToken
+                # The whole JSON secret as ONE value: token and generation always come from the same secret version.
+                - Name: EASIER_SMOKE_CREDENTIAL
+                  ValueFrom: !Ref SmokeTokenSecretArn
+                - !Ref AWS::NoValue
+              - !If
+                - EnableLambdaRuntime
+                - Name: EASIER_ENV_EXTERNAL_ID
+                  ValueFrom: !Ref EnvExternalIdSecretArn
+                - !Ref AWS::NoValue
             - !Ref AWS::NoValue
           LogConfiguration:
             LogDriver: awslogs
