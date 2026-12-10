@@ -27,9 +27,19 @@ export async function syncSmokeAccount(
   }
 
   const user = await store.sessions.ensureServiceToken(SMOKE_EMAIL, token, "agent");
-  let { app } = await store.apps.createOrGet(user, SMOKE_APP_SLUG);
+  let app: AppRecord;
+  try {
+    app = (await store.apps.createOrGet(user, SMOKE_APP_SLUG)).app;
+  } catch (err) {
+    // Another task created it at the same moment (unique slug/hostname): use the winner's row.
+    const existing = await store.apps.getBySlug(SMOKE_APP_SLUG);
+    if (!existing) throw err;
+    app = existing;
+  }
   if (app.owner_user_id !== user.id) {
-    throw new Error(`app slug '${SMOKE_APP_SLUG}' is owned by another user`);
+    // Never block startup on tenant-controlled state: the smoke test fails (and alerts) instead.
+    console.warn(`[smoke] app slug '${SMOKE_APP_SLUG}' is owned by another user; smoke deploys will fail`);
+    return { enabled: true };
   }
   let changed = false;
   if (app.visibility !== "public") {

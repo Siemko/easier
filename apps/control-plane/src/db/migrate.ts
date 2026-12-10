@@ -178,6 +178,8 @@ export async function migrate(db: DbAdapter, options: { readonly defaultEnvId: s
     CREATE INDEX IF NOT EXISTS iap_events_created_at_idx ON iap_events (created_at);
   `);
 
+  // 1 for tokens provisioned from configuration (service accounts), see Sessions.ensureServiceToken.
+  await ensureColumn(db, "tokens", "service", "INTEGER NOT NULL DEFAULT 0");
   await ensureColumn(db, "apps", "env_schema_json", "TEXT");
   await ensureColumn(db, "apps", "env_config_json", "TEXT NOT NULL DEFAULT '{}'");
   await ensureColumn(db, "apps", "env_keys_set_json", "TEXT NOT NULL DEFAULT '[]'");

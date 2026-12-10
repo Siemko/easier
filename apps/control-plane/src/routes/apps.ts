@@ -38,6 +38,8 @@ export function registerAppRoutes(router: AppRouter, ctx: AppContext): void {
 
   // Owner kill switch: rename, quarantine, resume & delete
   router.patch("/v1/apps/:id", "session", async ({ req, params, session }) => {
+    // Renames free the old hostname for anyone to claim, so like deletes they need a human.
+    if (session.actorType === "agent") return jsonResponse({ error: "agents_cannot_rename_apps" }, 403);
     const app = await ctx.loadApp(params["id"]!, session, "edit");
     if (app instanceof Response) return app;
     const body = await readJson<{ slug: string }>(req);

@@ -42,14 +42,14 @@ export class Sessions {
   }
 
   /**
-   * Makes `token` a human token for the user `email` (created if missing). Idempotent and safe to run from several
-   * tasks at once. Throws if the token is malformed or already belongs to another user. Never include the token in
-   * errors or logs.
-   */
-  /**
-   * Makes `token` the ONLY valid credential of the service account `email`, with the given actor type: the user is
-   * created if needed and every other token it holds is revoked, so rotating the configured secret (and redeploying)
-   * revokes the previous one. Idempotent and safe for concurrent startups.
+   * Makes `token` the service account's credential (user created if needed, actor type enforced, marked `service`)
+   * and revokes everything else: every non-service token (anything minted) and every OLDER service token, so
+   * rotating the configured secret and redeploying revokes the previous one.
+   *
+   * Lock-free and safe for concurrent startups, including mid-rotation ones holding different tokens: service tokens
+   * are only deleted when ordered before the caller's by (created_at, token), so all tasks agree and the newest
+   * configured token always survives — never zero. Throws if the token is malformed or belongs to another user;
+   * never logs the token.
    */
   async ensureServiceToken(email: string, token: string, actorType: "human" | "agent"): Promise<UserRecord> {
     if (!SERVICE_TOKEN_RE.test(token)) {
@@ -57,24 +57,33 @@ export class Sessions {
     }
     const user = await this.users.upsert(email);
     await this.db.run(
-      `INSERT INTO tokens (token, user_id, actor_type, created_at) VALUES (?, ?, ?, ?)
+      `INSERT INTO tokens (token, user_id, actor_type, created_at, service) VALUES (?, ?, ?, ?, 1)
        ON CONFLICT (token) DO NOTHING`,
       token,
       user.id,
       actorType,
       new Date().toISOString(),
     );
-    const row = await this.db.get<{ user_id: string; actor_type: string }>(
-      "SELECT user_id, actor_type FROM tokens WHERE token = ?",
+    const row = await this.db.get<{ user_id: string; actor_type: string; created_at: string; service: unknown }>(
+      "SELECT user_id, actor_type, created_at, service FROM tokens WHERE token = ?",
       token,
     );
     if (row?.user_id !== user.id) {
       throw new Error(`service token for ${user.email} is already assigned to another user`);
     }
-    if (row.actor_type !== actorType) {
-      await this.db.run("UPDATE tokens SET actor_type = ? WHERE token = ?", actorType, token);
+    if (row.actor_type !== actorType || Number(row.service) !== 1) {
+      await this.db.run("UPDATE tokens SET actor_type = ?, service = 1 WHERE token = ?", actorType, token);
     }
-    await this.db.run("DELETE FROM tokens WHERE user_id = ? AND token <> ?", user.id, token);
+    await this.db.run(
+      `DELETE FROM tokens WHERE user_id = ? AND token <> ? AND (
+         service = 0 OR created_at < ? OR (created_at = ? AND token < ?)
+       )`,
+      user.id,
+      token,
+      row.created_at,
+      row.created_at,
+      token,
+    );
     return user;
   }
 

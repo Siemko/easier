@@ -43,6 +43,19 @@ describe("Sessions.ensureServiceToken", () => {
     expect(await store.sessions.resolveToken(minted)).toBeNull();
   });
 
+  test("concurrent startups holding different tokens (mid-rotation) never leave the account without a token", async () => {
+    for (let i = 0; i < 20; i++) {
+      const email = `race${i}@svc.invalid`;
+      const hex = (n: number) => `eas_${n.toString(16).padStart(2, "0").repeat(24)}`;
+      await Promise.all([
+        store.sessions.ensureServiceToken(email, hex(i), "agent"),
+        store.sessions.ensureServiceToken(email, hex(i + 100), "agent"),
+      ]);
+      const user = (await store.users.getByEmail(email))!;
+      expect(await tokensOf(user.id)).toHaveLength(1);
+    }
+  });
+
   test("an existing token of the account is set to the requested actor type", async () => {
     const user = await store.users.upsert(EMAIL);
     await store.db.run(

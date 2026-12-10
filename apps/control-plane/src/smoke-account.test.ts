@@ -68,9 +68,31 @@ describe("syncSmokeAccount", () => {
     expect(await store.sessions.resolveToken(ROTATED)).toBeNull();
   });
 
-  test("refuses to start if someone else already owns the smoke app slug", async () => {
+  test("a squatted smoke slug never blocks startup (the smoke test fails instead)", async () => {
     const mallory = await store.users.upsert("mallory@evil.example");
     await store.apps.createOrGet(mallory, SMOKE_APP_SLUG);
-    await expect(syncSmokeAccount(store, sse, TOKEN)).rejects.toThrow(/owned by another user/);
+    const original = console.warn;
+    console.warn = () => {};
+    try {
+      expect(await syncSmokeAccount(store, sse, TOKEN)).toEqual({ enabled: true });
+    } finally {
+      console.warn = original;
+    }
+    expect((await store.apps.getBySlug(SMOKE_APP_SLUG))?.owner_user_id).toBe(mallory.id);
+  });
+
+  test("the smoke token can't rename its app away (which would free the slug for squatting)", async () => {
+    await syncSmokeAccount(store, sse, TOKEN);
+    const handle = createControlPlaneHandler(store, sse);
+    const app = (await store.apps.getBySlug(SMOKE_APP_SLUG))!;
+    expect((await call(handle, "PATCH", `/v1/apps/${app.id}`, { slug: "login" })).status).toBe(403);
+  });
+
+  test("concurrent first-time bootstraps provision exactly one app", async () => {
+    await Promise.all([syncSmokeAccount(store, sse, TOKEN), syncSmokeAccount(store, sse, TOKEN)]);
+    const app = await store.apps.getBySlug(SMOKE_APP_SLUG);
+    expect(app?.visibility).toBe("public");
+    const session = await store.sessions.resolveToken(TOKEN);
+    expect(app?.owner_user_id).toBe(session!.user.id);
   });
 });
