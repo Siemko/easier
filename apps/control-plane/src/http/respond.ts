@@ -5,6 +5,17 @@ export function jsonResponse(data: unknown, status = 200, extraHeaders?: Record<
   });
 }
 
+/**
+ * CSP for the control plane's HTML pages. Browsers apply `form-action` to every redirect that follows a form
+ * submission, not only to the form's own action, so a page whose form POSTs to us and is answered with a redirect
+ * elsewhere (the web app, an app's IAP callback) must list that destination; otherwise the browser blocks the
+ * redirect after the server already acted on the POST (e.g. consumed a single-use magic link).
+ */
+export function htmlCsp(formRedirectTargets: readonly string[] = []): string {
+  const origins = formRedirectTargets.map((target) => new URL(target).origin);
+  return `default-src 'none'; style-src 'unsafe-inline'; form-action ${["'self'", ...new Set(origins)].join(" ")}`;
+}
+
 export function htmlResponse(html: string, status = 200, extraHeaders?: Record<string, string>): Response {
   return new Response(html, {
     status,
@@ -12,7 +23,7 @@ export function htmlResponse(html: string, status = 200, extraHeaders?: Record<s
       "Content-Type": "text/html; charset=utf-8",
       "X-Content-Type-Options": "nosniff",
       "X-Frame-Options": "DENY",
-      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'",
+      "Content-Security-Policy": htmlCsp(),
       ...extraHeaders,
     },
   });
