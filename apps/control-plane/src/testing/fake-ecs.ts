@@ -2,7 +2,13 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ContainerBuildStatus, ServiceObservation, TaskObservation } from "@easier/aws-reconciler";
-import { ContainerRuntime, type ContainerAws, type Fence, type TaskDefinitionInput } from "../container-runtime.ts";
+import {
+  AwsRequestError,
+  ContainerRuntime,
+  type ContainerAws,
+  type Fence,
+  type TaskDefinitionInput,
+} from "../container-runtime.ts";
 import { LambdaRuntime, type RuntimeAws } from "../lambda-runtime.ts";
 import { createControlPlaneHandler } from "../server.ts";
 import { IapSseHub } from "../sse.ts";
@@ -70,6 +76,10 @@ export class FakeEcs implements ContainerAws {
   ignoreStopTask = false;
   /** Fails the next N calls of an operation (e.g. to simulate a crash between registering and the desired write). */
   readonly failNext = new Map<string, number>();
+  /** The next N forced starts are rejected by AWS (a 4xx: nothing applied). */
+  rejectForced = 0;
+  /** The next N forced starts are applied, but the answer never arrives (a timeout: the outcome is unknown). */
+  ambiguousForced = 0;
   /** Hooks run inside an operation (after its fence), e.g. to let something race it. */
   readonly hooks = new Map<string, () => Promise<void>>();
   private seq = 0;
@@ -153,7 +163,20 @@ export class FakeEcs implements ContainerAws {
   ): Promise<{ readonly deploymentId: string }> {
     await fence();
     this.maybeFail("updateService");
+    if (input.forceNewDeployment && this.rejectForced > 0) {
+      this.rejectForced--;
+      this.calls.push(`UpdateService ${input.serviceName} rejected`);
+      throw new AwsRequestError(
+        "InvalidParameterException: the service is being updated",
+        400,
+        "InvalidParameterException",
+      );
+    }
     this.applyUpdate(input);
+    if (input.forceNewDeployment && this.ambiguousForced > 0) {
+      this.ambiguousForced--;
+      throw new AwsRequestError("socket hang up");
+    }
     await this.hooks.get("updateService")?.();
     return { deploymentId: this.services.get(input.serviceName)!.deployment.id };
   }

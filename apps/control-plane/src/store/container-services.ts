@@ -38,6 +38,10 @@ export interface ContainerServiceRecord {
   readonly start_drift_seen: number;
   /** Consecutive clean checks while idle (the poll interval backs off with them). */
   readonly idle_checks: number;
+  /** Forced starts AWS rejected in the current start attempt. */
+  readonly start_attempts: number;
+  /** When the current start attempt's 10-minute window began (0 before it starts). */
+  readonly start_window_at: number;
   readonly next_op_kind: QueuedOpKind | "";
   readonly next_release_id: string;
   readonly next_env_gen: number;
@@ -107,6 +111,8 @@ const NUMERIC = new Set([
   "start_requested_at",
   "start_drift_seen",
   "idle_checks",
+  "start_attempts",
+  "start_window_at",
   "maintenance_hold",
   "lease_until",
   "attempts",

@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { loadContainerRuntimeConfig, shimAtLeast } from "./container-runtime.ts";
+import {
+  AwsRequestError,
+  isDefinitiveRejection,
+  loadContainerRuntimeConfig,
+  shimAtLeast,
+} from "./container-runtime.ts";
 import { loadLambdaRuntimeConfig } from "./lambda-runtime.ts";
 import { containerHold, parseContainerHoldArgs } from "./ops/container-hold.ts";
 import { containerHarness, SHIM_REPO, SQLITE_SERVER, type HarnessOptions } from "./testing/fake-ecs.ts";
@@ -1009,23 +1014,86 @@ describe("ContainerRuntime", () => {
     expect([row.retry_at, row.idle_checks]).toEqual([0, 0]);
   });
 
-  test("a deleted app is checked until confirmed STOPPED (and its slot is free), then no longer polled", async () => {
+  // Council round 3 (GPT's reproduction): a deleted app must not be resurrected by a late stale write.
+  test("a deleted app keeps its capped checks: a late stale write days later is stopped on the next one", async () => {
     const h = await harness();
     await h.deployLive();
     const name = await h.serviceName();
     expect((await h.api("DELETE", `/v1/apps/${h.appId}`)).status).toBe(200);
     await h.settle();
     await h.afterGrace();
-    await h.rounds(2, 10 * 60_000);
-    const row = await h.service();
+    await h.rounds(8, 10 * 60_000);
+    let row = await h.service();
     expect([row.phase, row.capacity_reserved]).toEqual(["idle", 0]);
-    expect(row.retry_at).toBeGreaterThan(h.clock.now + 365 * 24 * 3_600_000);
-    const describes = h.ecs.describes.get(name);
-    await h.rounds(5, 24 * 3_600_000);
-    expect(h.ecs.describes.get(name)).toBe(describes);
+    expect(row.retry_at - h.clock.now).toBeLessThanOrEqual(10 * 60_000);
+
+    // Days later, a stale control-plane task's UpdateService lands.
+    h.clock.now += 3 * 24 * 3_600_000;
+    h.ecs.applyUpdate({ serviceName: name, desiredCount: 1 });
+    h.ecs.advance();
+    h.ecs.advance();
+    expect(h.ecs.running(name)).toHaveLength(1);
+    await h.reconcile(); // the next capped check is long due
+    expect(h.ecs.calls.slice(-2)).toEqual([`UpdateService ${name} desired=0`, expect.stringMatching(/^StopTask /)]);
+    await h.settle();
+    row = await h.service();
+    expect([row.phase, row.desired_count, row.capacity_reserved]).toEqual(["idle", 0, 0]);
+    expect(row.last_error).toContain("meant to be stopped");
+    expect(h.ecs.running(name)).toHaveLength(0);
   });
 
-  // Council round 1 (GPT's reproduction): a FAILED deployment must not block the retry.
+  // Council round 3: a definitive rejection of the forced start is reported, retried with backoff, then fails the start.
+  test("a rejected forced start clears the marker, is reported, and fails the deploy after 5 attempts", async () => {
+    const h = await harness();
+    const release1 = await h.deployLive();
+    const name = await h.serviceName();
+    const release2 = await built(h);
+    h.ecs.rejectForced = 5;
+    for (let i = 0; i < 3; i++) await h.rounds(1);
+    let row = await h.service();
+    expect(row.phase).toBe("starting");
+    expect(row.start_requested_at).toBe(0); // nothing was applied
+    expect(row.start_attempts).toBe(1);
+    expect(row.last_error).toBe(
+      "Amazon ECS refused to start the app: InvalidParameterException: the service is being updated",
+    );
+    expect(h.ecs.calls.filter((c) => c === `UpdateService ${name} rejected`)).toHaveLength(1);
+
+    await h.rounds(12, 60_000);
+    expect(h.ecs.calls.filter((c) => c === `UpdateService ${name} rejected`)).toHaveLength(5);
+    const build = (await h.store.builds.get(release2))!;
+    expect(build.status).toBe("failed");
+    expect(build.error).toContain("Amazon ECS refused to start the app");
+    await h.settle();
+    row = await h.service();
+    expect([row.state, row.serving_release_id]).toEqual(["running", release1]);
+    expect(row.last_error).toMatch(/^Deploy of release #2 failed\. Restored release #1/);
+  });
+
+  test("ambiguous start failures go through STOPPED each time and are bounded by the start's 10-minute window", async () => {
+    const h = await harness();
+    const release1 = await h.deployLive();
+    const name = await h.serviceName();
+    const forcedWhileRunning: string[] = [];
+    h.ecs.hooks.set("updateService", async () => {
+      const call = h.ecs.calls.at(-1)!;
+      // ECS applied the update just now; any other task still up means it was forced blind.
+      if (call.endsWith("force") && h.ecs.running(name).some((t) => !t.fresh && t.lastStatus !== "PENDING")) {
+        forcedWhileRunning.push(call);
+      }
+    });
+    const release2 = await built(h);
+    h.ecs.ambiguousForced = 1_000;
+    await h.rounds(60, 15_000);
+    expect(forcedWhileRunning).toEqual([]);
+    const build = (await h.store.builds.get(release2))!;
+    expect(build.status).toBe("failed");
+    expect(build.error).toContain("couldn't start the app within 10 minutes");
+    h.ecs.ambiguousForced = 0;
+    await h.settle();
+    expect((await h.service()).serving_release_id).toBe(release1);
+  });
+
   test("an older FAILED deployment doesn't fail the retry: the forced deployment is issued first and judged alone", async () => {
     const h = await harness();
     const releaseId = await h.deployLive();
@@ -1205,6 +1273,20 @@ describe("ContainerRuntime", () => {
       expect([allowlist, res.status]).toEqual([allowlist, status]);
       if (status === 422) expect(body["error"]).toBe("persistent_storage_unavailable");
     }
+  });
+
+  test("only AWS's 4xx answers (throttling included) count as definitive rejections", () => {
+    const cases: Array<[unknown, boolean]> = [
+      [new AwsRequestError("AccessDeniedException: no", 400, "AccessDeniedException"), true],
+      [new AwsRequestError("ThrottlingException: slow down", 429, "ThrottlingException"), true],
+      [new AwsRequestError("ClientException: bad", undefined, "ClientException"), true],
+      [new AwsRequestError("ServerException: oops", 500, "ServerException"), false],
+      [new AwsRequestError("socket hang up"), false],
+      [new AwsRequestError("TimeoutError: timed out", undefined, "TimeoutError"), false],
+      [new Error("InvalidParameterException: not from AWS"), false],
+    ];
+    for (const [err, definitive] of cases)
+      expect([String(err), isDefinitiveRejection(err)]).toEqual([String(err), definitive]);
   });
 
   test("loading the configuration requires shim >= 0.2.0 and the Lambda runtime", () => {

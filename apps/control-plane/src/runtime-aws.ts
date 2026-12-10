@@ -7,15 +7,20 @@ import {
   type StsAssumeRoleError,
 } from "@easier/aws-reconciler";
 import { Cause, Effect, Exit } from "effect";
-import type { ContainerAws, ContainerRuntimeConfig } from "./container-runtime.ts";
+import { AwsRequestError, type ContainerAws, type ContainerRuntimeConfig } from "./container-runtime.ts";
 import { ConcurrentChange, type LambdaRuntimeConfig, type RuntimeAws } from "./lambda-runtime.ts";
 
 async function run<A>(effect: Effect.Effect<A, ReconcileError | StsAssumeRoleError>): Promise<A> {
   const exit = await Effect.runPromiseExit(effect);
   if (Exit.isSuccess(exit)) return exit.value;
-  const reason = (Cause.squash(exit.cause) as { readonly reason?: string }).reason ?? "AWS call failed";
+  const failure = Cause.squash(exit.cause) as {
+    readonly reason?: string;
+    readonly httpStatus?: number;
+    readonly code?: string;
+  };
+  const reason = failure.reason ?? "AWS call failed";
   if (reason.includes(CONCURRENT_CHANGE)) throw new ConcurrentChange();
-  throw new Error(reason);
+  throw new AwsRequestError(reason, failure.httpStatus, failure.code);
 }
 
 /** The runtime's AWS operations, performed by the aws-reconciler as the environment's control-plane role. */

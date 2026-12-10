@@ -242,8 +242,10 @@ starting fails the deploy.
 - every start is a forced new ECS deployment, marked in the database before it is sent (if its outcome is lost, the
   app goes back through confirmed STOPPED instead of being started again blind); only its own tasks and rollout state
   count for fast-fail, and the service counts as changed behind the control plane's back only when seen on two passes
-  in a row. ECS is also checked while an app is stopped (every 1 to 10 minutes; a deleted app no longer once
-  confirmed stopped): a late or stale change that starts it again is undone and reported.
+  in a row. AWS rejecting the start (a 4xx, throttling included) is reported and retried with backoff, and fails
+  the start after 5 attempts; every start attempt is bounded by 10 minutes, round trips through stopping included.
+  ECS is also checked while an app is stopped, deleted apps included (every 1 to 10 minutes): a late or stale change
+  that starts it again is undone and reported.
 
 SQLite's default rollback journal is supported; WAL is not (4b.1). Migrations must be backward-compatible: a failed
 deploy or a rollback runs the previous release against a possibly newer schema.

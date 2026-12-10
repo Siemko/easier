@@ -61,6 +61,10 @@ export class StsAssumeRoleError extends Data.TaggedError("StsAssumeRoleError")<{
 export class ReconcileError extends Data.TaggedError("ReconcileError")<{
   readonly appId: string;
   readonly reason: string;
+  /** HTTP status of AWS's answer; absent when there was none (timeout, network error) or it wasn't an AWS error. */
+  readonly httpStatus?: number;
+  /** AWS error name (e.g. AccessDeniedException). */
+  readonly code?: string;
 }> {}
 
 export interface EnvironmentCredentials {
@@ -398,7 +402,19 @@ function describeAwsError(err: unknown): string {
 }
 
 function awsCall<A>(appId: string, fn: () => Promise<A>): Effect.Effect<A, ReconcileError> {
-  return Effect.tryPromise({ try: fn, catch: (err) => new ReconcileError({ appId, reason: describeAwsError(err) }) });
+  return Effect.tryPromise({
+    try: fn,
+    catch: (err) => {
+      const httpStatus = (err as { $metadata?: { httpStatusCode?: number } } | null)?.$metadata?.httpStatusCode;
+      const code = errorName(err);
+      return new ReconcileError({
+        appId,
+        reason: describeAwsError(err),
+        ...(httpStatus ? { httpStatus } : {}),
+        ...(code && code !== "Error" ? { code } : {}),
+      });
+    },
+  });
 }
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));

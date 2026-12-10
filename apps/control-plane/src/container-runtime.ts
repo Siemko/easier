@@ -116,6 +116,36 @@ export function loadContainerRuntimeConfig(
   };
 }
 
+/** An AWS call failed; carries AWS's answer when there was one. */
+export class AwsRequestError extends Error {
+  constructor(
+    message: string,
+    readonly httpStatus?: number,
+    readonly code?: string,
+  ) {
+    super(message);
+  }
+}
+
+const REJECTION_CODES = new Set([
+  "AccessDeniedException",
+  "ClientException",
+  "InvalidParameterException",
+  "ThrottlingException",
+  "ServiceNotFoundException",
+  "ServiceNotActiveException",
+]);
+
+/**
+ * Whether AWS answered with a rejection (a 4xx, throttling included): nothing was applied. Anything else (no answer, a
+ * timeout, a 5xx) is ambiguous: the request may have been applied.
+ */
+export function isDefinitiveRejection(err: unknown): boolean {
+  if (!(err instanceof AwsRequestError)) return false;
+  if (err.httpStatus !== undefined) return err.httpStatus >= 400 && err.httpStatus < 500;
+  return REJECTION_CODES.has(err.code ?? "");
+}
+
 /** Called right before every AWS write; throws when the caller no longer holds the app's service lease. */
 export type Fence = () => Promise<void>;
 
@@ -215,8 +245,6 @@ const TRANSITION_POLL_MS = 5_000;
 const STEADY_POLL_MS = 30_000;
 const IDLE_POLL_MS = 60_000;
 const MAX_IDLE_POLL_MS = 10 * MINUTE;
-/** retry_at of a deleted app's row once it is confirmed stopped: never polled again (until something changes it). */
-const NEVER = 8_640_000_000_000_000;
 const MAX_APPLY_ATTEMPTS = 5;
 const MAX_STEPS_PER_PASS = 10;
 const SLOW_STOP_ERROR = "The app's previous task is taking more than 10 minutes to stop";
@@ -957,6 +985,7 @@ export class ContainerRuntime {
         phase_started_at: now,
         force_new_deployment: 0,
         deployment_attempt: 0,
+        start_window_at: 0,
         service_arn: serviceArn,
         attempts: 0,
         retry_at: 0,
@@ -1086,6 +1115,8 @@ export class ContainerRuntime {
           deployment_id: "",
           start_requested_at: 0,
           start_drift_seen: 0,
+          start_window_at: row.start_window_at || this.now(),
+          start_attempts: row.start_window_at ? row.start_attempts : 0,
           retry_at: 0,
         });
       }
@@ -1146,12 +1177,24 @@ export class ContainerRuntime {
         await backToStopping();
         return true;
       }
+      if (this.now() - (row.start_window_at || row.phase_started_at) > START_CEILING_MS) {
+        await this.failStart(lease, row, app, "Amazon ECS couldn't start the app within 10 minutes", svc, []);
+        return true;
+      }
       // The marker is committed before the request is sent.
       await this.transition(lease, row, { start_requested_at: this.now() });
-      let { deploymentId } = await this.aws.updateService(
-        { serviceName: name, taskDefinitionArn: target, desiredCount: 1, forceNewDeployment: true },
-        fence,
-      );
+      let deploymentId: string;
+      try {
+        ({ deploymentId } = await this.aws.updateService(
+          { serviceName: name, taskDefinitionArn: target, desiredCount: 1, forceNewDeployment: true },
+          fence,
+        ));
+      } catch (err) {
+        if (lease.lost) throw new LeaseLost();
+        // Ambiguous (no answer, a timeout, a 5xx): the marker stays, and the next pass goes through STOPPED first.
+        if (!isDefinitiveRejection(err)) throw err;
+        return this.startRejected(lease, app, err);
+      }
       deploymentId ||=
         (await this.aws.describeService(name))?.deployments.find((d) => d.status === "PRIMARY")?.id ?? "";
       if (!deploymentId) throw new Error(`Amazon ECS reported no deployment for ${name}`);
@@ -1203,7 +1246,7 @@ export class ContainerRuntime {
       await this.failStart(lease, row, app, reason, svc, ours);
       return true;
     }
-    if (this.now() - row.phase_started_at > START_CEILING_MS) {
+    if (this.now() - (row.start_window_at || row.phase_started_at) > START_CEILING_MS) {
       const reason = `The app didn't become healthy within 10 minutes; ${PORT_HINT}`;
       await this.failStart(lease, row, app, reason, svc, ours);
       return true;
@@ -1216,6 +1259,29 @@ export class ContainerRuntime {
       return true;
     }
     return this.scheduleNext(lease, row, TRANSITION_POLL_MS);
+  }
+
+  /**
+   * AWS rejected the forced start (a 4xx, throttling included): nothing was applied, so the marker goes. The start is
+   * retried with backoff and fails after MAX_APPLY_ATTEMPTS rejections, like any failed start.
+   */
+  private async startRejected(lease: Lease, app: AppRecord, err: unknown): Promise<boolean> {
+    const row = (await this.store.containerServices.get(app.id))!;
+    const message = redact(`Amazon ECS refused to start the app: ${describeError(err)}`, await this.secretsOf(app.id));
+    const attempts = row.start_attempts + 1;
+    console.warn(`[container-runtime] ${app.id}: start rejected (attempt ${attempts}): ${message}`);
+    if (attempts >= MAX_APPLY_ATTEMPTS) {
+      await this.transition(lease, row, { start_requested_at: 0, start_attempts: attempts, last_error: message });
+      await this.failStart(lease, (await this.store.containerServices.get(app.id))!, app, message, null, []);
+      return true;
+    }
+    await this.transition(lease, row, {
+      start_requested_at: 0,
+      start_attempts: attempts,
+      last_error: message,
+      retry_at: this.now() + backoffMs(attempts),
+    });
+    return false;
   }
 
   private async stepSteady(lease: Lease, row: ContainerServiceRecord, app: AppRecord): Promise<boolean> {
@@ -1237,7 +1303,14 @@ export class ContainerRuntime {
       await this.transition(
         lease,
         row,
-        { op_kind: "restore", phase: "stopping", phase_started_at: now, op_started_at: now, retry_at: 0 },
+        {
+          op_kind: "restore",
+          phase: "stopping",
+          phase_started_at: now,
+          op_started_at: now,
+          start_window_at: 0,
+          retry_at: 0,
+        },
         { state: "restarting" },
       );
       return true;
@@ -1311,7 +1384,7 @@ export class ContainerRuntime {
     await this.transition(
       lease,
       row,
-      { force_new_deployment: 1, phase: "stopping", phase_started_at: this.now(), retry_at: 0 },
+      { force_new_deployment: 1, phase: "stopping", phase_started_at: this.now(), start_window_at: 0, retry_at: 0 },
       { state: "restarting" },
     );
     return true;
@@ -1321,8 +1394,8 @@ export class ContainerRuntime {
    * Desired 0, confirmed STOPPED. ECS is still checked: a late or stale write (desired > 0, a task running) is undone
    * at once and reported, back through confirmed STOPPED. The capacity slot goes back unless held, still wanted (an op
    * or build ahead), or just reserved (a deploy about to create its build row). Clean checks back off from 1 to 10
-   * minutes; a deleted app is not polled again once its slot is free. Any op or queue change makes the next pass
-   * immediate again (see ContainerServices).
+   * minutes for every app, deleted ones too (a late stale write could start one). Any op or queue change makes the
+   * next pass immediate again (see ContainerServices).
    */
   private async stepIdle(lease: Lease, row: ContainerServiceRecord, app: AppRecord): Promise<boolean> {
     const name = this.serviceName(app);
@@ -1348,7 +1421,7 @@ export class ContainerRuntime {
         return true;
       }
     }
-    // A clean check: release the capacity slot if it can go, then back off (a deleted app stops being polled).
+    // A clean check: release the capacity slot if it can go, then back off.
     const release =
       row.capacity_reserved &&
       !row.maintenance_hold &&
@@ -1357,11 +1430,7 @@ export class ContainerRuntime {
       this.now() - row.capacity_reserved_at >= RESERVATION_GRACE_MS &&
       !(await this.store.containerServices.hasBuildInFlight(row.app_id));
     const checks = row.idle_checks + 1;
-    const reserved = row.capacity_reserved && !release;
-    const retryAt =
-      app.state === "deleted" && !reserved
-        ? NEVER
-        : this.now() + Math.min(IDLE_POLL_MS * 2 ** (checks - 1), MAX_IDLE_POLL_MS);
+    const retryAt = this.now() + Math.min(IDLE_POLL_MS * 2 ** (checks - 1), MAX_IDLE_POLL_MS);
     await this.transition(lease, row, {
       ...(release ? { capacity_reserved: 0 } : {}),
       idle_checks: checks,
@@ -1469,6 +1538,7 @@ export class ContainerRuntime {
         op_actor_id: "system",
         op_actor_type: "system",
         restore_reason: "Applying the configuration change failed",
+        start_window_at: 0,
         failed_env_gen: row.target_env_gen,
         phase: "stopping",
         phase_started_at: this.now(),
