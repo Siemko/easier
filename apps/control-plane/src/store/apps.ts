@@ -226,11 +226,17 @@ export class Apps {
     return (await this.getById(appId, q))!;
   }
 
-  async delete(appId: string, actor: UserRecord, q: DbQueries = this.db): Promise<AppRecord | null> {
+  /** `actorType` "git": a closed pull request deleted its preview on the owner's behalf. */
+  async delete(
+    appId: string,
+    actor: UserRecord,
+    q: DbQueries = this.db,
+    actorType: "human" | "git" = "human",
+  ): Promise<AppRecord | null> {
     const app = await this.getById(appId, q);
     if (!app) return null;
     await q.run("UPDATE apps SET state = 'deleted', acl_epoch = acl_epoch + 1 WHERE id = ?", appId);
-    await this.audit.record(appId, actor.email, "human", "app.deleted", `Deleted app ${app.slug}`, {}, q);
+    await this.audit.record(appId, actor.email, actorType, "app.deleted", `Deleted app ${app.slug}`, {}, q);
     return this.getById(appId, q);
   }
 

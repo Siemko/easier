@@ -1,0 +1,290 @@
+name: Release
+
+# Publishes the CLI (easier-sh, tag cli-vX.Y.Z) or the MCP server (easier-sh-mcp, tag mcp-vX.Y.Z) to npm through
+# trusted publishing: npm trusts this workflow file (GitHub OIDC), no npm token is stored anywhere. A CLI release also
+# builds the standalone binaries and creates the GitHub release that install.sh / install.ps1 download from
+# (releases/latest, so only CLI tags create releases).
+#
+# The tarball is built and tested in a job without id-token; the publish job only downloads that exact tarball and
+# publishes it (no checkout, no dependency install while it can mint a publish credential).
+#
+# Run on a branch (workflow_dispatch): a dry run that builds and tests the tarball and uploads it as an artifact.
+# Run on a tag (push, or workflow_dispatch with --ref <tag> to retry): publishes; a version already on npm is skipped.
+# README "Releasing the CLI and MCP server".
+
+on:
+  push:
+    tags:
+      - "cli-v*"
+      - "mcp-v*"
+  workflow_dispatch:
+    inputs:
+      package:
+        description: Package for a dry run on a branch (on a tag, the tag decides)
+        type: choice
+        options: [cli, mcp]
+        default: cli
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      package: ${{ steps.plan.outputs.package }}
+      dir: ${{ steps.plan.outputs.dir }}
+      name: ${{ steps.plan.outputs.name }}
+      version: ${{ steps.plan.outputs.version }}
+      publish: ${{ steps.plan.outputs.publish }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check the tag against the package
+        id: plan
+        env:
+          INPUT_PACKAGE: ${{ inputs.package }}
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            case "$GITHUB_REF_NAME" in
+              cli-v*) package=cli ;;
+              mcp-v*) package=mcp ;;
+              *) echo "::error::Release tags are cli-vX.Y.Z or mcp-vX.Y.Z, not $GITHUB_REF_NAME"; exit 1 ;;
+            esac
+            publish=true
+          else
+            package="${INPUT_PACKAGE:-cli}"
+            publish=false
+          fi
+          dir="apps/$package"
+          name="$(jq -r .name "$dir/package.json")"
+          version="$(jq -r .version "$dir/package.json")"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::$dir/package.json version '$version' isn't X.Y.Z"
+            exit 1
+          fi
+          if [ "$publish" = true ]; then
+            if [ "$GITHUB_REF_NAME" != "$package-v$version" ]; then
+              echo "::error::Tag $GITHUB_REF_NAME doesn't match $name $version ($dir/package.json). Bump the version or tag $package-v$version."
+              exit 1
+            fi
+            # Only reviewed code gets published: the tagged commit must be on main.
+            git fetch --no-tags origin main
+            if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+              echo "::error::$GITHUB_REF_NAME (${GITHUB_SHA::12}) isn't on main; tag a commit of main"
+              exit 1
+            fi
+          fi
+          {
+            echo "package=$package"
+            echo "dir=$dir"
+            echo "name=$name"
+            echo "version=$version"
+            echo "publish=$publish"
+          } >> "$GITHUB_OUTPUT"
+          echo "### $name $version ($([ "$publish" = true ] && echo publish || echo "dry run"))" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build and test the tarball
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      DIR: ${{ needs.plan.outputs.dir }}
+      NAME: ${{ needs.plan.outputs.name }}
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.4.5"
+
+      - run: bun install --frozen-lockfile
+
+      - name: Typecheck and test the package and its workspace dependencies
+        run: bunx turbo run typecheck test --filter="${NAME}..."
+
+      # The bundle (bun build) is one self-contained file with the workspace packages bundled in. It's the package's
+      # prepack too; run here so its output stays out of npm pack's JSON.
+      - name: Pack
+        id: pack
+        run: |
+          mkdir -p "$RUNNER_TEMP/pack"
+          (cd "$DIR" && bun run bundle)
+          file="$(cd "$DIR" && npm pack --ignore-scripts --json --pack-destination "$RUNNER_TEMP/pack" | jq -r '.[0].filename')"
+          tgz="$RUNNER_TEMP/pack/$file"
+          expected="$(printf '%s\n' package/CHANGELOG.md package/LICENSE package/README.md package/dist/index.mjs package/package.json)"
+          actual="$(tar tzf "$tgz" | LC_ALL=C sort)"
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::Unexpected tarball contents:"; echo "$actual"; exit 1
+          fi
+          # Every import must be a Node built-in: nothing else is installed with the package.
+          if tar xzOf "$tgz" package/dist/index.mjs | grep -oE '(from |import\(|__require\()"[^"]+"' | grep -v '"node:'; then
+            echo "::error::The bundle imports packages that aren't bundled"; exit 1
+          fi
+          echo "tgz=$tgz" >> "$GITHUB_OUTPUT"
+          sha="$(sha256sum "$tgz" | cut -d' ' -f1)"
+          echo "- tarball \`$file\` sha256 \`$sha\`" >> "$GITHUB_STEP_SUMMARY"
+
+      # Installed from the tarball into an empty project, the way npx installs it, on the oldest and newest Node
+      # the package supports.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "20"
+      - name: Smoke test on Node 20
+        env:
+          TGZ: ${{ steps.pack.outputs.tgz }}
+        run: bash scripts/release/smoke-npm-tarball.sh
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+      - name: Smoke test on Node 24
+        env:
+          TGZ: ${{ steps.pack.outputs.tgz }}
+        run: bash scripts/release/smoke-npm-tarball.sh
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: npm-tarball
+          path: ${{ steps.pack.outputs.tgz }}
+          if-no-files-found: error
+          retention-days: 30
+
+  binaries:
+    name: Standalone CLI binaries
+    needs: plan
+    if: needs.plan.outputs.package == 'cli'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.4.5"
+
+      - run: bun install --frozen-lockfile
+
+      - name: Compile
+        run: |
+          mkdir -p release-assets
+          for target in darwin-arm64 darwin-x64 linux-arm64 linux-x64 windows-x64; do
+            out="release-assets/easier-$target"
+            [ "$target" = windows-x64 ] && out="$out.exe"
+            bun build apps/cli/src/index.ts --compile --target="bun-$target" --outfile="$out"
+          done
+
+      - name: Smoke-test the linux-x64 binary
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          actual="$(./release-assets/easier-linux-x64 version)"
+          if [ "$actual" != "easier v$VERSION" ]; then
+            echo "::error::The binary reports '$actual', expected 'easier v$VERSION'"
+            exit 1
+          fi
+
+      - name: SHA256SUMS
+        working-directory: release-assets
+        run: |
+          sha256sum easier-* > SHA256SUMS
+          cat SHA256SUMS
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: cli-binaries
+          path: release-assets/*
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    name: Publish to npm
+    needs: [plan, build]
+    if: needs.plan.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # The trusted publisher on npmjs.com names this environment; its deployment rules limit it to release tags.
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/${{ needs.plan.outputs.name }}/v/${{ needs.plan.outputs.version }}
+    permissions:
+      contents: read
+      id-token: write # npm trusted publishing (OIDC)
+    env:
+      NAME: ${{ needs.plan.outputs.name }}
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+          registry-url: https://registry.npmjs.org
+
+      # Trusted publishing needs npm >= 11.5.1; npm 12.0.0 shipped without sigstore (provenance fails), so stay on 11.
+      - name: npm with trusted publishing
+        run: |
+          current="$(npm --version)"
+          if [ "${current%%.*}" != 11 ] || [ "$(printf '%s\n' 11.5.1 "$current" | sort -V | head -n1)" != 11.5.1 ]; then
+            npm install -g npm@11.21.3
+          fi
+          npm --version
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: npm-tarball
+          path: tarball
+
+      - name: Publish
+        env:
+          VISIBILITY: ${{ github.event.repository.visibility }}
+        run: |
+          if [ "$(npm view "$NAME@$VERSION" version 2>/dev/null)" = "$VERSION" ]; then
+            echo "::notice::$NAME@$VERSION is already on npm; nothing to publish"
+            echo "- $NAME@$VERSION was already published" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          tgz="$(ls tarball/*.tgz)"
+          # npm signs provenance for public repositories only; from a private one --provenance fails the publish.
+          if [ "$VISIBILITY" = public ]; then
+            set -- --provenance
+          else
+            echo "::warning::The repository is $VISIBILITY: publishing without provenance"
+            set -- --provenance=false
+          fi
+          npm publish "$tgz" --access public "$@"
+          echo "- published $NAME@$VERSION $([ "$1" = --provenance ] && echo "with provenance")" >> "$GITHUB_STEP_SUMMARY"
+
+  github-release:
+    name: GitHub release
+    needs: [plan, binaries, publish]
+    if: needs.plan.outputs.package == 'cli' && needs.plan.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: cli-binaries
+          path: release-assets
+
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        with:
+          name: easier CLI ${{ needs.plan.outputs.version }}
+          files: release-assets/*
+          generate_release_notes: true
+          make_latest: "true"

@@ -1,0 +1,24 @@
+# Changelog: easier-sh (CLI)
+
+## 0.1.1
+
+- **Production by default.** The CLI talks to `https://api.easier.sh` (0.1.0 defaulted to a local control plane);
+  `EASIER_API_URL` still overrides it.
+- **Sign in with a token**: `easier login --token <token>` (or `EASIER_TOKEN`), with a token created in the
+  dashboard. `easier login --email` is now for a local development control plane only.
+- **Sign out**: `easier logout` revokes this CLI's token; `easier logout --all` signs you out everywhere (browser
+  sessions, CLI tokens, app sessions); `--agent-tokens` revokes agent tokens too.
+- **Tokens**: `easier tokens list` shows your sessions and tokens (prefix, kind, expiry, last use);
+  `easier tokens revoke <prefix>` revokes one.
+- **Clear messages for expired or revoked tokens**, saying which kind expired and where to create a new one.
+- **Rollback**: `easier rollback <app> [release_id]` goes back to the previous (or a given) release, and waits until
+  an app with persistent storage runs it.
+- **Server apps**: `deploy` waits for the cloud build (AWS Lambda or Amazon ECS), shows its progress and prints the
+  end of the build log when it fails; build output is stripped of terminal control sequences.
+- Binary files (images, fonts, archives) upload intact.
+- `easier version` reports the package version.
+- Declares Node.js 20+ (`engines`), ships a README, license and this changelog.
+
+## 0.1.0
+
+- First release: `login`, `deploy`, `apps`, `share` / `unshare`, `logs`, `env set`, `quarantine` / `resume`.

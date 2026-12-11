@@ -1,0 +1,10 @@
+# Reviewed gitleaks findings (2026-12-11): synthetic secrets in test fixtures (redaction, token and secret-scan tests), not credentials.
+2f18c276becc101e9a616b5dbf2e7584243b8177:services/runtime-shim/internal/redact/redact_test.go:stripe-access-token:10
+788ca07467a81c55128e4f71176a5e3cc5961386:apps/control-plane/src/lambda-runtime.test.ts:private-key:281
+788ca07467a81c55128e4f71176a5e3cc5961386:services/runtime-shim/internal/redact/redact_test.go:private-key:25
+788ca07467a81c55128e4f71176a5e3cc5961386:services/runtime-shim/internal/redact/redact_test.go:private-key:31
+788ca07467a81c55128e4f71176a5e3cc5961386:services/runtime-shim/internal/shim/shim_test.go:stripe-access-token:31
+85829ac2f47cc0aea5a8e68c98668ec9e0eb8e78:apps/control-plane/src/container-runtime.test.ts:generic-api-key:40
+85829ac2f47cc0aea5a8e68c98668ec9e0eb8e78:apps/control-plane/src/container-runtime.test.ts:generic-api-key:73
+922510bdbf92af31fea273d4f03c05bb6b9ec45e:services/iap/cmd/easier-iap/dataplane_token_test.go:generic-api-key:13
+922510bdbf92af31fea273d4f03c05bb6b9ec45e:services/iap/internal/sync/sse_test.go:generic-api-key:80

@@ -1,6 +1,7 @@
 {
   "name": "easier",
   "private": true,
+  "license": "Apache-2.0",
   "packageManager": "bun@1.4.5",
   "workspaces": [
     "apps/*",

@@ -1,0 +1,18 @@
+# Changelog: easier-sh-mcp
+
+## 0.1.1
+
+- **Production by default.** The server talks to `https://api.easier.sh` (0.1.0 defaulted to a local control plane)
+  and requires `EASIER_AGENT_TOKEN` there; it exits with a message saying where to create one when it's missing.
+  The dev sign in (`EASIER_DEV_EMAIL`) only works against a local control plane.
+- **Server apps**: `deploy_app` tells the agent the release isn't live until its build finishes, and
+  `get_app_status` returns the build (`queued` … `succeeded` / `failed`) and, for apps using SQLite, the runtime
+  state. `rollback_app` reports `pending` until such an app runs the release.
+- Binary files (images, fonts, archives) upload intact.
+- Reports its package version to the agent.
+- Declares Node.js 20+ (`engines`), ships a README, license and this changelog.
+
+## 0.1.0
+
+- First release: nine tools (`list_environments`, `list_connectors`, `read_env_schema`, `deploy_app`,
+  `get_app_logs`, `get_app_status`, `set_app_config`, `share_app`, `rollback_app`).

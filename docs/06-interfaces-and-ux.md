@@ -106,7 +106,7 @@ easier eject --format cdk                     # Exports standalone CDK/Terraform
 
 ## 4. Agent MCP Server (`easier-mcp`)
 
-Coding agents (OpenCode, Claude Code, Cursor, Codex) connect to Easier via a first-class MCP server (`npx @easier/mcp` or remote streamable HTTP MCP with OAuth).
+Coding agents (OpenCode, Claude Code, Cursor, Codex) connect to Easier via a first-class MCP server (`npx -y easier-sh-mcp`, published on npm as [`easier-sh-mcp`](https://www.npmjs.com/package/easier-sh-mcp); a remote streamable HTTP MCP with OAuth is planned).
 
 ### Exposed Tools
 | Tool | Inputs | Behavior & Safety |

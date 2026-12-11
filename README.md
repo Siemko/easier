@@ -4,6 +4,11 @@
 > **Status:** Draft v0.1  
 > **Thesis:** A cloud platform that wraps AWS to make deploying, securing, and sharing **Small Software** as easy as sharing a Google Doc.
 
+**Try it:** sign in at [www.easier.sh](https://www.easier.sh), then deploy from a terminal with the CLI
+([`easier-sh`](https://www.npmjs.com/package/easier-sh): `npx easier-sh --help`) or from your coding agent with the MCP
+server ([`easier-sh-mcp`](https://www.npmjs.com/package/easier-sh-mcp)). Found a vulnerability? See
+[SECURITY.md](SECURITY.md); please don't open a public issue.
+
 ---
 
 ## Why This Exists
@@ -316,7 +321,7 @@ parameters of the ops stack.
    their fixed names until they are deleted (after no stack uses them) or imported into the new stack:
 
    ```bash
-   ALERT_EMAIL=dom.guzy@gmail.com scripts/deploy/ops-stack.sh
+   ALERT_EMAIL=<on-call email> scripts/deploy/ops-stack.sh
    ```
 
 4. Confirm the subscription in the email from AWS ("AWS Notification - Subscription Confirmation"); nothing is
@@ -851,6 +856,46 @@ an app leaves its ECS service (at 0), task definitions, access point and data, t
 group behind; task definition revisions are never deregistered (one per deploy, config change, rollback and restore);
 a steady app's pass lists the service's STOPPED tasks too (it could skip that call while steady, halving its ECS
 reads); a live SQLite backup is crash-consistent at best.
+
+### Releasing the CLI and MCP server
+
+The CLI (`apps/cli`, npm `easier-sh`, command `easier`) and the MCP server (`apps/mcp`, npm `easier-sh-mcp`, command
+`easier-mcp`) are released by the `Release` workflow (`.github/workflows/release-npm.yml`) through npm **trusted
+publishing**: npm accepts publishes from that workflow file of this repository (GitHub OIDC), and no npm token exists
+anywhere. Each package is one self-contained file (`bun build`, workspace packages bundled in) and has no runtime
+dependencies; it needs Node.js 20+.
+
+1. Bump `version` in the package's `package.json` and add a `CHANGELOG.md` entry; merge to main.
+2. Tag a commit of main and push the tag: `cli-vX.Y.Z` or `mcp-vX.Y.Z` (it must match the `package.json` version):
+
+   ```bash
+   git tag -a cli-v0.1.1 -m "easier-sh 0.1.1" && git push origin cli-v0.1.1
+   git tag -a mcp-v0.1.1 -m "easier-sh-mcp 0.1.1" && git push origin mcp-v0.1.1
+   ```
+
+3. The workflow checks the tag (version, commit on main), typechecks and tests the package with its workspace
+   dependencies, packs it, installs the tarball into an empty project on Node 20 and 24 and runs it
+   (`npx easier-sh version`; an MCP handshake for the server), then publishes that exact tarball from the `npm`
+   environment, with provenance once the repository is public. A CLI tag also builds the standalone binaries and
+   creates the GitHub release that `install.sh` / `install.ps1` download (`releases/latest`; MCP tags create no release,
+   so latest stays the CLI). A version already on npm is skipped, so a failed run can be retried:
+   `gh workflow run release-npm.yml --ref cli-v0.1.1`. Run on a branch, the workflow is a dry run that uploads the
+   tarball as an artifact (`gh workflow run release-npm.yml --ref main -f package=mcp`).
+
+The trusted publisher of each package on npmjs.com (package → Settings → Trusted publishing → GitHub Actions):
+organization or user `Siemko`, repository `easier`, workflow filename `release-npm.yml`, environment `npm`, allowed
+actions including **npm publish**. Renaming the workflow file or the environment breaks publishing until the trusted
+publisher is changed too. The `npm` GitHub environment should allow deployments only from tags `cli-v*` and `mcp-v*`.
+
+### PR previews
+
+An app connected to a GitHub repository (`git_repo_url`, through `EASIER_GITHUB_WEBHOOK_SECRET`) gets a preview app
+`pr-<number>-<slug>` for each pull request, owned by the app's owner and with its sharing copied. Closing (or merging)
+the pull request deletes the preview, like the owner's delete; a reopened pull request doesn't bring it back. The
+preview's AWS resources follow the app-delete gaps above. The dashboard's own previews are Vercel's (one deployment per
+pull request push); Vercel doesn't delete them when the pull request closes, its deployment retention policy (project
+settings) does. Keep Deployment Protection on for previews and Git fork protection on, so a fork's pull request
+doesn't build with the project's environment variables until someone approves it.
 
 ---
 

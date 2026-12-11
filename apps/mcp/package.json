@@ -1,24 +1,44 @@
 {
   "name": "easier-sh-mcp",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "MCP server for deploying and sharing Small Software on AWS via easier.sh",
   "license": "Apache-2.0",
   "type": "module",
+  "homepage": "https://www.easier.sh",
   "repository": {
     "type": "git",
-    "url": "https://github.com/Siemko/easier"
+    "url": "git+https://github.com/Siemko/easier.git",
+    "directory": "apps/mcp"
   },
+  "bugs": {
+    "url": "https://github.com/Siemko/easier/issues"
+  },
+  "keywords": [
+    "easier",
+    "mcp",
+    "model-context-protocol",
+    "deploy",
+    "aws",
+    "agents"
+  ],
   "bin": {
     "easier-mcp": "./dist/index.mjs"
   },
   "files": [
-    "dist"
+    "dist",
+    "CHANGELOG.md"
   ],
+  "engines": {
+    "node": ">=20"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "start": "bun src/index.ts",
     "build": "tsc --noEmit",
-    "bundle": "bun build src/index.ts --target=node --outfile=dist/index.mjs",
-    "prepublishOnly": "bun run bundle",
+    "bundle": "rm -rf dist && bun build src/index.ts --target=node --outfile=dist/index.mjs",
+    "prepack": "bun run bundle",
     "typecheck": "tsc --noEmit",
     "test": "bun test",
     "clean": "rm -rf dist"

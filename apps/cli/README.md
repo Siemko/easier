@@ -1,0 +1,63 @@
+# easier-sh
+
+The command-line client for [Easier](https://www.easier.sh): deploy, secure and share Small Software on AWS like a
+Google Doc. Every app starts **private**; sharing it with a colleague, your organization or the public is one command.
+
+## Install
+
+```bash
+npx easier-sh --help        # run without installing
+npm install -g easier-sh    # installs the `easier` command
+```
+
+Requires Node.js 20 or later. Standalone binaries (no Node.js needed) are attached to each
+[GitHub release](https://github.com/Siemko/easier/releases); `curl -fsSL https://www.easier.sh/install.sh | sh`
+installs the right one for your machine.
+
+## Quick start
+
+1. Sign in at [www.easier.sh](https://www.easier.sh) and create a **CLI token** in the dashboard.
+2. Sign in and deploy a folder:
+
+```bash
+easier login --token eas_…
+easier deploy ./dist --name my-dashboard
+easier share my-dashboard colleague@example.com
+```
+
+`deploy` scans the files for secrets before uploading. Server apps (a `server.ts`, `index.js`, `app.py`, …) are
+built in the cloud; `deploy` waits for the build and prints its log tail if it fails.
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `easier login --token <token>` | Sign in with a token from the dashboard (or set `EASIER_TOKEN`) |
+| `easier logout [--all [--agent-tokens]]` | Sign out here; `--all` signs out everywhere; `--agent-tokens` revokes agent tokens too |
+| `easier tokens list` / `easier tokens revoke <prefix>` | List your sessions and tokens, revoke one by its prefix |
+| `easier deploy [dir\|file] [--name <slug>]` | Secret scan and deploy (static or server app), private by default |
+| `easier apps` | Your apps and the apps shared with you |
+| `easier share <app> <email> [--role user\|editor]` | Share with a colleague |
+| `easier share <app> --org\|--public\|--private` | Change general access |
+| `easier unshare <app> <email>` | Revoke a colleague's access |
+| `easier logs <app>` | Redacted runtime and audit logs |
+| `easier env set <app> KEY=VAL` | Store a secret for the app |
+| `easier rollback <app> [release_id]` | Roll back to the previous (or a given) release |
+| `easier quarantine <app>` / `easier resume <app>` | Kill switch: take an app offline and bring it back |
+| `easier version` | Print the CLI version |
+
+## Configuration
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `EASIER_TOKEN` | – | Token for `easier login` (instead of `--token`) |
+| `EASIER_API_URL` | `https://api.easier.sh` | Control plane to talk to (e.g. `http://localhost:4000` for local development) |
+| `EASIER_CONFIG_DIR` | `~/.config/easier` | Where the credentials file is kept |
+
+## Links
+
+- Agents: the MCP server [`easier-sh-mcp`](https://www.npmjs.com/package/easier-sh-mcp)
+- Source, issues and security reports: [github.com/Siemko/easier](https://github.com/Siemko/easier)
+- [Changelog](./CHANGELOG.md)
+
+Licensed under the [Apache License 2.0](./LICENSE).

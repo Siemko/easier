@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { ControlPlaneStore, IapSseHub, createControlPlaneHandler } from "@easier/control-plane";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import pkg from "../package.json" with { type: "json" };
 import {
   DEFAULT_API_URL,
   EASIER_MCP_TOOLS,
@@ -118,6 +119,15 @@ describe("@easier/mcp", () => {
       // Agents must not report a server deploy as live before its build finished.
       const deployTool = tools.find((t) => t.name === "deploy_app")!;
       expect(deployTool.description).toContain("poll get_app_status until build.status");
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test("reports the package.json version to the agent", async () => {
+    const { client, cleanup } = await setupMcpIntegration();
+    try {
+      expect(client.getServerVersion()).toEqual({ name: "easier-mcp", version: pkg.version });
     } finally {
       await cleanup();
     }

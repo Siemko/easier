@@ -18,8 +18,19 @@ type GithubPayload = {
   pull_request?: { head?: { ref?: string } };
 } | null;
 
-/** GitHub push auto-deploy & ACL-inherited PR previews (requires a verified X-Hub-Signature-256). */
-export function registerGithubWebhookRoutes(router: AppRouter, { store, deploys }: AppContext): void {
+/** A pull request's preview of `parent`; owned by the parent's owner. */
+function previewSlug(prNumber: number, parent: AppRecord): string {
+  return `pr-${prNumber}-${parent.slug}`;
+}
+
+/**
+ * GitHub push auto-deploy & ACL-inherited PR previews (requires a verified X-Hub-Signature-256). A closed (or merged)
+ * pull request deletes its previews, like the owner's DELETE /v1/apps/:id; they stay deleted if the PR is reopened.
+ */
+export function registerGithubWebhookRoutes(
+  router: AppRouter,
+  { store, deploys, sse, containerRuntime }: AppContext,
+): void {
   router.post("/v1/git/github-webhook", "public", async ({ req }) => {
     const ghSecret = process.env["EASIER_GITHUB_WEBHOOK_SECRET"] ?? "";
     if (!ghSecret) return jsonResponse({ error: "github_webhook_not_configured" }, 503);
@@ -45,16 +56,34 @@ export function registerGithubWebhookRoutes(router: AppRouter, { store, deploys 
 
     const isMainPush = event === "push" && (payload?.ref === "refs/heads/main" || payload?.ref === "refs/heads/master");
     const prNumber = payload?.number;
-    const isPrUpdate =
-      event === "pull_request" &&
-      (payload?.action === "opened" || payload?.action === "synchronize") &&
-      typeof prNumber === "number" &&
-      Number.isInteger(prNumber) &&
-      prNumber > 0;
-    if (!isMainPush && !isPrUpdate) return jsonResponse({ ok: true, event, ignored: "event" });
+    const isPr =
+      event === "pull_request" && typeof prNumber === "number" && Number.isInteger(prNumber) && prNumber > 0;
+    const isPrUpdate = isPr && (payload?.action === "opened" || payload?.action === "synchronize");
+    const isPrClosed = isPr && payload?.action === "closed";
+    if (!isMainPush && !isPrUpdate && !isPrClosed) return jsonResponse({ ok: true, event, ignored: "event" });
 
     const matchedApps = await store.apps.findByGitRepo(repoUrl);
     if (matchedApps.length === 0) return jsonResponse({ ok: true, matched: 0 });
+
+    if (isPrClosed) {
+      const deleted: string[] = [];
+      for (const parent of matchedApps) {
+        const preview = await store.apps.getBySlug(previewSlug(prNumber, parent));
+        // Only the parent owner's preview, never an app someone else holds under that slug.
+        if (!preview || preview.state === "deleted" || preview.owner_user_id !== parent.owner_user_id) continue;
+        const owner = await store.users.getById(parent.owner_user_id);
+        if (!owner) continue;
+        // The app's state and its task's stop commit together (as DELETE /v1/apps/:id).
+        await store.db.transaction(async (tx) => {
+          await store.apps.delete(preview.id, owner, tx, "git");
+          await containerRuntime?.stopAppInTx(tx, preview.id, owner);
+        });
+        sse.broadcast({ type: "route.delete", app_id: preview.id }, preview.env_id);
+        deleted.push(preview.slug);
+      }
+      if (deleted.length > 0) containerRuntime?.kick();
+      return jsonResponse({ ok: true, event, deleted });
+    }
 
     const cloneAndDeploy = async (targetApp: AppRecord, branch?: string) => {
       const owner = await store.users.getById(targetApp.owner_user_id);
@@ -76,9 +105,9 @@ export function registerGithubWebhookRoutes(router: AppRouter, { store, deploys 
       if (isMainPush) return cloneAndDeploy(parent);
       const owner = await store.users.getById(parent.owner_user_id);
       if (!owner) return;
-      const { app: preview, created } = await store.apps.createOrGet(owner, `pr-${prNumber}-${parent.slug}`);
-      // Never hijack another user's existing app slug.
-      if (!created && preview.owner_user_id !== owner.id) return;
+      const { app: preview, created } = await store.apps.createOrGet(owner, previewSlug(prNumber!, parent));
+      // Never hijack another user's existing app slug, nor deploy into a closed PR's deleted preview.
+      if (!created && (preview.owner_user_id !== owner.id || preview.state === "deleted")) return;
       await store.apps.copyAclToPreview(parent.id, preview.id);
       await cloneAndDeploy((await store.apps.getById(preview.id))!, payload?.pull_request?.head?.ref);
     };
