@@ -249,6 +249,8 @@ export interface ContainerRuntimeSettings {
   readonly sleepAllowlist?: string;
   /** The environment's AWS account (IAP registrations must name it). */
   readonly accountId?: string;
+  /** Whether a wake may scale the existing deployment (default true; tests of the two-step start turn it off). */
+  readonly wakeFastPath?: boolean;
 }
 
 export interface ContainerRuntimeOptions {
@@ -1431,6 +1433,7 @@ export class ContainerRuntime {
           start_scaled: 0,
           start_gate_since: 0,
           start_stray_since: 0,
+          start_fast: 0,
           start_window_at: row.start_window_at || this.now(),
           start_attempts: row.start_window_at ? row.start_attempts : 0,
           start_gate_ms: row.start_window_at ? row.start_gate_ms : 0,
@@ -1498,6 +1501,7 @@ export class ContainerRuntime {
           start_scaled: 0,
           start_gate_since: 0,
           start_stray_since: 0,
+          start_fast: 0,
           retry_at: 0,
         },
         { reason },
@@ -1513,6 +1517,21 @@ export class ContainerRuntime {
       if (this.now() - windowStart > START_CEILING_MS) {
         await this.failStart(lease, row, app, "Amazon ECS couldn't start the app within 10 minutes", svc, []);
         return true;
+      }
+      if (row.op_kind === "wake" && this.config.wakeFastPath !== false) {
+        const fast = await this.wakeFastPath(row, svc, target, name);
+        if ("deploymentId" in fast) {
+          // No marker: the scale-up only ever scales this deployment, so sending it again is safe (below).
+          this.info(app.id, `wake fast path: scaling deployment ${fast.deploymentId} 0 → 1`);
+          await this.transition(lease, row, {
+            deployment_id: fast.deploymentId,
+            start_fast: 1,
+            start_scaled: 0,
+            retry_at: 0,
+          });
+          return true;
+        }
+        this.info(app.id, `wake fast path not possible: ${fast.reason}`);
       }
       // The marker is committed before the request is sent.
       await this.transition(lease, row, { start_requested_at: this.now() });
@@ -1648,7 +1667,9 @@ export class ContainerRuntime {
       await this.transition(lease, row, { start_stray_since: 0, start_stray_ms: row.start_stray_ms + waited });
       return true;
     }
-    const ours = tasks.filter((t) => t.startedBy === row.deployment_id);
+    // This start's tasks: its deployment's, created after the confirmed STOPPED it began from (on the fast path the
+    // deployment's earlier tasks, stopped before, are listed too, for about an hour).
+    const ours = tasks.filter((t) => t.startedBy === row.deployment_id && t.createdAt > row.task_baseline_at);
     const stopped = ours.filter((t) => t.lastStatus === "STOPPED" || t.desiredStatus === "STOPPED");
     const unpullable = stopped.find((t) => PULL_OR_INIT_FAILURE.test(stopReasons(t)));
     if (unpullable) {
@@ -1760,17 +1781,24 @@ export class ContainerRuntime {
     if (
       only &&
       only.startedBy === row.deployment_id &&
+      only.createdAt > row.task_baseline_at &&
       only.taskDefinitionArn === target &&
       only.lastStatus === "RUNNING" &&
       only.desiredStatus === "RUNNING" &&
       only.healthStatus === "HEALTHY"
     ) {
+      // The fast path's deployment completed long ago (and a count-only change may not reopen its rollout): only
+      // Cloud Map counts there, or ECS's health check when Cloud Map can't be read.
+      const health =
+        row.start_fast || primary.rolloutState !== "COMPLETED" ? await this.healthyInCloudMap(app, row, only) : null;
       const via =
-        primary.rolloutState === "COMPLETED"
+        !row.start_fast && primary.rolloutState === "COMPLETED"
           ? "deployment completed"
-          : (await this.healthyInCloudMap(app, row, only))
+          : health
             ? "healthy in Cloud Map"
-            : "";
+            : row.start_fast && health === null
+              ? "healthy in ECS; Cloud Map unreadable"
+              : "";
       if (via) {
         this.discoveryFailures.delete(app.id);
         this.info(app.id, `task ${taskId(only.taskArn)} of deployment ${row.deployment_id} is healthy (${via})`);
@@ -1785,8 +1813,12 @@ export class ContainerRuntime {
    * Whether Cloud Map answers the task as healthy; false when its health can't be read (logged on the first failure
    * in a row, then every DISCOVERY_LOG_EVERY-th).
    */
-  private async healthyInCloudMap(app: AppRecord, row: ContainerServiceRecord, task: TaskObservation) {
-    if (!row.discovery_service_arn) return false;
+  private async healthyInCloudMap(
+    app: AppRecord,
+    row: ContainerServiceRecord,
+    task: TaskObservation,
+  ): Promise<boolean | null> {
+    if (!row.discovery_service_arn) return null;
     try {
       const health = await this.aws.discoveryHealth(row.discovery_service_arn);
       this.discoveryFailures.delete(app.id);
@@ -1799,10 +1831,10 @@ export class ContainerRuntime {
         this.info(
           app.id,
           `Cloud Map health unavailable (${describeError(err)}; ${failures} failed reads in a row); ` +
-            "completing on ECS's COMPLETED",
+            (row.start_fast ? "completing on ECS's health check" : "completing on ECS's COMPLETED"),
         );
       }
-      return false;
+      return null;
     }
   }
 
@@ -1828,6 +1860,39 @@ export class ContainerRuntime {
       retry_at: this.now() + backoffMs(attempts),
     });
     return false;
+  }
+
+  /**
+   * The wake fast path (§6.8): right after a sleep, which only scaled the service's deployment to 0, a wake of the
+   * same revision can scale that deployment back to 1. No new deployment, so no predecessor turns ACTIVE: no gate and
+   * no stray. Only when nothing else is there: the revision served before, the service on it, its PRIMARY deployment
+   * the only one and not FAILED, and every task confirmed STOPPED.
+   */
+  private async wakeFastPath(
+    row: ContainerServiceRecord,
+    svc: ServiceObservation,
+    target: string,
+    name: string,
+  ): Promise<{ readonly deploymentId: string } | { readonly reason: string }> {
+    if (row.force_new_deployment) return { reason: "a new deployment is due (a retry or a restart)" };
+    if (row.target_task_def_id !== row.serving_task_def_id) return { reason: "the wake starts another revision" };
+    if (!row.discovery_service_arn) return { reason: "no Cloud Map service to confirm the task with" };
+    if (svc.taskDefinition !== target) return { reason: `the service runs ${svc.taskDefinition.split("/").pop()}` };
+    const primary = svc.deployments.find((d) => d.status === "PRIMARY");
+    if (!primary) return { reason: "the service has no PRIMARY deployment" };
+    if (primary.rolloutState === "FAILED") return { reason: `deployment ${primary.id} failed` };
+    const others = svc.deployments.filter((d) => d.id !== primary.id && d.status !== "INACTIVE");
+    if (others.length > 0) {
+      return { reason: `deployment(s) ${others.map((d) => `${d.id} (${d.status})`).join(", ")} still listed` };
+    }
+    if (svc.desiredCount !== 0 || svc.runningCount !== 0 || svc.pendingCount !== 0) {
+      return {
+        reason: `the service is at desired ${svc.desiredCount}, ${svc.runningCount} running, ${svc.pendingCount} pending`,
+      };
+    }
+    const live = (await this.aws.listTasks(name)).find((t) => t.lastStatus !== "STOPPED");
+    if (live) return { reason: `task ${taskId(live.taskArn)} is ${live.lastStatus}` };
+    return { deploymentId: primary.id };
   }
 
   private async stepSteady(lease: Lease, row: ContainerServiceRecord, app: AppRecord): Promise<boolean> {
@@ -2399,6 +2464,7 @@ export class ContainerRuntime {
             trigger: row.wake_trigger,
             ...(row.wake_class ? { class: row.wake_class } : {}),
             wake_duration_ms: now - (row.op_started_at || now),
+            path: row.start_fast ? "fast" : "forced",
             gate_s: Math.round(row.start_gate_ms / 1000),
             stray_wait_s: Math.round(row.start_stray_ms / 1000),
           },

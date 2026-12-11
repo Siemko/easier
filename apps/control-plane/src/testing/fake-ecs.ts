@@ -117,6 +117,8 @@ export class FakeEcs implements ContainerAws {
   rejectScaleUp = 0;
   /** The next N forced starts are applied, but the answer never arrives (a timeout: the outcome is unknown). */
   ambiguousForced = 0;
+  /** The same for the next N count-only scale-ups to 1. */
+  ambiguousScaleUp = 0;
   /** Hooks run inside an operation (after its fence), e.g. to let something race it. */
   readonly hooks = new Map<string, () => Promise<void>>();
   /** Deployments created by UpdateService (not CreateService). */
@@ -230,6 +232,10 @@ export class FakeEcs implements ContainerAws {
     this.applyUpdate(input);
     if (input.forceNewDeployment && this.ambiguousForced > 0) {
       this.ambiguousForced--;
+      throw new AwsRequestError("socket hang up");
+    }
+    if (!input.forceNewDeployment && input.desiredCount === 1 && this.ambiguousScaleUp > 0) {
+      this.ambiguousScaleUp--;
       throw new AwsRequestError("socket hang up");
     }
     await this.hooks.get("updateService")?.();
@@ -695,6 +701,8 @@ export interface HarnessOptions {
   readonly runNowTimeoutMs?: number;
   /** ContainerRuntimeOptions.beforeSleepWrites. */
   readonly beforeSleepWrites?: () => Promise<void>;
+  /** ContainerRuntimeSettings.wakeFastPath. */
+  readonly wakeFastPath?: boolean;
   readonly cleanups: Array<() => void>;
 }
 
@@ -729,6 +737,7 @@ export async function containerHarness(options: HarnessOptions) {
     sleep: options.sleep,
     sleepAllowlist: options.sleepAllowlist ?? "*",
     accountId: "123456789012",
+    wakeFastPath: options.wakeFastPath,
   };
   /** The runtime's info log (phase transitions, ECS writes). */
   const logs: string[] = [];

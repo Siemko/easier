@@ -57,6 +57,8 @@ export interface ContainerServiceRecord {
   /** How long this start window waited at the scale-up gate, and for strays, in total (ms). */
   readonly start_gate_ms: number;
   readonly start_stray_ms: number;
+  /** 1 when this start (a wake) scales the service's existing deployment 0 → 1 instead of forcing a new one. */
+  readonly start_fast: number;
   readonly next_op_kind: QueuedOpKind | "";
   readonly next_release_id: string;
   readonly next_env_gen: number;
@@ -164,6 +166,7 @@ const NUMERIC = new Set([
   "start_stray_since",
   "start_gate_ms",
   "start_stray_ms",
+  "start_fast",
   "maintenance_hold",
   "lease_until",
   "attempts",

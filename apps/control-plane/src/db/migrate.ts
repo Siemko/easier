@@ -395,6 +395,8 @@ export async function migrate(db: DbAdapter, options: { readonly defaultEnvId: s
   // How long this start window waited at the gate and for strays (the completion log and `app.woke` report them).
   await ensureColumn(db, "container_services", "start_gate_ms", "BIGINT NOT NULL DEFAULT 0");
   await ensureColumn(db, "container_services", "start_stray_ms", "BIGINT NOT NULL DEFAULT 0");
+  // 1 when this start scales the existing deployment (the wake fast path) instead of forcing a new one.
+  await ensureColumn(db, "container_services", "start_fast", "INTEGER NOT NULL DEFAULT 0");
   await ensureColumn(db, "iap_members", "wake_version", "INTEGER NOT NULL DEFAULT 0");
   await ensureColumn(db, "apps", "always_on", "INTEGER NOT NULL DEFAULT 0");
   // Anonymous wake budgets (§6.6), shared by every control-plane task: one counter per key and hourly window.

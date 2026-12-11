@@ -197,7 +197,8 @@ for (const engine of ["sqlite", "postgres"] as const)
       const created = h.ecs.deploymentsCreated;
       await wake(h);
       let row = await h.settle();
-      expect(h.ecs.deploymentsCreated - created).toBe(2); // the wake and its one retry
+      // The wake takes the fast path (no new deployment); its one retry forces a new deployment.
+      expect(h.ecs.deploymentsCreated - created).toBe(1);
       expect([row.state, row.phase, row.wake_failures]).toEqual(["asleep", "idle", 1]);
       expect(row.wake_failed_until - h.clock.now).toBeGreaterThan(3 * MINUTE);
       expect(row.last_error).toContain("The app failed to wake: CannotPullContainerError");
@@ -231,7 +232,7 @@ for (const engine of ["sqlite", "postgres"] as const)
       const created = h.ecs.deploymentsCreated;
       await wake(h);
       const row = await h.settle();
-      expect(h.ecs.deploymentsCreated - created).toBe(1);
+      expect(h.ecs.deploymentsCreated - created).toBe(0); // the fast path
       expect([row.state, row.wake_failures]).toEqual(["asleep", 1]);
     });
 
@@ -995,7 +996,7 @@ for (const engine of ["sqlite", "postgres"] as const)
     // definition made ECS launch a stray from it; the start went back through stopping; the next deployment's
     // predecessor strayed again.
     test("a wake waits for the older deployment to leave before scaling: no stray, one start, no loop", async () => {
-      const h = await harness();
+      const h = await harness({ wakeFastPath: false });
       await asleep(h);
       const name = await h.serviceName();
       const baseline = h.ecs.calls.length;
@@ -1011,7 +1012,7 @@ for (const engine of ["sqlite", "postgres"] as const)
     });
 
     test("with older deployments lingering (as on ECS), a wake scales after the bounded wait and waits out the stray", async () => {
-      const h = await harness();
+      const h = await harness({ wakeFastPath: false });
       await asleep(h);
       const name = await h.serviceName();
       h.ecs.lingerOlderDeployments = true;
@@ -1038,7 +1039,7 @@ for (const engine of ["sqlite", "postgres"] as const)
 
     // Council round (GPT): a stray ECS keeps, which starts, is a task of another deployment meant to run: drift.
     test("a stray that reaches RUNNING (desired RUNNING) is drift: two observations, back through confirmed STOPPED", async () => {
-      const h = await harness();
+      const h = await harness({ wakeFastPath: false });
       await asleep(h);
       h.ecs.lingerOlderDeployments = true;
       h.ecs.keepStrays = true;
@@ -1098,7 +1099,7 @@ for (const engine of ["sqlite", "postgres"] as const)
     });
 
     test("a DRAINING older deployment (as on ECS) doesn't hold a wake's scale-up", async () => {
-      const h = await harness();
+      const h = await harness({ wakeFastPath: false });
       await asleep(h);
       const name = await h.serviceName();
       h.ecs.drainRounds = 20;
@@ -1123,5 +1124,149 @@ for (const engine of ["sqlite", "postgres"] as const)
       const calls = h.ecs.calls.slice(baseline);
       expect(calls.filter((c) => c.endsWith("force"))).toHaveLength(1);
       expect(calls.filter((c) => c === `UpdateService ${name} desired=1`)).toHaveLength(1);
+    });
+
+    // §6.8 follow-up, adopted after the cp-v0.1.32 canary (gate 28 s): right after a sleep, a wake scales the existing
+    // deployment 0 → 1.
+    test("a wake after a sleep takes the fast path: one count-only UpdateService, no new deployment", async () => {
+      const h = await harness();
+      await asleep(h);
+      const name = await h.serviceName();
+      const deployment = (await h.service()).deployment_id;
+      const baseline = h.ecs.calls.length;
+      const created = h.ecs.deploymentsCreated;
+      await wake(h);
+      const row = await h.settle();
+      expect(row.state).toBe("running");
+      expect(h.ecs.calls.slice(baseline)).toEqual([`UpdateService ${name} desired=1`]);
+      expect(h.ecs.deploymentsCreated - created).toBe(0);
+      expect([row.deployment_id, row.start_fast]).toEqual([deployment, 1]);
+      expect(h.logs.some((l) => l.includes(`wake fast path: scaling deployment ${deployment} 0 → 1`))).toBe(true);
+      expect(h.logs.some((l) => l.includes("(healthy in Cloud Map)"))).toBe(true);
+      expect(JSON.parse((await audits(h, "app.woke")).at(-1)!.metadata_json)).toMatchObject({
+        path: "fast",
+        gate_s: 0,
+      });
+      expect(h.ecs.running(name)).toHaveLength(1);
+    });
+
+    test("without the fast path's preconditions a wake forces a new deployment (two-step start)", async () => {
+      const cases: [string, (h: Harness, name: string) => void, string][] = [
+        [
+          "another deployment listed",
+          (h, name) => {
+            const svc = h.ecs.services.get(name)!;
+            svc.deployments.push({ ...svc.deployment, id: "ecs-svc/other", status: "ACTIVE" });
+          },
+          "deployment(s) ecs-svc/other (ACTIVE) still listed",
+        ],
+        [
+          "a failed deployment",
+          (h, name) => {
+            h.ecs.services.get(name)!.deployment.rolloutState = "FAILED";
+          },
+          "failed",
+        ],
+      ];
+      for (const [what, arrange, reason] of cases) {
+        const h = await harness();
+        await asleep(h);
+        const name = await h.serviceName();
+        arrange(h, name);
+        const created = h.ecs.deploymentsCreated;
+        await wake(h);
+        await h.settle(h.appId, 60);
+        expect([what, (await h.service()).state]).toEqual([what, "running"]);
+        expect([what, h.ecs.deploymentsCreated - created]).toEqual([what, 1]);
+        expect([what, h.logs.some((l) => l.includes("wake fast path not possible: ") && l.includes(reason))]).toEqual([
+          what,
+          true,
+        ]);
+        expect(JSON.parse((await audits(h, "app.woke")).at(-1)!.metadata_json)).toMatchObject({ path: "forced" });
+      }
+    });
+
+    test("a deploy of a sleeping app (a new revision) takes the two-step start", async () => {
+      const h = await harness();
+      await asleep(h);
+      const created = h.ecs.deploymentsCreated;
+      await h.deployLive();
+      expect((await h.service()).state).toBe("running");
+      expect(h.ecs.deploymentsCreated - created).toBe(1);
+      expect(h.logs.some((l) => l.includes("wake fast path"))).toBe(false);
+    });
+
+    test("a lost answer to the fast path's scale-up needs no round trip: adopted, or sent again", async () => {
+      for (const lost of ["applied", "not applied"] as const) {
+        const h = await harness();
+        await asleep(h);
+        const name = await h.serviceName();
+        if (lost === "applied") h.ecs.ambiguousScaleUp = 1;
+        else h.ecs.failNext.set("updateService", 1);
+        const baseline = h.ecs.calls.length;
+        const created = h.ecs.deploymentsCreated;
+        await wake(h);
+        const row = await h.settle();
+        expect([lost, row.state, row.start_fast]).toEqual([lost, "running", 1]);
+        expect([lost, h.ecs.deploymentsCreated - created]).toEqual([lost, 0]);
+        // Applied once either way: adopted on the next pass (desired 1 seen), or sent again (it was never applied).
+        expect([lost, h.ecs.calls.slice(baseline)]).toEqual([lost, [`UpdateService ${name} desired=1`]]);
+        expect([lost, h.logs.some((l) => l.includes("starting → stopping"))]).toEqual([lost, false]);
+      }
+    });
+
+    test("the deployment's earlier tasks, stopped before the wake, never count for the fast path's start", async () => {
+      const h = await harness();
+      await asleep(h);
+      const name = await h.serviceName();
+      const deployment = (await h.service()).deployment_id;
+      // Failures of the same deployment from before the sleep (ECS lists stopped tasks for about an hour).
+      for (const [stopCode, reason] of [
+        ["TaskFailedToStart", "CannotPullContainerError: pull image manifest has been retried 5 time(s)"],
+        ["EssentialContainerExited", "Task failed container health checks"],
+      ]) {
+        h.ecs.addTask(name, {
+          taskDefinitionArn: [...h.ecs.taskDefs.keys()][0]!,
+          startedBy: deployment,
+          lastStatus: "STOPPED",
+          desiredStatus: "STOPPED",
+          stopCode,
+          stoppedReason: reason,
+          appHealth: "UNHEALTHY",
+          exitCode: 1,
+          createdAt: 1,
+        });
+      }
+      await wake(h);
+      const row = await h.settle();
+      expect([row.state, row.start_fast, row.last_error]).toEqual(["running", 1, ""]);
+    });
+
+    test("the fast path completes on Cloud Map only (not the old rollout state), within the 10-minute ceiling", async () => {
+      const h = await harness();
+      await asleep(h);
+      h.ecs.discoveryLag = 10_000;
+      await wake(h);
+      let row = await h.service();
+      for (let i = 0; i < 15 && !row.wake_retried; i++) {
+        await h.rounds(1, 60_000);
+        row = await h.service();
+      }
+      expect([row.phase, row.wake_retried]).toEqual(["stopping", 1]);
+      expect(row.last_error).toContain(
+        "The app failed to wake (retrying once): The app didn't become healthy within 10",
+      );
+      // The retry forces a new deployment, which completes on ECS's COMPLETED.
+      expect((await h.settle()).state).toBe("running");
+      expect(JSON.parse((await audits(h, "app.woke")).at(-1)!.metadata_json)).toMatchObject({ path: "forced" });
+    });
+
+    test("when Cloud Map can't be read, the fast path completes on ECS's health check", async () => {
+      const h = await harness();
+      await asleep(h);
+      h.ecs.discoveryError = new Error("AccessDeniedException: not allowed");
+      await wake(h);
+      expect((await h.settle()).state).toBe("running");
+      expect(h.logs.some((l) => l.includes("(healthy in ECS; Cloud Map unreadable)"))).toBe(true);
     });
   });

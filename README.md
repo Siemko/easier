@@ -692,7 +692,11 @@ checks once, or exits twice, while starting fails the deploy.
 - caps: 25 apps with persistent storage per environment and 3 per owner (409 `container_capacity_reached`); a slot is
   reserved before the first boot and released once the task is confirmed STOPPED at desired 0 (and the reservation
   is at least 2 minutes old);
-- every start creates exactly one ECS deployment and one task: a forced new deployment of the target revision at
+- a wake right after a sleep (the same revision; the service's deployment the only one, at 0, every task STOPPED)
+  scales that deployment 0 → 1 with one count-only call (the wake fast path; `app.woke` records `path: fast`). Its
+  earlier tasks don't count (only those created after the confirmed STOPPED), and it completes once its task is
+  healthy in Cloud Map (in ECS when Cloud Map can't be read). A failed fast wake's retry forces a new deployment;
+- every other start creates exactly one ECS deployment and one task: a forced new deployment of the target revision at
   desired 0, marked in the database before it is sent (if its outcome is lost, the app goes back through confirmed
   STOPPED instead of being started again blind), then a desired-count-only scale of that deployment to 1 once every
   task of other deployments is down (STOPPED or DEPROVISIONING, whatever ECS's desired status for it; StopTask after

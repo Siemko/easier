@@ -404,6 +404,8 @@ start/stop safety rules are unchanged throughout.
   - Queued into an empty slot only; never displaces a deploy, rollback or resume (they start the app anyway).
   - Fast path: if `serving_task_def_id` is still the active release at the current `env_gen`, it reuses that
     revision and token (no RegisterTaskDefinition or resource ensures).
+  - On ECS too (§6.8, wake fast path), when the service still is as the sleep left it: one count-only scale of its
+    deployment 0 → 1, no new deployment.
 - **Route states**: `asleep` (distinct from `stopped`: a request wakes it) and `waking`. `asleep` is set in the same
   transaction that applies the sleep.
 - **One guard**: sleep, wake and capacity release all go through the app's `container_services` row (lease plus
@@ -664,9 +666,24 @@ Fix: the scale-up waits for older ACTIVE deployments to drain (bounded at 2 minu
 then it scales anyway), and a stray whose app never started is waited out (bounded at 90 s, §6.1) instead of sending
 the start back through stopping. The Starting page now says "usually about two minutes" ("taking longer" after 4).
 
-**Follow-up** (not built): a wake could scale the existing PRIMARY (the deployment scaled to 0 at sleep) from 0 to 1
-instead of creating a deployment, so no predecessor turns ACTIVE and there is no gate. Adopt it if the canary logs
-"scaling anyway", or a gate p50 above ~20 s (`gate_s` in `app.woke`).
+**Wake fast path** (built after the cp-v0.1.32 canary: first 200 at 99 s, of which 28 s at the gate). A sleep only
+scales the service's deployment to 0, so a wake can scale that same deployment back to 1: no new deployment, so no
+predecessor turns ACTIVE, and there is no gate and no stray.
+- **When**: a `wake` op on the serving revision, not a forced restart or the retry of a failed wake
+  (`force_new_deployment`), with a Cloud Map service; the service on that revision; its PRIMARY deployment the only
+  one listed (others INACTIVE or gone) and not FAILED; desired, running and pending all 0, and every task STOPPED.
+  Otherwise (a deploy, rollback or config change, a wake of a new revision, or a precondition failing) the two-step
+  start with the gate. Logged as `wake fast path: scaling deployment X 0 → 1` or `wake fast path not possible:
+  <reason>`; `app.woke` records `path: fast | forced`.
+- **The start**: the PRIMARY's id is recorded as the deployment the start judges, then `UpdateService(desiredCount=1)`.
+  No marker: a lost answer is adopted on the next pass (desired 1 seen) or sent again, which only ever scales this
+  deployment.
+- **Its tasks**: the deployment's earlier tasks (stopped before; ECS lists them for about an hour) carry the same
+  `startedBy`. Only tasks created after `task_baseline_at` (the newest task at the confirmed STOPPED the start began
+  from) count, for fast-fail and completion alike.
+- **Completion**: RUNNING, HEALTHY and healthy in Cloud Map. The deployment's rollout state is from before the sleep,
+  so COMPLETED doesn't count; when Cloud Map can't be read, ECS's health check does. The 10-minute ceiling applies
+  (a failed fast wake's retry forces a new deployment).
 
 No request waits for the wake (§6.7): API clients retry after `Retry-After`, and browsers watch the Starting page.
 
@@ -814,10 +831,10 @@ really sleep. The others behave as in shadow, so the smoke account goes first.
   the reason) once the wake ended without starting the app.
 - **Slot release** (`stepIdle`) is conditional on `next_gen` and `capacity_reserved_at`: a wake that reserved the
   slot meanwhile keeps it.
-- **`app.woke`** (trigger, `wake_duration_ms`, and `gate_s` / `stray_wait_s`: how much of it was the deployment gate
-  and stray waits) is written by the start's completion when it began from `asleep`
-  (`wake_trigger`: request, anonymous, cron, webhook, status, run_now, operator, always_on, or the op: deploy,
-  rollback, resume).
+- **`app.woke`** (trigger, `wake_duration_ms`, `path`: `fast` or `forced` (§6.8), and `gate_s` / `stray_wait_s`:
+  how much of it was the deployment gate and stray waits) is written by the start's completion when it began from
+  `asleep` (`wake_trigger`: request, anonymous, cron, webhook, status, run_now, operator, always_on, or the op:
+  deploy, rollback, resume).
 - **`always_on`**: `PUT /v1/apps/:id/always-on` (owner, humans only). On, one transaction, under the activity lock
   first (as the sleep and report ingestion take it, then the capacity lock), so a sleep can't commit around it:
   - checks the app is active and not held;
@@ -853,6 +870,7 @@ really sleep. The others behave as in shadow, so the smoke account goes first.
 3. Webhook senders that don't retry: documented, with `always_on` recommended; no body queuing.
 4. Cancelled-sleep back-off: moot (no handshake; a failed confirmation simply starts over).
 5. Scale-up after older deployments drain: done after the wake loop (§6.8); the CP logs how long each wait took.
+   Wakes right after a sleep skip it (the wake fast path, §6.8).
 6. Dialling the task's IP directly: only if Cloud Map's lag dominates in the canary.
 
 ## 7. IAM
