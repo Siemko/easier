@@ -107,9 +107,14 @@ jobs:
             echo "::warning::$1 (a tag run would stop here)"
           }
           howto='create it first: README "Releasing the CLI and MCP server"'
-          if ! env_json="$(gh api "repos/$GITHUB_REPOSITORY/environments/npm" 2>/dev/null)"; then
-            problem "The GitHub environment npm doesn't exist; $howto"
-            exit 0
+          if ! env_json="$(gh api "repos/$GITHUB_REPOSITORY/environments/npm" 2>"$RUNNER_TEMP/env.err")"; then
+            if grep -q "HTTP 404" "$RUNNER_TEMP/env.err"; then
+              problem "The GitHub environment npm doesn't exist; $howto"
+              exit 0
+            fi
+            # Not a missing environment (rate limit, outage, permissions): say so, never "create it".
+            echo "::error::Couldn't read the npm environment: $(cat "$RUNNER_TEMP/env.err")"
+            exit 1
           fi
           rules=""
           if [ "$(jq -r '.deployment_branch_policy.custom_branch_policies // false' <<<"$env_json")" = true ]; then

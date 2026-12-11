@@ -513,6 +513,12 @@ export async function migrate(db: DbAdapter, options: { readonly defaultEnvId: s
     );
     CREATE INDEX IF NOT EXISTS pr_previews_preview_idx ON pr_previews (preview_app_id);
   `);
+  // The PR's event order: a generation bumped by every applied webhook event, the GitHub `updated_at` (ms) of the last
+  // one (a late webhook never undoes a newer event), and whether the PR's close deleted the preview (a reopen
+  // restores it; a preview its owner deleted stays deleted).
+  await ensureColumn(db, "pr_previews", "generation", "BIGINT NOT NULL DEFAULT 0");
+  await ensureColumn(db, "pr_previews", "event_at", "BIGINT NOT NULL DEFAULT 0");
+  await ensureColumn(db, "pr_previews", "deleted_by_close", "INTEGER NOT NULL DEFAULT 0");
 
   // Rows created before env scoping defaulted to 'local'; adopt them into this deployment's environment.
   if (options.defaultEnvId !== "local") {

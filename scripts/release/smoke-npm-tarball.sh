@@ -22,7 +22,17 @@ cd "$work"
 export npm_config_update_notifier=false npm_config_fund=false npm_config_audit=false
 npm init -y >/dev/null
 npm install --omit=dev "$spec" >/dev/null
-if [ "${AUDIT_SIGNATURES:-}" = 1 ]; then npm audit signatures; fi
+if [ "${AUDIT_SIGNATURES:-}" = 1 ]; then
+  # Right after a publish the attestations may not be served yet: retry for about a minute.
+  for attempt in 1 2 3 4 5 6 7; do
+    if npm audit signatures; then break; fi
+    if [ "$attempt" = 7 ]; then
+      echo "error: npm audit signatures failed for $spec" >&2
+      exit 1
+    fi
+    sleep 10
+  done
+fi
 
 echo "node $(node --version), $NAME@$VERSION"
 deps="$(npm ls --all --parseable | wc -l | tr -d ' ')"

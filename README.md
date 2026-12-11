@@ -920,11 +920,16 @@ In this order (each step is a setting of the repository, the npm packages or AWS
 
 1. **Rulesets** (Settings → Rules), before anyone else gets write access; if the plan refuses them while the repository
    is private, create them right after step 5:
-   - `main`: require a pull request and the CI status check `validate`, block force pushes and deletion.
+   - `main`: require a pull request (0 approvals: as the only maintainer you open pull requests to yourself and merge
+     them once CI passes; raise it when there are other maintainers) and the CI status check `validate`, block force
+     pushes and deletion. Leave the repository admin role on the bypass list only if you accept pushing straight to
+     main in an emergency; every bypass is logged.
    - Tags `cli-v*`, `mcp-v*` (and any deploy tags such as `cp-v*` / `iap-v*`): only repository admins may create,
      update or delete them (a pushed release tag publishes to npm).
 2. **Environments** (Settings → Environments):
-   - `production`: deployments from `main` only (already), add yourself as required reviewer.
+   - `production`: deployments from `main` only (already), add yourself as required reviewer. Every Deploy run (and
+     every rollback, `reuse_images`) then waits for your approval in the Actions UI before its job starts, so approve
+     it promptly during an incident; the smoke test and its alerts don't wait (they don't use this environment).
    - `npm`: as in "Releasing the CLI and MCP server" (tags `cli-v*` / `mcp-v*` only, required reviewer).
    - `smoke`: deployments from `main` only, holding `EASIER_SMOKE_TOKEN` (today a repository secret, readable by any
      workflow a writer runs). Moving it means `environment: smoke` on the smoke jobs of `smoke.yml` and `deploy.yml`,
@@ -965,11 +970,14 @@ An app connected to a GitHub repository (`git_repo_url`, through `EASIER_GITHUB_
 `pr-<number>-<slug>` for each pull request, owned by the app's owner and with its sharing copied. The association of
 parent app, repository (GitHub's immutable repository id) and pull request with the preview is stored
 (`pr_previews`), so only that preview is ever deployed into or deleted: an app that merely has a matching slug is
-never adopted. Closing (or merging) the pull request deletes the preview, like the owner's delete, and leaves a
-tombstone: an update still queued (the clone and build run in the background) neither creates the preview again nor
-publishes into it, and a close that lands during a publish deletes the preview again afterwards. Reopening the pull
-request clears the tombstone and restores the preview. A preview the owner deleted stays deleted while the pull
-request is open. The preview's AWS resources follow the app-delete gaps above. The dashboard's own previews are
+never adopted. Each pull request event changes the pull request's recorded state when the webhook arrives, before
+any work is queued, in the order of GitHub's `pull_request.updated_at` (a late or redelivered webhook never undoes a
+newer event; at the same time, a close beats an open), and bumps its generation. Closing (or merging) the pull request
+deletes the preview at once, like the owner's delete. The clone, build and publish queued for an update run in the
+background under the generation they were queued at and do nothing once the pull request is closed or has a newer
+event, so a delayed job never brings back a closed pull request's preview; a close that lands during a publish
+deletes the preview again afterwards. Reopening the pull request restores the preview its close deleted; a preview
+the owner deleted stays deleted while the pull request is open. The preview's AWS resources follow the app-delete gaps above. The dashboard's own previews are
 Vercel's (one deployment per pull request push); Vercel doesn't delete them when the pull request closes, its
 deployment retention policy (project settings) does. Keep Deployment Protection on for previews and Git fork
 protection on, so a fork's pull request doesn't build with the project's environment variables until someone approves

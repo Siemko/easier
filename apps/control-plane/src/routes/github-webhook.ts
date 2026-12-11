@@ -9,17 +9,25 @@ import type { AppContext, AppRouter } from "../http/context.ts";
 import { jsonResponse } from "../http/respond.ts";
 import { LIMITS } from "../limits.ts";
 import type { AppRecord, UserRecord } from "../store/index.ts";
-import { prRepoKey, type OnPreviewDeleted, type PreviewClaim, type PrKey } from "../store/pr-previews.ts";
+import {
+  prRepoKey,
+  type OnPreviewDeleted,
+  type PrAction,
+  type PrEvent,
+  type PreviewClaim,
+  type PrKey,
+  type RecordedPrEvent,
+} from "../store/pr-previews.ts";
 
 type GithubPayload = {
   ref?: string;
   action?: string;
   number?: number;
   repository?: { id?: number; html_url?: string };
-  pull_request?: { head?: { ref?: string } };
+  pull_request?: { head?: { ref?: string }; updated_at?: string };
 } | null;
 
-const PR_UPDATE_ACTIONS = new Set(["opened", "synchronize", "reopened"]);
+const PR_ACTIONS = new Set<PrAction>(["opened", "synchronize", "reopened", "closed"]);
 
 /** A pull request's preview of `parent`; owned by the parent's owner. */
 function previewSlug(prNumber: number, parent: AppRecord): string {
@@ -40,38 +48,45 @@ function announceDeleted(deps: PreviewDeps, app: AppRecord): void {
 }
 
 /**
- * The pull request closed: tombstones it for `parent` and deletes the preview associated with exactly this parent,
- * repository and PR (never an app that merely has a matching slug). Returns the deleted preview, if any.
+ * Records a PR event for `parent` as the webhook receives it (store/pr-previews.ts): a close tombstones the PR and
+ * deletes the preview associated with exactly this parent, repository and PR (never an app that merely has a
+ * matching slug); the other actions mark it open. `applied` is false for an event older than the recorded state.
  */
-export async function closePrPreview(deps: PreviewDeps, parent: AppRecord, key: PrKey): Promise<AppRecord | null> {
+export async function recordPrEvent(
+  deps: PreviewDeps,
+  parent: AppRecord,
+  key: PrKey,
+  event: PrEvent,
+): Promise<RecordedPrEvent | null> {
   const owner = await deps.store.users.getById(parent.owner_user_id);
   if (!owner) return null;
-  const deleted = await deps.store.prPreviews.close(key, owner, stopTask(deps, owner));
-  if (deleted) announceDeleted(deps, deleted);
-  return deleted;
+  const recorded = await deps.store.prPreviews.record(key, owner, event, stopTask(deps, owner));
+  if (recorded.deleted) announceDeleted(deps, recorded.deleted);
+  return recorded;
 }
 
 /**
- * Creates (on the first update) or reuses the PR's preview of `parent` and publishes into it with `publish`, unless
- * the PR is closed. `publish` calls `isOpen()` right before it publishes (after the slow clone and build). A close
- * that lands during the publish wins: the preview is deleted again afterwards.
+ * The work queued for a PR update recorded at `generation`: creates (on first use), restores (after a reopen) or
+ * reuses the PR's preview of `parent` and publishes into it with `publish`, unless the PR closed or a newer event
+ * was recorded since. `publish` calls `isCurrent()` right before it publishes (after the slow clone and build). A
+ * close that lands during the publish wins: the preview is deleted again afterwards.
  */
 export async function deployPrPreview(
   deps: PreviewDeps,
   parent: AppRecord,
   key: PrKey,
-  opts: { readonly reopen: boolean },
-  publish: (app: AppRecord, owner: UserRecord, isOpen: () => Promise<boolean>) => Promise<void>,
+  generation: number,
+  publish: (app: AppRecord, owner: UserRecord, isCurrent: () => Promise<boolean>) => Promise<void>,
 ): Promise<Exclude<PreviewClaim["kind"], "ready"> | "published" | "retired"> {
   const owner = await deps.store.users.getById(parent.owner_user_id);
   if (!owner) return "deleted";
-  const claim = await deps.store.prPreviews.claim(key, owner, previewSlug(key.prNumber, parent), opts);
+  const claim = await deps.store.prPreviews.claim(key, owner, previewSlug(key.prNumber, parent), generation);
   if (claim.kind !== "ready") return claim.kind;
   let failure: { readonly error: unknown } | null = null;
   try {
     await deps.store.apps.copyAclToPreview(parent.id, claim.app.id);
     const app = (await deps.store.apps.getById(claim.app.id))!;
-    await publish(app, owner, async () => !(await deps.store.prPreviews.isClosed(key)));
+    await publish(app, owner, () => deps.store.prPreviews.isCurrent(key, generation));
   } catch (error) {
     failure = { error };
   }
@@ -87,8 +102,9 @@ export async function deployPrPreview(
 
 /**
  * GitHub push auto-deploy & ACL-inherited PR previews (requires a verified X-Hub-Signature-256). Each preview is
- * associated with its parent app, repository and PR (store/pr-previews.ts). A closed (or merged) PR deletes its
- * previews and leaves a tombstone, so an update still queued never recreates them; reopening the PR restores them.
+ * associated with its parent app, repository and PR (store/pr-previews.ts). A PR event changes the PR's state when it
+ * arrives, before any work is queued: a close deletes its previews at once, and the clone/build/publish queued for an
+ * update runs only while that update is still the PR's latest event, so a late job never revives a closed PR's preview.
  */
 export function registerGithubWebhookRoutes(router: AppRouter, ctx: AppContext): void {
   const { store, deploys } = ctx;
@@ -119,9 +135,9 @@ export function registerGithubWebhookRoutes(router: AppRouter, ctx: AppContext):
     const prNumber = payload?.number;
     const isPr =
       event === "pull_request" && typeof prNumber === "number" && Number.isSafeInteger(prNumber) && prNumber > 0;
-    const isPrUpdate = isPr && PR_UPDATE_ACTIONS.has(payload?.action ?? "");
-    const isPrClosed = isPr && payload?.action === "closed";
-    if (!isMainPush && !isPrUpdate && !isPrClosed) return jsonResponse({ ok: true, event, ignored: "event" });
+    const action = payload?.action ?? "";
+    const prAction = isPr && PR_ACTIONS.has(action as PrAction) ? (action as PrAction) : null;
+    if (!isMainPush && !prAction) return jsonResponse({ ok: true, event, ignored: "event" });
     const repo = prRepoKey(payload?.repository ?? {});
     if (isPr && !repo) return jsonResponse({ ok: true, event, ignored: "no_repository_id" });
 
@@ -129,20 +145,31 @@ export function registerGithubWebhookRoutes(router: AppRouter, ctx: AppContext):
     if (matchedApps.length === 0) return jsonResponse({ ok: true, matched: 0 });
     const keyFor = (parent: AppRecord): PrKey => ({ parentAppId: parent.id, repo: repo!, prNumber: prNumber! });
 
-    if (isPrClosed) {
+    // A PR event changes the PR's state now, before anything is queued; only an update that was applied (not older
+    // than what's recorded) queues work, under the generation it was recorded at.
+    const previewJobs: Array<{ readonly parent: AppRecord; readonly generation: number }> = [];
+    if (prAction) {
+      const updatedAt = Date.parse(payload?.pull_request?.updated_at ?? "");
+      const prEvent: PrEvent = { action: prAction, at: Number.isFinite(updatedAt) ? updatedAt : Date.now() };
       const deleted: string[] = [];
+      let stale = 0;
       for (const parent of matchedApps) {
-        const preview = await closePrPreview(ctx, parent, keyFor(parent));
-        if (preview) deleted.push(preview.slug);
+        const recorded = await recordPrEvent(ctx, parent, keyFor(parent), prEvent);
+        if (!recorded) continue;
+        if (!recorded.applied) stale++;
+        else if (recorded.deleted) deleted.push(recorded.deleted.slug);
+        else if (prAction !== "closed") previewJobs.push({ parent, generation: recorded.generation });
       }
-      return jsonResponse({ ok: true, event, deleted });
+      const ignoredStale = stale > 0 ? { ignored_stale: stale } : {};
+      if (prAction === "closed") return jsonResponse({ ok: true, event, deleted, ...ignoredStale });
+      if (previewJobs.length === 0) return jsonResponse({ ok: true, event, queued: 0, ...ignoredStale });
     }
 
     const cloneAndDeploy = async (
       targetApp: AppRecord,
       owner: UserRecord,
       branch?: string,
-      isOpen?: () => Promise<boolean>,
+      isCurrent?: () => Promise<boolean>,
     ) => {
       const tmpDir = mkdtempSync(join(tmpdir(), "easier-gh-hook-"));
       try {
@@ -150,40 +177,43 @@ export function registerGithubWebhookRoutes(router: AppRouter, ctx: AppContext):
         await cloneRepo(repoUrl, repoDir, branch);
         const files = collectDirFiles(await buildProjectIfNeeded(repoDir));
         if (Object.keys(files).length === 0) return;
-        if (isOpen && !(await isOpen())) return;
+        if (isCurrent && !(await isCurrent())) return;
         await deploys.publish(targetApp, owner, "git", files);
       } finally {
         rmSync(tmpDir, { recursive: true, force: true });
       }
     };
 
+    const branch = payload?.pull_request?.head?.ref;
+    const jobs: Array<{ readonly app: AppRecord; readonly run: () => Promise<unknown> }> = prAction
+      ? previewJobs.map(({ parent, generation }) => ({
+          app: parent,
+          run: async () => {
+            const result = await deployPrPreview(ctx, parent, keyFor(parent), generation, (app, owner, isCurrent) =>
+              cloneAndDeploy(app, owner, branch, isCurrent),
+            );
+            if (result === "slug_taken") {
+              console.warn(`[github-webhook] PR #${prNumber} preview of ${parent.slug}: its slug belongs to another app`);
+            }
+          },
+        }))
+      : matchedApps.map((parent) => ({
+          app: parent,
+          run: async () => {
+            const owner = await store.users.getById(parent.owner_user_id);
+            if (owner) await cloneAndDeploy(parent, owner);
+          },
+        }));
+
     // GitHub times out webhooks after ~10s: acknowledge now, clone/build/deploy in the background.
-    const deployOne = async (parent: AppRecord) => {
-      if (isMainPush) {
-        const owner = await store.users.getById(parent.owner_user_id);
-        if (owner) await cloneAndDeploy(parent, owner);
-        return;
-      }
-      const branch = payload?.pull_request?.head?.ref;
-      const result = await deployPrPreview(
-        ctx,
-        parent,
-        keyFor(parent),
-        { reopen: payload?.action === "reopened" },
-        (app, owner, isOpen) => cloneAndDeploy(app, owner, branch, isOpen),
-      );
-      if (result === "slug_taken") {
-        console.warn(`[github-webhook] PR #${prNumber} preview of ${parent.slug}: its slug belongs to another app`);
-      }
-    };
     void (async () => {
       // One failing app must not stop the rest of the batch.
-      for (const app of matchedApps) {
-        await deployOne(app).catch((err) =>
-          console.error(`[github-webhook] deploy of ${app.slug} from ${repoUrl} failed:`, err),
+      for (const job of jobs) {
+        await job.run().catch((err) =>
+          console.error(`[github-webhook] deploy of ${job.app.slug} from ${repoUrl} failed:`, err),
         );
       }
     })();
-    return jsonResponse({ ok: true, event, queued: matchedApps.length }, 202);
+    return jsonResponse({ ok: true, event, queued: jobs.length }, 202);
   });
 }

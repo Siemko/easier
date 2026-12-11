@@ -16,11 +16,30 @@ export function prRepoKey(repository: { readonly id?: unknown; readonly html_url
   return typeof id === "number" && Number.isSafeInteger(id) && id > 0 ? `github:${id}` : null;
 }
 
+export type PrAction = "opened" | "synchronize" | "reopened" | "closed";
+
+/** A webhook's PR event: what happened, and when GitHub says the PR last changed (its `updated_at`, ms). */
+export interface PrEvent {
+  readonly action: PrAction;
+  readonly at: number;
+}
+
+export interface RecordedPrEvent {
+  /** False when the event is older than the state already recorded (a late or redelivered webhook): ignore it. */
+  readonly applied: boolean;
+  /** The PR's generation after the event: work queued for it carries this and runs only while it's current. */
+  readonly generation: number;
+  /** The preview a close deleted. */
+  readonly deleted: AppRecord | null;
+}
+
 export type PreviewClaim =
   | { readonly kind: "ready"; readonly app: AppRecord; readonly created: boolean }
-  /** The pull request is closed (tombstoned): no preview is created or deployed. */
+  /** The pull request is closed: no preview is created or deployed. */
   | { readonly kind: "closed" }
-  /** Its preview was deleted (e.g. by the owner) while the PR stayed open: not recreated until the PR is reopened. */
+  /** A newer event of the PR was recorded since this work was queued: it does nothing (the newer work runs). */
+  | { readonly kind: "stale" }
+  /** Its preview was deleted by the owner while the PR stayed open: not recreated. */
   | { readonly kind: "deleted" }
   /** An app that isn't this PR's preview holds the slug: never adopted. */
   | { readonly kind: "slug_taken" };
@@ -31,12 +50,17 @@ export type OnPreviewDeleted = (tx: DbQueries, appId: string) => Promise<void>;
 interface PrPreviewRow {
   readonly preview_app_id: string;
   readonly closed_at: number;
+  readonly generation: number;
+  readonly event_at: number;
+  readonly deleted_by_close: boolean;
 }
 
 /**
- * Associations between pull requests and their preview apps, with the closed tombstone. Every operation locks the
- * PR's row first (an upsert: a row lock on Postgres; SQLite transactions are serialized), so a close and a queued
- * create or publish of the same preview never interleave.
+ * Associations between pull requests and their preview apps, with the PR's state. The webhook records each PR event
+ * when it arrives (`record`): the state (open or closed) and a generation that only move forward, ordered by GitHub's
+ * `updated_at`, so a late webhook never undoes a newer one. Work queued for an event (create and publish the preview)
+ * carries that event's generation and does nothing once the PR moved on. Every operation locks the PR's row first (an
+ * upsert: a row lock on Postgres; SQLite transactions are serialized).
  */
 export class PrPreviews {
   constructor(
@@ -44,100 +68,114 @@ export class PrPreviews {
     private readonly apps: Apps,
   ) {}
 
+  private where = "WHERE parent_app_id = ? AND repo = ? AND pr_number = ?";
+
+  private keyArgs(key: PrKey): [string, string, number] {
+    return [key.parentAppId, key.repo, key.prNumber];
+  }
+
   private async lock(tx: DbQueries, key: PrKey): Promise<PrPreviewRow> {
     const now = Date.now();
     await tx.run(
       `INSERT INTO pr_previews (parent_app_id, repo, pr_number, preview_app_id, closed_at, created_at, updated_at)
        VALUES (?, ?, ?, '', 0, ?, ?)
        ON CONFLICT (parent_app_id, repo, pr_number) DO UPDATE SET updated_at = excluded.updated_at`,
-      key.parentAppId,
-      key.repo,
-      key.prNumber,
+      ...this.keyArgs(key),
       now,
       now,
     );
     const row = await tx.get<Record<string, unknown>>(
-      "SELECT preview_app_id, closed_at FROM pr_previews WHERE parent_app_id = ? AND repo = ? AND pr_number = ?",
-      key.parentAppId,
-      key.repo,
-      key.prNumber,
+      `SELECT preview_app_id, closed_at, generation, event_at, deleted_by_close FROM pr_previews ${this.where}`,
+      ...this.keyArgs(key),
     );
-    return { preview_app_id: String(row?.["preview_app_id"] ?? ""), closed_at: Number(row?.["closed_at"] ?? 0) };
+    return {
+      preview_app_id: String(row?.["preview_app_id"] ?? ""),
+      closed_at: Number(row?.["closed_at"] ?? 0),
+      generation: Number(row?.["generation"] ?? 0),
+      event_at: Number(row?.["event_at"] ?? 0),
+      deleted_by_close: Number(row?.["deleted_by_close"] ?? 0) === 1,
+    };
   }
 
   /**
-   * The preview to deploy a PR update into, created (and associated) on first use. `reopen` (the PR was reopened)
-   * clears the tombstone and restores a preview its close deleted.
+   * Records a PR event as the webhook receives it. Applied only if it isn't older than the last recorded one (at the
+   * same `updated_at`, a close beats an open). A close tombstones the PR (also before any preview exists) and deletes
+   * its associated preview; opened/reopened/synchronize mark it open (a reopen's work then restores the preview).
    */
-  async claim(key: PrKey, owner: UserRecord, slug: string, opts: { readonly reopen: boolean }): Promise<PreviewClaim> {
+  async record(key: PrKey, owner: UserRecord, event: PrEvent, onDeleted?: OnPreviewDeleted): Promise<RecordedPrEvent> {
     return this.db.transaction(async (tx) => {
       const row = await this.lock(tx, key);
-      let closed = row.closed_at > 0;
-      if (opts.reopen && closed) {
+      const closing = event.action === "closed";
+      const stale =
+        event.at < row.event_at || (event.at === row.event_at && row.closed_at > 0 && !closing);
+      if (stale) return { applied: false, generation: row.generation, deleted: null };
+
+      const generation = row.generation + 1;
+      if (!closing) {
         await tx.run(
-          "UPDATE pr_previews SET closed_at = 0 WHERE parent_app_id = ? AND repo = ? AND pr_number = ?",
-          key.parentAppId,
-          key.repo,
-          key.prNumber,
+          `UPDATE pr_previews SET closed_at = 0, generation = ?, event_at = ? ${this.where}`,
+          generation,
+          event.at,
+          ...this.keyArgs(key),
         );
-        closed = false;
+        return { applied: true, generation, deleted: null };
       }
-      if (closed) return { kind: "closed" };
+      await tx.run(
+        `UPDATE pr_previews SET closed_at = ?, generation = ?, event_at = ? ${this.where}`,
+        Date.now(),
+        generation,
+        event.at,
+        ...this.keyArgs(key),
+      );
+      const app = row.preview_app_id ? await this.apps.getById(row.preview_app_id, tx) : null;
+      if (!app || app.state === "deleted") return { applied: true, generation, deleted: null };
+      await this.apps.delete(app.id, owner, tx, "git");
+      await onDeleted?.(tx, app.id);
+      await tx.run(`UPDATE pr_previews SET deleted_by_close = 1 ${this.where}`, ...this.keyArgs(key));
+      return { applied: true, generation, deleted: app };
+    });
+  }
+
+  /**
+   * The preview to deploy into for the work queued at `generation`, created (and associated) on first use; a
+   * preview its PR's close deleted is restored (the PR was reopened since).
+   */
+  async claim(key: PrKey, owner: UserRecord, slug: string, generation: number): Promise<PreviewClaim> {
+    return this.db.transaction(async (tx) => {
+      const row = await this.lock(tx, key);
+      if (row.closed_at > 0) return { kind: "closed" };
+      if (row.generation !== generation) return { kind: "stale" };
 
       if (row.preview_app_id) {
         const app = await this.apps.getById(row.preview_app_id, tx);
         if (!app) return { kind: "deleted" };
         if (app.state !== "deleted") return { kind: "ready", app, created: false };
-        if (!opts.reopen) return { kind: "deleted" };
+        if (!row.deleted_by_close) return { kind: "deleted" };
         const restored = await this.apps.setState(app.id, "active", owner.email, "git", tx);
+        await tx.run(`UPDATE pr_previews SET deleted_by_close = 0 ${this.where}`, ...this.keyArgs(key));
         return { kind: "ready", app: restored, created: false };
       }
 
       const { app, created } = await this.apps.createOrGet(owner, slug, tx);
       if (!created) return { kind: "slug_taken" };
-      await tx.run(
-        "UPDATE pr_previews SET preview_app_id = ? WHERE parent_app_id = ? AND repo = ? AND pr_number = ?",
-        app.id,
-        key.parentAppId,
-        key.repo,
-        key.prNumber,
-      );
+      await tx.run(`UPDATE pr_previews SET preview_app_id = ? ${this.where}`, app.id, ...this.keyArgs(key));
       return { kind: "ready", app, created: true };
     });
   }
 
-  /** True when the PR is closed (checked again right before a preview is published). */
-  async isClosed(key: PrKey): Promise<boolean> {
+  /** True while the PR is open and `generation` is its latest event (checked again right before a publish). */
+  async isCurrent(key: PrKey, generation: number): Promise<boolean> {
     const row = await this.db.get<Record<string, unknown>>(
-      "SELECT closed_at FROM pr_previews WHERE parent_app_id = ? AND repo = ? AND pr_number = ?",
-      key.parentAppId,
-      key.repo,
-      key.prNumber,
+      `SELECT closed_at, generation FROM pr_previews ${this.where}`,
+      ...this.keyArgs(key),
     );
-    return Number(row?.["closed_at"] ?? 0) > 0;
+    return Number(row?.["closed_at"] ?? 0) === 0 && Number(row?.["generation"] ?? -1) === generation;
   }
 
-  /**
-   * The PR closed: tombstones it for this parent (also before any preview exists, so a queued create never makes
-   * one) and deletes its associated preview. Returns the preview it deleted, if any.
-   */
-  async close(key: PrKey, owner: UserRecord, onDeleted?: OnPreviewDeleted): Promise<AppRecord | null> {
-    return this.db.transaction(async (tx) => {
-      const row = await this.lock(tx, key);
-      await tx.run(
-        "UPDATE pr_previews SET closed_at = ? WHERE parent_app_id = ? AND repo = ? AND pr_number = ?",
-        Date.now(),
-        key.parentAppId,
-        key.repo,
-        key.prNumber,
-      );
-      if (!row.preview_app_id) return null;
-      const app = await this.apps.getById(row.preview_app_id, tx);
-      if (!app || app.state === "deleted") return null;
-      await this.apps.delete(app.id, owner, tx, "git");
-      await onDeleted?.(tx, app.id);
-      return app;
-    });
+  /** True when the PR is closed. */
+  async isClosed(key: PrKey): Promise<boolean> {
+    const row = await this.db.get<Record<string, unknown>>(`SELECT closed_at FROM pr_previews ${this.where}`, ...this.keyArgs(key));
+    return Number(row?.["closed_at"] ?? 0) > 0;
   }
 
   /**
@@ -150,7 +188,10 @@ export class PrPreviews {
       if (row.closed_at === 0 || !row.preview_app_id) return null;
       const app = await this.apps.getById(row.preview_app_id, tx);
       if (!app) return null;
-      if (app.state !== "deleted") await this.apps.delete(app.id, owner, tx, "git");
+      if (app.state !== "deleted") {
+        await this.apps.delete(app.id, owner, tx, "git");
+        await tx.run(`UPDATE pr_previews SET deleted_by_close = 1 ${this.where}`, ...this.keyArgs(key));
+      }
       await onDeleted?.(tx, app.id);
       return app;
     });
