@@ -26,3 +26,7 @@ coverage.out
 *.tfstate.*
 .alchemy/
 .easier-dev/
+
+# Playwright (apps/web e2e)
+test-results/
+playwright-report/
