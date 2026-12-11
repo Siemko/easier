@@ -11,6 +11,8 @@ export const DATAPLANE_TOKEN_TOUCH_MS = 60_000;
 export const DATAPLANE_ENV_ID = /^[A-Za-z0-9_-]{1,64}$/;
 
 export interface DataPlaneTokenRecord {
+  /** Issue order within the environment (1, 2, …): the only definition of "newest". */
+  readonly issue_seq: number;
   readonly token_prefix: string;
   readonly env_id: string;
   readonly created_by: string;
@@ -35,7 +37,14 @@ export interface DataPlaneCredential {
 }
 
 export type IssueResult =
-  | { readonly ok: true; readonly token: string; readonly prefix: string; readonly active: number }
+  | {
+      readonly ok: true;
+      readonly token: string;
+      readonly prefix: string;
+      /** Its place in the environment's issue order. */
+      readonly seq: number;
+      readonly active: number;
+    }
   | {
       readonly ok: false;
       readonly error: "invalid_env" | "too_many_active_tokens" | "lock_lost";
@@ -68,6 +77,7 @@ export type LockBusy = {
 type StoredToken = DataPlaneTokenRecord & { readonly token_hash: string };
 
 const toRecord = (row: Record<string, unknown>): DataPlaneTokenRecord => ({
+  issue_seq: Number(row["issue_seq"]),
   token_prefix: String(row["token_prefix"]),
   env_id: String(row["env_id"]),
   created_by: String(row["created_by"]),
@@ -146,8 +156,9 @@ export class DataPlaneTokens {
   /** The environment's tokens (every environment's without `envId`), oldest first; revoked ones included. */
   async list(envId?: string): Promise<DataPlaneTokenRecord[]> {
     const rows = await this.db.all<Record<string, unknown>>(
-      `SELECT token_prefix, env_id, created_by, created_at, last_used_at, revoked_at, revoked_by, revoke_reason
-       FROM dataplane_tokens ${envId === undefined ? "" : "WHERE env_id = ?"} ORDER BY env_id, created_at, token_prefix`,
+      `SELECT issue_seq, token_prefix, env_id, created_by, created_at, last_used_at, revoked_at, revoked_by,
+              revoke_reason
+       FROM dataplane_tokens ${envId === undefined ? "" : "WHERE env_id = ?"} ORDER BY env_id, issue_seq`,
       ...(envId === undefined ? [] : [envId]),
     );
     return rows.map(toRecord);
@@ -224,14 +235,21 @@ export class DataPlaneTokens {
       if (!(await this.held(tx, lock))) return { ok: false, error: "lock_lost", active: 0 } as const;
       const active = await this.activeCount(tx, envId);
       if (active >= MAX_ACTIVE_DATAPLANE_TOKENS) return { ok: false, error: "too_many_active_tokens", active } as const;
+      // Next in the environment's issue order; the lease (its row locked by `held` on Postgres) serializes issues.
+      const last = await tx.get<{ seq: unknown }>(
+        "SELECT COALESCE(MAX(issue_seq), 0) AS seq FROM dataplane_tokens WHERE env_id = ?",
+        envId,
+      );
+      const seq = Number(last?.seq ?? 0) + 1;
       await tx.run(
-        `INSERT INTO dataplane_tokens (token_hash, token_prefix, env_id, created_by, created_at)
-         VALUES (?, ?, ?, ?, ?)`,
+        `INSERT INTO dataplane_tokens (token_hash, token_prefix, env_id, created_by, created_at, issue_seq)
+         VALUES (?, ?, ?, ?, ?, ?)`,
         hashSecret(token),
         prefix,
         envId,
         actor.operator,
         now,
+        seq,
       );
       await this.audit.record(
         `env:${envId}`,
@@ -239,10 +257,10 @@ export class DataPlaneTokens {
         "operator",
         "dataplane_token.issued",
         `Operator issued data-plane token ${prefix} for environment ${envId}: ${actor.reason}`,
-        { env_id: envId, prefix, active: active + 1, reason: actor.reason },
+        { env_id: envId, prefix, issue_seq: seq, active: active + 1, reason: actor.reason },
         tx,
       );
-      return { ok: true, token, prefix, active: active + 1 } as const;
+      return { ok: true, token, prefix, seq, active: active + 1 } as const;
     });
   }
 
@@ -311,9 +329,9 @@ export class DataPlaneTokens {
       if (!(await this.held(tx, lock))) return { ok: false, error: "lock_lost" } as const;
       const active = (
         await tx.all<Record<string, unknown>>(
-          `SELECT token_hash, token_prefix, env_id, created_by, created_at, last_used_at, revoked_at, revoked_by,
-                  revoke_reason
-           FROM dataplane_tokens WHERE env_id = ? AND revoked_at = 0 ORDER BY created_at, token_prefix`,
+          `SELECT token_hash, issue_seq, token_prefix, env_id, created_by, created_at, last_used_at, revoked_at,
+                  revoked_by, revoke_reason
+           FROM dataplane_tokens WHERE env_id = ? AND revoked_at = 0 ORDER BY issue_seq`,
           envId,
         )
       ).map((row): StoredToken => ({ ...toRecord(row), token_hash: String(row["token_hash"]) }));

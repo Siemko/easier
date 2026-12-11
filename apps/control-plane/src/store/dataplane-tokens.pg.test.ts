@@ -162,4 +162,60 @@ describe.skipIf(!databaseUrl)("data-plane tokens on Postgres", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("issue order decides the newest token on Postgres too: same-millisecond issues, and the migration's numbering", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "easier-pg-dp-seq-"));
+    const a = await ControlPlaneStore.open({ dbPath: ":memory:", databaseUrl, storageDir: dir });
+    try {
+      const now = 1_700_000_000_000;
+      for (let i = 0; i < 12; i++) {
+        const env = `pg-same-ms-${i}`;
+        const issued = await a.dataplaneTokens.withEnvLock(env, "test", async (lock) => [
+          await a.dataplaneTokens.issue(lock, OPERATOR, now),
+          await a.dataplaneTokens.issue(lock, OPERATOR, now),
+        ]);
+        if (!issued.ok) throw new Error("locked");
+        const prefixes = issued.value.map((r) => (r.ok ? r.prefix : "")) as [string, string];
+        expect((await a.dataplaneTokens.list(env)).map((t) => [t.issue_seq, t.token_prefix])).toEqual([
+          [1, prefixes[0]],
+          [2, prefixes[1]],
+        ]);
+        const finish = args("--env", env, "--finish", "--force", ...OPS);
+        expect((await dataPlaneToken(a, finish, { production: true })).ok).toBe(true);
+        expect((await a.dataplaneTokens.list(env)).filter((t) => !t.revoked_at).map((t) => t.token_prefix)).toEqual([
+          prefixes[1],
+        ]);
+      }
+
+      // Rows from before the column: numbered by (created_at, prefix) when a control plane starts.
+      await a.db.exec("DROP INDEX dataplane_tokens_env_seq_uq");
+      for (const [prefix, createdAt] of [
+        ["edp_bbbbbbbb", 10],
+        ["edp_aaaaaaaa", 20],
+        ["edp_cccccccc", 20],
+      ] as const) {
+        await a.db.run(
+          `INSERT INTO dataplane_tokens (token_hash, token_prefix, env_id, created_by, created_at, issue_seq)
+           VALUES (?, ?, 'pg-old', 'x', ?, 0)`,
+          `hash-${prefix}`,
+          prefix,
+          createdAt,
+        );
+      }
+      const b = await ControlPlaneStore.open({ dbPath: ":memory:", databaseUrl, storageDir: dir });
+      try {
+        expect((await b.dataplaneTokens.list("pg-old")).map((t) => [t.issue_seq, t.token_prefix])).toEqual([
+          [1, "edp_bbbbbbbb"],
+          [2, "edp_aaaaaaaa"],
+          [3, "edp_cccccccc"],
+        ]);
+        expect((await b.dataplaneTokens.list("pg-same-ms-0")).map((t) => t.issue_seq)).toEqual([1, 2]);
+      } finally {
+        await (b.db as PostgresAdapter).close();
+      }
+    } finally {
+      await (a.db as PostgresAdapter).close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

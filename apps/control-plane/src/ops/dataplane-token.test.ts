@@ -385,6 +385,68 @@ describe("scripts/ops/dataplane-token.ts", () => {
     });
   });
 
+  test("issue order, not the clock or the random prefix, decides which token is newest (same millisecond)", async () => {
+    const now = 1_700_000_000_000;
+    for (let i = 0; i < 12; i++) {
+      const env = `same-ms-${i}`;
+      const issued = await store.dataplaneTokens.withEnvLock(env, "test", async (lock) => [
+        await store.dataplaneTokens.issue(lock, OPERATOR, now),
+        await store.dataplaneTokens.issue(lock, OPERATOR, now),
+      ]);
+      if (!issued.ok) throw new Error("locked");
+      const [first, second] = issued.value.map((r) => {
+        if (!r.ok) throw new Error(r.error);
+        return r;
+      });
+      if (!first || !second) throw new Error("not issued");
+      expect([first.seq, second.seq]).toEqual([1, 2]);
+      expect((await store.dataplaneTokens.list(env)).map((t) => t.token_prefix)).toEqual([first.prefix, second.prefix]);
+      const list = await dataPlaneToken(store, args("--env", env, "--list"), { production: true, now: () => now });
+      expect(list.message).toContain(`should hold ${second.prefix}`);
+      // --finish keeps the newer one, whichever prefix sorts first.
+      expect(
+        (await dataPlaneToken(store, args("--env", env, "--finish", "--force", ...OPS), { production: true })).ok,
+      ).toBe(true);
+      expect((await store.dataplaneTokens.list(env)).filter((t) => !t.revoked_at).map((t) => t.token_prefix)).toEqual([
+        second.prefix,
+      ]);
+    }
+  });
+
+  test("tokens from before the issue order are numbered in their old order when the store opens", async () => {
+    const file = join(dir, "seq.db");
+    const open = () => ControlPlaneStore.open({ dbPath: file, storageDir: join(dir, "storage") });
+    const first = await open();
+    const row = (prefix: string, env: string, createdAt: number) =>
+      first.db.run(
+        `INSERT INTO dataplane_tokens (token_hash, token_prefix, env_id, created_by, created_at, issue_seq)
+         VALUES (?, ?, ?, 'x', ?, 0)`,
+        `hash-${prefix}-${env}`,
+        prefix,
+        env,
+        createdAt,
+      );
+    await first.db.exec("DROP INDEX dataplane_tokens_env_seq_uq");
+    await row("edp_bbbbbbbb", "old", 10);
+    await row("edp_aaaaaaaa", "old", 20);
+    await row("edp_cccccccc", "old", 20);
+    await row("edp_dddddddd", "other", 5);
+    const reopened = await open();
+    expect((await reopened.dataplaneTokens.list("old")).map((t) => [t.issue_seq, t.token_prefix])).toEqual([
+      [1, "edp_bbbbbbbb"],
+      [2, "edp_aaaaaaaa"],
+      [3, "edp_cccccccc"],
+    ]);
+    expect((await reopened.dataplaneTokens.list("other")).map((t) => t.issue_seq)).toEqual([1]);
+    // New tokens continue the order.
+    const next = await reopened.dataplaneTokens.withEnvLock("old", "t", async (lock) => {
+      const active = await reopened.dataplaneTokens.list("old");
+      for (const t of active.slice(0, 2)) await reopened.dataplaneTokens.revoke(lock, t.token_prefix, OPERATOR);
+      return reopened.dataplaneTokens.issue(lock, OPERATOR);
+    });
+    expect(next).toMatchObject({ ok: true, value: { ok: true, seq: 4 } });
+  });
+
   test("the secret is written as the environment's role: a registered one's, or this deployment's own", async () => {
     const vars = {
       EASIER_DEFAULT_ENV_ID: "hosted-dev",

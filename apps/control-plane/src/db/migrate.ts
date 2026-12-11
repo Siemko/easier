@@ -438,6 +438,20 @@ export async function migrate(db: DbAdapter, options: { readonly defaultEnvId: s
       locked_until BIGINT NOT NULL
     );
   `);
+  // Issue order within the environment (1, 2, …; assigned under its lifecycle lock): "newest" never depends on the
+  // clock or the random prefix. Rows from before it are numbered in their old (created_at, prefix) order.
+  await ensureColumn(db, "dataplane_tokens", "issue_seq", "BIGINT NOT NULL DEFAULT 0");
+  await db.run(
+    `UPDATE dataplane_tokens SET issue_seq = (
+       SELECT COUNT(*) FROM dataplane_tokens t
+       WHERE t.env_id = dataplane_tokens.env_id
+         AND (t.created_at < dataplane_tokens.created_at
+              OR (t.created_at = dataplane_tokens.created_at AND t.token_prefix <= dataplane_tokens.token_prefix)))
+     WHERE env_id IN (SELECT env_id FROM dataplane_tokens WHERE issue_seq = 0)`,
+  );
+  await db.exec(
+    "CREATE UNIQUE INDEX IF NOT EXISTS dataplane_tokens_env_seq_uq ON dataplane_tokens (env_id, issue_seq)",
+  );
   await ensureColumn(db, "apps", "env_schema_json", "TEXT");
   await ensureColumn(db, "apps", "env_config_json", "TEXT NOT NULL DEFAULT '{}'");
   await ensureColumn(db, "apps", "env_keys_set_json", "TEXT NOT NULL DEFAULT '[]'");

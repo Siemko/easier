@@ -101,7 +101,7 @@ function describeToken(t: DataPlaneTokenRecord, now: number): string {
   const state = t.revoked_at
     ? `revoked ${new Date(t.revoked_at).toISOString()} by ${t.revoked_by} (${t.revoke_reason})`
     : "active";
-  return `${t.token_prefix}  created ${new Date(t.created_at).toISOString()} by ${t.created_by}, last used ${ago(t.last_used_at)}, ${state}`;
+  return `#${t.issue_seq} ${t.token_prefix}  created ${new Date(t.created_at).toISOString()} by ${t.created_by}, last used ${ago(t.last_used_at)}, ${state}`;
 }
 
 /**
@@ -231,14 +231,25 @@ async function secretExpectation(
         "pre-check compares the secret's first 12 characters with it)."
       : `No active token: the environment's IAPs can't authenticate (--rotate).`,
   ];
-  const last = await store.db.get<{ event_type: string; metadata_json: string; created_at: string }>(
-    `SELECT event_type, metadata_json, created_at FROM audit_events
-     WHERE app_id = ? AND event_type IN ('dataplane_token.secret_written', 'dataplane_token.secret_write_failed')
-     ORDER BY created_at DESC LIMIT 1`,
-    `env:${env}`,
-  );
+  // The last write is the one of the latest-issued token (each rotation writes the token it just issued): ordered by
+  // issue order, not by timestamps (writes can share a millisecond).
+  const writes = (
+    await store.db.all<{ event_type: string; metadata_json: string; created_at: string }>(
+      `SELECT event_type, metadata_json, created_at FROM audit_events
+       WHERE app_id = ? AND event_type IN ('dataplane_token.secret_written', 'dataplane_token.secret_write_failed')`,
+      `env:${env}`,
+    )
+  ).map((row) => ({
+    ...row,
+    meta: JSON.parse(row.metadata_json) as { prefix?: string; issue_seq?: number; lease_lost?: boolean },
+  }));
+  const last = writes.reduce<(typeof writes)[number] | null>((best, w) => {
+    if (!best) return w;
+    const [a, b] = [w.meta.issue_seq ?? 0, best.meta.issue_seq ?? 0];
+    return a > b || (a === b && w.created_at > best.created_at) ? w : best;
+  }, null);
   if (!last) return lines;
-  const meta = JSON.parse(last.metadata_json) as { prefix?: string; lease_lost?: boolean };
+  const meta = last.meta;
   const failed = last.event_type === "dataplane_token.secret_write_failed";
   lines.push(
     `Last recorded secret write: ${meta.prefix ?? "?"} at ${last.created_at}` +
@@ -293,6 +304,7 @@ async function change(
       store.audit.record(`env:${args.env}`, args.operator, "operator", event, message, {
         env_id: args.env,
         prefix: issued.prefix,
+        issue_seq: issued.seq,
         secret_id: action.secretId,
         ...extra,
       });
