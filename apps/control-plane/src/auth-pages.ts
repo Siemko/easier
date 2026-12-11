@@ -88,6 +88,7 @@ export function renderRequestAccessPage(params: {
     .ok { background: #064e3b; border: 1px solid #10b981; color: #d1fae5; padding: 0.8rem; border-radius: 8px; font-size: 0.9rem; }
     .meta { margin-top: 1.25rem; font-size: 0.82rem; color: #6b7280; }
     a { color: #93c5fd; }
+    button.link { background: none; padding: 0; color: #93c5fd; font-weight: 400; font-size: inherit; text-decoration: underline; }
   </style>
 </head>
 <body>
@@ -103,7 +104,11 @@ export function renderRequestAccessPage(params: {
            </form>`
     }
     <div class="meta">
-      Owner: ${escapeHtml(params.ownerEmail)} · <a href="/auth/logout?app=${encodeURIComponent(params.appId)}">Switch account</a>
+      Owner: ${escapeHtml(params.ownerEmail)} ·
+      <form method="POST" action="/auth/logout" style="display:inline">
+        <input type="hidden" name="app" value="${escapeHtml(params.appId)}" />
+        <button type="submit" class="link">Switch account</button>
+      </form>
     </div>
   </div>
 </body>
@@ -162,6 +167,32 @@ export function renderCheckInboxPage(params: { readonly email: string; readonly 
   <div class="card">
     <h1>Check your inbox</h1>
     <p>We sent a single-use Magic Link to <strong>${escapeHtml(params.email)}</strong> to open <code>${escapeHtml(params.appSlug)}</code>.</p>
+  </div>
+</body>
+</html>`;
+}
+
+/** Sign-out confirmation: GET never signs out (links, prefetches); the form's POST does. */
+export function renderLogoutPage(params: { readonly appId: string }): string {
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Sign out · Easier</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; background: #090b10; color: #f3f4f6; display: grid; place-items: center; min-height: 100vh; margin: 0; }
+    .card { background: #111520; border: 1px solid #232b3e; border-radius: 14px; padding: 2rem; width: min(410px, 90vw); text-align: center; }
+    button { width: 100%; padding: 0.75rem; border-radius: 8px; border: 0; background: #3b82f6; color: #fff; font-weight: 600; font-size: 0.96rem; cursor: pointer; margin-top: 0.75rem; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Sign out of Easier?</h1>
+    <form method="POST" action="/auth/logout">
+      <input type="hidden" name="app" value="${escapeHtml(params.appId)}" />
+      <button type="submit">Sign out</button>
+    </form>
   </div>
 </body>
 </html>`;

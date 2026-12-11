@@ -60,7 +60,7 @@ describe("review regressions", () => {
     const res = await handle(
       new Request(`${BASE}/auth/authorize`, {
         method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        headers: { "Content-Type": "application/x-www-form-urlencoded", Origin: BASE },
         body: `email=a%40b.c&app=${appId}&return_to=${"x".repeat(LIMITS.formBodyBytes)}`,
       }),
     );

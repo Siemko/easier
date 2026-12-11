@@ -1,5 +1,14 @@
 import type { ServiceObservation, TaskObservation } from "@easier/aws-reconciler";
 import { publishAppChangeInTx } from "./app-events.ts";
+import { requestWake, type WakeAnswer, type WakeRequest } from "./container-wake.ts";
+import {
+  ContainerSleep,
+  REPORT_FRESH_MS,
+  loadContainerSleepMode,
+  sleepAllowlist,
+  type ContainerSleepAws,
+  type ContainerSleepMode,
+} from "./container-sleep.ts";
 import type { DbQueries } from "./db/adapter.ts";
 import { DomainError } from "./errors.ts";
 import { containerEnvironment, redact, redactedLogTail } from "./lambda-env.ts";
@@ -12,9 +21,12 @@ import {
   type CapacityLimits,
   type ContainerServicePatch,
   type ContainerServiceRecord,
+  type ContainerSleepFields,
   type ContainerState,
   type ContainerTaskDefRecord,
   type ControlPlaneStore,
+  lockActivity,
+  prepareActivityLock,
   type QueuedOpKind,
   type ReleaseRecord,
   type UserRecord,
@@ -41,6 +53,10 @@ export interface ContainerRuntimeConfig {
   readonly shimVersion: string;
   readonly capacity: CapacityLimits;
   readonly writerLock: { readonly stallSeconds?: number; readonly timeoutSeconds?: number };
+  /** EASIER_CONTAINER_SLEEP (see container-sleep.ts). */
+  readonly sleep: ContainerSleepMode;
+  /** EASIER_CONTAINER_SLEEP_ALLOWLIST: with `enabled`, whose apps really sleep (see sleepAllowlist). */
+  readonly sleepAllowlist: string;
 }
 
 /** Whether semantic version `version` is at least `min` ('' and malformed versions are not). */
@@ -113,6 +129,8 @@ export function loadContainerRuntimeConfig(
       stallSeconds: positiveInt(env, "EASIER_CONTAINER_WRITER_LOCK_STALL"),
       timeoutSeconds: positiveInt(env, "EASIER_CONTAINER_WRITER_LOCK_TIMEOUT"),
     },
+    sleep: loadContainerSleepMode(env),
+    sleepAllowlist: env["EASIER_CONTAINER_SLEEP_ALLOWLIST"] ?? "",
   };
 }
 
@@ -179,7 +197,7 @@ export function taskSize(manifestJson: string | null): { readonly cpu: number; r
 }
 
 /** The AWS operations of the container runtime, performed as the environment role (faked in tests). */
-export interface ContainerAws {
+export interface ContainerAws extends ContainerSleepAws {
   /** Access point (available), task role on it, Cloud Map service and log group; ids recorded earlier are reused. */
   ensureAppResources(
     input: {
@@ -215,6 +233,8 @@ export interface ContainerAws {
   describeService(serviceName: string): Promise<ServiceObservation | null>;
   /** Every task of the service ECS reports (desired RUNNING and STOPPED, all pages). */
   listTasks(serviceName: string): Promise<readonly TaskObservation[]>;
+  /** Cloud Map's health of the app's instances, by instance id (= ECS task id); unregistered ones are absent. */
+  discoveryHealth(discoveryServiceArn: string): Promise<Readonly<Record<string, string>>>;
   stopTask(taskArn: string, reason: string, fence: Fence): Promise<void>;
   /** The last lines of a log stream (oldest first); [] when it doesn't exist. */
   getLogTail(logGroupName: string, logStreamName: string): Promise<readonly string[]>;
@@ -225,6 +245,10 @@ export interface ContainerRuntimeSettings {
   readonly shimRepositoryUri: string;
   readonly capacity: CapacityLimits;
   readonly writerLock?: ContainerRuntimeConfig["writerLock"];
+  readonly sleep?: ContainerSleepMode;
+  readonly sleepAllowlist?: string;
+  /** The environment's AWS account (IAP registrations must name it). */
+  readonly accountId?: string;
 }
 
 export interface ContainerRuntimeOptions {
@@ -236,6 +260,12 @@ export interface ContainerRuntimeOptions {
   readonly stopBuilds?: (buildIds: readonly string[]) => Promise<void>;
   /** Info-level log lines: every phase transition and ECS write (default console.info). */
   readonly log?: (line: string) => void;
+  /** How many pending starts this task polls every ~3 s at once (default 8); the others every 5 s. */
+  readonly fastPollLimit?: number;
+  /** Jitter source (tests pin it). */
+  readonly random?: () => number;
+  /** Tests: runs inside the sleep transaction, after its checks and before its writes. */
+  readonly beforeSleepWrites?: () => Promise<void>;
 }
 
 const MINUTE = 60_000;
@@ -244,6 +274,15 @@ const STOP_WARNING_MS = 10 * MINUTE;
 const START_CEILING_MS = 10 * MINUTE;
 const RESTART_CEILING_MS = 10 * MINUTE;
 const TRANSITION_POLL_MS = 5_000;
+/**
+ * A pending start is polled every 3 s ± 0.5 s. Each pass makes 3–5 ECS and Cloud Map reads, and ECS throttles its
+ * Describe/List calls at about 20 per second per account and region: FAST_POLL_LIMIT starts poll this fast at once.
+ */
+const START_POLL_MS = 3_000;
+const START_POLL_JITTER_MS = 500;
+const FAST_POLL_LIMIT = 8;
+/** A failing Cloud Map health read is logged the first time, then every 20th time (about once a minute per start). */
+const DISCOVERY_LOG_EVERY = 20;
 const STEADY_POLL_MS = 30_000;
 const IDLE_POLL_MS = 60_000;
 const MAX_IDLE_POLL_MS = 10 * MINUTE;
@@ -256,6 +295,26 @@ const HEALTH_CHECK_FAILURE = /failed container health checks/i;
 /** A reservation this young is in use even without an op or build yet (the deploy creating its build row). */
 const RESERVATION_GRACE_MS = 2 * MINUTE;
 const PORT_HINT = "the app must listen on $PORT (8080)";
+/** A sleep op stops the task this long after the `asleep` route went out, so the IAPs have it first (§6.5). */
+export const SLEEP_ROUTE_GRACE_MS = 5_000;
+/**
+ * Before scaling its deployment to 1, a start waits this long at most for older ACTIVE deployments to drain: a
+ * scale-up next to one makes ECS launch the task from that deployment (a stray; on every wake in the canary of
+ * cp-v0.1.31). Then it scales anyway.
+ */
+export const DEPLOYMENT_SETTLE_WAIT_MS = 120_000;
+/** After the scale-up, a stray (see `isStray`) is waited out this long at most. */
+export const STRAY_WAIT_MS = 90_000;
+const WAKE_COOLDOWN_MS = 5 * MINUTE;
+const MAX_WAKE_COOLDOWN_MS = 30 * MINUTE;
+
+/**
+ * A wake that failed for the infrastructure (pulling the image, setting up the task, ECS refusing, a timeout) is
+ * retried once; the app failing its health checks or exiting is the app's own failure.
+ */
+function isInfrastructureFailure(reason: string): boolean {
+  return !reason.startsWith("The app failed its health checks") && !reason.startsWith("The app stopped twice");
+}
 const IDLE_DRIFT_ERROR = "Amazon ECS ran the app while it was meant to be stopped (a late or stale change); stopped it";
 
 function backoffMs(attempts: number): number {
@@ -264,6 +323,12 @@ function backoffMs(attempts: number): number {
 
 function describeError(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+/** Whether a task's app container never started: its app never ran, so it hasn't written and can't yet. */
+function appNeverStarted(task: TaskObservation): boolean {
+  const app = task.containers.find((c) => c.name === "app");
+  return task.lastStatus !== "RUNNING" && app?.lastStatus === "PENDING" && app.exitCode === null;
 }
 
 function taskId(taskArn: string): string {
@@ -335,13 +400,25 @@ const SYSTEM_ACTOR: UserRecord = {
 export class ContainerRuntime {
   private readonly pollIntervalMs: number;
   private readonly leaseMs: number;
-  private readonly now: () => number;
+  /** The runtime's clock (tests move it); data-plane reports are stamped with it too. */
+  readonly now: () => number;
   private readonly log: (line: string) => void;
   private readonly ops = new Map<string, Promise<void>>();
   private ticking: Promise<void> | null = null;
   private rerun = false;
   private running = false;
   private timer: ReturnType<typeof setTimeout> | null = null;
+  /** Sleep decisions of idle apps (shadow mode only, so far). */
+  readonly sleep: ContainerSleep;
+  /** When the pending timer fires, and the earliest tick a pending start asked for (see wakeAt). */
+  private timerAt = 0;
+  private wakeAtMs = Infinity;
+  private readonly fastPollLimit: number;
+  private readonly random: () => number;
+  /** Apps polled at START_POLL_MS, until when (a lapsed entry frees its slot). */
+  private readonly fastPollers = new Map<string, number>();
+  /** Failed Cloud Map health reads in a row, by app (see healthyInCloudMap). */
+  private readonly discoveryFailures = new Map<string, number>();
 
   constructor(
     private readonly store: ControlPlaneStore,
@@ -354,6 +431,19 @@ export class ContainerRuntime {
     this.leaseMs = options.leaseMs ?? 90_000;
     this.now = options.now ?? Date.now;
     this.log = options.log ?? ((line) => console.info(line));
+    this.fastPollLimit = options.fastPollLimit ?? FAST_POLL_LIMIT;
+    this.random = options.random ?? Math.random;
+    this.sleep = new ContainerSleep(
+      store,
+      aws,
+      config.sleep ?? "disabled",
+      config.envId,
+      config.accountId ?? "",
+      this.now,
+      this.log,
+      this,
+      sleepAllowlist(config.sleepAllowlist),
+    );
   }
 
   private info(appId: string, message: string): void {
@@ -523,6 +613,98 @@ export class ContainerRuntime {
     });
   }
 
+  /**
+   * Wakes a sleeping app (the IAP's wake call, Run Now, always-on, operators): see `requestWake`. Kicks the loop when
+   * a wake was queued.
+   */
+  async wake(app: AppRecord | null, req: WakeRequest): Promise<WakeAnswer> {
+    const answer = await requestWake(this.store, app, req, { capacity: this.config.capacity, now: this.now() });
+    if (answer.state === "starting") this.kick();
+    return answer;
+  }
+
+  /**
+   * The owner's always-on switch (§6.2). On: in one transaction under the environment's activity lock (taken first,
+   * like the sleep transaction and report ingestion, then the capacity lock), so a sleep can't commit around it: the
+   * app must be active and not held, its capacity slot is reserved (409 when the caps are full), the flag set, and, if
+   * it sleeps (read under the lock), a wake queued (the owner's explicit action ends a failed-wake cooldown, as a
+   * deploy does). Any refusal leaves it off. Off restores the normal sleep rule.
+   */
+  async setAlwaysOn(app: AppRecord, on: boolean, actor: UserRecord): Promise<AppRecord> {
+    const audit = (tx: DbQueries) =>
+      this.store.audit.record(
+        app.id,
+        actor.email,
+        "human",
+        on ? "app.always_on.on" : "app.always_on.off",
+        on
+          ? "Always on: the app never sleeps and keeps its capacity slot"
+          : "Always on cleared: the app sleeps when idle",
+        {},
+        tx,
+      );
+    if (!on) {
+      await this.store.db.transaction(async (tx) => {
+        await tx.run("UPDATE apps SET always_on = 0 WHERE id = ?", app.id);
+        await audit(tx);
+      });
+      return (await this.store.apps.getById(app.id))!;
+    }
+    if (app.runtime_tier !== "container" || !(await this.store.containerServices.get(app.id))) {
+      throw new DomainError("not_a_container_app", 409, "Only apps with persistent storage (ECS) can be always on.");
+    }
+    const { capacity } = this.config;
+    await this.store.containerServices.prepareReservation(app.id, app.env_id);
+    await prepareActivityLock(this.store.db, app.env_id);
+    const refusal = await this.store.db.transaction(async (tx) => {
+      await lockActivity(tx, app.env_id);
+      const cur = await this.store.apps.getById(app.id, tx);
+      const row = await this.store.containerServices.get(app.id, tx);
+      if (!cur || !row || cur.state !== "active") {
+        return new DomainError("app_not_active", 409, "The app is paused; resume it first.");
+      }
+      if (row.maintenance_hold) {
+        return new DomainError("maintenance_hold", 409, "The app is under maintenance; try again once it's over.");
+      }
+      const res = await this.store.containerServices.reserveInTx(
+        tx,
+        app.id,
+        app.env_id,
+        app.owner_email,
+        capacity,
+        this.now(),
+      );
+      if (!res.reserved) {
+        return new DomainError(
+          "container_capacity_reached",
+          409,
+          res.reason === "owner"
+            ? `You already have ${capacity.perOwner} awake apps with persistent storage; let one sleep or stop it first.`
+            : `This environment already has ${capacity.perEnvironment} awake apps with persistent storage.`,
+          { limit: res.reason === "owner" ? capacity.perOwner : capacity.perEnvironment, scope: res.reason },
+        );
+      }
+      await tx.run("UPDATE apps SET always_on = 1 WHERE id = ?", app.id);
+      if (row.state === "asleep") {
+        await tx.run(
+          "UPDATE container_services SET wake_failures = 0, wake_failed_until = 0, wake_class = '' WHERE app_id = ?",
+          app.id,
+        );
+        await this.store.containerServices.queue(tx, app.id, {
+          kind: "wake",
+          releaseId: cur.active_release_id,
+          actorId: actor.id,
+          actorType: "always_on",
+        });
+      }
+      await audit(tx);
+      return null;
+    });
+    if (refusal) throw refusal;
+    this.kick();
+    return (await this.store.apps.getById(app.id))!;
+  }
+
   // ---------------------------------------------------------------------------------------------------------------
   // The loop.
 
@@ -535,13 +717,15 @@ export class ContainerRuntime {
     if (this.running) return;
     this.running = true;
     this.schedule(0);
+    this.sleep.start();
   }
 
   async stop(timeoutMs = 5_000): Promise<void> {
     this.running = false;
+    const sleepStopped = this.sleep.stop();
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
-    await Promise.race([Promise.allSettled([this.ticking, ...this.ops.values()]), Bun.sleep(timeoutMs)]);
+    await Promise.race([Promise.allSettled([this.ticking, sleepStopped, ...this.ops.values()]), Bun.sleep(timeoutMs)]);
   }
 
   /** Resolves once every operation started by previous ticks has finished. */
@@ -569,11 +753,39 @@ export class ContainerRuntime {
 
   private schedule(delayMs: number): void {
     if (!this.running) return;
-    this.timer = setTimeout(async () => {
-      this.timer = null;
-      await this.tick();
-      this.schedule(this.pollIntervalMs);
-    }, delayMs);
+    if (this.timer) clearTimeout(this.timer);
+    this.timerAt = Math.min(this.now() + delayMs, this.wakeAtMs);
+    this.timer = setTimeout(
+      async () => {
+        this.timer = null;
+        this.wakeAtMs = Infinity;
+        await this.tick();
+        this.schedule(this.pollIntervalMs);
+      },
+      Math.max(0, this.timerAt - this.now()),
+    );
+  }
+
+  /** The loop ticks again no later than `at` (a pending start's next pass, sooner than the regular tick). */
+  private wakeAt(at: number): void {
+    if (at >= this.wakeAtMs) return;
+    this.wakeAtMs = at;
+    // While a tick runs there's no timer: the one it schedules afterwards honours wakeAtMs.
+    if (this.timer && this.timerAt > at) this.schedule(this.timerAt - this.now());
+  }
+
+  /**
+   * The delay to a pending start's next pass: START_POLL_MS with jitter, for at most fastPollLimit apps at once in
+   * this task, else TRANSITION_POLL_MS (see START_POLL_MS).
+   */
+  private startPollMs(appId: string): number {
+    const now = this.now();
+    for (const [id, until] of this.fastPollers) if (until <= now) this.fastPollers.delete(id);
+    if (!this.fastPollers.has(appId) && this.fastPollers.size >= this.fastPollLimit) return TRANSITION_POLL_MS;
+    const delay = START_POLL_MS + Math.round((this.random() * 2 - 1) * START_POLL_JITTER_MS);
+    this.fastPollers.set(appId, now + delay + TRANSITION_POLL_MS);
+    this.wakeAt(now + delay);
+    return delay;
   }
 
   private async tickOnce(): Promise<void> {
@@ -699,6 +911,7 @@ export class ContainerRuntime {
     options: {
       readonly state?: ContainerState;
       readonly nextGen?: number;
+      readonly capacityReservedAt?: number;
       readonly inTx?: (tx: DbQueries) => Promise<void>;
       /** Why (logged with phase and op changes). */
       readonly reason?: string;
@@ -709,7 +922,13 @@ export class ContainerRuntime {
         tx,
         row.app_id,
         { ...patch, ...(options.state ? { state: options.state } : {}) },
-        { owner: lease.owner, now: this.now(), opGen: row.op_gen, nextGen: options.nextGen },
+        {
+          owner: lease.owner,
+          now: this.now(),
+          opGen: row.op_gen,
+          nextGen: options.nextGen,
+          capacityReservedAt: options.capacityReservedAt,
+        },
       );
       if (!written) return false;
       if (options.state && options.state !== row.state) {
@@ -892,6 +1111,7 @@ export class ContainerRuntime {
   private async applyNext(lease: Lease, row: ContainerServiceRecord, app: AppRecord): Promise<boolean> {
     const kind = row.next_op_kind as QueuedOpKind;
     const isDeploy = kind === "deploy";
+    const isWake = kind === "wake";
     const releaseId = isDeploy || kind === "rollback" ? row.next_release_id : app.active_release_id;
     const fail = async (reason: string) => {
       if (isDeploy) await this.failDeployBuild(lease, row.next_release_id, app.id, reason);
@@ -919,6 +1139,14 @@ export class ContainerRuntime {
         this.now(),
       );
       if (!res.reserved) return fail("No capacity left for apps with persistent storage");
+    }
+
+    // A wake reuses the revision the app served before it slept, unless the release or environment changed since: no
+    // registration, no resource ensures (the service and its resources exist), the same serving token.
+    const serving = isWake ? await this.store.containerServices.getTaskDef(row.serving_task_def_id) : null;
+    if (serving?.arn && serving.release_id === release.id && serving.env_gen >= row.env_gen && row.service_arn) {
+      this.info(app.id, `wake reuses :${serving.arn.split(":").pop()} (no registration)`);
+      return this.takeDown(lease, row, app, kind, release.id, serving, row.service_arn);
     }
 
     // The revision: its row (with a fresh token) before RegisterTaskDefinition. The env generation is read before the
@@ -1017,14 +1245,32 @@ export class ContainerRuntime {
       return false;
     }
 
+    return this.takeDown(lease, row, app, kind, release.id, td, serviceArn);
+  }
+
+  /**
+   * The queued op's transaction: the new target, and the app goes down (`stopping`). From asleep, what started it is
+   * recorded for `app.woke`; an editor's deploy, rollback or resume ends a failed-wake cooldown.
+   */
+  private async takeDown(
+    lease: Lease,
+    row: ContainerServiceRecord,
+    app: AppRecord,
+    kind: QueuedOpKind,
+    releaseId: string,
+    td: ContainerTaskDefRecord,
+    serviceArn: string,
+  ): Promise<true> {
     const now = this.now();
+    const fromSleep = row.state === "asleep";
+    const editorStart = kind === "deploy" || kind === "rollback" || kind === "resume";
     await this.transition(
       lease,
       row,
       {
         ...this.clearNextPatch(row),
         target_task_def_id: td.id,
-        target_release_id: release.id,
+        target_release_id: releaseId,
         target_env_gen: td.env_gen,
         desired_count: 1,
         op_gen: row.op_gen + 1,
@@ -1032,7 +1278,7 @@ export class ContainerRuntime {
         op_actor_id: row.next_actor_id,
         op_actor_type: row.next_actor_type,
         // Downtime starts now unless the app was already down (e.g. restoring after a failed deploy).
-        op_started_at: row.state === "running" || !row.op_started_at ? now : row.op_started_at,
+        op_started_at: row.state === "running" || !row.op_started_at || fromSleep ? now : row.op_started_at,
         restore_reason: kind === "restore" ? row.restore_reason : "",
         phase: "stopping",
         phase_started_at: now,
@@ -1042,8 +1288,13 @@ export class ContainerRuntime {
         service_arn: serviceArn,
         attempts: 0,
         retry_at: 0,
+        wake_retried: 0,
+        ...(fromSleep ? { wake_trigger: kind === "wake" ? row.next_actor_type || "request" : kind } : {}),
+        // Another start (a deploy replacing a queued wake, say) wasn't asked for by that wake's request.
+        ...(kind === "wake" ? {} : { woken_anonymously: 0, wake_class: "" }),
+        ...(editorStart ? { wake_failures: 0, wake_failed_until: 0 } : {}),
       },
-      { state: "updating", nextGen: row.next_gen },
+      { state: kind === "wake" ? "waking" : "updating", nextGen: row.next_gen },
     );
     return true;
   }
@@ -1129,6 +1380,9 @@ export class ContainerRuntime {
 
   private async stepStopping(lease: Lease, row: ContainerServiceRecord, app: AppRecord): Promise<boolean> {
     if (await this.deployAbandoned(lease, row, app)) return true;
+    // A sleep: the IAPs get the `asleep` route first.
+    const graceLeft = row.op_kind === "sleep" ? row.phase_started_at + SLEEP_ROUTE_GRACE_MS - this.now() : 0;
+    if (graceLeft > 0) return this.scheduleNext(lease, row, graceLeft);
     const fence = () => this.fence(lease);
     const name = this.serviceName(app);
     const svc = await this.aws.describeService(name);
@@ -1144,7 +1398,13 @@ export class ContainerRuntime {
       const baseline = tasks.reduce((max, t) => Math.max(max, t.createdAt), 0);
       const cleared = row.last_error === SLOW_STOP_ERROR ? { last_error: "" } : {};
       if (row.desired_count === 0) {
-        const state: ContainerState = row.maintenance_hold ? "updating" : row.state === "failed" ? "failed" : "stopped";
+        const state: ContainerState = row.maintenance_hold
+          ? "updating"
+          : row.op_kind === "sleep"
+            ? "asleep"
+            : row.state === "failed"
+              ? "failed"
+              : "stopped";
         await this.transition(
           lease,
           row,
@@ -1169,8 +1429,12 @@ export class ContainerRuntime {
           start_requested_at: 0,
           start_drift_seen: 0,
           start_scaled: 0,
+          start_gate_since: 0,
+          start_stray_since: 0,
           start_window_at: row.start_window_at || this.now(),
           start_attempts: row.start_window_at ? row.start_attempts : 0,
+          start_gate_ms: row.start_window_at ? row.start_gate_ms : 0,
+          start_stray_ms: row.start_window_at ? row.start_stray_ms : 0,
           retry_at: 0,
         });
       }
@@ -1219,7 +1483,7 @@ export class ContainerRuntime {
         fence,
       );
       this.info(app.id, `CreateService ${name} desired=0 (if missing)`);
-      return this.scheduleNext(lease, row, TRANSITION_POLL_MS);
+      return this.scheduleNext(lease, row, this.startPollMs(app.id));
     }
     const backToStopping = (reason: string) =>
       this.transition(
@@ -1232,6 +1496,8 @@ export class ContainerRuntime {
           start_requested_at: 0,
           start_drift_seen: 0,
           start_scaled: 0,
+          start_gate_since: 0,
+          start_stray_since: 0,
           retry_at: 0,
         },
         { reason },
@@ -1271,13 +1537,13 @@ export class ContainerRuntime {
         deployment_id: deploymentId,
         start_scaled: 0,
         force_new_deployment: 0,
-        retry_at: this.now() + TRANSITION_POLL_MS,
+        retry_at: 0,
       });
-      return false;
+      // Observe again right away: from a stopped service the scale-up gate usually holds already.
+      return true;
     }
     const tasks = await this.aws.listTasks(name);
     const primary = svc.deployments.find((d) => d.status === "PRIMARY");
-    const live = tasks.filter((t) => t.lastStatus !== "STOPPED");
     // What the start's own calls produce: the target revision in our PRIMARY deployment, desired 0 until we scale it
     // (1 after; 1 before we recorded it means our scale's answer was lost), and no other deployment's task that ECS
     // still wants running (tasks it is replacing or stopping are not drift).
@@ -1286,6 +1552,16 @@ export class ContainerRuntime {
     const foreignUp = tasks.filter(
       (t) => t.startedBy !== row.deployment_id && t.lastStatus !== "STOPPED" && t.lastStatus !== "DEPROVISIONING",
     );
+    // Strays: after our scale-up, while ours is the PRIMARY deployment, tasks of another deployment whose app container
+    // never started, and that ECS is stopping (desired STOPPED) or that an older deployment of this service launched
+    // (ECS does when scaling up next to an ACTIVE older deployment). They're waited out (bounded, below). Any other
+    // foreign task, one whose app ran included (even if ECS is replacing it), goes back through confirmed STOPPED.
+    const olderIds = new Set(svc.deployments.filter((d) => d.id !== row.deployment_id).map((d) => d.id));
+    const strays =
+      row.start_scaled && primary?.id === row.deployment_id
+        ? foreignUp.filter((t) => appNeverStarted(t) && (t.desiredStatus === "STOPPED" || olderIds.has(t.startedBy)))
+        : [];
+    const persistent = foreignUp.filter((t) => !strays.includes(t));
     const driftReason =
       svc.taskDefinition !== target
         ? `the service runs ${svc.taskDefinition.split("/").pop()}`
@@ -1295,7 +1571,7 @@ export class ContainerRuntime {
             ? `desired count ${svc.desiredCount}`
             : svc.desiredCount > 1
               ? `desired count ${svc.desiredCount}`
-              : foreignUp.some((t) => t.desiredStatus === "RUNNING")
+              : persistent.some((t) => t.desiredStatus === "RUNNING")
                 ? "a task of another deployment is meant to run"
                 : "";
     if (driftReason) {
@@ -1305,15 +1581,71 @@ export class ContainerRuntime {
         return true;
       }
       this.info(app.id, `drift seen once while starting (${driftReason}); checking again`);
-      await this.transition(lease, row, { start_drift_seen: 1, retry_at: this.now() + TRANSITION_POLL_MS });
+      await this.transition(lease, row, { start_drift_seen: 1, retry_at: this.now() + this.startPollMs(app.id) });
       return false;
     }
     if (row.start_drift_seen) await this.transition(lease, row, { start_drift_seen: 0 });
-    // Ours runs (or may), and another deployment's task is not down: they could both write. Not read lag (the task is
-    // listed): straight back through confirmed STOPPED.
-    if (row.start_scaled && foreignUp.length > 0) {
-      const t = foreignUp[0]!;
+    // Ours runs (or may), and another deployment's task is not down and its app ran (or may have): they could both
+    // write. Not read lag (the task is listed): straight back through confirmed STOPPED.
+    if (row.start_scaled && persistent.length > 0) {
+      const t = persistent[0]!;
       await backToStopping(`task ${taskId(t.taskArn)} of another deployment is ${t.lastStatus} while ours starts`);
+      return true;
+    }
+    // A stray is waited out, up to STRAY_WAIT_MS: ECS starts ours only once it's gone (maximum 100%). Its app never
+    // ran; should it start anyway, the task is no stray any more (above). Still meant to run after the bound: back
+    // through confirmed STOPPED. Still stopping: StopTask, and wait on, within the start's 10-minute ceiling.
+    if (strays.length > 0) {
+      const since = row.start_stray_since || this.now();
+      const waited = this.now() - since;
+      const t = strays[0]!;
+      if (this.now() - windowStart > START_CEILING_MS) {
+        const reason =
+          `Amazon ECS couldn't start the app within 10 minutes: task ${taskId(t.taskArn)} of an older deployment ` +
+          `didn't stop`;
+        await this.failStart(
+          lease,
+          row,
+          app,
+          reason,
+          svc,
+          tasks.filter((o) => o.startedBy === row.deployment_id),
+        );
+        return true;
+      }
+      const what =
+        `task ${taskId(t.taskArn)} of an older deployment (${t.startedBy || "unknown"}; ` +
+        `${t.lastStatus}, desired ${t.desiredStatus})`;
+      if (waited > STRAY_WAIT_MS) {
+        const running = strays.find((s) => s.desiredStatus === "RUNNING");
+        if (running) {
+          await backToStopping(
+            `task ${taskId(running.taskArn)} of another deployment is still meant to run after ${STRAY_WAIT_MS / 1000} s`,
+          );
+          return true;
+        }
+        for (const s of strays) await this.stopTask(lease, s.taskArn, "Easier: replaced by the app's new deployment");
+      }
+      this.info(app.id, `waiting out ${what} (${Math.round(waited / 1000)} s)`);
+      if (!row.start_stray_since) {
+        await this.transition(lease, row, {
+          start_stray_since: since,
+          retry_at: this.now() + this.startPollMs(app.id),
+        });
+        return false;
+      }
+      return this.scheduleNext(lease, row, this.startPollMs(app.id));
+    }
+    if (row.start_stray_since) {
+      const waited = this.now() - row.start_stray_since;
+      const gone = tasks
+        .filter((t) => t.startedBy !== row.deployment_id && !foreignUp.includes(t))
+        .sort((a, b) => b.createdAt - a.createdAt)[0];
+      this.info(
+        app.id,
+        `stray ${gone ? `task ${taskId(gone.taskArn)}` : "task"} gone after ${Math.round(waited / 1000)} s`,
+      );
+      await this.transition(lease, row, { start_stray_since: 0, start_stray_ms: row.start_stray_ms + waited });
       return true;
     }
     const ours = tasks.filter((t) => t.startedBy === row.deployment_id);
@@ -1333,7 +1665,7 @@ export class ContainerRuntime {
       await this.failStart(lease, row, app, reason, svc, ours);
       return true;
     }
-    if (!primary) return this.scheduleNext(lease, row, TRANSITION_POLL_MS);
+    if (!primary) return this.scheduleNext(lease, row, this.startPollMs(app.id));
     if (row.start_scaled && primary.rolloutState === "FAILED") {
       const reason = `Amazon ECS failed the deployment: ${primary.rolloutStateReason}`;
       await this.failStart(lease, row, app, reason, svc, ours);
@@ -1347,7 +1679,7 @@ export class ContainerRuntime {
     if (!row.start_scaled) {
       if (svc.desiredCount === 1) {
         // Our scale-up went through but its answer (or the write after it) was lost.
-        await this.transition(lease, row, { start_scaled: 1, retry_at: this.now() + TRANSITION_POLL_MS });
+        await this.transition(lease, row, { start_scaled: 1, retry_at: this.now() + this.startPollMs(app.id) });
         return false;
       }
       // Nothing else may still run: every task not started by our deployment is down (STOPPED, or DEPROVISIONING: its
@@ -1368,7 +1700,37 @@ export class ContainerRuntime {
             : "";
       if (wait) {
         this.info(app.id, `waiting to scale deployment ${row.deployment_id} to 1: ${wait}`);
-        return this.scheduleNext(lease, row, TRANSITION_POLL_MS);
+        return this.scheduleNext(lease, row, this.startPollMs(app.id));
+      }
+      // An older ACTIVE deployment (even at zero): a scale-up now would make ECS launch a stray from it. Waited for
+      // up to DEPLOYMENT_SETTLE_WAIT_MS, then the scale-up goes ahead (a stray is then waited out, above). DRAINING
+      // ones don't hold it: on ECS strays came only from the ACTIVE predecessor, which turned DRAINING within 10 s of
+      // its last task stopping, while DRAINING lasted up to ~40 s more.
+      const listed = older.filter((d) => d.status === "ACTIVE");
+      const gateSince = row.start_gate_since || this.now();
+      const gated = this.now() - gateSince;
+      if (listed.length > 0 && gated < DEPLOYMENT_SETTLE_WAIT_MS) {
+        this.info(
+          app.id,
+          `waiting to scale deployment ${row.deployment_id} to 1: older deployment(s) ` +
+            `${listed.map((d) => d.id).join(", ")} still ACTIVE (${Math.round(gated / 1000)} s)`,
+        );
+        if (!row.start_gate_since) {
+          await this.transition(lease, row, {
+            start_gate_since: gateSince,
+            retry_at: this.now() + this.startPollMs(app.id),
+          });
+          return false;
+        }
+        return this.scheduleNext(lease, row, this.startPollMs(app.id));
+      }
+      if (row.start_gate_since) {
+        this.info(
+          app.id,
+          listed.length > 0
+            ? `older deployments still ACTIVE after ${Math.round(gated / 1000)} s; scaling anyway`
+            : `older deployments drained after ${Math.round(gated / 1000)} s`,
+        );
       }
       try {
         await this.updateService(
@@ -1382,17 +1744,66 @@ export class ContainerRuntime {
         if (!isDefinitiveRejection(err)) throw err;
         return this.startRejected(lease, app, err);
       }
-      await this.transition(lease, row, { start_scaled: 1, retry_at: this.now() + TRANSITION_POLL_MS });
+      await this.transition(lease, row, {
+        start_scaled: 1,
+        start_gate_ms: row.start_gate_ms + (row.start_gate_since ? gated : 0),
+        retry_at: this.now() + this.startPollMs(app.id),
+      });
       return false;
     }
-    const healthy = live.filter(
-      (t) => t.lastStatus === "RUNNING" && t.healthStatus === "HEALTHY" && t.startedBy === row.deployment_id,
-    );
-    if (live.length === 1 && healthy.length === 1 && primary.rolloutState === "COMPLETED") {
-      await this.complete(lease, row, app, td);
-      return true;
+    // Done when our deployment's task, the only one not down (as for the scale-up gate, STOPPED and DEPROVISIONING
+    // tasks are), runs, is meant to keep running, passes its health checks (both containers'), and the IAP can reach
+    // it: Cloud Map answers it as healthy. That comes a minute or two before ECS calls the deployment COMPLETED, which
+    // also does (e.g. when Cloud Map's health can't be read). A later FAILED is the steady phase's (stepSteady).
+    const up = tasks.filter((t) => t.lastStatus !== "STOPPED" && t.lastStatus !== "DEPROVISIONING");
+    const only = up.length === 1 ? up[0]! : null;
+    if (
+      only &&
+      only.startedBy === row.deployment_id &&
+      only.taskDefinitionArn === target &&
+      only.lastStatus === "RUNNING" &&
+      only.desiredStatus === "RUNNING" &&
+      only.healthStatus === "HEALTHY"
+    ) {
+      const via =
+        primary.rolloutState === "COMPLETED"
+          ? "deployment completed"
+          : (await this.healthyInCloudMap(app, row, only))
+            ? "healthy in Cloud Map"
+            : "";
+      if (via) {
+        this.discoveryFailures.delete(app.id);
+        this.info(app.id, `task ${taskId(only.taskArn)} of deployment ${row.deployment_id} is healthy (${via})`);
+        await this.complete(lease, row, app, td);
+        return true;
+      }
     }
-    return this.scheduleNext(lease, row, TRANSITION_POLL_MS);
+    return this.scheduleNext(lease, row, this.startPollMs(app.id));
+  }
+
+  /**
+   * Whether Cloud Map answers the task as healthy; false when its health can't be read (logged on the first failure
+   * in a row, then every DISCOVERY_LOG_EVERY-th).
+   */
+  private async healthyInCloudMap(app: AppRecord, row: ContainerServiceRecord, task: TaskObservation) {
+    if (!row.discovery_service_arn) return false;
+    try {
+      const health = await this.aws.discoveryHealth(row.discovery_service_arn);
+      this.discoveryFailures.delete(app.id);
+      return health[taskId(task.taskArn)] === "HEALTHY";
+    } catch (err) {
+      // E.g. a data-plane stack without servicediscovery:GetInstancesHealthStatus yet.
+      const failures = (this.discoveryFailures.get(app.id) ?? 0) + 1;
+      this.discoveryFailures.set(app.id, failures);
+      if (failures === 1 || failures % DISCOVERY_LOG_EVERY === 0) {
+        this.info(
+          app.id,
+          `Cloud Map health unavailable (${describeError(err)}; ${failures} failed reads in a row); ` +
+            "completing on ECS's COMPLETED",
+        );
+      }
+      return false;
+    }
   }
 
   /**
@@ -1426,13 +1837,17 @@ export class ContainerRuntime {
     const tasks = svc ? await this.aws.listTasks(name) : [];
     const live = tasks.filter((t) => t.lastStatus !== "STOPPED" && t.desiredStatus === "RUNNING");
     const now = this.now();
+    // A start completes before ECS finishes the deployment (stepStarting); ECS can still fail it afterwards (its
+    // circuit breaker). Like drift, that's a restore through confirmed STOPPED.
+    const failed = svc?.deployments.find((d) => d.status === "PRIMARY" && d.rolloutState === "FAILED");
     // Someone changed the service behind our back (or a stale writer did): stop and start the same revision again.
     const drift =
       !svc ||
       !td?.arn ||
       svc.taskDefinition !== td.arn ||
       svc.desiredCount !== 1 ||
-      live.some((t) => t.taskDefinitionArn !== td.arn);
+      live.some((t) => t.taskDefinitionArn !== td.arn) ||
+      failed !== undefined;
     // From here on the op re-applies the serving revision: a failure to start is a restore's (backoff, retry).
     if (drift) {
       await this.transition(
@@ -1446,7 +1861,12 @@ export class ContainerRuntime {
           start_window_at: 0,
           retry_at: 0,
         },
-        { state: "restarting" },
+        {
+          state: "restarting",
+          reason: failed
+            ? `Amazon ECS failed deployment ${failed.id}: ${failed.rolloutStateReason}`
+            : "drift while steady",
+        },
       );
       return true;
     }
@@ -1561,17 +1981,21 @@ export class ContainerRuntime {
     const release =
       row.capacity_reserved &&
       !row.maintenance_hold &&
+      !(app.always_on && app.state === "active") &&
       row.desired_count === 0 &&
       !row.next_op_kind &&
       this.now() - row.capacity_reserved_at >= RESERVATION_GRACE_MS &&
       !(await this.store.containerServices.hasBuildInFlight(row.app_id));
     const checks = row.idle_checks + 1;
     const retryAt = this.now() + Math.min(IDLE_POLL_MS * 2 ** (checks - 1), MAX_IDLE_POLL_MS);
-    await this.transition(lease, row, {
-      ...(release ? { capacity_reserved: 0 } : {}),
-      idle_checks: checks,
-      retry_at: retryAt,
-    });
+    // Conditional on nothing queued and the reservation unchanged since this pass read them: a wake reserves the slot
+    // (renewing it) before it queues, and must keep it.
+    await this.transition(
+      lease,
+      row,
+      { ...(release ? { capacity_reserved: 0, woken_anonymously: 0 } : {}), idle_checks: checks, retry_at: retryAt },
+      { nextGen: row.next_gen, ...(release ? { capacityReservedAt: row.capacity_reserved_at } : {}) },
+    );
     return false;
   }
 
@@ -1660,6 +2084,11 @@ export class ContainerRuntime {
       return;
     }
 
+    if (row.op_kind === "wake") {
+      await this.failWake(lease, row, app, cleanReason, diagnostics, logTail);
+      return;
+    }
+
     // A config change goes back to the last good revision (it still holds the previous environment) and stays unsynced
     // until the config changes again.
     const serving =
@@ -1705,6 +2134,215 @@ export class ContainerRuntime {
   }
 
   /**
+   * A wake that didn't start (§6.3 "Failed wake"):
+   * 1. on a fresh revision (the config changed while the app slept): back to the last good one, as for a config op;
+   * 2. on the serving revision, an infrastructure failure: retried once, through confirmed STOPPED;
+   * 3. otherwise the op ends asleep: the task stops, wakes are refused for a cooldown (5 minutes, doubling up to 30),
+   *    and the capacity slot goes once the task is confirmed STOPPED.
+   */
+  private async failWake(
+    lease: Lease,
+    row: ContainerServiceRecord,
+    app: AppRecord,
+    reason: string,
+    diagnostics: string,
+    logTail: string,
+  ): Promise<void> {
+    const now = this.now();
+    const report = { diagnostics_json: diagnostics, log_tail: logTail };
+    const serving = await this.store.containerServices.getTaskDef(row.serving_task_def_id);
+    if (serving?.arn && serving.id !== row.target_task_def_id) {
+      await this.transition(lease, row, {
+        ...report,
+        target_task_def_id: serving.id,
+        target_release_id: serving.release_id,
+        target_env_gen: serving.env_gen,
+        op_gen: row.op_gen + 1,
+        failed_env_gen: row.target_env_gen,
+        restore_reason: "Applying the configuration change failed",
+        start_window_at: 0,
+        phase: "stopping",
+        phase_started_at: now,
+        last_error: `Applying the configuration change failed: ${reason}`,
+        retry_at: 0,
+      });
+      return;
+    }
+    if (isInfrastructureFailure(reason) && !row.wake_retried) {
+      await this.transition(
+        lease,
+        row,
+        {
+          ...report,
+          wake_retried: 1,
+          force_new_deployment: 1,
+          start_window_at: 0,
+          phase: "stopping",
+          phase_started_at: now,
+          last_error: `The app failed to wake (retrying once): ${reason}`,
+          retry_at: 0,
+        },
+        { reason: "wake failed for the infrastructure; one retry" },
+      );
+      return;
+    }
+    const failures = row.wake_failures + 1;
+    const cooldown = Math.min(WAKE_COOLDOWN_MS * 2 ** (failures - 1), MAX_WAKE_COOLDOWN_MS);
+    const message = `The app failed to wake: ${reason}`;
+    await this.transition(
+      lease,
+      row,
+      {
+        ...report,
+        desired_count: 0,
+        op_gen: row.op_gen + 1,
+        op_kind: "sleep",
+        op_actor_id: "system",
+        op_actor_type: "system",
+        phase: "stopping",
+        phase_started_at: now,
+        restore_reason: "",
+        wake_failures: failures,
+        wake_failed_until: now + cooldown,
+        wake_retried: 0,
+        wake_trigger: "",
+        woken_anonymously: 0,
+        last_error: message,
+        retry_at: 0,
+      },
+      {
+        state: "asleep",
+        reason: `wake failed; wakes refused for ${cooldown / MINUTE} minutes`,
+        inTx: (tx) => this.store.audit.record(app.id, "system", "system", "app.wake_failed", message, { failures }, tx),
+      },
+    );
+  }
+
+  /**
+   * The sleep (§6.5), decided by ContainerSleep once confirmed: in one transaction under the environment's activity
+   * lock (which every report's ingestion takes too, so none commits around it), re-checked against what's committed:
+   * no op, hold or newer request since, nothing in flight, and every member fresh, verified, able to wake, and
+   * reported since the confirmation began, with no retired member still reporting. Then the route goes `asleep` and a
+   * `sleep` op (a stop that keeps the app asleep) starts; it stops the task SLEEP_ROUTE_GRACE_MS later. False when
+   * the app moved on meanwhile.
+   */
+  async applySleep(
+    row: ContainerServiceRecord,
+    sleep: { readonly before: ContainerSleepFields; readonly next: ContainerSleepFields },
+    detail: { readonly windowMs: number; readonly idleSince: number },
+  ): Promise<boolean> {
+    const now = this.now();
+    const envId = this.config.envId;
+    await prepareActivityLock(this.store.db, envId);
+    const done = await this.store.db
+      .transaction(async (tx) => {
+        await lockActivity(tx, envId);
+        const cur = await this.store.containerServices.get(row.app_id, tx);
+        const app = await this.store.apps.getById(row.app_id, tx);
+        const inFlight = await tx.get<{ n: number | string }>(
+          `SELECT COUNT(*) AS n FROM iap_activity a JOIN iap_members m ON m.task_arn = a.task_arn
+           WHERE a.app_id = ? AND a.in_flight > 0 AND m.retired_at = 0`,
+          row.app_id,
+        );
+        const members = await tx.all<Record<string, unknown>>(
+          "SELECT verified, wake_version, last_report_at FROM iap_members WHERE env_id = ? AND retired_at = 0",
+          envId,
+        );
+        const retiredReporting = await tx.get<{ n: number | string }>(
+          "SELECT COUNT(*) AS n FROM iap_members WHERE env_id = ? AND retired_at > 0 AND last_retired_report_at >= ?",
+          envId,
+          now - REPORT_FRESH_MS,
+        );
+        const membersOk =
+          members.length > 0 &&
+          Number(retiredReporting?.n ?? 0) === 0 &&
+          members.every(
+            (m) =>
+              Number(m["verified"]) === 1 &&
+              Number(m["wake_version"]) >= 1 &&
+              Number(m["last_report_at"]) >= now - REPORT_FRESH_MS &&
+              Number(m["last_report_at"]) > sleep.before.sleep_check_at,
+          );
+        if (
+          !membersOk ||
+          !cur ||
+          !app ||
+          app.state !== "active" ||
+          app.always_on ||
+          cur.op_gen !== row.op_gen ||
+          cur.next_gen !== row.next_gen ||
+          cur.next_op_kind ||
+          cur.maintenance_hold ||
+          cur.desired_count !== 1 ||
+          (cur.phase !== "steady" && cur.phase !== "failed") ||
+          cur.last_request_at !== row.last_request_at ||
+          Number(inFlight?.n ?? 0) > 0
+        ) {
+          return false;
+        }
+        await this.options.beforeSleepWrites?.();
+        if (!(await this.store.containerServices.updateSleep(tx, row.app_id, sleep.before, sleep.next))) return false;
+        const written = await this.store.containerServices.patch(
+          tx,
+          row.app_id,
+          {
+            desired_count: 0,
+            op_gen: row.op_gen + 1,
+            op_kind: "sleep",
+            op_actor_id: "system",
+            op_actor_type: "system",
+            op_started_at: now,
+            phase: "stopping",
+            phase_started_at: now,
+            force_new_deployment: 0,
+            restore_reason: "",
+            attempts: 0,
+            woken_anonymously: 0,
+            wake_class: "",
+            retry_at: now + SLEEP_ROUTE_GRACE_MS,
+            state: "asleep",
+          },
+          { opGen: row.op_gen, nextGen: row.next_gen },
+        );
+        if (!written) throw new Overtaken();
+        await tx.run("UPDATE apps SET container_state = 'asleep' WHERE id = ?", row.app_id);
+        await this.sse.publishInTx(
+          tx,
+          { type: "route.upsert", route: this.store.dataplane.routeRecord({ ...app, container_state: "asleep" }) },
+          app.env_id,
+        );
+        await tx.run(
+          "INSERT INTO container_sleep_shadow (id, app_id, env_id, slept_at, idle_window_ms) VALUES (?, ?, ?, ?, ?)",
+          makeId("slp"),
+          row.app_id,
+          app.env_id,
+          sleep.next.slept_at,
+          detail.windowMs,
+        );
+        const idleMin = Math.round((now - detail.idleSince) / MINUTE);
+        await this.store.audit.record(
+          row.app_id,
+          "system",
+          "system",
+          "app.slept",
+          `The app went to sleep after ${idleMin} minutes without requests; the next request wakes it`,
+          { idle_minutes: idleMin, idle_window_minutes: detail.windowMs / MINUTE },
+          tx,
+        );
+        return true;
+      })
+      .catch((err: unknown) => {
+        if (err instanceof Overtaken) return false;
+        throw err;
+      });
+    if (done) {
+      this.info(row.app_id, `sleep op steady → stopping [${row.state} → asleep]: idle for the window; stops in 5 s`);
+      this.kick();
+    }
+    return done;
+  }
+
+  /**
    * The completion transaction (conditional on the lease and the op generation, after observing the target revision
    * serving): the route switches to the revision's token, and a deploy or rollback activates its release.
    */
@@ -1741,10 +2379,32 @@ export class ContainerRuntime {
           retry_at: now + STEADY_POLL_MS,
           last_error: restored,
           ...(restored ? {} : { diagnostics_json: "", log_tail: "" }),
+          wake_trigger: "",
+          wake_retried: 0,
+          wake_failures: 0,
+          wake_failed_until: 0,
         },
         { owner: lease.owner, now, opGen: row.op_gen },
       );
       if (!written) throw new Overtaken();
+      if (row.wake_trigger) {
+        const seconds = Math.round((now - (row.op_started_at || now)) / 1000);
+        await this.store.audit.record(
+          app.id,
+          "system",
+          "system",
+          "app.woke",
+          `The app woke up (${row.wake_trigger}) in ${seconds} s`,
+          {
+            trigger: row.wake_trigger,
+            ...(row.wake_class ? { class: row.wake_class } : {}),
+            wake_duration_ms: now - (row.op_started_at || now),
+            gate_s: Math.round(row.start_gate_ms / 1000),
+            stray_wait_s: Math.round(row.start_stray_ms / 1000),
+          },
+          tx,
+        );
+      }
       await tx.run("UPDATE apps SET container_state = 'running', container_token = ? WHERE id = ?", td.token, app.id);
       let activated: AppRecord | null = null;
       if (row.op_kind === "deploy") {
@@ -1772,7 +2432,8 @@ export class ContainerRuntime {
     this.info(
       app.id,
       `${row.op_kind} op ${row.phase} → steady [${row.state} → running]: serving :${td.arn?.split(":").pop()} ` +
-        `(${td.release_id}${updated ? ", now the active release" : ""})`,
+        `(${td.release_id}${updated ? ", now the active release" : ""}; ` +
+        `gate ${Math.round(row.start_gate_ms / 1000)} s, stray wait ${Math.round(row.start_stray_ms / 1000)} s)`,
     );
     if (updated) await this.store.appConfig.writeRuntimeConfig(updated);
   }

@@ -7,7 +7,7 @@ const realFetch = globalThis.fetch;
 
 afterEach(() => {
   globalThis.fetch = realFetch;
-  configureApi({ getToken: () => "", onUnauthorized: () => {} });
+  configureApi({ onUnauthorized: () => {} });
 });
 
 function mockFetch(handler: (url: string, init: RequestInit) => Response) {
@@ -32,28 +32,34 @@ describe("api helper", () => {
     expect(empty.message).toBe("Request failed (500)");
   });
 
-  test("sends bearer token, returns JSON on 2xx (including 202)", async () => {
-    let seen: { url: string; auth: string | null } | null = null;
+  test("authenticates with the session cookie only (no token), returns JSON on 2xx (including 202)", async () => {
+    let seen: { url: string; auth: string | null; credentials?: RequestCredentials } | null = null;
     mockFetch((url, init) => {
-      seen = { url, auth: new Headers(init.headers).get("authorization") };
+      seen = { url, auth: new Headers(init.headers).get("authorization"), credentials: init.credentials };
       return Response.json({ status: "approval_required" }, { status: 202 });
     });
-    configureApi({ getToken: () => "eas_tok", onUnauthorized: () => {} });
 
-    const data = await apiRequest<{ status: string }>("/v1/apps/x/shares", { method: "PUT" });
+    const data = await apiRequest<{ status: string }>("/v1/apps/x/shares", { method: "PUT", credentials: "omit" });
     expect(data.status).toBe("approval_required");
-    expect(seen!).toEqual({ url: `${CONTROL_PLANE_URL}/v1/apps/x/shares`, auth: "Bearer eas_tok" });
+    expect(seen!).toEqual({ url: `${CONTROL_PLANE_URL}/v1/apps/x/shares`, auth: null, credentials: "include" });
   });
 
   test("throws ApiError on non-2xx and invokes the 401 handler", async () => {
     let loggedOut = 0;
-    configureApi({ getToken: () => "stale", onUnauthorized: () => loggedOut++ });
+    const codes: string[] = [];
+    configureApi({
+      onUnauthorized: (err) => {
+        loggedOut++;
+        codes.push(err.code);
+      },
+    });
 
-    mockFetch(() => Response.json({ error: "unauthorized" }, { status: 401 }));
+    mockFetch(() => Response.json({ error: "token_expired", message: "Your session expired." }, { status: 401 }));
     const unauthorized = await apiRequest("/v1/me").catch((e: unknown) => e);
     expect(unauthorized).toBeInstanceOf(ApiError);
     expect((unauthorized as ApiError).status).toBe(401);
     expect(loggedOut).toBe(1);
+    expect(codes).toEqual(["token_expired"]);
 
     mockFetch(() =>
       Response.json(

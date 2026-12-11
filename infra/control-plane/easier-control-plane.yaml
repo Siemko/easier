@@ -93,6 +93,22 @@ Parameters:
     Description: >-
       With ContainerRuntime=ecs: comma-separated app-owner emails allowed to deploy apps using SQLite, or "*" for
       everyone. Empty allows nobody (and is rejected when ContainerRuntime=ecs).
+  ContainerSleep:
+    Type: String
+    Default: disabled
+    AllowedValues: ["disabled", "shadow", "enabled"]
+    Description: >-
+      With ContainerRuntime=ecs: "shadow" evaluates when idle container apps would sleep (from the IAPs' activity
+      reports) and records it, without stopping anything. "enabled" puts them to sleep (after 60 minutes without
+      requests; the next request wakes them). Both need the data-plane stack with the IAP membership permission and
+      an IAP that reports and wakes. Before going back from "enabled", wake sleeping apps (scripts/ops/container-wake.ts).
+  ContainerSleepAllowlist:
+    Type: String
+    Default: ""
+    Description: >-
+      With ContainerSleep=enabled: comma-separated app-owner emails whose apps really sleep, or "*" for everyone.
+      Other owners' apps behave as in shadow (evaluated and logged, never slept). Empty allows nobody (and is
+      rejected when ContainerSleep=enabled).
   AppComputeSecurityGroupId:
     Type: String
     Default: ""
@@ -105,6 +121,14 @@ Parameters:
     Type: String
     Default: ""
     Description: With ContainerRuntime=ecs, the data plane's output EfsFileSystemId.
+  CircuitBreakerRollback:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Whether ECS rolls a failed control-plane deployment back to the previous task definition. Set "false" only for
+      a roll-forward-only release (one whose database migration the previous image can't run against, e.g. hashed
+      tokens), then back to "true" once it is verified (README "Roll-forward-only releases").
 
 Rules:
   LambdaRuntimeNeedsExternalId:
@@ -117,6 +141,11 @@ Rules:
     Assertions:
       - Assert: !Not [!Equals [!Ref DynamicRuntimeAllowlist, ""]]
         AssertDescription: DynamicRuntime=lambda requires DynamicRuntimeAllowlist (owner emails, or "*" for everyone)
+  ContainerSleepNeedsAllowlist:
+    RuleCondition: !Equals [!Ref ContainerSleep, "enabled"]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref ContainerSleepAllowlist, ""]]
+        AssertDescription: ContainerSleep=enabled requires ContainerSleepAllowlist (owner emails, or "*" for everyone)
   ContainerRuntimeNeedsLambdaAndDataPlane:
     RuleCondition: !Equals [!Ref ContainerRuntime, "ecs"]
     Assertions:
@@ -135,6 +164,7 @@ Rules:
 
 Conditions:
   HasHttpsCert: !Not [!Equals [!Ref CertificateArn, ""]]
+  CircuitBreakerRollbackEnabled: !Equals [!Ref CircuitBreakerRollback, "true"]
   HasSmokeToken: !Not [!Equals [!Ref SmokeTokenSecretArn, ""]]
   EnableLambdaRuntime: !Equals [!Ref DynamicRuntime, "lambda"]
   EnableContainerRuntime: !Equals [!Ref ContainerRuntime, "ecs"]
@@ -232,6 +262,10 @@ Resources:
       Subnets: !Ref PublicSubnets
       SecurityGroups:
         - !Ref CpAlbSecurityGroup
+      LoadBalancerAttributes:
+        # Above the 120 s a manual cron run may wait for its app (routes/deploys.ts).
+        - Key: idle_timeout.timeout_seconds
+          Value: "130"
 
   CpTargetGroup:
     Type: AWS::ElasticLoadBalancingV2::TargetGroup
@@ -474,6 +508,16 @@ Resources:
               - Name: EASIER_EFS_FILE_SYSTEM_ID
                 Value: !Ref EfsFileSystemId
               - !Ref AWS::NoValue
+            - !If
+              - EnableContainerRuntime
+              - Name: EASIER_CONTAINER_SLEEP
+                Value: !Ref ContainerSleep
+              - !Ref AWS::NoValue
+            - !If
+              - EnableContainerRuntime
+              - Name: EASIER_CONTAINER_SLEEP_ALLOWLIST
+                Value: !Ref ContainerSleepAllowlist
+              - !Ref AWS::NoValue
           Secrets: !If
             - HasTaskSecrets
             - - !If
@@ -509,7 +553,7 @@ Resources:
       DeploymentConfiguration:
         DeploymentCircuitBreaker:
           Enable: true
-          Rollback: true
+          Rollback: !If [CircuitBreakerRollbackEnabled, true, false]
       NetworkConfiguration:
         AwsvpcConfiguration:
           AssignPublicIp: ENABLED

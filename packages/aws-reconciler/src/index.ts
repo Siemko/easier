@@ -32,10 +32,12 @@ import { Context, Data, Effect, Layer } from "effect";
 import type { DatabaseEngine, RuntimeTier } from "@easier/schema";
 import {
   describeEcsServiceWith,
+  describeTasksWith,
   ensureAccessPointWith,
   ensureDiscoveryServiceWith,
   ensureEcsServiceWith,
   ensureTaskRoleWith,
+  getInstancesHealthWith,
   listServiceTasksWith,
   registerTaskDefinitionWith,
   stopTaskWith,
@@ -250,6 +252,11 @@ export interface AwsReconcilerService {
     input: WithEnv<EnsureDiscoveryServiceInput>,
   ) => Effect.Effect<{ readonly serviceArn: string }, ReconcileError | StsAssumeRoleError>;
 
+  /** Cloud Map's health of the app's instances, by instance id (= ECS task id). */
+  readonly getAppDiscoveryHealth: (
+    input: WithEnv<{ readonly serviceArn: string }>,
+  ) => Effect.Effect<Readonly<Record<string, string>>, ReconcileError | StsAssumeRoleError>;
+
   readonly registerAppTaskDefinition: (
     input: WithEnv<{ readonly spec: AppTaskDefinitionSpec; readonly beforeMutation?: () => Promise<void> }>,
   ) => Effect.Effect<{ readonly taskDefinitionArn: string }, ReconcileError | StsAssumeRoleError>;
@@ -272,6 +279,14 @@ export interface AwsReconcilerService {
   readonly listAppEcsTasks: (
     input: EcsServiceRef,
   ) => Effect.Effect<readonly TaskObservation[], ReconcileError | StsAssumeRoleError>;
+
+  /** Tasks of the cluster by ARN (e.g. the IAP's, for its membership); `missing` are those ECS no longer knows. */
+  readonly describeEcsTasks: (
+    input: WithEnv<{ readonly cluster: string; readonly taskArns: readonly string[] }>,
+  ) => Effect.Effect<
+    { readonly tasks: readonly TaskObservation[]; readonly missing: readonly string[] },
+    ReconcileError | StsAssumeRoleError
+  >;
 
   readonly stopAppEcsTask: (
     input: WithEnv<{
@@ -883,6 +898,8 @@ export const AwsReconcilerLive = Layer.succeed(AwsReconciler, {
   ensureAppTaskRole: (input) => awsCall(input.appId, () => ensureTaskRoleWith(envClients(input.env).iam, input)),
   ensureAppDiscoveryService: (input) =>
     awsCall(input.appId, () => ensureDiscoveryServiceWith(envClients(input.env).sd, input)),
+  getAppDiscoveryHealth: (input) =>
+    awsCall(input.serviceArn, () => getInstancesHealthWith(envClients(input.env).sd, input)),
   registerAppTaskDefinition: (input) =>
     awsCall(input.spec.appId, () =>
       registerTaskDefinitionWith(envClients(input.env).ecs, input.spec, input.beforeMutation),
@@ -893,6 +910,7 @@ export const AwsReconcilerLive = Layer.succeed(AwsReconciler, {
   describeAppEcsService: (input) =>
     awsCall(input.serviceName, () => describeEcsServiceWith(envClients(input.env).ecs, input)),
   listAppEcsTasks: (input) => awsCall(input.serviceName, () => listServiceTasksWith(envClients(input.env).ecs, input)),
+  describeEcsTasks: (input) => awsCall(input.cluster, () => describeTasksWith(envClients(input.env).ecs, input)),
   stopAppEcsTask: (input) => awsCall(input.taskArn, () => stopTaskWith(envClients(input.env).ecs, input)),
 });
 
@@ -938,6 +956,7 @@ export const AwsReconcilerStubLive = Layer.succeed(AwsReconciler, {
     Effect.succeed({
       serviceArn: `arn:aws:servicediscovery:${input.env.region}:${input.env.accountId}:service/srv-stub`,
     }),
+  getAppDiscoveryHealth: () => Effect.succeed({}),
   registerAppTaskDefinition: (input) =>
     Effect.succeed({
       taskDefinitionArn: `arn:aws:ecs:${input.env.region}:${input.env.accountId}:task-definition/${input.spec.family}:1`,
@@ -949,5 +968,6 @@ export const AwsReconcilerStubLive = Layer.succeed(AwsReconciler, {
   updateAppEcsService: () => Effect.succeed({ deploymentId: "ecs-svc/stub" }),
   describeAppEcsService: () => Effect.succeed(null),
   listAppEcsTasks: () => Effect.succeed([]),
+  describeEcsTasks: (input) => Effect.succeed({ tasks: [], missing: [...input.taskArns] }),
   stopAppEcsTask: () => Effect.void,
 });

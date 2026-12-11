@@ -34,7 +34,7 @@ describe.skipIf(!databaseUrl)("ControlPlaneStore on Postgres", () => {
       const { app } = await store.apps.createOrGet(alice, "pg-app");
       expect(app.env_id).toBe("pg-env");
 
-      const code = await store.sessions.createAuthCode(app.id, alice.id);
+      const code = await store.sessions.createAuthCode(app.id, alice.id, alice.session_ver);
       const consumed = await Promise.all([
         store.sessions.consumeAuthCode(code, app.id),
         store.sessions.consumeAuthCode(code, app.id),

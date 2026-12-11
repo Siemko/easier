@@ -25,6 +25,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Siemko/easier/services/iap/internal/activity"
 	iapcrypto "github.com/Siemko/easier/services/iap/internal/crypto"
 	"github.com/Siemko/easier/services/iap/internal/docs"
 	iapruntime "github.com/Siemko/easier/services/iap/internal/runtime"
@@ -47,6 +48,8 @@ type Config struct {
 	AllowLocalRuntime bool
 	AllowPrivateProxy bool
 	HTTPClient        *http.Client
+	// Activity counts requests to container apps for the control plane's sleep decisions (nil: not tracked).
+	Activity *activity.Tracker
 }
 
 // StripUntrustedEasierHeaders removes any client-supplied X-Easier-* or X_Easier_* headers
@@ -67,6 +70,8 @@ type Server struct {
 	runtime            *iapruntime.Manager
 	connectorTransport *http.Transport
 	containers         *containerPools
+	// Asks the control plane to wake sleeping container apps (nil without a control plane).
+	waker *waker
 }
 
 // NewServer builds the IAP handler. An empty CronSecret or ConnectorSecret
@@ -83,7 +88,7 @@ func NewServer(cfg Config, store *state.Store, keyring *iapcrypto.Keyring) *Serv
 	if cfg.Secrets == nil {
 		cfg.Secrets = docs.NewFileSource(cfg.StorageDir)
 	}
-	return &Server{
+	srv := &Server{
 		cfg:                cfg,
 		store:              store,
 		keyring:            keyring,
@@ -91,6 +96,10 @@ func NewServer(cfg Config, store *state.Store, keyring *iapcrypto.Keyring) *Serv
 		connectorTransport: newConnectorTransport(cfg.AllowPrivateProxy),
 		containers:         newContainerPools(),
 	}
+	if cfg.ControlPlaneURL != "" && cfg.ControlPlaneURL != "none" {
+		srv.waker = newWaker(cfg.ControlPlaneURL, cfg.EnvID, cfg.DataPlaneToken)
+	}
+	return srv
 }
 
 // Close stops all locally managed app processes and releases idle upstream
@@ -209,7 +218,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r.Header.Set("X-Easier-App-Id", route.AppID)
 		r.Header.Set("X-Easier-Actor-Type", "cron")
 		r.Header.Set("X-Easier-Cron-Name", cronRule.Name)
-		s.dispatchApp(w, r, route)
+		s.dispatchApp(w, r, route, activity.Cron, true)
 		return
 	}
 
@@ -225,7 +234,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		r.Header.Set("X-Easier-App-Id", route.AppID)
 		r.Header.Set("X-Easier-Actor-Type", "webhook")
-		s.dispatchApp(w, r, route)
+		s.dispatchApp(w, r, route, activity.Webhook, true)
 		return
 	}
 
@@ -303,12 +312,20 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.dispatchApp(w, r, route)
+	s.dispatchApp(w, r, route, activity.ClassOf(r), authedValid)
 }
 
-func (s *Server) dispatchApp(w http.ResponseWriter, r *http.Request, route state.RouteRecord) {
+// dispatchApp serves a request that passed the IAP's checks; authenticated: with a session, a verified webhook
+// signature or a signed cron (not an anonymous visitor of a public app).
+func (s *Server) dispatchApp(w http.ResponseWriter, r *http.Request, route state.RouteRecord, class activity.Class, authenticated bool) {
 	if route.RuntimeTier == "container" {
-		s.dispatchContainer(w, r, route)
+		// A request to a sleeping app never reaches it: an accepted wake counts as its request (the control plane
+		// records it), a refused one doesn't.
+		asleep := route.ContainerState == "asleep" || route.ContainerState == "waking"
+		if s.cfg.Activity != nil && !asleep && !strings.HasPrefix(path.Clean("/"+r.URL.Path), "/__easier/") {
+			defer s.cfg.Activity.Begin(route.AppID, class, authenticated)()
+		}
+		s.dispatchContainer(w, r, route, class, authenticated)
 		return
 	}
 	if route.LambdaArn != "" && s.cfg.LambdaClient != nil {
@@ -647,6 +664,10 @@ func (s *Server) proxyDynamicRelease(w http.ResponseWriter, r *http.Request, rou
 
 	target, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", port))
 	rp := httputil.NewSingleHostReverseProxy(target)
+	rp.ModifyResponse = func(res *http.Response) error {
+		res.Header.Del(undeliveredHeader) // only the IAP says a request wasn't delivered
+		return nil
+	}
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")

@@ -12,6 +12,7 @@ import { CreateAccessPointCommand, DescribeAccessPointsCommand } from "@aws-sdk/
 import { CreateRoleCommand, GetRoleCommand, PutRolePolicyCommand, type Role } from "@aws-sdk/client-iam";
 import {
   CreateServiceCommand as CreateDiscoveryServiceCommand,
+  GetInstancesHealthStatusCommand,
   GetServiceCommand,
 } from "@aws-sdk/client-servicediscovery";
 
@@ -239,6 +240,25 @@ export async function ensureDiscoveryServiceWith(
   return { serviceArn: service.Arn };
 }
 
+/**
+ * Cloud Map's health of the service's instances, by instance id (ECS registers each task under its task id): HEALTHY,
+ * UNHEALTHY or UNKNOWN. Instances not (or no longer) registered are absent.
+ */
+export async function getInstancesHealthWith(
+  sd: AwsApi,
+  input: { readonly serviceArn: string },
+): Promise<Record<string, string>> {
+  const serviceId = input.serviceArn.slice(input.serviceArn.lastIndexOf("/") + 1);
+  const status: Record<string, string> = {};
+  let nextToken: string | undefined;
+  do {
+    const res = await sd.send(new GetInstancesHealthStatusCommand({ ServiceId: serviceId, NextToken: nextToken }));
+    Object.assign(status, res.Status ?? {});
+    nextToken = res.NextToken;
+  } while (nextToken);
+  return status;
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Task definition: the app container behind the proxy sidecar, with the app's data on its access point at /data.
 
@@ -328,7 +348,8 @@ export function appTaskDefinitionInput(spec: AppTaskDefinitionSpec): RegisterTas
         mountPoints: [{ sourceVolume: "data", containerPath: "/data", readOnly: false }],
         healthCheck: {
           command: ["CMD", "/opt/easier/runtime-shim", "healthcheck"],
-          interval: 10,
+          // ECS's minimum (like the sidecar's): a start completes on the first passing check.
+          interval: 5,
           timeout: 5,
           retries: 3,
           startPeriod: 180,
@@ -519,6 +540,8 @@ export interface TaskObservation {
   readonly stoppedReason: string;
   /** The service deployment that started the task (`ecs-svc/...`). */
   readonly startedBy: string;
+  /** `service:<name>` for a service's task. */
+  readonly group: string;
   readonly createdAt: number;
   readonly stoppedAt: number;
   readonly containers: readonly {
@@ -540,6 +563,7 @@ function mapTask(t: any): TaskObservation {
     stopCode: t.stopCode ?? "",
     stoppedReason: t.stoppedReason ?? "",
     startedBy: t.startedBy ?? "",
+    group: t.group ?? "",
     createdAt: t.createdAt ? new Date(t.createdAt).getTime() : 0,
     stoppedAt: t.stoppedAt ? new Date(t.stoppedAt).getTime() : 0,
     containers: (t.containers ?? []).map((c: any) => ({
@@ -578,6 +602,29 @@ export async function listServiceTasksWith(
     for (const t of res.tasks ?? []) tasks.push(mapTask(t));
   }
   return tasks;
+}
+
+/**
+ * Looks tasks up by ARN: those ECS describes, and those it reports `MISSING` (stopped long enough ago that it forgot
+ * them, or never existed). Any other failure throws: the answer is inconclusive.
+ */
+export async function describeTasksWith(
+  ecs: AwsApi,
+  input: { readonly cluster: string; readonly taskArns: readonly string[] },
+): Promise<{ readonly tasks: readonly TaskObservation[]; readonly missing: readonly string[] }> {
+  const tasks: TaskObservation[] = [];
+  const missing: string[] = [];
+  for (let i = 0; i < input.taskArns.length; i += 100) {
+    const res = await ecs.send(
+      new DescribeTasksCommand({ cluster: input.cluster, tasks: input.taskArns.slice(i, i + 100) }),
+    );
+    for (const t of res.tasks ?? []) tasks.push(mapTask(t));
+    for (const f of res.failures ?? []) {
+      if (f.reason !== "MISSING") throw new Error(`DescribeTasks failed for ${f.arn}: ${f.reason} ${f.detail ?? ""}`);
+      missing.push(String(f.arn ?? ""));
+    }
+  }
+  return { tasks, missing };
 }
 
 export async function stopTaskWith(

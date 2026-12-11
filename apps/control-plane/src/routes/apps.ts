@@ -1,3 +1,4 @@
+import { idleWindow, sleepDecision, type ContainerSleepMode } from "../container-sleep.ts";
 import { optionalString, readJson } from "../http/body.ts";
 import type { AppContext, AppRouter } from "../http/context.ts";
 import { jsonResponse } from "../http/respond.ts";
@@ -11,6 +12,7 @@ function containerRuntimeStatus(
   row: ContainerServiceRecord,
   releases: readonly ReleaseRecord[],
   canEdit: boolean,
+  sleep: { readonly mode: ContainerSleepMode; readonly now: number },
 ): Record<string, unknown> {
   const serving = releases.find((r) => r.id === row.serving_release_id);
   let diagnostics: unknown = null;
@@ -29,6 +31,32 @@ function containerRuntimeStatus(
     log_tail: canEdit ? row.log_tail || null : null,
     serving_release: serving ? { id: serving.id, seq_num: Number(serving.seq_num) } : null,
     maintenance_hold: row.maintenance_hold === 1,
+    sleep: canEdit && sleep.mode !== "disabled" ? sleepStatus(row, sleep.mode, sleep.now) : null,
+    // Wakes are refused until then after a failed wake (an editor's deploy, rollback or resume ends it).
+    wake_failed_until:
+      canEdit && row.wake_failed_until > sleep.now ? new Date(row.wake_failed_until).toISOString() : null,
+  };
+}
+
+/**
+ * When the app would sleep (shadow mode: nothing is stopped yet) and what keeps it awake. `sleeps_in_s` is shown
+ * while only the idle window (or the confirmation) stands in the way.
+ */
+function sleepStatus(row: ContainerServiceRecord, mode: ContainerSleepMode, now: number): Record<string, unknown> {
+  const decision = sleepDecision(row);
+  const { dueAt, windowMs } = idleWindow(row);
+  const timed = decision === "recent_request" || decision === "confirming";
+  return {
+    mode,
+    decision,
+    blocked_by: row.sleep_blocked_by || null,
+    sleeps_in_s: timed ? Math.max(0, Math.ceil((dueAt - now) / 1000)) : null,
+    idle_window_min: windowMs / 60_000,
+    asleep_since: row.slept_at ? new Date(row.slept_at).toISOString() : null,
+    last_request_at: row.last_request_at ? new Date(row.last_request_at).toISOString() : null,
+    last_authenticated_request_at: row.last_authenticated_request_at
+      ? new Date(row.last_authenticated_request_at).toISOString()
+      : null,
   };
 }
 
@@ -77,11 +105,30 @@ export function registerAppRoutes(router: AppRouter, ctx: AppContext): void {
             }
           : null,
       // SQLite apps on ECS: what the app's task is doing (null for apps that never ran in a container).
-      runtime: container ? containerRuntimeStatus(container, releases, canEdit) : null,
+      runtime: container
+        ? containerRuntimeStatus(container, releases, canEdit, {
+            mode: ctx.containerRuntime?.sleep.modeFor(app.owner_email) ?? "disabled",
+            now: ctx.containerRuntime?.now() ?? Date.now(),
+          })
+        : null,
       env_schema: store.appConfig.envSchemaSummary(app),
       webhooks: manifest.webhooks ?? [],
       crons: manifest.crons ?? [],
     });
+  });
+
+  // Always on (§6.2): the owner keeps a container app awake; it holds one of their capacity slots (409 when none is
+  // free). Never set from the manifest.
+  router.put("/v1/apps/:id/always-on", "session", async ({ req, params, session }) => {
+    if (session.actorType === "agent") return jsonResponse({ error: "agents_cannot_set_always_on" }, 403);
+    const app = await ctx.loadApp(params["id"]!, session, "view");
+    if (app instanceof Response) return app;
+    if (app.owner_user_id !== session.user.id) return jsonResponse({ error: "only_owner_can_set_always_on" }, 403);
+    const body = await readJson<{ always_on: boolean }>(req);
+    if (typeof body?.always_on !== "boolean") return jsonResponse({ error: "always_on (boolean) required" }, 400);
+    if (!ctx.containerRuntime) return jsonResponse({ error: "not_a_container_app" }, 409);
+    const updated = await ctx.containerRuntime.setAlwaysOn(app, body.always_on, session.user);
+    return jsonResponse({ app: ctx.appView(updated) });
   });
 
   // Owner kill switch: rename, quarantine, resume & delete

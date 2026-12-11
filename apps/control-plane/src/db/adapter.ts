@@ -47,6 +47,29 @@ class TransactionScope {
   }
 }
 
+const SQLITE_BUSY_TIMEOUT_MS = 5_000;
+
+export function isSqliteBusy(err: unknown): boolean {
+  const code = (err as { code?: unknown } | null)?.code;
+  return code === "SQLITE_BUSY" || /database is locked/i.test(String(err));
+}
+
+/**
+ * Runs `fn` (startup work such as migrations), retrying a bounded number of times while another process keeps a
+ * SQLite database busy beyond the busy timeout. Other adapters and other errors fail at once.
+ */
+export async function retryWhileSqliteBusy<T>(db: DbAdapter, fn: () => Promise<T>, attempts = 5): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (db.kind !== "sqlite" || !isSqliteBusy(err) || attempt >= attempts) throw err;
+      console.warn(`[db] the SQLite database is busy (another process?); retrying (${attempt}/${attempts})`);
+      await Bun.sleep(250 * attempt);
+    }
+  }
+}
+
 export class SqliteAdapter implements DbAdapter {
   readonly kind = "sqlite" as const;
   readonly raw: Database;
@@ -63,6 +86,9 @@ export class SqliteAdapter implements DbAdapter {
     }
     this.raw = new Database(dbPath);
     this.raw.exec("PRAGMA foreign_keys = ON;");
+    // Another process on the same file (a second control plane, an ops script) holding the lock: wait (bounded)
+    // instead of failing at once with SQLITE_BUSY.
+    this.raw.exec(`PRAGMA busy_timeout = ${SQLITE_BUSY_TIMEOUT_MS};`);
   }
 
   private readonly direct: DbQueries = {

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import pkg from "../package.json" with { type: "json" };
@@ -346,5 +346,71 @@ describe("@easier/cli", () => {
 
   test("toPlainText keeps newlines and tabs but drops escape sequences and control characters", () => {
     expect(toPlainText("a\x1b[1;32mb\x1b[0m\tc\nd\x1bPe\x9bf\x1b]8;;http://x\x1b\\g")).toBe("ab\tc\ndefg");
+  });
+
+  test("logout revokes the token, logout --all signs out everywhere, and a 401 says why", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "easier-cli-logout-"));
+    const calls: Array<{ url: string; body?: string }> = [];
+    const cfg = (fetchImpl: typeof fetch) => ({ apiUrl: "https://cp.example.test", configDir: dir, fetchImpl });
+    try {
+      const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        calls.push({ url, body: typeof init?.body === "string" ? init.body : undefined });
+        if (url.endsWith("/v1/me")) return Response.json({ user: { email: "alice@acme.com" }, actor_type: "human" });
+        if (url.endsWith("/v1/apps")) {
+          return Response.json(
+            {
+              error: "token_expired",
+              message: "This CLI token expired. Create a new one in the dashboard and run `easier login --token <token>`.",
+            },
+            { status: 401 },
+          );
+        }
+        if (url.endsWith("/v1/auth/logout-all")) return Response.json({ ok: true, revoked: 3, session_ver: 2 });
+        if (url.endsWith("/v1/auth/tokens")) {
+          return Response.json({
+            tokens: [
+              { prefix: "eas_1a2b3c4d", kind: "cli", expires_at: "2027-03-01T00:00:00.000Z", last_used_at: null },
+              { prefix: "eas_99aa88bb", kind: "agent", expires_at: "2027-12-01T00:00:00.000Z", last_used_at: "2026-12-10T08:00:00.000Z" },
+            ],
+          });
+        }
+        if (url.endsWith("/v1/auth/logout")) return Response.json({ ok: true });
+        throw new Error(`Unexpected network call: ${url}`);
+      }) as typeof fetch;
+      const creds = join(dir, "credentials.json");
+
+      expect((await runCli(["login", "--token", "eas_cli"], cfg(mockFetch))).exitCode).toBe(0);
+      const expired = await runCli(["apps"], cfg(mockFetch));
+      expect(expired.exitCode).toBe(1);
+      expect(expired.output).toContain("This CLI token expired");
+      expect(expired.output.match(/easier login/g)).toHaveLength(1);
+
+      const listed = await runCli(["tokens", "list"], cfg(mockFetch));
+      expect(listed.exitCode).toBe(0);
+      expect(listed.output.split("\n")).toEqual([
+        "PREFIX         KIND     EXPIRES    LAST USED",
+        "eas_1a2b3c4d…  cli      2027-03-01 -",
+        "eas_99aa88bb…  agent    2027-12-01 2026-12-10",
+      ]);
+
+      const all = await runCli(["logout", "--all"], cfg(mockFetch));
+      expect(all.exitCode).toBe(0);
+      expect(all.output).toContain("Signed out everywhere");
+      expect(calls.at(-1)).toEqual({
+        url: "https://cp.example.test/v1/auth/logout-all",
+        body: JSON.stringify({ agent_tokens: false }),
+      });
+      expect(existsSync(creds)).toBe(false);
+
+      expect((await runCli(["login", "--token", "eas_cli"], cfg(mockFetch))).exitCode).toBe(0);
+      const out = await runCli(["logout"], cfg(mockFetch));
+      expect(out).toEqual({ exitCode: 0, output: "Signed out alice@acme.com (token revoked)" });
+      expect(calls.at(-1)?.url).toBe("https://cp.example.test/v1/auth/logout");
+      expect(existsSync(creds)).toBe(false);
+      expect(await runCli(["logout"], cfg(mockFetch))).toEqual({ exitCode: 0, output: "Not signed in." });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

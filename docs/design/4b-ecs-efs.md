@@ -1,7 +1,10 @@
-# 4b — SQLite apps on ECS Fargate with EFS (design, rev 4)
+# 4b — SQLite apps on ECS Fargate with EFS (design, rev 7, approved)
 
-Status: revised after design review round 3 (protocol fixes). **Approved scope: 4b.1.** §6 (4b.2) is to be re-reviewed before
-implementation.
+Status: **4b.1 shipped** (cp-v0.1.24, live for everyone). §6 rev 7 (4b.2, sleep and wake) is approved, with the
+final review notes folded in. The cold-start part is live (cp-v0.1.26), as is rollout step 1 (shadow, cp-v0.1.29);
+steps 2–4 are implemented (§6.11 "As built"), and `ContainerSleep=enabled` is flipped separately.
+§§1–5 and §7–§12 still describe 4b.1 as approved in rev 4; the code and README are authoritative where review rounds
+changed details (e.g. the two-step start, §6.1).
 
 Server releases that use SQLite (today 422 `persistent_storage_unavailable` in lambda mode) run as one ECS Fargate
 task per app, with the app's data on EFS. Static → S3 and stateless → Lambda are unchanged.
@@ -9,13 +12,15 @@ task per app, with the app's data on EFS. Static → S3 and stateless → Lambda
 **User decisions** (final):
 - tasks run in public subnets with a public IP, with ingress only from the IAP;
 - one cold start of downtime on deploy, rollback and config change is acceptable;
-- the idle sleep window is 60 minutes [4b.2];
+- the idle sleep window is 60 minutes [4b.2]; crons wake the app; owners can mark an app always on; full caps answer
+  409 at once (no queue);
 - caps: 25 per environment, 3 per owner.
 
 **Phases**:
 - **4b.1 — always on.** `desiredCount = 1` while the app is active; capacity reserved before the first boot and on
   resume; an "updating" / "restarting" 503 page while the app is down. Shippable on its own.
-- **4b.2 — sleep and wake** (§6). Everything marked [4b.2] is out of 4b.1.
+- **4b.2 — sleep and wake** (§6, rev 7): faster starts first; then sleep after 60 minutes idle (10 after an op-only
+  start), wake on request; caps count awake apps; owners can keep an app always on.
 
 **Reused from 4a** (only where the semantics match):
 - the deploy request (202) and the `release_builds` state machine;
@@ -331,21 +336,524 @@ IAP connection):
    drill.
 4. Delete the ops access point, clear the hold, verify the app.
 
-## 6. [4b.2] Sleep and wake — to be re-reviewed before implementation
+## 6. [4b.2] Sleep and wake (rev 7, approved)
 
-This rev-2 design stands as the starting point:
-- versioned, transactional intent (a newer wake beats an in-flight sleep);
-- full activity maps including open connections, from every recently seen IAP, with a CP startup grace; missing
-  reports never prove idleness;
-- wake only after IAP authentication and authorisation, rate-limited, answering `starting | running | refused | failed`;
-- browser starting page that turns into an error after 3 minutes; API holds up to 30 s; caps on concurrent holds;
-  "temporarily unavailable" when the CP is down;
-- the 60-minute window;
-- wake cooldowns after failures.
+A container app with no traffic for **60 minutes** sleeps: its task stops and its capacity slot is freed. The next
+request the IAP would serve wakes it. The cold-start part (§6.8) is implemented (`5ab3ef2`, plus the review fixes).
+Rev 7 simplifies sleep: a confirmation by fresh reports replaces rev 6's drain handshake, and no request is held. 4b.1's
+start/stop safety rules are unchanged throughout.
 
-**Note for the re-review**: rev 2 exempted deploys from the awake caps. That conflicts with fixed caps of 25 per
-environment and 3 per owner (GPT), so it must be revisited, together with how 4b.1's reservations (§4) carry over to
-awake/asleep.
+### 6.1 What 4b.1 provides (as built, plus the cold-start changes)
+
+- **One op at a time** (`container_services`): ops queue in one slot (deploy/rollback/resume latest-wins; config
+  only into an empty slot); `stop` pre-empts; every op bumps `op_gen`, and completion is conditional on it.
+- **Start** = exactly one ECS deployment and one task:
+  1. a start marker, then `UpdateService(td, desired 0, force)`, recording the deployment id;
+  2. once every task of other deployments is down (STOPPED or DEPROVISIONING), `UpdateService(desired 1)`, in the
+     same pass when that already holds.
+
+  A lost answer goes back through confirmed STOPPED; a 4xx is retried 5 times, then fails the start; the start
+  window is 10 minutes. Pending starts are polled every 3 s ± 0.5 s (at most 8 per CP task; others every 5 s).
+- **Completion**: our deployment's task, the only one not down, is RUNNING with desired RUNNING and HEALTHY, **and**
+  Cloud Map answers it as healthy (or ECS calls the deployment COMPLETED). A deployment ECS fails after that is drift:
+  a restore through confirmed STOPPED.
+- **Stop** = desired 0, then confirmed STOPPED (every listed task STOPPED, counts 0); StopTask after 5 minutes. The
+  task stops gracefully: SIGTERM to the app, the sidecar serving until the app exits, `stopTimeout` 30 s.
+- **Drift**: steady re-applies through STOPPED; while starting, read-lag mismatches act after two passes, and a
+  foreign task that is not down blocks the scale-up; while idle, a stale write is undone (checks back off
+  1 → 10 minutes, deleted apps included).
+- **Strays** (§6.8, wake loop): the scale-up also waits, up to 2 minutes, for older ACTIVE deployments to drain.
+  After it, a foreign task whose `app` container never started (container PENDING), and that ECS is stopping or an
+  older deployment launched, is waited out for up to 90 s and within the start's 10-minute ceiling (then the start
+  fails: for a wake, one infrastructure retry, then asleep with a cooldown). Still meant to run after 90 s: back
+  through STOPPED; still stopping: StopTask. Any other foreign task, one whose app ran included (even while ECS
+  replaces it), goes back through confirmed STOPPED, and one that comes to run is drift: single writer stays an
+  orchestration guarantee, the writer lock its defence in depth. The log says when a stray is gone and after how
+  long; the completion log and `app.woke` report the gate and stray waits (`gate_s`, `stray_wait_s`).
+- **Capacity**: reserved atomically before a start (`runtime_capacity` row lock); released at idle after confirmed
+  STOPPED and a 2-minute grace; kept under a maintenance hold.
+
+### 6.2 Capacity, always on, idle windows
+
+- The caps stay **25 per environment and 3 per owner**, and count **awake** apps (task running, starting or stopping:
+  4b.1's `capacity_reserved`). A sleeping app holds no slot.
+- **Every op that needs a task reserves before it starts**: wake, deploy, rollback, resume. No exemptions: a release
+  goes live only once a task served it, and a broken deploy fails for its deployer, not for the next visitor.
+- **Full caps → 409 at once** (`container_capacity_reached`, "too many awake apps: N of 25 in this environment / 3 of
+  yours"), with an `app.capacity_refused` audit event. No queue. A wake gets `refused: capacity` (§6.7).
+- **Anonymous share**: at most **10** of the 25 environment slots may be held by apps woken anonymously (§6.6). The
+  reservation records its trigger; an authenticated request to an anonymously woken app reclassifies it.
+- **Always on** (`apps.always_on`):
+  - set through the API by the **owner only**, never through the manifest;
+  - setting it reserves a slot and wakes the app (409 if no slot is free);
+  - the app never sleeps and counts toward both caps;
+  - turning it off restores the normal sleep rule.
+- **Idle window**: 60 minutes; **10 minutes** when the app was asleep, was started by an op (deploy, rollback,
+  resume) rather than a request, and has had no request since. A request switches it back to 60.
+- **Config and secret changes don't start a sleeping app.** They bump `env_gen`. The API, CLI and MCP tell editors
+  "applied at the next start". The next start registers a fresh revision, and falls back to the last good one if it
+  fails (4b.1 rule).
+
+### 6.3 Ops and route states
+
+- **`sleep`** op: a stop that **never pre-empts**. It is applied only by the confirmation transaction (§6.5), with
+  nothing queued and no hold; `advance()`'s hold check covers `sleep` like the other ops. Eligible phases:
+  - `steady`, with the app `running` or `restarting` (ECS replacing a crashed task);
+  - `failed` (a restore waiting for its retry): the sleep supersedes the retry, and the next request's wake retries.
+- **`wake`** op: a resume.
+  - Queued into an empty slot only; never displaces a deploy, rollback or resume (they start the app anyway).
+  - Fast path: if `serving_task_def_id` is still the active release at the current `env_gen`, it reuses that
+    revision and token (no RegisterTaskDefinition or resource ensures).
+- **Route states**: `asleep` (distinct from `stopped`: a request wakes it) and `waking`. `asleep` is set in the same
+  transaction that applies the sleep.
+- **One guard**: sleep, wake and capacity release all go through the app's `container_services` row (lease plus
+  `op_gen`). So a wake and a sleep, or a release and a reservation, never interleave.
+- **Failed wake**:
+  1. A wake on the serving revision that fails for an **infrastructure** reason (image pull errors,
+     `ResourceInitializationError`, `TaskFailedToStart`, ECS rejections, timeouts) is retried **once** through
+     confirmed STOPPED (a fresh ECS deployment of the same revision). Health-check failures and app exits are not
+     retried: the app itself is broken. A wake on a fresh revision (config changed while asleep) falls back to the
+     last good revision instead, as in 4b.1.
+  2. If that fails too, the op **ends asleep**: the task is stopped; the state is `asleep`, with `last_error` and
+     `wake_failed_until` (5 minutes, doubling up to 30); the slot is released after confirmed STOPPED.
+
+  Requests during the cooldown get the failed page with `Retry-After` until `wake_failed_until` (the page doesn't
+  poll the status endpoint by itself); the first request after it wakes again. An editor's deploy, rollback or resume
+  clears the cooldown.
+
+### 6.4 IAP membership and activity reports
+
+**Membership** (who must report before anything sleeps; it exists only while `ContainerSleep` isn't `disabled`):
+- An IAP **registers** when it connects to the CP's stream, with its ECS task ARN (from the task metadata endpoint
+  `ECS_CONTAINER_METADATA_URI_V4`, sent as `X-Easier-Iap-Task`), before it receives routes or serves anything.
+  - In production the header is **required**: the stream answers 400 without a valid one. The IAP **fails closed**:
+    in production or on ECS, it exits if 5 metadata lookups fail. Only local development streams without (and
+    neither registers nor reports).
+  - **Verified**, because until per-environment data-plane tokens (item 7) the shared token doesn't say which
+    environment an IAP belongs to. **Serving never depends on AWS answering**: only deterministic mismatches and
+    conclusive answers refuse the stream (no routes).
+    - **Deterministic**: the ARN's cluster must be `easier-<env>` of the stream's path, in every mode, and its
+      account the environment's (403). A missing or malformed header in production gets 400.
+    - **Conclusive** "not an IAP task of this environment": `DescribeTasks` shows another service's task (e.g. an
+      app task), a STOPPED task, or `MISSING` (403).
+    - **Inconclusive** (the lookup is denied, throttled or times out): the stream is served, and the IAP registers
+      **unverified**, with the error. An unverified member blocks every sleep of its environment
+      (`sleep_blocked_by = unverified_member`). The CP re-checks it in the background, at most once a minute, until
+      ECS confirms a running task of the IAP service (`service:easier-<env>-iap`: verified), or shows it stopped or
+      not an IAP task (retired).
+
+    Reports and `bye` count only for a member of the same environment (409 `not_registered` otherwise).
+  - A report answered 409 `not_registered` makes the IAP reconnect its stream, which registers it again.
+- It is **retired** only by ECS, a drained `bye`, or an operator:
+  - ECS reports its task STOPPED, no longer knows it (`MISSING`), or shows it isn't an IAP task of the environment.
+    The CP checks members that have been silent for over 2 minutes, and unverified ones, with `DescribeTasks`, at most
+    once a minute each. A lookup that fails (throttling, access denied, a
+    timeout) is **inconclusive**: the member is never retired on it and keeps blocking sleeps (`stale_report`).
+  - A `bye` (graceful shutdown) retires it only when it reports **nothing in flight**. The IAP waits up to 12 s after
+    its HTTP server's `Shutdown` for upgraded connections, which `Shutdown` doesn't wait for. A `bye` with requests
+    still in flight leaves the member (`bye_at` set, blocking sleeps) until ECS reports the task STOPPED.
+  - An operator retires a ghost member with `scripts/ops/iap-retire.ts`: one whose task is gone, but a forgotten task
+    is denied by the tag condition instead of answering `MISSING`. The tool refuses a member that reported in the last
+    2 minutes, and records `iap.member.retired` in the audit log under `env:<env>`.
+- A silent IAP whose task still runs **blocks every sleep** (`sleep_blocked_by = stale_report`). No members, or no
+  fresh reports, never authorize a sleep. Members are never deleted for being silent; retired ones are pruned a day
+  after.
+- **A retired member that still reports** gets 409 `retired`, is logged at warn on both sides every time, and is
+  counted (`retired_reports`, `last_retired_report_at`). Step 3 must treat it as blocking.
+- IAM (data-plane stack): a **separate** env-role statement, `ecs:DescribeTasks` only (no `StopTask`), on
+  `task/easier-<env>/*`, with `ArnEquals ecs:cluster` and `aws:ResourceTag/easier:component = iap`. The app-task
+  statement (`DescribeTasks` + `StopTask`, tag `easier-app-id`) is not widened; an app task it describes fails the
+  group check. The IAP service tags its tasks: `Tags` with `easier:component=iap`, `PropagateTags: SERVICE`,
+  `EnableECSManagedTags: true`, all updated in place. Tasks get the tag when they are replaced, i.e. with the IAP
+  deploy of rollout step 1.
+
+**Reports**: `POST /v1/dataplane/environments/:env/activity` (data-plane token), sent once the stream was accepted,
+then every 60 s, and once more with `bye: true` on graceful shutdown. While sleep is disabled they are acknowledged
+(204) and dropped.
+
+```
+{task_arn, seq, bye, apps: {app_id: {ms_since_last_request, ms_since_last_authenticated_request, in_flight,
+                                     requests: {browser, api, webhook, cron}, first_request: {class, ms_since}}}}
+```
+
+- **Cumulative snapshot**: it lists every app with a request in the last two idle windows (120 minutes) or anything
+  in flight. An absent app means "no request from this IAP in 120 minutes, nothing in flight".
+- `ms_since_last_request` is a duration, so no wall clocks are compared. The CP derives `last_request_at = received
+  − ms` and merges it into `container_services.last_request_at`, which only moves forward.
+- `ms_since_last_authenticated_request` (absent when there was none in the window) covers requests with a session,
+  a verified webhook signature or a signed cron. It feeds `container_services.last_authenticated_request_at`, which
+  the anonymous-slot share (§6.2) needs.
+- `in_flight` counts open requests, including upgraded connections (WebSocket) and streams until they close.
+- `requests` counts requests by class **since the previous report**:
+  - `browser`: GET or HEAD with `Accept: text/html`;
+  - `api`: any other request;
+  - `webhook` and `cron`: those gates.
+
+  `first_request` is the first of them. An undelivered report's counts are carried into the next one. The request
+  that ends a would-be sleep gets its class recorded (`woke_class`).
+- `seq` is monotonic per IAP; the CP rejects a report with `seq` ≤ the stored one.
+- `/__easier/*` paths (the status polls of §6.7 included) are not activity.
+- Storage, both carrying `env_id`: `iap_members` (registration, `last_seq`, `last_report_at`, `bye_at`, retirement,
+  reports after retirement) and `iap_activity`. `iap_activity` keeps one row per app of the member's latest report:
+  last request times, in flight, requests by class, first request. Reports live in the database, so a CP restart
+  loses nothing.
+
+### 6.5 Sleep rule and confirmation
+
+**Sleep rule** (all of):
+- the app is active, not `always_on`, in an eligible phase (§6.3), with nothing queued and no hold;
+- every member has a report from the last 2 minutes, and none reports `in_flight > 0` for the app;
+- `max(last_request_at, op completion) ≤ now − window` (60 or 10 minutes, §6.2). For a failed or restarting app,
+  "op completion" is its last state change.
+
+**Confirmation** instead of a handshake:
+1. The rule holds on a pass → record `sleep_check_at = now`. The route stays `running`; nothing is sent to the IAPs.
+2. On a later pass, the rule must hold **again, on a report received after `sleep_check_at` from every member**, each
+   with `in_flight = 0` and no newer request. Any failure clears `sleep_check_at`. This takes one report cycle (≤ ~60
+   s).
+3. **Apply**, in one transaction that re-checks the rule: op `sleep` with desired 0, route state `asleep` (route event
+   to the IAPs). The 4b.1 stop path then sends `desired=0`, but waits **~5 s** after that transaction commits, so the
+   IAPs have the `asleep` route before the task starts stopping.
+
+**Accepted residual**: a request that arrives between a member's confirming report and the stop may be interrupted.
+That window is at most one report interval plus the route event's propagation, and comes after 60 (or 10) minutes
+without a single request. Requests already in flight at the stop get the graceful 4b.1 stop: SIGTERM, the sidecar
+serving until the app exits, 30 s `stopTimeout`. Once the route says `asleep`, a new request is a wake, queued behind
+the stop (one cold start).
+
+When the CP is down, nothing sleeps.
+
+### 6.6 Wake protocol
+
+1. **Who can wake.** The IAP wakes an app only after its normal checks pass: a session with a role on the app, a
+   public app, a webhook whose signature verifies, or a signed cron. Requests that would be redirected to sign-in or
+   refused never wake. Crons wake the app like any request (user decision), so an hourly cron keeps it awake.
+2. **IAP → CP**: `POST /v1/dataplane/apps/:id/wake` (data-plane token), with `anonymous` and the client address key.
+   At most one call per app per 10 s, and 10 per second overall, per IAP.
+3. **Anonymous wakes** (a public app woken without a session; webhooks and signed crons count as authenticated). The
+   CP enforces, across IAPs:
+   - per app: ~6 per hour;
+   - per client: ~3 per hour across apps. The client is the rightmost `X-Forwarded-For` entry (the one the ALB
+     appended); IPv6 addresses are grouped by /64;
+   - per environment: ~300 per hour (backstop);
+   - at most 10 environment slots held by anonymously woken apps (§6.2).
+
+   A refusal is a 503 with `Retry-After`, plus an `app.wake_refused` audit event for the owner (at most 1 per hour
+   per app). The per-client and per-app counters live in a database table (shared by CP tasks), not in memory. A
+   refused wake doesn't move `last_request_at`. Documented consequence: an anonymous visitor can hold one of the
+   owner's 3 slots for up to the idle window, so the owner's own deploy elsewhere may get the 409.
+4. **CP**, in one transaction:
+   - check the app is active, not quarantined, not held, and past `wake_failed_until`;
+   - check the anonymous limits;
+   - clear `sleep_check_at` (a pending confirmation is dropped);
+   - reserve capacity;
+   - queue the `wake`, coalescing with one already queued or running.
+
+   It answers `{state: starting | running | refused | failed, reason, retry_after}`. The IAP caches a `refused` or
+   `failed` answer per app until its `retry_after`, so requests meanwhile get the page without calling the CP.
+5. **Compatibility**: the IAP is deployed before the CP. The wake endpoint also works with sleep disabled: it answers
+   `running` for an awake app.
+6. **Operator tooling**: `container-wake.ts` (`--all`, or `--app <id>`) wakes apps, e.g. before disabling sleep. It is
+   separate from `container-hold.ts`.
+7. **CP unreachable**: no wakes. A request for a sleeping app gets 503 "temporarily unavailable" with
+   `Retry-After: 30`. Awake apps keep working from the IAP's snapshot.
+
+### 6.7 What the user sees: no holds in the first cut
+
+Holding requests is unsafe as designed so far: identity assertions expire after 60 s
+(`services/iap/internal/crypto/cookie.go:127`), and cron signatures are valid for ±60 s. So no request waits for a
+wake:
+- **Browser requests** (`Accept: text/html`, any method): a "Starting <app>…" page at once.
+  - The page polls `/__easier/status` every 3 s. The status endpoint is authenticated like the app, can request a
+    wake when the app is asleep (subject to §6.6), and is not activity.
+  - It says a start usually takes about two minutes; after 4 minutes, "taking longer than usual". It ends in the
+    app or in the failed page.
+- **Everything else**: 503 `{"error":"app_starting"}` with `Retry-After: 15` at once, while the wake proceeds.
+- **`X-Easier-Undelivered: 1`** marks every IAP-generated response for a request that never reached the app:
+  `app_starting`, the sidecar-marker 503, the dial-failure page, the capacity and failed pages.
+  - WebSocket upgrades: 503 `Retry-After: 10`.
+  - Webhooks: 503 `Retry-After: 30`. Senders that retry succeed later. For senders that don't (e.g. GitHub needs a
+    manual redelivery), the docs recommend `always_on`; webhook bodies are not queued.
+- **Capacity or anonymous refusal**: "<app> can't start right now", with `Retry-After: 60`.
+- **Manual "Run Now"** (a POST):
+  1. the CP wakes the app itself (the editor's session authorizes it);
+  2. it waits until the route is `running`;
+  3. it mints the cron signature (only now: signatures are valid for ±60 s) and POSTs. It retries only on a response
+     with `X-Easier-Undelivered: 1`, within the bound.
+
+  The whole call is bounded at 120 s (CP ALB idle timeout 130 s). If the app isn't running by then, the answer is 504
+  `app_starting`: "The app didn't start in time; nothing ran. Try again." The IAP ALB idle timeout stays at 60 s.
+- **Signed crons from a future scheduler** must use the same wake → wait → POST sequence. Today only "Run Now" signs
+  cron requests.
+
+**Holds, a later option** (not in 4b.2). Only GET, HEAD and OPTIONS would be held, with these constraints:
+- the handler re-runs on release, so authentication, quarantine, ACL and identity headers are evaluated fresh;
+- the cron signature header is saved before it is stripped;
+- a request either times out or is forwarded, never both;
+- the IAP ALB idle timeout goes to 120 s.
+
+### 6.8 Cold start (implemented)
+
+**Measured** at 2 s resolution (release #35). t0 is when the measuring script saw desired 1, about 10 s after the CP's
+`UpdateService` call at 19:51:49Z:
+
+| Step | t0 + |
+| --- | --- |
+| task PROVISIONING | 42 s |
+| PENDING | 51 s |
+| containers RUNNING (pull ~16 s) | 67 s |
+| task RUNNING | 75 s |
+| task HEALTHY | 87 s |
+| Cloud Map `discover-instances --health-status HEALTHY` returns it | 111 s |
+| deployment COMPLETED | 203 s |
+| CP marks the app running | 207 s |
+| first 200 through the IAP | 209 s |
+
+**Root cause of the 42 s** (CloudTrail, service events, CP log):
+- One second after the scale-up, ECS started a task of the **previous** deployment (`…520584`, td :14). That
+  deployment was at desired 0, running 0, pending 0, and was ACTIVE.
+- ECS stopped that task as pending 9 s later.
+- With `maximumPercent = 100`, ours was created only once the stray had deprovisioned: 52 s after the call.
+- In the other 8 two-step starts of the day, our task was created 1–10 s after the scale-up.
+- The CP saw the stray once ("drift seen once"); by the next pass it was down, so it did the right thing.
+
+**Creating the deployment directly at desired 1 wouldn't help**:
+- The first canary's one-call starts (15:43–16:11Z) produced strays from older deployments that were also at 0/0/0.
+- Strays came from ACTIVE older deployments in both modes: about 1 in 9 two-step starts, and most one-call starts.
+
+So the two-step start stays. No sandbox experiment: the canary logs how long older deployments stay ACTIVE (their
+ACTIVE → INACTIVE timing) and how often a stray appears.
+
+**Implemented** (`5ab3ef2`, plus the review fixes):
+
+| Change | Effect |
+| --- | --- |
+| Completion when our task (the only one not down; RUNNING, desired RUNNING, HEALTHY) is HEALTHY in Cloud Map `GetInstancesHealthStatus` (COMPLETED still completes; a FAILED after completion restores through STOPPED; failed reads logged on the 1st and every 20th) | ~90–110 s |
+| App health check interval 10 → 5 s | ~0–5 s |
+| Scale in the same pass as the deployment's creation; 3 s ± 0.5 s polling, at most 8 starts at once per CP task | ~5–8 s |
+| Wake fast path (§6.3; with the wake op) | ~2–5 s |
+
+The sidecar's interval stays at 5 s, ECS's minimum (2 s is invalid), and its `dependsOn: HEALTHY` stays.
+
+**Expected wake**: about **75–90 s** from the request to the first response, most of it:
+- ECS placement and ENI, ~15–20 s;
+- image pull, ~16–21 s;
+- containers and first health check, ~15–20 s;
+- Cloud Map propagation, ~10–25 s.
+
+A stray from an older deployment adds ~45 s. Gate for enabling sleep: canary p50 ≤ 90 s, p95 ≤ 150 s.
+
+**Live** (cp-v0.1.26): first 200 through the IAP at **+108 s** after the scale-up (was +209 s); the CP completed on
+"healthy in Cloud Map" at +106 s. The task appeared as PROVISIONING at +42 s again (t0: the PRIMARY deployment seen
+at desired 1), so ECS's reaction to the scale-up is now the largest single step; the 4b.2 canary logs it per start.
+
+**Wake loop** (canary of cp-v0.1.31, `easier-smoke`, 00:43–00:49Z; CloudTrail, service events, DescribeTasks):
+- A wake reuses the serving revision: a forced deployment of :17 at desired 0, then the scale to 1 at once. The
+  predecessor (the deployment scaled to 0 at sleep) had just turned ACTIVE.
+- Every scale-up went to the predecessor: ECS gave the ACTIVE deployment desired 1 / pending 1, ours stayed at 0/0/0.
+  Its task (same :17, `startedBy` the predecessor) appeared ~10 s after the scale-up and never pulled its image.
+- The CP saw it on two passes (desired RUNNING, PENDING) and went back through stopping. Each stray stopped 1–3 s
+  after that `desired=0`, so this canary shows no replacement by ECS itself (cp-v0.1.26's stray, another revision,
+  was replaced in 9 s).
+- Each retry's deployment made the previous one ACTIVE, which strayed again: 7 attempts in 6 minutes, until the
+  app was moved back to static.
+- Strays came only from the ACTIVE predecessor, never from a DRAINING one. A predecessor turned DRAINING 5–10 s
+  after its last task stopped; DRAINING deployments were gone within ~42 s.
+
+Fix: the scale-up waits for older ACTIVE deployments to drain (bounded at 2 minutes, logged with how long it took;
+then it scales anyway), and a stray whose app never started is waited out (bounded at 90 s, §6.1) instead of sending
+the start back through stopping. The Starting page now says "usually about two minutes" ("taking longer" after 4).
+
+**Follow-up** (not built): a wake could scale the existing PRIMARY (the deployment scaled to 0 at sleep) from 0 to 1
+instead of creating a deployment, so no predecessor turns ACTIVE and there is no gate. Adopt it if the canary logs
+"scaling anyway", or a gate p50 above ~20 s (`gate_s` in `app.woke`).
+
+No request waits for the wake (§6.7): API clients retry after `Retry-After`, and browsers watch the Starting page.
+
+**Follow-ups**, only if the canary shows they dominate:
+- SOCI lazy loading and slimmer images (attack the pull);
+- the IAP dialling the task's IP from the route instead of waiting for Cloud Map, only if Cloud Map's lag dominates.
+
+### 6.9 Cost recap (eu-west-1, ARM, including the sidecar and the public IPv4 at $0.005/h)
+
+| Task size | Per awake hour | Always on |
+| --- | --- | --- |
+| 0.25 vCPU / 512 MiB | ≈ $0.015 | ≈ $11/month |
+| 0.5 vCPU / 1 GB | ≈ $0.025 | ≈ $18/month |
+| 1 vCPU / 2 GB | ≈ $0.045 | ≈ $32/month |
+
+The README's $20 and $35 for the larger sizes round up; correct them with 4b.2. An app costs (active hours + one
+window per idle gap) × the hourly rate:
+
+| Usage pattern | Awake hours/month | 0.25 vCPU size |
+| --- | --- | --- |
+| Used once a day for a few minutes | ~33 | ≈ $0.50 |
+| Office hours, weekdays (8 h + 1 h tail) | ~200 | ≈ $3 |
+| Deploy-only day (10-minute window) | ~0.2 per deploy | ≈ $0.003 per deploy |
+| Hourly cron, constant traffic, or `always_on` | always awake | ≈ $11 |
+
+Sleeping costs only EFS storage (≈ $0.33/GB-month, backups ≈ $0.06/GB-month). ECS and Cloud Map reads aren't billed.
+
+### 6.10 Observability
+
+- A decision log line when the outcome changes: `confirming`, `slept`, or blocked by `stale_report`, `no_reporters`,
+  `in_flight`, `recent_request`, `queued_op`, `hold`, `always_on`. The last one is stored as `sleep_blocked_by`.
+- The editor status shows "sleeps in N min" or "asleep since …".
+- `app.slept` and `app.woke` audit events, with the trigger (request, anonymous, cron, webhook, deploy, operator) and
+  the wake duration.
+
+### 6.11 Rollout
+
+1. **Reports and shadow mode**:
+   - IAP registration and activity reports;
+   - CP storage, plus the IAP task tagging and its IAM;
+   - decision logging with `ContainerSleep = shadow`, for **2–3 days**. Nothing sleeps. The success signal is the
+     share of would-be sleeps followed by a request within 10 minutes, each of which would have cost a cold start.
+
+   As built: `ContainerSleep` (control-plane stack) → `EASIER_CONTAINER_SLEEP=disabled|shadow`. Registration goes
+   through `X-Easier-Iap-Task` on the stream request. Each would-be sleep is a `container_sleep_shadow` row:
+   - `slept_at` and `woke_at`;
+   - `woke_by`: `request`, `authenticated_request` or `op:<kind>`;
+   - `woke_class`: `browser`, `api`, `webhook`, `cron`, or `''` when unknown.
+
+   Review queries (Postgres; times are epoch ms). Rows closed as `mode_change` (the app's effective sleep mode
+   changed, and its decision started over) are left out of every query below except the mix of what ends sleeps:
+
+   ```sql
+   -- The success signal: would-be sleeps followed by a request within 10 minutes (each would have cost a cold start).
+   SELECT count(*) AS would_sleep,
+          sum(CASE WHEN woke_by LIKE '%request' AND woke_at - slept_at <= 600000 THEN 1 ELSE 0 END) AS woken_within_10_min
+   FROM container_sleep_shadow WHERE woke_by <> 'mode_change';
+
+   -- Would-be sleeps per app and day.
+   SELECT app_id, to_timestamp(slept_at / 1000)::date AS day, count(*) AS sleeps
+   FROM container_sleep_shadow WHERE woke_by <> 'mode_change' GROUP BY 1, 2 ORDER BY 2, 3 DESC;
+
+   -- Share of app-hours asleep since the shadow started (open sleeps count until now).
+   SELECT sum(COALESCE(NULLIF(woke_at, 0), extract(epoch FROM now()) * 1000) - slept_at) / 3600000.0 AS asleep_hours,
+          (SELECT count(*) FROM container_services) * (extract(epoch FROM now()) * 1000 - min(slept_at)) / 3600000.0
+            AS app_hours
+   FROM container_sleep_shadow WHERE woke_by <> 'mode_change';
+
+   -- Median asleep duration (closed sleeps), in minutes.
+   SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY (woke_at - slept_at) / 60000.0) AS median_min
+   FROM container_sleep_shadow WHERE woke_at > 0 AND woke_by <> 'mode_change';
+
+   -- What ends would-be sleeps.
+   SELECT woke_by, woke_class, count(*) FROM container_sleep_shadow WHERE woke_at > 0 GROUP BY 1, 2 ORDER BY 3 DESC;
+
+   -- Live IAPs outside the membership (they would block sleep in step 3).
+   SELECT env_id, task_arn, retired_reason, retired_reports, last_retired_report_at
+   FROM iap_members WHERE retired_reports > 0;
+   ```
+2. **Wake path**: route states, the wake endpoint with its limits, the Starting and failed pages, the failed-wake
+   retry and cooldown, `container-wake.ts`, and "Run Now"'s wake → wait → POST. Inert until a route says `asleep`.
+3. **Sleep**: the `sleep` op with confirmation, `ContainerSleep=enabled` for the smoke account first, then everyone.
+   Before any sleep, membership is cross-checked against ECS: every RUNNING task of the IAP service
+   (`ListTasks --service-name easier-<env>-iap`) must be a fresh member, and a retired member that still reports
+   blocks too. An IAP that serves without reporting must never let an app sleep.
+4. **`always_on`** (API, owner only).
+
+**As built (steps 2–4).** `ContainerSleep = disabled | shadow | enabled`; deploys keep `shadow` until it's flipped,
+and shadow behaves as in step 1. With `enabled`, only apps of owners in `ContainerSleepAllowlist`
+(`EASIER_CONTAINER_SLEEP_ALLOWLIST`: comma-separated emails, `*` everyone, empty nobody; a template rule requires it)
+really sleep. The others behave as in shadow, so the smoke account goes first.
+- **Sleep** (enabled only). `ContainerSleep` confirms as in step 1, then runs the membership cross-check
+  (`membership_mismatch`, `membership_unchecked`, `retired_reporter`). `ContainerRuntime.applySleep` is one
+  transaction:
+  - it re-checks the op generation, nothing queued or held, the same `last_request_at` and nothing in flight;
+  - it writes the sleep fields, op `sleep` (desired 0) and route state `asleep` (route event in the same
+    transaction), plus a `container_sleep_shadow` row and `app.slept`.
+
+  The transaction takes the environment's activity lock (`runtime_capacity` row `activity:<env>`) first, as every
+  report's ingestion does, so no report commits around it. Under that lock it revalidates every member: fresh,
+  verified, `wake_version ≥ 1`, and reported since the confirmation began; no retired member may still report. IAPs
+  declare `wake: 1` in their reports; a member without it blocks real sleeps (`member_cannot_wake`).
+
+  The stop waits `SLEEP_ROUTE_GRACE_MS` (5 s), even on an early pass.
+
+  The sleep fields record the effective mode they were decided under (`sleep_mode`; '' from before it counts as
+  shadow). When an app's effective mode changes (shadow ↔ enabled, its owner joins or leaves the allowlist), its
+  decision starts over: an open would-be sleep closes as `woke_by = 'mode_change'`, and the confirmation runs again
+  under the new mode. A real sleep is never reset: an app whose route is `asleep`, or whose sleep was applied under
+  `enabled`, keeps its record until a wake closes it. (Found by the production canary of cp-v0.1.30: a would-be sleep
+  from shadow kept the app "asleep" in the bookkeeping, and awake in fact.) Confirmed STOPPED ends `idle`/`asleep`, and the
+  slot goes at the next clean idle check.
+- **Wake.** `POST /v1/dataplane/environments/<env>/apps/<id>/wake` (with the request's class, kept as `wake_class`
+  for `app.woke` and the sleep log's `woke_class`) → `requestWake` (`container-wake.ts`). It answers
+  `running | starting | refused | failed`:
+  - 409 `too_many_awake_apps` and `anonymous_share`, 429 `anonymous_limit`, 503 `failed` during the cooldown;
+  - budgets live in `wake_budget` (hourly windows), counted under the environment's capacity lock, and charged only
+    for wakes that pass the capacity check (in the transaction that queues the wake; rows older than two hours are
+    pruned then);
+  - an accepted request-like wake moves `last_request_at`; an operator's or always-on wake doesn't (then the
+    10-minute window applies).
+
+  The `wake` op reuses the serving revision when release and `env_gen` are unchanged: no RegisterTaskDefinition, no
+  resource ensures, the same token. Its route state is `waking`.
+- **Failed wake** (`failWake`):
+  - a fresh revision falls back to the last good one (`restore_reason` "Applying the configuration change failed");
+  - an infrastructure failure on the serving revision (anything but "failed its health checks" or "stopped twice")
+    retries once through confirmed STOPPED;
+  - otherwise op `sleep` with `wake_failed_until` (5 → 10 → 20 → 30 min) and `app.wake_failed`.
+
+  A deploy, rollback or resume clears the cooldown, and so does any completed start.
+- **IAP** (`internal/proxy/wake.go`):
+  - wake answers about the app are cached per app (`starting` 10 s; `failed`, full caps, hold… until `retry_after`);
+    anonymous refusals (`anonymous_limit`, `anonymous_share`) only per app and visitor, and never served to an
+    authenticated request; at most 10 calls per second;
+  - the client key is the rightmost `X-Forwarded-For` entry, IPv6 by /64;
+  - the Starting page polls `/__easier/status` every 3 s, then loads the app with a GET; the failed page doesn't
+    poll;
+  - `X-Easier-Undelivered: 1` is set on every page and error the IAP serves instead of the app, and stripped from
+    every app response (container, Lambda, local runtime), so an app can't make Run Now send again;
+  - requests to an `asleep` or `waking` route aren't activity.
+- **Run Now**: wake (`run_now`) → poll the route until `running` → mint the signature → POST (`redirect: "manual"`:
+  a 3xx is the answer; the deadline is checked before every POST). It retries only on
+  `X-Easier-Undelivered`, within 120 s; otherwise 504 "…; nothing ran. Try again." It stops early (503 or 409, with
+  the reason) once the wake ended without starting the app.
+- **Slot release** (`stepIdle`) is conditional on `next_gen` and `capacity_reserved_at`: a wake that reserved the
+  slot meanwhile keeps it.
+- **`app.woke`** (trigger, `wake_duration_ms`, and `gate_s` / `stray_wait_s`: how much of it was the deployment gate
+  and stray waits) is written by the start's completion when it began from `asleep`
+  (`wake_trigger`: request, anonymous, cron, webhook, status, run_now, operator, always_on, or the op: deploy,
+  rollback, resume).
+- **`always_on`**: `PUT /v1/apps/:id/always-on` (owner, humans only). On, one transaction, under the activity lock
+  first (as the sleep and report ingestion take it, then the capacity lock), so a sleep can't commit around it:
+  - checks the app is active and not held;
+  - reserves a slot (409 `container_capacity_reached`);
+  - sets the flag;
+  - queues a wake if the app sleeps; the owner's action ends a failed-wake cooldown.
+
+  A refusal leaves it off. It blocks sleep (`always_on`), and an active always-on app keeps
+  its slot while idle.
+- **Operators**: `scripts/ops/container-wake.ts --all | --app` (the caps apply, the cooldown doesn't; audited).
+
+**Canary additions**:
+- time to first response from `asleep` (gate §6.8), the scale-up → PROVISIONING time of each start, and how long
+  older deployments stay ACTIVE;
+- a request during confirmation (no sleep);
+- a request right after apply (queued wake, one cold start);
+- a deploy of a sleeping app (wakes, verifies, sleeps after 10 minutes);
+- a config change while asleep ("applied at the next start");
+- an open WebSocket keeps the app awake;
+- a silent IAP whose task still runs blocks sleeps; a replaced IAP is retired after ECS reports it STOPPED;
+- CP down (no sleeps; unavailable page for sleeping apps);
+- capacity, anonymous-limit and anonymous-share refusals;
+- failed wake: one retry, then the cooldown;
+- "Run Now" on a sleeping app;
+- operator wake-all;
+- `always_on`.
+
+### 6.12 Questions resolved in rev 7
+
+1. Anonymous limits: ~6 per app per hour, ~3 per client per hour across apps, ~300 per environment per hour, at most
+   10 slots (§6.6).
+2. `always_on`: owner only, through the API.
+3. Webhook senders that don't retry: documented, with `always_on` recommended; no body queuing.
+4. Cancelled-sleep back-off: moot (no handshake; a failed confirmation simply starts over).
+5. Scale-up after older deployments drain: done after the wake loop (§6.8); the CP logs how long each wait took.
+6. Dialling the task's IP directly: only if Cloud Map's lag dominates in the canary.
 
 ## 7. IAM
 

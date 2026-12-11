@@ -7,7 +7,7 @@ import {
 } from "./container-runtime.ts";
 import { loadLambdaRuntimeConfig } from "./lambda-runtime.ts";
 import { containerHold, parseContainerHoldArgs } from "./ops/container-hold.ts";
-import { containerHarness, SHIM_REPO, SQLITE_SERVER, type HarnessOptions } from "./testing/fake-ecs.ts";
+import { containerHarness, SHIM_REPO, SQLITE_SERVER, type FakeEcs, type HarnessOptions } from "./testing/fake-ecs.ts";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => {
@@ -59,12 +59,16 @@ describe("ContainerRuntime", () => {
     const name = await h.serviceName();
     expect(name).toBe(`easier-test-env-app-${(await h.app()).short_id}`);
     // Revision registered first, service created at 0, then a new deployment of it at desired 0 (nothing was running
-    // to stop); the next pass scales that deployment to 1.
+    // to stop); scaled to 1 once the service's first deployment left (no stray from it), here one ECS round later.
     expect(h.ecs.calls).toEqual([
       `Register arn:aws:ecs:eu-west-1:123456789012:task-definition/${name}:1`,
       `CreateService ${name} desired=0`,
       `UpdateService ${name} td=1 desired=0 force`,
     ]);
+    h.ecs.advance();
+    h.clock.now += 5_000;
+    await h.reconcile();
+    expect(h.ecs.calls.at(-1)).toBe(`UpdateService ${name} desired=1`);
     const row = await h.service();
     expect(row.phase).toBe("starting");
     const td = (await h.store.containerServices.getTaskDef(row.target_task_def_id))!;
@@ -1197,8 +1201,18 @@ describe("ContainerRuntime", () => {
     expect((await h.service()).capacity_reserved).toBe(0);
   });
 
-  /** Runs passes until the start created its deployment (and hasn't scaled it yet). */
-  async function untilDeploymentCreated(h: Harness) {
+  /**
+   * Runs passes until the start created its deployment. `beforeGate` runs inside the forced UpdateService (once ECS
+   * applied it), i.e. before that pass's scale-up gate.
+   */
+  async function untilDeploymentCreated(h: Harness, beforeGate?: () => void) {
+    if (beforeGate) {
+      h.ecs.hooks.set("updateService", async () => {
+        if (!h.ecs.calls.at(-1)!.endsWith(" force")) return;
+        h.ecs.hooks.delete("updateService");
+        beforeGate();
+      });
+    }
     let row = await h.service();
     for (let i = 0; i < 10; i++) {
       await h.reconcile();
@@ -1207,7 +1221,7 @@ describe("ContainerRuntime", () => {
       h.ecs.advance();
       h.clock.now += 5_000;
     }
-    expect([row.phase, row.start_scaled]).toEqual(["starting", 0]);
+    expect(row.phase).toBe("starting");
     return row;
   }
 
@@ -1218,16 +1232,19 @@ describe("ContainerRuntime", () => {
     await h.deployLive();
     const name = await h.serviceName();
     await built(h);
-    const row = await untilDeploymentCreated(h);
     // E.g. started by a stale desiredCount=1 between confirmed STOPPED and the forced deployment, then replaced.
-    const foreign = h.ecs.addTask(name, {
-      taskDefinitionArn: [...h.ecs.taskDefs.keys()][0]!,
-      startedBy: "ecs-svc/stale",
-      lastStatus: "STOPPING",
-      desiredStatus: "STOPPED",
-      stopCode: "ServiceSchedulerInitiated",
-      stuck: true,
+    let foreign!: ReturnType<FakeEcs["addTask"]>;
+    const row = await untilDeploymentCreated(h, () => {
+      foreign = h.ecs.addTask(name, {
+        taskDefinitionArn: [...h.ecs.taskDefs.keys()][0]!,
+        startedBy: "ecs-svc/stale",
+        lastStatus: "STOPPING",
+        desiredStatus: "STOPPED",
+        stopCode: "ServiceSchedulerInitiated",
+        stuck: true,
+      });
     });
+    expect(row.start_scaled).toBe(0);
     const svc = (await h.ecs.describeService(name))!;
     expect(svc.deployments.map((d) => [d.desiredCount, d.runningCount, d.pendingCount])).toEqual(
       svc.deployments.map(() => [0, 0, 0]),
@@ -1250,7 +1267,9 @@ describe("ContainerRuntime", () => {
     expect(h.ecs.calls.slice(baseline)).toContain(`StopTask ${foreign.taskArn.split("/").pop()}`);
     expect(scaled()).toBe(false);
 
+    // Down: the scale-up goes ahead once the service's older deployment left too (one ECS round here).
     foreign.lastStatus = "DEPROVISIONING";
+    h.ecs.advance();
     h.clock.now += 5_000;
     await h.reconcile();
     expect(scaled()).toBe(true);
@@ -1259,15 +1278,57 @@ describe("ContainerRuntime", () => {
     expect((await h.service()).state).toBe("running");
   });
 
-  test("a task of another deployment that is not down after the scale-up sends the start back through STOPPED", async () => {
+  /** Runs passes (and ECS rounds) until the start scaled its deployment to 1. */
+  async function untilScaled(h: Harness) {
+    await untilDeploymentCreated(h);
+    for (let i = 0; i < 5 && !(await h.service()).start_scaled; i++) {
+      h.ecs.advance();
+      h.clock.now += 5_000;
+      await h.reconcile();
+    }
+    expect((await h.service()).start_scaled).toBe(1);
+  }
+
+  // Production canary (December 2026): ECS replaces such tasks on its own; going back through STOPPED looped.
+  test("a stray (its app never started) that ECS is stopping after the scale-up is waited out (bounded)", async () => {
     const h = await harness();
     await h.deployLive();
     const name = await h.serviceName();
     await built(h);
-    await untilDeploymentCreated(h);
+    await untilScaled(h);
+    const foreign = h.ecs.addTask(name, {
+      taskDefinitionArn: [...h.ecs.taskDefs.keys()][0]!,
+      startedBy: "ecs-svc/stale",
+      lastStatus: "STOPPING",
+      desiredStatus: "STOPPED",
+      stopCode: "ServiceSchedulerInitiated",
+      appRan: false,
+      stuck: true,
+    });
+    const id = foreign.taskArn.split("/").pop();
+    const baseline = h.ecs.calls.length;
     h.clock.now += 5_000;
     await h.reconcile();
-    expect((await h.service()).start_scaled).toBe(1);
+    expect((await h.service()).phase).toBe("starting");
+    expect(h.logs.at(-1)).toContain(`waiting out task ${id} of an older deployment (ecs-svc/stale; STOPPING`);
+    // Past the bound it's still stopping: StopTask, and the start waits on (only a task meant to run goes back).
+    h.clock.now += 91_000;
+    await h.reconcile();
+    expect((await h.service()).phase).toBe("starting");
+    expect(h.ecs.calls.slice(baseline)).toEqual([`StopTask ${id}`]);
+    foreign.lastStatus = "STOPPED";
+    await h.settle();
+    expect((await h.service()).state).toBe("running");
+    expect(h.logs.some((l) => l.includes(`stray task ${id} gone after 96 s`))).toBe(true);
+  });
+
+  // Council round (Opus): single writer by orchestration. A task whose app ran may still be writing while it stops.
+  test("a task of another deployment whose app ran, even while ECS replaces it, sends the start back through STOPPED", async () => {
+    const h = await harness();
+    await h.deployLive();
+    const name = await h.serviceName();
+    await built(h);
+    await untilScaled(h);
     const foreign = h.ecs.addTask(name, {
       taskDefinitionArn: [...h.ecs.taskDefs.keys()][0]!,
       startedBy: "ecs-svc/stale",
@@ -1276,19 +1337,49 @@ describe("ContainerRuntime", () => {
       stopCode: "ServiceSchedulerInitiated",
       stuck: true,
     });
-    const baseline = h.ecs.calls.length;
     h.clock.now += 5_000;
     await h.reconcile();
     const row = await h.service();
     expect([row.phase, row.deployment_id, row.start_scaled]).toEqual(["stopping", "", 0]);
-    expect(h.ecs.calls.slice(baseline)).toEqual([`UpdateService ${name} desired=0`]);
-    expect(h.logs.some((l) => l.includes(`of another deployment is STOPPING while ours starts`))).toBe(true);
+    expect(
+      h.logs.some((l) => l.includes(`task ${foreign.taskArn.split("/").pop()} of another deployment is STOPPING`)),
+    ).toBe(true);
     foreign.lastStatus = "STOPPED";
     await h.settle();
     expect((await h.service()).state).toBe("running");
   });
 
-  // Council round 5 (Sonnet): the scale-up is a start call too.
+  test("a task of another deployment that runs (not being replaced) after the scale-up sends the start back through STOPPED", async () => {
+    const h = await harness();
+    await h.deployLive();
+    const name = await h.serviceName();
+    await built(h);
+    await untilScaled(h);
+    const foreign = h.ecs.addTask(name, {
+      taskDefinitionArn: [...h.ecs.taskDefs.keys()][0]!,
+      startedBy: "ecs-svc/stale",
+      lastStatus: "RUNNING",
+      desiredStatus: "RUNNING",
+      stuck: true,
+    });
+    const baseline = h.ecs.calls.length;
+    // Drift, acted on when seen on two passes in a row (one may be ECS's read lag).
+    for (let i = 0; i < 2; i++) {
+      h.clock.now += 5_000;
+      await h.reconcile();
+    }
+    const row = await h.service();
+    expect([row.phase, row.deployment_id, row.start_scaled]).toEqual(["stopping", "", 0]);
+    expect(h.ecs.calls.slice(baseline)[0]).toBe(`UpdateService ${name} desired=0`);
+    expect(h.logs.some((l) => l.includes("drift while starting: a task of another deployment is meant to run"))).toBe(
+      true,
+    );
+    foreign.desiredStatus = "STOPPED";
+    foreign.lastStatus = "STOPPED";
+    await h.settle();
+    expect((await h.service()).state).toBe("running");
+  });
+
   test("a rejected scale-up is reported, retried with backoff, and fails the start after 5 attempts", async () => {
     const h = await harness();
     const release1 = await h.deployLive();
@@ -1296,6 +1387,7 @@ describe("ContainerRuntime", () => {
     const release2 = await built(h);
     h.ecs.rejectScaleUp = 5;
     await untilDeploymentCreated(h);
+    h.ecs.advance();
     h.clock.now += 5_000;
     await h.reconcile();
     let row = await h.service();
@@ -1311,6 +1403,208 @@ describe("ContainerRuntime", () => {
     expect(row.last_error).toMatch(
       /^Deploy of release #2 failed\. Restored release #1; the app was unavailable from \S+ to \S+$/,
     );
+  });
+
+  // Cold start (item 4b.2, part A): on ECS the deployment was COMPLETED 1.5–3 minutes after the task was HEALTHY.
+  test("a start completes once its task is healthy and Cloud Map answers it, before ECS completes the deployment", async () => {
+    const h = await harness();
+    await h.deployLive();
+    const name = await h.serviceName();
+    h.ecs.holdRollout = true;
+    h.ecs.discoveryLag = 2;
+    const release2 = await built(h);
+    const healthy = () =>
+      h.ecs.running(name).some((t) => t.healthStatus === "HEALTHY" && t.desiredStatus === "RUNNING");
+    let passesHealthy = 0;
+    for (let i = 0; i < 20; i++) {
+      await h.reconcile();
+      const phase = (await h.service()).phase;
+      if (phase === "steady") break;
+      if (phase === "starting" && healthy()) passesHealthy++;
+      h.ecs.advance();
+      h.clock.now += 5_000;
+    }
+    // Not before Cloud Map answers the task as healthy (the IAP couldn't reach it yet).
+    expect(passesHealthy).toBe(2);
+    const row = await h.service();
+    expect([row.phase, row.state, row.serving_release_id]).toEqual(["steady", "running", release2]);
+    expect((await h.app()).active_release_id).toBe(release2);
+    expect((await h.ecs.describeService(name))!.deployments[0]!.rolloutState).toBe("IN_PROGRESS");
+    expect(h.logs.some((l) => l.includes(`of deployment ${row.deployment_id} is healthy (healthy in Cloud Map)`))).toBe(
+      true,
+    );
+  });
+
+  test("without Cloud Map's health (e.g. IAM not updated yet), a start completes when ECS completes the deployment", async () => {
+    const h = await harness();
+    await h.deployLive();
+    const name = await h.serviceName();
+    h.ecs.holdRollout = true;
+    h.ecs.discoveryError = new AwsRequestError("AccessDeniedException: not authorized", 400, "AccessDeniedException");
+    const release2 = await built(h);
+    await h.rounds(8);
+    expect(h.ecs.running(name).filter((t) => t.healthStatus === "HEALTHY")).toHaveLength(1);
+    expect((await h.service()).phase).toBe("starting");
+    const unavailable = () => h.logs.filter((l) => l.includes("Cloud Map health unavailable"));
+    expect(unavailable()).toHaveLength(1);
+    // Logged again every 20th failed read in a row, not on every 3-second pass.
+    for (let i = 0; i < 40 && h.ecs.discoveryReads < 20; i++) {
+      h.clock.now += 5_000;
+      await h.reconcile();
+    }
+    expect(h.ecs.discoveryReads).toBe(20);
+    expect(unavailable()).toHaveLength(2);
+    expect(unavailable()[1]).toContain("20 failed reads in a row");
+    h.ecs.holdRollout = false;
+    const row = await h.settle();
+    expect([row.phase, row.serving_release_id]).toEqual(["steady", release2]);
+    expect(h.logs.some((l) => l.includes("is healthy (deployment completed)"))).toBe(true);
+  });
+
+  test("a healthy task completes the start only while it is the service's only task", async () => {
+    const h = await harness();
+    await h.deployLive();
+    const name = await h.serviceName();
+    h.ecs.holdRollout = true;
+    await built(h);
+    await untilScaled(h);
+    expect((await h.service()).phase).toBe("starting");
+    // A task of our own deployment, alongside ours (not foreign, so only the single-task check stands in the way).
+    const row = await h.service();
+    const extra = h.ecs.addTask(name, {
+      taskDefinitionArn: (await h.store.containerServices.getTaskDef(row.target_task_def_id))!.arn!,
+      startedBy: row.deployment_id,
+      lastStatus: "STOPPING",
+      desiredStatus: "STOPPED",
+      stuck: true,
+    });
+    for (let i = 0; i < 3; i++) {
+      h.ecs.advance();
+      h.clock.now += 5_000;
+      await h.reconcile();
+    }
+    expect(h.ecs.running(name).filter((t) => t.healthStatus === "HEALTHY")).toHaveLength(1);
+    expect((await h.service()).phase).toBe("starting");
+    extra.lastStatus = "STOPPED";
+    h.clock.now += 5_000;
+    await h.reconcile();
+    expect((await h.service()).phase).toBe("steady");
+  });
+
+  /** Runs rounds until our deployment's task is RUNNING and HEALTHY (Cloud Map lagging); returns it. */
+  async function untilHealthyTask(h: Harness, name: string) {
+    for (let i = 0; i < 20; i++) {
+      await h.rounds(1);
+      const row = await h.service();
+      const task = h.ecs.running(name).find((t) => t.startedBy === row.deployment_id && t.healthStatus === "HEALTHY");
+      if (row.phase === "starting" && task) return task;
+    }
+    throw new Error("no healthy task of the start's deployment");
+  }
+
+  // Council round on 5ab3ef2 (GPT, reproduced): ECS may already want the task stopped while Cloud Map still has it.
+  test("a healthy task ECS already wants stopped never completes the start", async () => {
+    const h = await harness();
+    await h.deployLive();
+    const name = await h.serviceName();
+    h.ecs.holdRollout = true;
+    h.ecs.discoveryLag = 100;
+    const release2 = await built(h);
+    const task = await untilHealthyTask(h, name);
+    task.desiredStatus = "STOPPED";
+    task.stopCode = "ServiceSchedulerInitiated";
+    h.ecs.discoveryLag = 0;
+    const logged = h.logs.length;
+    expect(await h.ecs.discoveryHealth((await h.service()).discovery_service_arn)).toEqual({
+      [task.taskArn.split("/").pop()!]: "HEALTHY",
+    });
+    for (let i = 0; i < 3; i++) {
+      h.clock.now += 5_000;
+      await h.reconcile();
+    }
+    expect((await h.service()).phase).toBe("starting");
+    expect((await h.app()).active_release_id).not.toBe(release2);
+    expect(h.logs.slice(logged).some((l) => l.includes("is healthy ("))).toBe(false);
+  });
+
+  // Council round on 5ab3ef2 (Sonnet): a task that is down doesn't count against "the only task", as for the gate.
+  test("a lingering DEPROVISIONING task of an older deployment doesn't hold back the completion", async () => {
+    const h = await harness();
+    await h.deployLive();
+    const name = await h.serviceName();
+    h.ecs.holdRollout = true;
+    h.ecs.discoveryLag = 100;
+    const release2 = await built(h);
+    await untilHealthyTask(h, name);
+    h.ecs.addTask(name, {
+      taskDefinitionArn: [...h.ecs.taskDefs.keys()][0]!,
+      startedBy: "ecs-svc/older",
+      lastStatus: "DEPROVISIONING",
+      desiredStatus: "STOPPED",
+      stopCode: "ServiceSchedulerInitiated",
+    });
+    h.ecs.discoveryLag = 0;
+    h.clock.now += 5_000;
+    await h.reconcile();
+    const row = await h.service();
+    expect([row.phase, row.serving_release_id]).toEqual(["steady", release2]);
+  });
+
+  test("ECS failing the deployment after an early completion restores the app through confirmed STOPPED", async () => {
+    const h = await harness();
+    await h.deployLive();
+    const name = await h.serviceName();
+    h.ecs.holdRollout = true;
+    const release2 = await built(h);
+    let row = await h.settle();
+    expect([row.phase, row.serving_release_id]).toEqual(["steady", release2]);
+    const failed = h.ecs.services.get(name)!.deployment;
+    expect(failed.rolloutState).toBe("IN_PROGRESS");
+    failed.rolloutState = "FAILED";
+    failed.reason = "ECS deployment circuit breaker: tasks failed to start.";
+    const baseline = h.ecs.calls.length;
+    h.clock.now += 30_000;
+    await h.reconcile();
+    row = await h.service();
+    expect([row.op_kind, row.phase, row.state]).toEqual(["restore", "stopping", "restarting"]);
+    expect(h.ecs.calls.slice(baseline)).toEqual([`UpdateService ${name} desired=0`]);
+    expect(
+      h.logs.some((l) => l.includes(`Amazon ECS failed deployment ${failed.id}: ECS deployment circuit breaker`)),
+    ).toBe(true);
+    h.ecs.holdRollout = false;
+    row = await h.settle();
+    expect([row.phase, row.state, row.serving_release_id]).toEqual(["steady", "running", release2]);
+    expect(row.deployment_id).not.toBe(failed.id);
+    expect((await h.app()).active_release_id).toBe(release2);
+  });
+
+  test("a pending start is polled every 3 s ± 0.5 s, for at most fastPollLimit apps at once (others every 5 s)", async () => {
+    const h = await harness({ fastPollLimit: 1, random: () => 0.5 });
+    const second = await h.createApp(h.api, "second-app");
+    await built(h);
+    await built(h, undefined, second);
+    for (let i = 0; i < 10; i++) {
+      await h.reconcile();
+      const rows = await Promise.all([h.service(), h.service(second)]);
+      if (rows.every((r) => r.start_scaled === 1)) break;
+      h.ecs.advance();
+      h.clock.now += 5_000;
+    }
+    const rows = await Promise.all([h.service(), h.service(second)]);
+    expect(rows.map((r) => r.start_scaled)).toEqual([1, 1]);
+    expect(rows.map((r) => r.retry_at - h.clock.now).sort()).toEqual([3_000, 5_000]);
+
+    const jittered = await harness();
+    await built(jittered);
+    for (let i = 0; i < 10; i++) {
+      await jittered.reconcile();
+      if ((await jittered.service()).start_scaled) break;
+      jittered.ecs.advance();
+      jittered.clock.now += 5_000;
+    }
+    const delay = (await jittered.service()).retry_at - jittered.clock.now;
+    expect(delay).toBeGreaterThanOrEqual(2_500);
+    expect(delay).toBeLessThanOrEqual(3_500);
   });
 
   // Canary on real ECS: a wrong-port release took two health-check failures (and the 10-minute ceiling) to fail.

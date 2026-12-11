@@ -113,6 +113,8 @@ func InvokeLambdaHTTP(ctx context.Context, client LambdaInvoker, lambdaArn strin
 	for _, c := range resp.Cookies {
 		w.Header().Add("Set-Cookie", c)
 	}
+	// Only the IAP says a request wasn't delivered (proxy.undeliveredHeader); never an app.
+	w.Header().Del("X-Easier-Undelivered")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")

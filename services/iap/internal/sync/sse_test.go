@@ -32,7 +32,7 @@ func TestStreamOnceAppliesEvents(t *testing.T) {
 	defer srv.Close()
 
 	store := state.NewStore()
-	connected, err := streamOnce(context.Background(), srv.URL+"/", "env_1", "tok", store)
+	connected, err := streamOnce(context.Background(), srv.URL+"/", "env_1", "tok", store, Options{})
 	if err != nil || !connected {
 		t.Fatalf("streamOnce: connected=%v err=%v", connected, err)
 	}
@@ -50,13 +50,73 @@ func TestStreamOnceAppliesEvents(t *testing.T) {
 	}
 }
 
+func TestStreamOnceSendsTheTaskARNAndSignalsAcceptedStreams(t *testing.T) {
+	var gotTask string
+	status := http.StatusUnauthorized
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotTask = r.Header.Get("X-Easier-Iap-Task")
+		w.WriteHeader(status)
+	}))
+	defer srv.Close()
+	calls := 0
+	opts := Options{TaskARN: "arn:aws:ecs:eu-west-1:1:task/c/abc", OnConnected: func() { calls++ }}
+	if connected, _ := streamOnce(context.Background(), srv.URL, "env_1", "", state.NewStore(), opts); connected {
+		t.Fatal("a refused stream isn't connected")
+	}
+	if gotTask != opts.TaskARN || calls != 0 {
+		t.Fatalf("refused stream: task=%q calls=%d", gotTask, calls)
+	}
+	status = http.StatusOK
+	if connected, _ := streamOnce(context.Background(), srv.URL, "env_1", "", state.NewStore(), opts); !connected {
+		t.Fatal("not connected")
+	}
+	if calls != 1 {
+		t.Fatalf("OnConnected ran %d times", calls)
+	}
+}
+
+func TestReconnectEndsTheStreamSoTheNextConnectionRegistersAgain(t *testing.T) {
+	var mu gosync.Mutex
+	connections := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		connections++
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done() // a long-lived stream
+	}))
+	defer srv.Close()
+	reconnect := make(chan struct{}, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go RunLoop(ctx, srv.URL, "env_1", "", state.NewStore(), Options{TaskARN: "arn", Reconnect: reconnect})
+	count := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return connections
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for count() < 1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	reconnect <- struct{}{}
+	for count() < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if count() != 2 {
+		t.Fatalf("connections: %d", count())
+	}
+}
+
 func TestStreamOnceReportsNotConnectedOnBadStatus(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "nope", http.StatusUnauthorized)
 	}))
 	defer srv.Close()
 
-	connected, err := streamOnce(context.Background(), srv.URL, "env_1", "", state.NewStore())
+	connected, err := streamOnce(context.Background(), srv.URL, "env_1", "", state.NewStore(), Options{})
 	if connected || err == nil {
 		t.Fatalf("expected not connected with error, got connected=%v err=%v", connected, err)
 	}
@@ -142,7 +202,7 @@ func TestStreamedEventsInvalidateSecretsCache(t *testing.T) {
 		fmt.Fprint(w, `data: {"type":"connector.upsert","connector":{"name":"gh","target_base_url":"https://api.github.com"}}`+"\n\n")
 	}))
 	defer srv.Close()
-	if _, err := streamOnce(ctx, srv.URL, "env_1", "", store); err != nil {
+	if _, err := streamOnce(ctx, srv.URL, "env_1", "", store, Options{}); err != nil {
 		t.Fatal(err)
 	}
 

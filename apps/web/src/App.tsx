@@ -2,6 +2,12 @@ import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "so
 import type { Visibility } from "@easier/schema";
 import { ApiError, apiRequest, configureApi, describeError } from "./api.ts";
 import { AppDetail } from "./AppDetail.tsx";
+import {
+  forgetLegacyToken,
+  sessionEndedNotice,
+  shouldForgetLegacyToken,
+  takeLegacyTokens,
+} from "./auth.ts";
 import { ConnectorsView } from "./ConnectorsView.tsx";
 import { EnvironmentsView } from "./EnvironmentsView.tsx";
 import { encodeFile, type DeployFiles } from "./files.ts";
@@ -19,22 +25,31 @@ import {
   waitForBuild,
 } from "./apps.ts";
 
+interface TokenSummary {
+  readonly prefix: string;
+  readonly kind: "session" | "cli" | "agent";
+  readonly created_at: string;
+  readonly expires_at: string | null;
+  readonly last_used_at: string | null;
+}
+
+function describeTokenDates(t: TokenSummary): string {
+  const day = (iso: string | null) => (iso ? new Date(iso).toLocaleDateString() : "never");
+  return `expires ${day(t.expires_at)} · last used ${t.last_used_at ? day(t.last_used_at) : "—"}`;
+}
+
 function initials(email: string): string {
   return email.slice(0, 2).toUpperCase();
 }
 
 export function App() {
-  const urlParams = new URLSearchParams(window.location.search);
-  const callbackToken = urlParams.get("token");
-  if (callbackToken) {
-    localStorage.setItem("easier_dev_token", callbackToken);
-    urlParams.delete("token");
-    const clean = urlParams.toString();
-    window.history.replaceState({}, "", `${window.location.pathname}${clean ? `?${clean}` : ""}`);
-  }
+  // Never keep a token in the URL or in storage: the session is the API's HttpOnly cookie.
+  const legacyTokens = takeLegacyTokens(window.location.href, window.localStorage, (url) =>
+    window.history.replaceState(window.history.state, "", url),
+  );
 
-  const [token, setToken] = createSignal<string>(localStorage.getItem("easier_dev_token") ?? "");
   const [user, setUser] = createSignal<UserSummary | null>(null);
+  const signedIn = createMemo(() => user() !== null);
   const [loginEmail, setLoginEmail] = createSignal("alice@acme.com");
   const [magicLinkPreview, setMagicLinkPreview] = createSignal<string>("");
   const [apps, setApps] = createSignal<readonly AppSummary[]>([]);
@@ -55,16 +70,33 @@ export function App() {
   const [inviteEmail, setInviteEmail] = createSignal("");
   const [inviteRole, setInviteRole] = createSignal<"user" | "editor">("user");
 
-  const [agentToken, setAgentToken] = createSignal<{ kind: "cli" | "agent"; token: string } | null>(null);
+  const [agentToken, setAgentToken] = createSignal<{
+    kind: "cli" | "agent";
+    token: string;
+    expires_at: string | null;
+  } | null>(null);
+  const [agentDays, setAgentDays] = createSignal(90);
+  const [tokenList, setTokenList] = createSignal<readonly TokenSummary[] | null>(null);
   closeOnEscape(sharingApp, () => setSharingApp(null));
   closeOnEscape(agentToken, () => setAgentToken(null));
+  closeOnEscape(tokenList, () => setTokenList(null));
 
-  const logout = () => {
-    setToken("");
-    localStorage.removeItem("easier_dev_token");
+  const signedOut = () => {
     setUser(null);
+    setApps([]);
+    setApprovals([]);
+    setSelectedApp(null);
+    setTokenList(null);
   };
-  configureApi({ getToken: token, onUnauthorized: logout });
+  configureApi({
+    onUnauthorized: (err) => {
+      // The session ended under a signed-in user (expired, or revoked elsewhere): say so on the sign-in page.
+      if (!user()) return;
+      signedOut();
+      setStatusMsg("");
+      setErrorMsg(sessionEndedNotice(err.code));
+    },
+  });
 
   const fail = (err: unknown, prefix?: string) => {
     setStatusMsg("");
@@ -78,7 +110,7 @@ export function App() {
 
   let refreshFailed = false;
   const refreshAll = async () => {
-    if (!token()) return;
+    if (!signedIn()) return;
     try {
       const [meData, appsData, aprData] = await Promise.all([
         apiRequest<{ user: UserSummary }>("/v1/me"),
@@ -108,8 +140,27 @@ export function App() {
     }
   };
 
+  // Restores the session from the cookie, after trading any legacy token for a cookie session (which revokes it).
+  void (async () => {
+    for (const legacy of legacyTokens) {
+      const status = await apiRequest("/v1/auth/session", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${legacy.token}` },
+      })
+        .then(() => 200)
+        .catch((err: unknown) => (err instanceof ApiError ? err.status : null));
+      // The stored copy goes once the exchange settled; kept (and retried next time) on network errors and 5xx.
+      if (legacy.source === "storage" && shouldForgetLegacyToken(status)) forgetLegacyToken(window.localStorage);
+    }
+    try {
+      setUser((await apiRequest<{ user: UserSummary }>("/v1/me")).user);
+    } catch {
+      // Not signed in (401) or the Control Plane is unreachable: show the landing page.
+    }
+  })();
+
   createEffect(() => {
-    if (!token()) return;
+    if (!signedIn()) return;
     void refreshAll();
     const timer = setInterval(() => {
       if (document.visibilityState === "visible") {
@@ -153,12 +204,11 @@ export function App() {
 
   const signIn = async (email: string) => {
     try {
-      const data = await apiRequest<{ token: string; user: UserSummary }>("/v1/auth/login", {
+      // Dev-only: the response sets the session cookie (its token field is for the CLI and agents).
+      const data = await apiRequest<{ user: UserSummary }>("/v1/auth/login", {
         method: "POST",
         body: JSON.stringify({ email }),
       });
-      localStorage.setItem("easier_dev_token", data.token);
-      setToken(data.token);
       setUser(data.user);
       setSelectedApp(null);
       succeed(`Signed in as ${data.user.email}`);
@@ -350,12 +400,61 @@ export function App() {
 
   const createToken = async (kind: "cli" | "agent") => {
     try {
-      const data = await apiRequest<{ token: string }>(kind === "cli" ? "/v1/auth/cli-tokens" : "/v1/auth/agent-tokens", {
-        method: "POST",
-      });
-      setAgentToken({ kind, token: data.token });
+      const data = await apiRequest<{ token: string; expires_at: string | null }>(
+        kind === "cli" ? "/v1/auth/cli-tokens" : "/v1/auth/agent-tokens",
+        { method: "POST", body: kind === "agent" ? JSON.stringify({ expires_in_days: agentDays() }) : undefined },
+      );
+      setAgentToken({ kind, token: data.token, expires_at: data.expires_at });
     } catch (err) {
       fail(err, "Could not create token");
+    }
+  };
+
+  const signOut = async () => {
+    await apiRequest("/v1/auth/logout", { method: "POST" }).catch(() => {});
+    signedOut();
+  };
+
+  const signOutEverywhere = async (agentTokens: boolean) => {
+    const question = agentTokens
+      ? "Revoke everything: sign out of every browser and app, and revoke every CLI token AND every agent token " +
+        "(MCP, CI agents stop working until they get a new one)?"
+      : "Sign out of every browser and app, and revoke every CLI token? Agent tokens keep working.";
+    if (!window.confirm(question)) return;
+    try {
+      await apiRequest("/v1/auth/logout-all", { method: "POST", body: JSON.stringify({ agent_tokens: agentTokens }) });
+      signedOut();
+      succeed(agentTokens ? "Everything revoked, agent tokens included." : "Signed out everywhere (agent tokens kept).");
+    } catch (err) {
+      fail(err, "Could not sign out everywhere");
+    }
+  };
+
+  const showTokens = async () => {
+    try {
+      setTokenList((await apiRequest<{ tokens: TokenSummary[] }>("/v1/auth/tokens")).tokens);
+    } catch (err) {
+      fail(err, "Could not list tokens");
+    }
+  };
+
+  const revokeToken = async (prefix: string) => {
+    try {
+      await apiRequest(`/v1/auth/tokens/${encodeURIComponent(prefix)}`, { method: "DELETE" });
+      succeed(`Revoked ${prefix}…`);
+      if (user()) await showTokens();
+    } catch (err) {
+      fail(err, "Could not revoke the token");
+    }
+  };
+
+  const revokeAgentTokens = async () => {
+    if (!window.confirm("Revoke every agent token? Agents using them (MCP, CI) will need a new one.")) return;
+    try {
+      const data = await apiRequest<{ revoked: number }>("/v1/auth/agent-tokens/revoke-all", { method: "POST" });
+      succeed(`Revoked ${data.revoked} agent token${data.revoked === 1 ? "" : "s"}.`);
+    } catch (err) {
+      fail(err, "Could not revoke agent tokens");
     }
   };
 
@@ -440,7 +539,46 @@ export function App() {
                 <button class="btn btn-ghost" style={{ flex: 1, "font-size": "0.78rem" }} onClick={() => void createToken("agent")}>
                   Agent token
                 </button>
+                <select
+                  class="select"
+                  style={{ "font-size": "0.74rem" }}
+                  title="Agent token lifetime"
+                  value={agentDays()}
+                  onChange={(e) => setAgentDays(Number(e.currentTarget.value))}
+                >
+                  <option value="7">7d</option>
+                  <option value="30">30d</option>
+                  <option value="90">90d</option>
+                  <option value="365">1y</option>
+                </select>
               </div>
+              <div style={{ display: "flex", gap: "0.4rem" }}>
+                <button class="btn btn-ghost" style={{ flex: 1, "font-size": "0.78rem" }} onClick={() => void showTokens()}>
+                  Tokens
+                </button>
+                <button class="btn btn-ghost" style={{ flex: 1, "font-size": "0.78rem" }} onClick={() => void signOut()}>
+                  Sign out
+                </button>
+              </div>
+              <button
+                class="btn btn-ghost"
+                style={{ width: "100%", "font-size": "0.78rem" }}
+                title="Every browser and app session and every CLI token; agent tokens keep working"
+                onClick={() => void signOutEverywhere(false)}
+              >
+                Sign out everywhere (keeps agent tokens)
+              </button>
+              <button
+                class="btn btn-danger"
+                style={{ width: "100%", "font-size": "0.78rem" }}
+                title="Every browser and app session, CLI token and agent token"
+                onClick={() => void signOutEverywhere(true)}
+              >
+                Revoke everything (incl. agent tokens)
+              </button>
+              <button class="btn btn-ghost" style={{ width: "100%", "font-size": "0.78rem" }} onClick={() => void revokeAgentTokens()}>
+                Revoke agent tokens only
+              </button>
             </div>
           </aside>
 
@@ -775,6 +913,36 @@ export function App() {
             )}
           </Show>
 
+          <Show when={tokenList()}>
+            {(list) => (
+              <div class="modal-backdrop" onClick={(e) => { if (e.target === e.currentTarget) setTokenList(null); }}>
+                <div class="modal">
+                  <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center", "margin-bottom": "0.75rem" }}>
+                    <h2 style={{ margin: 0, "font-size": "1.18rem" }}>Your sessions and tokens</h2>
+                    <button class="btn btn-ghost" style={{ padding: "0.25rem 0.55rem" }} onClick={() => setTokenList(null)}>
+                      ✕
+                    </button>
+                  </div>
+                  <div style={{ display: "grid", gap: "0.45rem", "margin-bottom": "1rem" }}>
+                    <For each={list()} fallback={<div style={{ color: "var(--text-muted)" }}>No active tokens.</div>}>
+                      {(t) => (
+                        <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center", gap: "0.5rem", padding: "0.45rem 0.65rem", background: "var(--surface-2)", "border-radius": "8px", "font-size": "0.84rem" }}>
+                          <div>
+                            <code>{t.prefix}…</code> <span class="pill">{t.kind}</span>
+                            <div style={{ color: "var(--text-dim)", "font-size": "0.76rem" }}>{describeTokenDates(t)}</div>
+                          </div>
+                          <button class="btn btn-danger" style={{ padding: "0.2rem 0.5rem", "font-size": "0.76rem" }} onClick={() => void revokeToken(t.prefix)}>
+                            Revoke
+                          </button>
+                        </div>
+                      )}
+                    </For>
+                  </div>
+                </div>
+              </div>
+            )}
+          </Show>
+
           <Show when={agentToken()}>
             {(tok) => (
               <div class="modal-backdrop" onClick={(e) => { if (e.target === e.currentTarget) setAgentToken(null); }}>
@@ -787,11 +955,15 @@ export function App() {
                   </div>
                   <p style={{ margin: "0 0 0.85rem", color: "var(--text-muted)", "font-size": "0.85rem" }}>
                     {tok().kind === "cli" ? (
-                      <>Shown only once. Acts as you in the <code>easier</code> CLI — keep it private.</>
+                      <>
+                        Shown only once. Acts as you in the <code>easier</code> CLI — keep it private. Expires after 90 days
+                        without use.
+                      </>
                     ) : (
                       <>
                         Shown only once. Use as <code>EASIER_AGENT_TOKEN</code> for <code>easier-sh-mcp</code>. Agents can deploy, but sharing
                         changes need your approval and they can't set secrets or delete apps.
+                        {tok().expires_at ? ` Expires ${new Date(tok().expires_at!).toLocaleDateString()}.` : ""}
                       </>
                     )}
                   </p>

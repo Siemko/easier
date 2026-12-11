@@ -44,13 +44,21 @@ interface FakeTask {
   fresh: boolean;
   /** Never finishes stopping on its own (a slow shutdown); StopTask ends it. */
   stuck: boolean;
+  /** Its app container started (by default: once the task ran; a task added as RUNNING or stopping did). */
+  appRan: boolean;
+  /** A stray ECS keeps (its older deployment holds the desired count): it starts, and isn't replaced. */
+  kept?: boolean;
   stopRequested: boolean;
+  /** advance() rounds it has been RUNNING and HEALTHY (Cloud Map follows after discoveryLag of them). */
+  healthyRounds: number;
 }
 
 interface FakeDeployment {
   id: string;
   taskDefinition: string;
-  status: "PRIMARY" | "ACTIVE";
+  status: "PRIMARY" | "ACTIVE" | "DRAINING";
+  /** Rounds left until a DRAINING deployment is gone. */
+  drainingRounds?: number;
   rolloutState: string;
   reason: string;
   createdAt: number;
@@ -62,6 +70,7 @@ interface FakeDeployment {
 
 class FakeService {
   desiredCount = 0;
+  discoveryServiceArn = "";
   /** Newest first; [0] is the PRIMARY deployment. */
   readonly deployments: FakeDeployment[] = [];
   readonly events: Array<{ at: number; message: string }> = [];
@@ -114,6 +123,26 @@ export class FakeEcs implements ContainerAws {
   deploymentsCreated = 0;
   /** Pending tasks ECS stopped before they ran (replaced by a newer deployment, or scaled in). */
   readonly abortedPending: string[] = [];
+  /**
+   * Older deployments stay listed while the PRIMARY is at desired 0 (as seen on ECS, where they lingered for at least
+   * 40 s); by default they go once the desired-0 PRIMARY completed.
+   */
+  lingerOlderDeployments = false;
+  /** Strays start and stay (as ECS might keep them: the older deployment got the desired count); default: replaced. */
+  keepStrays = false;
+  /** As on ECS: a finished older deployment is DRAINING for this many rounds before it goes (0: it goes at once). */
+  drainRounds = 0;
+  /**
+   * Deployments stay IN_PROGRESS once their task is healthy (on ECS, COMPLETED came 1.5–3 minutes after the task was
+   * HEALTHY in the canaries), until this is cleared.
+   */
+  holdRollout = false;
+  /** Rounds a task is RUNNING and HEALTHY before Cloud Map answers it as HEALTHY (0: in the same round). */
+  discoveryLag = 0;
+  /** Cloud Map health reads fail with this (e.g. AccessDenied before the IAM update). */
+  discoveryError: Error | null = null;
+  /** Cloud Map health reads. */
+  discoveryReads = 0;
   private seq = 0;
   private lastTime = 0;
 
@@ -174,6 +203,7 @@ export class FakeEcs implements ContainerAws {
       this.tasks.set(input.serviceName, []);
       this.calls.push(`CreateService ${input.serviceName} desired=0`);
     }
+    this.services.get(input.serviceName)!.discoveryServiceArn = input.discoveryServiceArn;
     return { serviceArn: `arn:aws:ecs:eu-west-1:123456789012:service/easier-test-env/${input.serviceName}` };
   }
 
@@ -243,6 +273,14 @@ export class FakeEcs implements ContainerAws {
     } else if (input.desiredCount !== undefined && svc.deployment.rolloutState === "COMPLETED") {
       svc.deployment.rolloutState = "IN_PROGRESS";
     }
+    if (!newDeployment && scaleUp) {
+      // Observed on ECS (production canary, December 2026, wakes): scaling up while an older deployment of the same
+      // task definition is still listed makes that one launch the task (a stray), which ECS then replaces.
+      const twin = svc.deployments
+        .slice(1)
+        .find((d) => d.status === "ACTIVE" && d.taskDefinition === svc.taskDefinition);
+      if (twin) twin.strays = svc.desiredCount;
+    }
   }
 
   /** DescribeServices calls, by service. */
@@ -289,8 +327,15 @@ export class FakeEcs implements ContainerAws {
     };
   }
 
+  /** Listing the IAP service's tasks fails with this. */
+  listIapTasksError: Error | null = null;
+
   async listTasks(serviceName: string): Promise<readonly TaskObservation[]> {
     await this.hooks.get("listTasks")?.();
+    if (serviceName === "easier-test-env-iap") {
+      if (this.listIapTasksError) throw this.listIapTasksError;
+      return (await this.describeTasks([...this.iapTasks.keys()])).tasks;
+    }
     return (this.tasks.get(serviceName) ?? []).map((t) => ({
       taskArn: t.taskArn,
       taskDefinitionArn: t.taskDefinitionArn,
@@ -300,19 +345,74 @@ export class FakeEcs implements ContainerAws {
       stopCode: t.stopCode,
       stoppedReason: t.stoppedReason,
       startedBy: t.startedBy,
+      group: `service:${serviceName}`,
       createdAt: t.createdAt,
       stoppedAt: t.stoppedAt,
       containers: [
         { name: "proxy", lastStatus: t.lastStatus, exitCode: null, reason: "", healthStatus: "HEALTHY" },
         {
           name: "app",
-          lastStatus: t.lastStatus,
+          lastStatus: t.lastStatus === "STOPPED" ? "STOPPED" : t.appRan ? "RUNNING" : "PENDING",
           exitCode: t.exitCode,
           reason: t.containerReason,
           healthStatus: t.appHealth ?? t.healthStatus,
         },
       ],
     }));
+  }
+
+  async discoveryHealth(discoveryServiceArn: string): Promise<Readonly<Record<string, string>>> {
+    this.discoveryReads++;
+    if (this.discoveryError) throw this.discoveryError;
+    const health: Record<string, string> = {};
+    for (const [name, svc] of this.services) {
+      if (svc.discoveryServiceArn !== discoveryServiceArn) continue;
+      for (const t of this.tasks.get(name)!) {
+        if (t.lastStatus !== "RUNNING") continue;
+        health[t.taskArn.split("/").pop()!] =
+          t.healthStatus === "HEALTHY" && t.healthyRounds > this.discoveryLag ? "HEALTHY" : "UNKNOWN";
+      }
+    }
+    return health;
+  }
+
+  /** IAP tasks by ARN, with their lastStatus (absent: MISSING), for the membership checks. */
+  readonly iapTasks = new Map<string, string>();
+  /** Their ECS group, when not the IAP service's (`service:easier-test-env-iap`). */
+  readonly iapTaskGroups = new Map<string, string>();
+  /** DescribeTasks fails with this (e.g. throttling): an inconclusive answer. */
+  describeTasksError: Error | null = null;
+  readonly describedTasks: string[] = [];
+
+  async describeTasks(
+    taskArns: readonly string[],
+  ): Promise<{ readonly tasks: readonly TaskObservation[]; readonly missing: readonly string[] }> {
+    this.describedTasks.push(...taskArns);
+    if (this.describeTasksError) throw this.describeTasksError;
+    const tasks: TaskObservation[] = [];
+    const missing: string[] = [];
+    for (const arn of taskArns) {
+      const lastStatus = this.iapTasks.get(arn);
+      if (lastStatus === undefined) {
+        missing.push(arn);
+        continue;
+      }
+      tasks.push({
+        taskArn: arn,
+        taskDefinitionArn: "arn:aws:ecs:eu-west-1:123456789012:task-definition/easier-test-env-iap:1",
+        lastStatus,
+        desiredStatus: lastStatus === "STOPPED" ? "STOPPED" : "RUNNING",
+        healthStatus: "UNKNOWN",
+        stopCode: "",
+        stoppedReason: "",
+        startedBy: "ecs-svc/iap",
+        group: this.iapTaskGroups.get(arn) ?? "service:easier-test-env-iap",
+        createdAt: 0,
+        stoppedAt: 0,
+        containers: [],
+      });
+    }
+    return { tasks, missing };
   }
 
   async stopTask(taskArn: string, reason: string, fence: Fence): Promise<void> {
@@ -351,6 +451,8 @@ export class FakeEcs implements ContainerAws {
       fresh: false,
       stuck: false,
       stopRequested: false,
+      healthyRounds: 0,
+      appRan: !["PROVISIONING", "PENDING", "ACTIVATING"].includes(task.lastStatus ?? "PENDING"),
       ...task,
     };
     this.tasks.get(serviceName)!.push(created);
@@ -399,20 +501,26 @@ export class FakeEcs implements ContainerAws {
       // A previous deployment's stray launches (see applyUpdate).
       for (const d of svc.deployments) {
         for (; d.strays > 0; d.strays--) {
-          this.addTask(name, { taskDefinitionArn: d.taskDefinition, startedBy: d.id }).fresh = true;
+          const stray = this.addTask(name, { taskDefinitionArn: d.taskDefinition, startedBy: d.id });
+          stray.fresh = true;
+          stray.kept = this.keepStrays;
         }
       }
-      // Pending tasks start (or fail) according to their revision's behaviour.
+      // Pending tasks start (or fail) according to their revision's behaviour. An older deployment's pending task
+      // doesn't: the PRIMARY replaces it first (on ECS the strays never pulled their image).
       for (const t of tasks) {
         if (t.lastStatus !== "PENDING" || t.fresh || t.desiredStatus !== "RUNNING") continue;
+        if (t.startedBy !== primary.id && !t.kept && svc.deployments.some((d) => d.id === t.startedBy)) continue;
         const behaviour = this.behaviourOf(t.taskDefinitionArn);
         if (behaviour === "healthy" || behaviour === "unhealthy" || behaviour === "health-check-failure") {
           t.lastStatus = "RUNNING";
+          t.appRan = true;
           t.healthStatus = behaviour === "healthy" ? "HEALTHY" : "UNHEALTHY";
           continue;
         }
         this.stop(t, now);
         if (behaviour === "crash") {
+          t.appRan = true;
           t.stopCode = "EssentialContainerExited";
           t.stoppedReason = "Essential container in task exited";
           t.exitCode = 1;
@@ -442,7 +550,7 @@ export class FakeEcs implements ContainerAws {
       }
       // The PRIMARY deployment replaces the tasks of older ones (minimum healthy 0%), same revision or not.
       for (const t of tasks) {
-        if (t.desiredStatus !== "RUNNING" || t.startedBy === primary.id || t.fresh) continue;
+        if (t.desiredStatus !== "RUNNING" || t.startedBy === primary.id || t.fresh || t.kept) continue;
         const reason = `Scaling activity initiated by (deployment ${primary.id})`;
         if (t.lastStatus === "PENDING") {
           this.abort(t, reason);
@@ -476,6 +584,8 @@ export class FakeEcs implements ContainerAws {
       const running = tasks.filter((t) => t.desiredStatus === "RUNNING");
       if (
         primary.rolloutState === "IN_PROGRESS" &&
+        // Held only once it has tasks: a desired-0 deployment completes at once.
+        !(this.holdRollout && svc.desiredCount > 0) &&
         running.length === svc.desiredCount &&
         running.every(
           (t) => t.lastStatus === "RUNNING" && t.healthStatus === "HEALTHY" && t.startedBy === primary.id,
@@ -485,10 +595,16 @@ export class FakeEcs implements ContainerAws {
         primary.rolloutState = "COMPLETED";
         primary.updatedAt = now;
       }
+      for (const t of tasks) if (t.lastStatus === "RUNNING" && t.healthStatus === "HEALTHY") t.healthyRounds++;
       // Older deployments go once the PRIMARY completed and nothing of theirs is left.
-      if (primary.rolloutState === "COMPLETED") {
+      if (primary.rolloutState === "COMPLETED" && !(this.lingerOlderDeployments && svc.desiredCount === 0)) {
         for (const d of svc.deployments.slice(1)) {
           if (!d.strays && tasks.every((t) => t.startedBy !== d.id || t.lastStatus === "STOPPED")) {
+            if (this.drainRounds && d.status === "ACTIVE") {
+              d.status = "DRAINING";
+              d.drainingRounds = this.drainRounds;
+            }
+            if (d.status === "DRAINING" && d.drainingRounds && d.drainingRounds-- > 0) continue;
             svc.deployments.splice(svc.deployments.indexOf(d), 1);
           }
         }
@@ -568,6 +684,17 @@ export interface HarnessOptions {
   readonly perOwner?: number;
   readonly perEnvironment?: number;
   readonly databaseUrl?: string;
+  /** ContainerRuntimeOptions.fastPollLimit and .random. */
+  readonly fastPollLimit?: number;
+  readonly random?: () => number;
+  /** EASIER_CONTAINER_SLEEP (default disabled). */
+  readonly sleep?: "disabled" | "shadow" | "enabled";
+  /** EASIER_CONTAINER_SLEEP_ALLOWLIST (default "*" here: every owner's apps sleep when enabled). */
+  readonly sleepAllowlist?: string;
+  /** ControlPlaneConfig.runNowTimeoutMs. */
+  readonly runNowTimeoutMs?: number;
+  /** ContainerRuntimeOptions.beforeSleepWrites. */
+  readonly beforeSleepWrites?: () => Promise<void>;
   readonly cleanups: Array<() => void>;
 }
 
@@ -599,15 +726,28 @@ export async function containerHarness(options: HarnessOptions) {
     envId: "test-env",
     shimRepositoryUri: SHIM_REPO,
     capacity: { perEnvironment: options.perEnvironment ?? 25, perOwner: options.perOwner ?? 3 },
+    sleep: options.sleep,
+    sleepAllowlist: options.sleepAllowlist ?? "*",
+    accountId: "123456789012",
   };
   /** The runtime's info log (phase transitions, ECS writes). */
   const logs: string[] = [];
-  const newRuntime = () =>
-    new ContainerRuntime(store, sse, ecs, settings, {
-      now: () => clock.now,
-      stopBuilds: (ids) => lambda.stopBuildsById(ids),
-      log: (line) => logs.push(line),
-    });
+  /** Another control-plane task on the same database (e.g. after a configuration change: other sleep settings). */
+  const newRuntime = (overrides: Partial<typeof settings> = {}) =>
+    new ContainerRuntime(
+      store,
+      sse,
+      ecs,
+      { ...settings, ...overrides },
+      {
+        now: () => clock.now,
+        stopBuilds: (ids) => lambda.stopBuildsById(ids),
+        log: (line) => logs.push(line),
+        fastPollLimit: options.fastPollLimit,
+        random: options.random,
+        beforeSleepWrites: options.beforeSleepWrites,
+      },
+    );
   const runtime = newRuntime();
 
   const saved = {
@@ -620,7 +760,7 @@ export async function containerHarness(options: HarnessOptions) {
   const handle = createControlPlaneHandler(
     store,
     sse,
-    { iapPort: 8080, webOrigin: "http://localhost:3000" },
+    { iapPort: 8080, webOrigin: "http://localhost:3000", runNowTimeoutMs: options.runNowTimeoutMs },
     lambda,
     runtime,
   );

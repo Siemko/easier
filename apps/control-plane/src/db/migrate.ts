@@ -1,4 +1,5 @@
 import type { DbAdapter } from "./adapter.ts";
+import { migrateTokens } from "./migrate-tokens.ts";
 
 async function ensureColumn(db: DbAdapter, table: string, col: string, ddl: string): Promise<void> {
   if (db.kind === "postgres") {
@@ -23,14 +24,14 @@ export async function migrate(db: DbAdapter, options: { readonly defaultEnvId: s
     );
 
     CREATE TABLE IF NOT EXISTS tokens (
-      token TEXT PRIMARY KEY,
+      token_hash TEXT PRIMARY KEY,
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       actor_type TEXT NOT NULL DEFAULT 'human',
       created_at TEXT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS auth_codes (
-      code TEXT PRIMARY KEY,
+      code_hash TEXT PRIMARY KEY,
       app_id TEXT NOT NULL,
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       expires_at BIGINT NOT NULL
@@ -309,6 +310,101 @@ export async function migrate(db: DbAdapter, options: { readonly defaultEnvId: s
   await ensureColumn(db, "container_services", "start_window_at", "BIGINT NOT NULL DEFAULT 0");
   // 1 once the start scaled its deployment (created at desired 0) to 1.
   await ensureColumn(db, "container_services", "start_scaled", "INTEGER NOT NULL DEFAULT 0");
+  // Sleep of idle container apps (docs/design/4b-ecs-efs.md §6.4–6.5, see container-sleep.ts). The IAPs that must
+  // report before anything sleeps, and each one's latest activity report (one row per app it listed); the sleep
+  // decisions the evaluator made in shadow mode and whether a request followed them.
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS iap_members (
+      task_arn TEXT PRIMARY KEY,
+      env_id TEXT NOT NULL,
+      registered_at BIGINT NOT NULL,
+      last_seq BIGINT NOT NULL DEFAULT 0,
+      last_report_at BIGINT NOT NULL DEFAULT 0,
+      retired_at BIGINT NOT NULL DEFAULT 0,
+      retired_reason TEXT NOT NULL DEFAULT '',
+      checked_at BIGINT NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS iap_members_env_idx ON iap_members (env_id);
+
+    CREATE TABLE IF NOT EXISTS iap_activity (
+      task_arn TEXT NOT NULL,
+      app_id TEXT NOT NULL,
+      env_id TEXT NOT NULL,
+      received_at BIGINT NOT NULL,
+      last_request_at BIGINT NOT NULL,
+      last_authenticated_request_at BIGINT NOT NULL DEFAULT 0,
+      in_flight INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (task_arn, app_id)
+    );
+    CREATE INDEX IF NOT EXISTS iap_activity_app_idx ON iap_activity (app_id);
+
+    CREATE TABLE IF NOT EXISTS container_sleep_shadow (
+      id TEXT PRIMARY KEY,
+      app_id TEXT NOT NULL,
+      env_id TEXT NOT NULL,
+      slept_at BIGINT NOT NULL,
+      idle_window_ms BIGINT NOT NULL,
+      woke_at BIGINT NOT NULL DEFAULT 0,
+      woke_by TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX IF NOT EXISTS container_sleep_shadow_app_idx ON container_sleep_shadow (app_id, slept_at);
+  `);
+  // A `bye` with requests still in flight (the member stays until ECS reports its task STOPPED); reports from a retired
+  // member (a live IAP outside the membership); requests by class since the member's previous report, and the first
+  // of them; the class of the request that ended a would-be sleep.
+  await ensureColumn(db, "iap_members", "bye_at", "BIGINT NOT NULL DEFAULT 0");
+  // 0 while ECS couldn't confirm the member is an IAP task (its lookup failed); it blocks sleeps until verified.
+  await ensureColumn(db, "iap_members", "verified", "INTEGER NOT NULL DEFAULT 1");
+  await ensureColumn(db, "iap_members", "verify_error", "TEXT NOT NULL DEFAULT ''");
+  await ensureColumn(db, "iap_members", "retired_reports", "BIGINT NOT NULL DEFAULT 0");
+  await ensureColumn(db, "iap_members", "last_retired_report_at", "BIGINT NOT NULL DEFAULT 0");
+  for (const col of ["requests_browser", "requests_api", "requests_webhook", "requests_cron", "first_request_at"]) {
+    await ensureColumn(db, "iap_activity", col, "BIGINT NOT NULL DEFAULT 0");
+  }
+  await ensureColumn(db, "iap_activity", "first_request_class", "TEXT NOT NULL DEFAULT ''");
+  await ensureColumn(db, "container_sleep_shadow", "woke_class", "TEXT NOT NULL DEFAULT ''");
+  // The last request (any, and authenticated) the IAPs reported, only ever moving forward; the pending confirmation of
+  // a sleep decision; what blocks sleep; since when the app is asleep (in shadow mode: would be); and, after an op
+  // started a (would-be) sleeping app, that op's completion (the 10-minute window applies until a request).
+  await ensureColumn(db, "container_services", "last_request_at", "BIGINT NOT NULL DEFAULT 0");
+  await ensureColumn(db, "container_services", "last_authenticated_request_at", "BIGINT NOT NULL DEFAULT 0");
+  await ensureColumn(db, "container_services", "sleep_check_at", "BIGINT NOT NULL DEFAULT 0");
+  await ensureColumn(db, "container_services", "sleep_blocked_by", "TEXT NOT NULL DEFAULT ''");
+  await ensureColumn(db, "container_services", "slept_at", "BIGINT NOT NULL DEFAULT 0");
+  await ensureColumn(db, "container_services", "short_idle_since", "BIGINT NOT NULL DEFAULT 0");
+  // Sleep and wake (§6.3, §6.6): the failed-wake cooldown (consecutive failed wakes, until when wakes are refused);
+  // whether the current wake already retried once (infrastructure failures only); what woke the app (cleared once
+  // the start completed, for `app.woke`); whether an anonymous visitor woke it (they hold at most 10 slots); when a
+  // refused wake was last audited (at most hourly); and the owner's always-on switch.
+  await ensureColumn(db, "container_services", "wake_failures", "INTEGER NOT NULL DEFAULT 0");
+  await ensureColumn(db, "container_services", "wake_failed_until", "BIGINT NOT NULL DEFAULT 0");
+  await ensureColumn(db, "container_services", "wake_retried", "INTEGER NOT NULL DEFAULT 0");
+  await ensureColumn(db, "container_services", "wake_trigger", "TEXT NOT NULL DEFAULT ''");
+  await ensureColumn(db, "container_services", "woken_anonymously", "INTEGER NOT NULL DEFAULT 0");
+  await ensureColumn(db, "container_services", "wake_refused_audit_at", "BIGINT NOT NULL DEFAULT 0");
+  // The class of the request whose wake started the app (browser, api, webhook, cron), for the sleep log; and the
+  // IAP's wake capability (the version of the wake protocol it implements; 0: none, it can't wake a sleeping app).
+  await ensureColumn(db, "container_services", "wake_class", "TEXT NOT NULL DEFAULT ''");
+  // The sleep mode (shadow or enabled, per owner) the app's sleep bookkeeping was recorded under: a switch starts the
+  // decision over (except for a real sleep). '' predates it: shadow.
+  await ensureColumn(db, "container_services", "sleep_mode", "TEXT NOT NULL DEFAULT ''");
+  // When this start began waiting for older deployments to leave the service before its scale-up, and for a task of
+  // another deployment that ECS is replacing after it (both bounded; 0: not waiting).
+  await ensureColumn(db, "container_services", "start_gate_since", "BIGINT NOT NULL DEFAULT 0");
+  await ensureColumn(db, "container_services", "start_stray_since", "BIGINT NOT NULL DEFAULT 0");
+  // How long this start window waited at the gate and for strays (the completion log and `app.woke` report them).
+  await ensureColumn(db, "container_services", "start_gate_ms", "BIGINT NOT NULL DEFAULT 0");
+  await ensureColumn(db, "container_services", "start_stray_ms", "BIGINT NOT NULL DEFAULT 0");
+  await ensureColumn(db, "iap_members", "wake_version", "INTEGER NOT NULL DEFAULT 0");
+  await ensureColumn(db, "apps", "always_on", "INTEGER NOT NULL DEFAULT 0");
+  // Anonymous wake budgets (§6.6), shared by every control-plane task: one counter per key and hourly window.
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS wake_budget (
+      key TEXT PRIMARY KEY,
+      window_start BIGINT NOT NULL,
+      count INTEGER NOT NULL DEFAULT 0
+    );
+  `);
   // The runtime shim version a build wrapped the app image with (the CP's EASIER_RUNTIME_SHIM_VERSION at the time).
   await ensureColumn(db, "release_builds", "shim_version", "TEXT NOT NULL DEFAULT ''");
   // What the IAP needs for a container app's route: its state and the serving task definition's token.
@@ -318,6 +414,8 @@ export async function migrate(db: DbAdapter, options: { readonly defaultEnvId: s
   // 1 for tokens provisioned from configuration (service accounts), see Sessions.ensureServiceToken.
   await ensureColumn(db, "tokens", "service", "INTEGER NOT NULL DEFAULT 0");
   await ensureColumn(db, "tokens", "service_generation", "BIGINT NOT NULL DEFAULT 0");
+  // Tokens and auth codes hashed at rest, with a kind, an expiry and the session version they belong to.
+  await migrateTokens(db);
   await ensureColumn(db, "apps", "env_schema_json", "TEXT");
   await ensureColumn(db, "apps", "env_config_json", "TEXT NOT NULL DEFAULT '{}'");
   await ensureColumn(db, "apps", "env_keys_set_json", "TEXT NOT NULL DEFAULT '[]'");

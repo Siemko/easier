@@ -92,9 +92,251 @@ For local development (`bun run dev`), point it at the local control plane inste
 "environment": { "EASIER_API_URL": "http://localhost:4000" }
 ```
 
+### Sign-in, tokens and sign-out
+
+- **Dashboard.** The magic link opens a confirmation page on the API (`/auth/magic`; the GET never consumes the
+  link, so mail scanners can't burn it); its POST consumes the single-use, 10-minute link and sets the session as an
+  `HttpOnly` cookie on the API origin, then redirects to the dashboard with **no token in the URL**. The dashboard
+  (`www.easier.sh`) and the API (`api.easier.sh`) are the same site, so its credentialed requests carry the cookie;
+  it never sees a token. Keep them same-site (`VITE_API_URL`) or the dashboard can't sign in. Cookie-authenticated
+  API mutations must come from an allowed `Origin`, and so must the auth pages' own form posts (magic-link confirm,
+  `/auth/authorize`, request access, sign out: their `Origin` must be the API's own or an allowed one), which blocks
+  login CSRF and forced sign-outs. `GET /auth/logout` only shows a confirmation; its form's POST signs out.
+- **Tokens at rest.** Only the SHA-256 of every token (browser session, CLI, agent, service) and of every magic link
+  and IAP auth code is stored, plus a 12-character display prefix (`eas_1a2b3c4d`) that identifies a token
+  (`GET /v1/auth/tokens`, humans only; `DELETE /v1/auth/tokens/<prefix>`; `easier tokens list` / `easier tokens
+  revoke <prefix>`; the dashboard's **Tokens**). Tokens are shown once, at creation, and never logged.
+- **Lifetimes.** Browser sessions: 30 days, renewed on use. CLI tokens: 90 days, renewed on use. Agent tokens: an
+  expiry chosen at creation (`POST /v1/auth/agent-tokens {"expires_in_days": N}`, default 90, at most 365; the
+  dashboard has a 7d/30d/90d/1y picker), not renewed. An expired token gets `401 {"error":"token_expired"}` with a
+  message saying which kind expired (the dashboard shows "Your session expired — sign in again"); expired rows are
+  deleted 30 days later (hourly cleanup, with spent magic links and auth codes). The smoke service account's token has
+  no expiry: it is rotated by bumping its `generation` (see [Production smoke test](#production-smoke-test)), lives
+  only in Secrets Manager, and a TTL would just make the smoke test fail silently when nobody rotates it.
+- **Sign out.** `POST /v1/auth/logout` (dashboard **Sign out**, `easier logout`) revokes the token used.
+  **Sign out everywhere** (`POST /v1/auth/logout-all`, `easier logout --all`) bumps the user's `session_ver`: every
+  browser session and CLI token is revoked, IAP auth codes not yet redeemed become void, and the IAPs drop the
+  user's app sessions (the `user.revoked` event, in the same transaction, and the snapshot on reconnect). Agent tokens
+  are separate credentials of unattended agents (MCP, CI) and keep working; **Revoke everything (incl. agent tokens)**
+  (`{"agent_tokens": true}`, `easier logout --all --agent-tokens`) revokes them too, and **Revoke agent tokens only**
+  (`POST /v1/auth/agent-tokens/revoke-all`) just them. Only humans can do any of this. Minting from an authenticated
+  request (CLI and agent tokens, the legacy exchange) re-checks its credential under the user-row lock that sign out
+  everywhere takes, so a request authenticated just before it can't mint anything valid after it. Incidents:
+  `scripts/ops/revoke-tokens.ts` (below).
+- **Upgrading.** On startup the control plane hashes existing plaintext tokens and auth codes in place, in one
+  transaction (Postgres: under a table lock, with set-based statements so the lock is brief; SQLite: waits and
+  retries, bounded, while another process holds the file). Nobody is signed out: existing human tokens become CLI
+  tokens (90 days, renewed on use) and agent tokens get the 1-year maximum, both counted from the migration; the smoke
+  token keeps working. A dashboard still holding a token from the old `?token=` redirect strips it from the URL at
+  once and trades it for a cookie session (`POST /v1/auth/session`, single use: the exposed token is consumed); the
+  `localStorage` copy is removed once that exchange succeeded (or was refused). This release is **roll-forward
+  only**: see [Roll-forward-only releases](#roll-forward-only-releases).
+- **Follow-up.** The session cookie keeps its name `easier_cp_sess`; renaming it to `__Host-easier_cp_sess` (no
+  `Domain`, `Path=/`, `Secure` enforced by the browser) would sign everyone out, so it waits for a release that does
+  that on purpose.
+
 ---
 
 ## Operations
+
+### Deploys and alerts
+
+The `Deploy` workflow (`.github/workflows/deploy.yml`, started by hand on main) ships the control plane, the IAP or
+both:
+
+1. checks that CI passed on the commit and that both stacks are idle, and records the images running now (the
+   rollback target, printed in the job summary);
+2. builds `linux/arm64` images on a native arm64 runner and pushes `platform:cp-vX.Y.Z` / `platform:iap-vX.Y.Z`. Tags
+   are immutable, so an existing tag stops the run. With `shim_version`, it also publishes
+   `runtime-shim:runtime-shim-X.Y.Z` if missing and sets `RuntimeShimVersion` on the stacks it updates. The runner is
+   `ubuntu-24.04-arm` (standard arm64 runners have served private repositories since January 2026): if a run sits in
+   "Waiting for a runner", switch the job to `ubuntu-latest` and add `docker/setup-qemu-action` (pinned by SHA) before
+   the build; emulated builds are several times slower but produce the same images;
+3. uploads both templates to `s3://easier-cfn-artifacts-378529104742-euw1/templates/ci/<sha>/`;
+4. updates the data-plane stack (IAP image), then the control-plane stack, through change sets
+   (`scripts/deploy/cfn-update.ts`): every parameter keeps its previous value (`UsePreviousValue`, so CI never sees
+   the database password, data-plane token or ExternalId) except the image and shim parameters. It refuses change
+   sets that touch IAM at all (see "Which service role"), that would remove or replace the database, a bucket, EFS,
+   the KMS key, an ECR repository, a secret, the Cloud Map namespace, the VPC or a load balancer, and any change it
+   can't classify;
+5. checks that each service runs the new image (`scripts/deploy/ecs-verify.ts`; a service that settles on another
+   image, i.e. ECS rolled back, fails within a minute), then runs the smoke test, which alerts on failure.
+
+`reuse_images` is the rollback: it builds nothing, doesn't need CI on the current main, and keeps each stack's
+current template (fetched with `GetTemplate` and re-uploaded to `templates/rollback/<run>/`, so every change set
+still uses a template from the bucket), changing only the image parameters. A failed run's summary prints the command,
+e.g.:
+
+```bash
+gh workflow run deploy.yml -f component=both -f cp_version=0.1.30 -f iap_version=0.1.9
+gh workflow run deploy.yml -f component=both -f cp_version=0.1.29 -f iap_version=0.1.8 -f reuse_images=true  # rollback
+gh run watch "$(gh run list --workflow deploy.yml -L 1 --json databaseId --jq '.[0].databaseId')"
+```
+
+The commit's templates ship with the images. A template change that needs new parameter values, touches IAM, or
+needs resources outside the CI service role's limits (below) goes through an admin. A failed ECS rollout is rolled
+back by the circuit breaker, a failed stack update by CloudFormation, and both alert. If the deploy job can't assume
+its role, it prints the OIDC token's decoded `sub` and `aud` (never the token) to compare with the ops stack's
+`DeploySubject` output.
+
+### Roll-forward-only releases
+
+A release whose database migration the previous image can't run against, like the token-hashing release (item 6:
+the old code looks tokens up in plaintext) can't be rolled back below itself: never `reuse_images` to an older
+`cp_version`. If its new task fails, CloudFormation still rolls the stack back to the previous task definition
+(whether or not the ECS circuit breaker's own rollback is on, which `CircuitBreakerRollback` controls), and then
+**authentication is down until a fixed version is deployed** (dashboard, CLI and agent calls and new app sign-ins fail;
+apps that are already signed in keep serving). The safety net is a database snapshot and a quick fix-forward (a CI
+build and deploy takes about 20 minutes), not the rollback switch. For such a release:
+
+1. Push the commit to main and wait for CI. Vercel deploys the dashboard on push: check that dashboard sign-in still
+   works against the old control plane before going on (the new dashboard is written to work with it).
+2. Snapshot the database (Aurora cluster `easier-hosted-dev-cp-pg`) and wait for it:
+
+   ```bash
+   SNAP="easier-hosted-dev-cp-pg-pre-$(date -u +%Y%m%d%H%M)"
+   aws rds create-db-cluster-snapshot --profile private --region eu-west-1  --db-cluster-identifier easier-hosted-dev-cp-pg --db-cluster-snapshot-identifier "$SNAP"
+   aws rds wait db-cluster-snapshot-available --profile private --region eu-west-1 --db-cluster-snapshot-identifier "$SNAP"
+   ```
+
+3. At a quiet moment, deploy the control plane: `gh workflow run deploy.yml -f component=cp -f cp_version=<next>`,
+   where `<next>` is the next unused patch version (see the `cp-v*` tags in the platform repository). Expect a short
+   window of 5xx on authenticated requests while the old task drains (it can't read the migrated tokens); the new task
+   migrates at startup.
+4. Verify: the run's rollout check and smoke test pass; a fresh magic-link sign-in lands on the dashboard with no
+   token in the URL; an existing CLI token still works (`easier apps`) and `easier tokens list` shows expiries; an MCP
+   agent call works; an app sign-in through the IAP works end to end (auth codes are bound to `session_ver`); a legacy
+   dashboard token is exchanged once and only once. If the new image fails, fix forward with a new version; restoring
+   the snapshot together with the old image is the last resort (tokens issued since are lost).
+5. Once the release is verified, delete the snapshot.
+
+### Revoking credentials in an incident
+
+`scripts/ops/revoke-tokens.ts` signs one user, or everyone, out everywhere through the same path as the API
+(`session_ver` bump, browser/app sessions and CLI tokens revoked, `user.revoked` to the IAPs), agent tokens too with
+`--agent-tokens`, and records each user's revocation in the audit log with the operator and reason. Service
+accounts' configured credentials are not touched (rotate those by generation). Run it as a one-off task of the
+control plane's task definition (it has `DATABASE_URL`), like the other `scripts/ops` tools:
+
+```bash
+bun scripts/ops/revoke-tokens.ts --user alice@acme.com --operator you@example.com --reason "laptop stolen"
+bun scripts/ops/revoke-tokens.ts --all --confirm-all --agent-tokens --operator you@example.com --reason "…" --dry-run
+```
+
+**AWS access.** The ops stack (`infra/ops/easier-ops.yaml`, stack `easier-hosted-dev-ops`) holds:
+
+- `easier-hosted-dev-github-deploy`. Its trust accepts exactly one OIDC subject,
+  `repo:Siemko@9118764/easier@1488773882:environment:production:job_workflow_ref:Siemko/easier/.github/workflows/deploy.yml@refs/heads/main`:
+  the job must be in `deploy.yml` as it is on main, in the `production` environment. It can push to the `platform`
+  and `runtime-shim` repositories, write `templates/` in the artifact bucket, and create, execute and delete change
+  sets named `ci-*` on the two stacks, always passing `easier-hosted-dev-cfn` (it can't pass the admin role) and
+  always with a template from that bucket. Otherwise it only reads stack and service status, the stacks' templates
+  (for rollbacks; they hold no secrets), tasks and alarm states. It can't read task definitions (the control plane's
+  carries secrets in plain environment variables) or secrets;
+- `easier-hosted-dev-cfn`, the CI CloudFormation service role that changes the stacks' resources. Only
+  CloudFormation can assume it. It has **no IAM write permission**: it can read the seven roles the templates create
+  and pass the five that ECS and CodeBuild use, nothing more. The rest is limited to the environment's names, tags or
+  IDs where the service allows it. Resource `*` remains for describe/list calls, EC2 networking (an explicit action
+  list: VPC, subnets, routes, security groups, endpoints, ENIs), ECS task-definition registration, and creating the
+  KMS key, EFS file system, Cloud Map namespace (all three only with the environment's tag) and Route 53 zones. **The
+  account must therefore hold only Easier;**
+- `easier-hosted-dev-cfn-admin`, the admin CloudFormation service role (`AdministratorAccess`), for admins' manual
+  deploys only;
+- both service roles get the stateful guard while `ProtectStatefulResources=true` (the default): they can't delete
+  the database, data bucket, EFS, KMS key, ECR repositories, secrets, Cloud Map namespace or VPC, or change the data
+  bucket's lifecycle or policy. The database's own `DeletionProtection` is a separate prerequisite: it is to be set
+  to `true` on the Aurora cluster in the control-plane template (not done here);
+- `easier-hosted-dev-github-alerts`, assumed by `smoke.yml` and `deploy.yml` jobs on main without an environment (the
+  smoke tests), which may only publish to the alerts topic.
+
+So pushing to main is production access: whoever can change `deploy.yml` or the templates there can change the
+stacks. Required reviewers on the environment would add an approval, but a private repository needs GitHub
+Enterprise for them.
+
+**Which service role.** A stack keeps using the service role it was last given, for every later operation
+including rollbacks and manual deploys that pass none (`.easier-dev/deploy.ts` doesn't), so that role's limits
+apply to admins too.
+
+- CI deploys always pass `easier-hosted-dev-cfn`: images, the runtime shim, and template changes inside its limits.
+- A template change that touches IAM (any `AWS::IAM::*` resource: the stacks' roles, their policies, the app
+  permissions boundary), or that the CI role can't make otherwise, is an admin's manual deploy passing
+  `--role-arn arn:aws:iam::378529104742:role/easier-hosted-dev-cfn-admin` (`aws cloudformation deploy` and
+  `create-change-set` accept it). CI refuses such change sets: "IAM changes need an admin deploy with the admin
+  service role". The next CI deploy passes `easier-hosted-dev-cfn` again.
+- The admin role is also the break-glass for a rollback stuck in `UPDATE_ROLLBACK_FAILED`:
+
+  ```bash
+  aws cloudformation continue-update-rollback --profile private --region eu-west-1 --stack-name easier-hosted-dev-cp \
+    --role-arn arn:aws:iam::378529104742:role/easier-hosted-dev-cfn-admin
+  ```
+
+- A deliberate destructive change (replacing the database, any change to the data bucket's lifecycle) is denied to
+  both roles by the guard: `scripts/deploy/ops-stack.sh ProtectStatefulResources=false`, the admin deploy, then set it
+  back to `true`.
+
+**Alerts** go to the SNS topic `easier-hosted-dev-alerts` (email, every message starts with `[easier]`):
+
+| Source | Fires on |
+| --- | --- |
+| ECS deployment events (`-cp`, `-iap`) | `SERVICE_DEPLOYMENT_FAILED`, and a circuit-breaker rollback starting |
+| ECS service events (`-cp`, `-iap`) | tasks failing to start (`SERVICE_TASK_START_IMPAIRED`), be placed, or be configured |
+| CloudFormation (both stacks) | a rollback completed or failed, a deletion started |
+| `easier-hosted-dev-iap-alb-5xx` | ≥ 5 ALB-generated 5xx in 5 minutes: the IAP is down or timing out |
+| `easier-hosted-dev-iap-target-5xx` | ≥ 30% of IAP responses 5xx in 5 minutes, with ≥ 100 requests (includes server apps' own 5xx) |
+| `easier-hosted-dev-cp-5xx` | ≥ 5 control-plane 5xx (ALB + target) in 5 minutes |
+| `easier-hosted-dev-{iap,cp}-no-healthy-targets` | no healthy task for 3 minutes, even without traffic |
+| Smoke test (`smoke.yml`) | the first failing run and the first passing run after it, never while a Deploy runs |
+| Smoke test (`deploy.yml`) | every failure right after a deploy |
+
+Alarms also notify when they clear. Aurora has no alarm of its own: it auto-pauses, so its metrics go missing in
+normal operation, and a database problem shows up as control-plane 5xx and a failing smoke test. Thresholds are
+parameters of the ops stack.
+
+**Setup**, in this order (an admin, with `gh` authenticated and the `private` AWS profile):
+
+`scripts/deploy/github-setup.sh` does steps 1 and 2 (safe to re-run):
+
+1. Customise the repository's OIDC subject: it gains the context (`environment:<name>`, or `ref:<ref>` for jobs
+   without an environment) and `job_workflow_ref`; the owner and repository IDs stay. This changes the subject for
+   every workflow of the repository (none other uses OIDC):
+
+   ```bash
+   gh api -X PUT repos/Siemko/easier/actions/oidc/customization/sub --input - <<'EOF'
+   {"use_default": false, "include_claim_keys": ["repo", "context", "job_workflow_ref"], "use_immutable_subject": true}
+   EOF
+   ```
+
+2. Create the `production` environment, restricted to deployments from main where the plan allows it (GitHub Pro or
+   Team for a private repository; the trust policy pins `deploy.yml@refs/heads/main` regardless).
+3. Create the ops stack. It refuses to run until steps 1 and 2 are done, looks up the alarms' ALB and target-group
+   dimensions and the Cloud Map zone, creates the GitHub OIDC provider unless the account already has one from
+   elsewhere, and prints the subscription state. Re-run it after an ALB, target group or the Cloud Map namespace is
+   replaced, or to change a parameter (`scripts/deploy/ops-stack.sh Cp5xxThreshold=10`). The service roles, the
+   OIDC provider and (once created) nothing else are retained if the stack is deleted, so recreating it fails on
+   their fixed names until they are deleted (after no stack uses them) or imported into the new stack:
+
+   ```bash
+   ALERT_EMAIL=dom.guzy@gmail.com scripts/deploy/ops-stack.sh
+   ```
+
+4. Confirm the subscription in the email from AWS ("AWS Notification - Subscription Confirmation"); nothing is
+   delivered until then (the script warns while it's `PendingConfirmation`). Then check delivery:
+   `aws sns publish --profile private --region eu-west-1 --topic-arn arn:aws:sns:eu-west-1:378529104742:easier-hosted-dev-alerts --subject test --message test`.
+5. Watch the first deploys, smallest first. Each must finish before the next starts:
+
+   ```bash
+   # a. image-only roll back of the IAP to an older tag that still exists (iap-v0.1.7 when written; check it still
+   #    works with the running control plane), then forward again to the current one (iap-v0.1.8): exercises the
+   #    trust, GetTemplate, the change set through easier-hosted-dev-cfn, a real ECS rollout and the smoke test
+   gh workflow run deploy.yml -f component=iap -f iap_version=0.1.7 -f reuse_images=true
+   gh workflow run deploy.yml -f component=iap -f iap_version=0.1.8 -f reuse_images=true
+   # b. a normal IAP deploy: build, push, the commit's data-plane template
+   gh workflow run deploy.yml -f component=iap -f iap_version=0.1.9
+   # c. the control plane
+   gh workflow run deploy.yml -f component=cp -f cp_version=0.1.30
+   ```
+
+The smoke token is the existing repository secret `EASIER_SMOKE_TOKEN`; the deploy workflow needs no other secret.
 
 ### Production smoke test
 
@@ -106,9 +348,11 @@ For local development (`bun run dev`), point it at the local control plane inste
    CP → S3 → sync stream → IAP → static serving. This is the authoritative check.
 4. `GET https://easier-smoke.apps.easier.sh/healthz` answers as the IAP.
 
-It runs from `.github/workflows/smoke.yml` every 30 minutes, on demand, and after each successful `Deploy` workflow;
-a failed run triggers GitHub's default failure notification. A local run at the same time as a CI run can fail
-spuriously (they overwrite each other's nonce). To run it locally:
+It runs from `.github/workflows/smoke.yml` every 30 minutes and on demand, and as the last job of every `Deploy` run
+(both share the `production-smoke` concurrency group). On main, the scheduled runs alert the alerts topic on the first
+failure and the first pass after it, but not while a Deploy runs, whose own smoke test alerts on every failure (see
+"Deploys and alerts"; `scripts/deploy/smoke-alert.ts`). A local run at the same time as a CI run can fail spuriously
+(they overwrite each other's nonce). To run it locally:
 
 ```bash
 EASIER_SMOKE_TOKEN=eas_… bun run smoke
@@ -243,14 +487,63 @@ checks once, or exits twice, while starting fails the deploy.
   desired 0, marked in the database before it is sent (if its outcome is lost, the app goes back through confirmed
   STOPPED instead of being started again blind), then a desired-count-only scale of that deployment to 1 once every
   task of other deployments is down (STOPPED or DEPROVISIONING, whatever ECS's desired status for it; StopTask after
-  5 minutes). Such a task appearing after the scale-up sends the start back through confirmed STOPPED. (Scaling up in the same call makes ECS launch a task from the previous deployment too and then
-  replace it.) Only the deployment's own tasks count for fast-fail: the first stop for failed health checks fails the
-  start, as does a second crash or any image pull / EFS setup error. The service counts as changed behind the control
-  plane's back only when seen on two passes in a row. AWS rejecting the start (a 4xx, throttling included) is reported and retried with backoff, and fails
-  the start after 5 attempts; every start attempt is bounded by 10 minutes, round trips through stopping included.
+  5 minutes), and once no older deployment is ACTIVE (up to 2 minutes, then anyway: a scale-up next to one makes ECS
+  launch the task from that deployment, as every wake did in the cp-v0.1.31 canary). After the scale-up, a task of
+  another deployment whose app container never started, and that ECS is stopping or an older deployment launched, is
+  waited out for up to 90 s, within the start's 10-minute ceiling; any other (one whose app ran, even while ECS
+  replaces it), one that comes to run, or one still meant to run after 90 s sends the start back through confirmed
+  STOPPED. The completion log and `app.woke` report the gate and stray waits (`gate_s`, `stray_wait_s`). Only the
+  deployment's own tasks count for fast-fail: the first stop for failed health checks fails the start, as does a
+  second crash or any image pull / EFS setup error. The service counts as changed behind the control plane's back only
+  when seen on two passes in a row. AWS rejecting the start (a 4xx, throttling included) is reported and retried with
+  backoff, and fails the start after 5 attempts; every start attempt is bounded by 10 minutes, round trips through
+  stopping included. A start completes once the deployment's only task is RUNNING and HEALTHY and Cloud Map answers it
+  as healthy (env role: `servicediscovery:GetInstancesHealthStatus`; without it, once ECS calls the deployment
+  COMPLETED, 1.5–3 minutes later); a deployment ECS fails after that restores the app through confirmed STOPPED.
+  Pending starts are polled every 3 s ± 0.5 s (at most 8 at once per control-plane task, others every 5 s); the
+  scale-up follows the new deployment in the same pass when nothing else runs and no older deployment is ACTIVE.
   ECS is also checked while an app is stopped, deleted apps included (every 1 to 10 minutes): a late or stale change
   that starts it again is undone and reported. Every phase transition and ECS write is logged at info level
   (`[container-runtime] <app>: …`) in the control plane's log group.
+
+**Sleep and wake (4b.2).** The control-plane parameter `ContainerSleep` sets the mode:
+- `shadow`: the control plane only records when each app would sleep;
+- `enabled`: it puts apps to sleep, but only those of the owners in `ContainerSleepAllowlist` (comma-separated
+  emails, `*` for everyone; required). Other owners' apps behave as in shadow.
+
+The IAPs on ECS register on their stream connection and report per-app activity every minute
+(`POST /v1/dataplane/environments/<env>/activity`).
+
+- **Sleep.** After 60 minutes without requests (10 after a deploy, rollback, resume or operator wake of a sleeping
+  app, until its first request), every IAP's next report must confirm it. One transaction then turns the route
+  `asleep` and starts a `sleep` op, which stops the task 5 s later. Failed and restarting apps sleep too.
+  - Before any sleep, every running task of the IAP service must be a fresh, verified member, and no retired member
+    may still report.
+  - `always_on` apps never sleep. Config and secret changes don't wake an app; they apply at its next start.
+- **Wake.** A request the IAP would serve asks the control plane to wake the app
+  (`POST /v1/dataplane/environments/<env>/apps/<id>/wake`). The control plane reserves a capacity slot (409
+  `too_many_awake_apps` when the caps are full) and queues a `wake` op. The op reuses the revision the app served
+  before it slept, unless its release or environment changed.
+  - **Anonymous visitors** of public apps have budgets: 6 wakes per app, 3 per visitor address across apps, 300 per
+    environment, per hour each, and at most 10 awake slots in total.
+  - **No request is held.** Browsers get a Starting page that polls `/__easier/status`, then loads the app with a
+    GET. A browser form POST is therefore not sent again; the visitor submits it once more. Everything else gets 503
+    `{"error":"app_starting"}` with `Retry-After` (15 s; WebSockets 10 s, webhooks 30 s). Every response the IAP
+    makes for a request the app never saw carries `X-Easier-Undelivered: 1`; it's stripped from
+    every app response.
+  - **A failed wake** is retried once if the infrastructure failed (image pull, task setup, ECS, timeouts). Then the
+    app goes back to sleep, and wakes are refused for 5 minutes, doubling up to 30. A deploy, rollback or resume ends
+    the cooldown.
+- **Run Now** wakes the app, waits until it runs, then sends the cron, all within 120 s. Otherwise it answers 504
+  and nothing ran.
+- **Always on.** The owner keeps an app awake with `PUT /v1/apps/<id>/always-on {"always_on": true}`: it never
+  sleeps and holds one of the owner's slots (409 when none is free).
+- **Observability.** The editor status shows `runtime.sleep` (decision, `blocked_by`, `sleeps_in_s`, `asleep_since`)
+  and `wake_failed_until`. Decision changes are logged as `[container-sleep] <app>: …`, and the audit log records
+  `app.slept`, `app.woke` (trigger and wake duration), `app.wake_failed` and `app.wake_refused`. Every sleep, or
+  would-be sleep in shadow mode, is a `container_sleep_shadow` row, closed by the first request or start after it.
+  When an app's effective mode changes (shadow ↔ enabled, or the allowlist), an open would-be sleep closes as
+  `mode_change` and the decision starts over; a real sleep is never reset.
 
 SQLite's default rollback journal is supported; WAL is not (4b.1). Migrations must be backward-compatible: a failed
 deploy or a rollback runs the previous release against a possibly newer schema.
@@ -283,6 +576,37 @@ hold() {  # hold <app id or slug> --on|--off|--status
     --overrides "{\"containerOverrides\":[{\"name\":\"control-plane\",\"command\":[\"bun\",\"scripts/ops/container-hold.ts\",\"--app\",\"$1\",\"$2\",\"--operator\",\"$(git config user.email)\"]}]}"
 }  # output: the control plane's log group, stream cp/control-plane/<task id>
 ```
+
+**Sleep modes.** Flip `ContainerSleep` on the control-plane stack (`shadow` → `enabled`) together with
+`ContainerSleepAllowlist`: the smoke account's email first, then `*`. The default stays `shadow` in deploys. Every IAP
+must run a version that wakes apps (reports `wake: 1`); until then sleep stays blocked (`member_cannot_wake`).
+
+As an admin, use a change set that keeps every other parameter. Pass the control-plane template of the live deploy
+(the commit the Deploy workflow uploaded it for); it must already have `ContainerSleepAllowlist`. It's a parameter-only
+change, inside the CI service role's limits:
+
+```bash
+AWS_PROFILE=private AWS_REGION=eu-west-1 bun scripts/deploy/cfn-update.ts --stack easier-hosted-dev-cp \
+  --role-arn arn:aws:iam::378529104742:role/easier-hosted-dev-cfn \
+  --template-url https://easier-cfn-artifacts-378529104742-euw1.s3.eu-west-1.amazonaws.com/templates/ci/<live commit sha>/easier-control-plane.yaml \
+  --set ContainerSleep=enabled --set ContainerSleepAllowlist=smoke@smoke.invalid
+```
+
+Before going back from `enabled`, wake every sleeping app: `scripts/ops/container-wake.ts --all --operator <email>`,
+run the same way as `hold` above. Each wake is audited (`app.wake.requested`).
+- The caps apply and the failed-wake cooldown doesn't. An app it can't wake past the caps is reported, and the script
+  exits non-zero.
+- The script only queues the wakes. The running control plane's loop starts them within about 5 s, so its stack must
+  still run.
+- An app left asleep still wakes on its next request: the wake endpoint works in every mode.
+
+**Ghost IAP member** (sleep, shadow mode or later). Apps stay `sleep_blocked_by=stale_report`, and the control plane
+logs `IAP <task id>: silent, and ECS lookup failed (…AccessDenied…); kept` for an IAP task that is gone. ECS forgets
+stopped tasks after about an hour, and `DescribeTasks` on a forgotten task is denied by the tag condition instead of
+answering MISSING, so the member is never retired. Check that the IAP service no longer runs it (`aws ecs list-tasks
+--service-name easier-<env>-iap`), then run `scripts/ops/iap-retire.ts --task <arn> --retire --operator <email>
+--reason "<why>"` the same way as `hold` above. It refuses a member that reported in the last 2 minutes, and records
+`iap.member.retired` in the audit log under `env:<env>`.
 
 Restoring an app's data from AWS Backup (daily, kept 35 days):
 

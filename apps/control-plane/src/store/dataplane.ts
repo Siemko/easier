@@ -9,11 +9,19 @@ export function containerHost(app: Pick<AppRecord, "short_id" | "env_id">): stri
   return `app-${app.short_id}.easier-${app.env_id}.internal:8088`;
 }
 
-const ROUTE_CONTAINER_STATES = new Set(["running", "updating", "restarting", "failed"]);
+const ROUTE_CONTAINER_STATES = new Set(["running", "updating", "restarting", "failed", "asleep", "waking"]);
 
 /** A container app not served by a task (e.g. under a maintenance hold) shows the "updating" page. */
 function routeContainerState(state: string): NonNullable<IapRouteRecord["container_state"]> {
   return (ROUTE_CONTAINER_STATES.has(state) ? state : "updating") as NonNullable<IapRouteRecord["container_state"]>;
+}
+
+/** Every environment IAPs may stream (any with apps, and every registered one). */
+export async function listEnvIds(q: DbQueries): Promise<string[]> {
+  const rows = await q.all<{ env_id: string }>(
+    "SELECT DISTINCT env_id FROM apps UNION SELECT id AS env_id FROM environments",
+  );
+  return rows.map((r) => r.env_id);
 }
 
 /** Builds the route/ACL records the IAP consumes, individually and as an environment snapshot. */
@@ -91,6 +99,11 @@ export class DataPlane {
       connectors: await this.connectors.listForEnv(envId),
       revoked_users: revoked,
     };
+  }
+
+  /** Every environment IAPs may stream (any with apps, and every registered one). */
+  envIds(q: DbQueries = this.db): Promise<string[]> {
+    return listEnvIds(q);
   }
 
   private toAclRecord(app: AppRecord, grants: IapAclRecord["grants"]): IapAclRecord {

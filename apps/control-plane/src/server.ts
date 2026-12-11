@@ -76,8 +76,10 @@ export function createControlPlaneHandler(
     }
     let session: Session | null = null;
     if (auth === "session") {
-      session = await ctx.resolveSession(req);
-      if (!session) return jsonResponse({ error: "unauthorized" }, 401);
+      const result = await ctx.authenticate(req);
+      if (!result) return jsonResponse({ error: "unauthorized", message: "Sign in first." }, 401);
+      if ("failure" in result) return jsonResponse(result.failure, 401);
+      session = result.session;
 
       // Security (HIGH-1): Cookie-authenticated mutations MUST pass strict Origin check (blocks CSRF from *.apps.easier.sh!)
       const isMutation = req.method !== "GET" && req.method !== "HEAD";
@@ -86,7 +88,14 @@ export function createControlPlaneHandler(
         return jsonResponse({ error: "csrf_origin_mismatch" }, 403);
       }
     }
-    return handler({ req, url, params, session });
+    const res = await handler({ req, url, params, session });
+    // A renewed cookie session slides the cookie too, unless the handler set (or cleared) it itself.
+    if (session?.refreshCookie && !res.headers.has("set-cookie")) {
+      const headers = new Headers(res.headers);
+      headers.append("Set-Cookie", session.refreshCookie);
+      return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+    }
+    return res;
   };
 
   return async (req: Request): Promise<Response> => {

@@ -17,14 +17,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.4.5"
 
       # services/iap and services/runtime-shim both declare go 1.24
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: services/iap/go.mod
           cache-dependency-path: |
@@ -36,5 +36,8 @@ jobs:
       - run: bun run typecheck
 
       - run: bun run test
+
+      # Deploy tooling (not a workspace package).
+      - run: bun test ./scripts/deploy
 
       - run: bun run build

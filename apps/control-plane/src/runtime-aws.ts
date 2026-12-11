@@ -142,6 +142,9 @@ export function createContainerAws(config: ContainerRuntimeConfig): ContainerAws
       run(reconciler.updateAppEcsService({ env, cluster, ...input, beforeMutation: fence })),
     describeService: (serviceName) => run(reconciler.describeAppEcsService({ env, cluster, serviceName })),
     listTasks: (serviceName) => run(reconciler.listAppEcsTasks({ env, cluster, serviceName })),
+    describeTasks: (taskArns) => run(reconciler.describeEcsTasks({ env, cluster, taskArns })),
+    discoveryHealth: (discoveryServiceArn) =>
+      run(reconciler.getAppDiscoveryHealth({ env, serviceArn: discoveryServiceArn })),
     stopTask: (taskArn, reason, fence) =>
       run(reconciler.stopAppEcsTask({ env, cluster, taskArn, reason, beforeMutation: fence })),
     getLogTail: (logGroupName, logStreamName) =>
