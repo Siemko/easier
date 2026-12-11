@@ -861,41 +861,119 @@ reads); a live SQLite backup is crash-consistent at best.
 
 The CLI (`apps/cli`, npm `easier-sh`, command `easier`) and the MCP server (`apps/mcp`, npm `easier-sh-mcp`, command
 `easier-mcp`) are released by the `Release` workflow (`.github/workflows/release-npm.yml`) through npm **trusted
-publishing**: npm accepts publishes from that workflow file of this repository (GitHub OIDC), and no npm token exists
-anywhere. Each package is one self-contained file (`bun build`, workspace packages bundled in) and has no runtime
-dependencies; it needs Node.js 20+.
+publishing**: npm accepts publishes from that workflow file of this repository, in the `npm` environment (GitHub OIDC),
+and no npm token exists anywhere. Each package is one self-contained file (`bun build`, workspace packages bundled in)
+and has no runtime dependencies; it needs Node.js 20+.
 
-1. Bump `version` in the package's `package.json` and add a `CHANGELOG.md` entry; merge to main.
+**Once, first: the `npm` environment.** The trusted publishers name it, and a job naming an environment that doesn't
+exist would create it unprotected, so the workflow refuses to publish until it exists with exactly the tag rules
+`cli-v*` and `mcp-v*` (a dry run only warns). Create it with you as required reviewer (on a private repository GitHub
+may refuse required reviewers on your plan: then add the reviewer right after the repository goes public):
+
+```bash
+gh api -X PUT repos/Siemko/easier/environments/npm --input - <<EOF
+{"reviewers": [{"type": "User", "id": $(gh api user --jq .id)}],
+ "deployment_branch_policy": {"protected_branches": false, "custom_branch_policies": true}}
+EOF
+gh api -X POST repos/Siemko/easier/environments/npm/deployment-branch-policies -f name='cli-v*' -f type=tag
+gh api -X POST repos/Siemko/easier/environments/npm/deployment-branch-policies -f name='mcp-v*' -f type=tag
+```
+
+**Once per package, right before its first tagged release: the trusted publisher.** On npmjs.com, package → Settings
+→ Trusted publishing → GitHub Actions: organization or user `Siemko`, repository `easier`, workflow filename
+`release-npm.yml`, environment `npm`, and tick **npm publish** (configurations made since September 2026 otherwise
+allow only staged publishing). Or, with npm ≥ 11.15 and 2FA:
+`npm trust github easier-sh --repo Siemko/easier --file release-npm.yml --env npm --allow-publish` (and the same for
+`easier-sh-mcp`). **A new configuration expires if no publish uses it within 2 days**: configure it right before
+tagging; an expired one has to be deleted and created again. Renaming the workflow file or the environment breaks
+publishing until the trusted publisher is changed too.
+
+**Each release:**
+
+1. Bump `version` in the package's `package.json` and add a `CHANGELOG.md` entry; merge to main. Optionally rehearse:
+   `gh workflow run release-npm.yml --ref main -f package=cli` (a dry run: it builds and tests the tarball and uploads
+   it as an artifact; it works while the repository is private).
 2. Tag a commit of main and push the tag: `cli-vX.Y.Z` or `mcp-vX.Y.Z` (it must match the `package.json` version):
 
    ```bash
-   git tag -a cli-v0.1.1 -m "easier-sh 0.1.1" && git push origin cli-v0.1.1
-   git tag -a mcp-v0.1.1 -m "easier-sh-mcp 0.1.1" && git push origin mcp-v0.1.1
+   git tag -a cli-v0.1.1 -m "easier-sh 0.1.1" <main sha> && git push origin cli-v0.1.1
+   git tag -a mcp-v0.1.1 -m "easier-sh-mcp 0.1.1" <main sha> && git push origin mcp-v0.1.1
    ```
 
-3. The workflow checks the tag (version, commit on main), typechecks and tests the package with its workspace
-   dependencies, packs it, installs the tarball into an empty project on Node 20 and 24 and runs it
+3. The workflow checks the tag (version, commit on main) and the `npm` environment, typechecks and tests the package
+   with its workspace dependencies, packs it, installs the tarball into an empty project on Node 20 and 24 and runs it
    (`npx easier-sh version`; an MCP handshake for the server), then publishes that exact tarball from the `npm`
-   environment, with provenance once the repository is public. A CLI tag also builds the standalone binaries and
-   creates the GitHub release that `install.sh` / `install.ps1` download (`releases/latest`; MCP tags create no release,
-   so latest stays the CLI). A version already on npm is skipped, so a failed run can be retried:
-   `gh workflow run release-npm.yml --ref cli-v0.1.1`. Run on a branch, the workflow is a dry run that uploads the
-   tarball as an artifact (`gh workflow run release-npm.yml --ref main -f package=mcp`).
+   environment (after your approval), with provenance once the repository is public. It then installs the published
+   version from the registry and runs it again, and from a public repository checks its registry signature and
+   provenance (`npm audit signatures`). A CLI tag also builds the standalone binaries and creates the GitHub release
+   that `install.sh` / `install.ps1` download (`releases/latest`; MCP tags create no release, so latest stays the CLI;
+   both installers refuse a binary without a matching `SHA256SUMS` entry). A version already on npm is skipped, so a
+   failed run can be retried: `gh workflow run release-npm.yml --ref cli-v0.1.1`.
 
-The trusted publisher of each package on npmjs.com (package → Settings → Trusted publishing → GitHub Actions):
-organization or user `Siemko`, repository `easier`, workflow filename `release-npm.yml`, environment `npm`, allowed
-actions including **npm publish**. Renaming the workflow file or the environment breaks publishing until the trusted
-publisher is changed too. The `npm` GitHub environment should allow deployments only from tags `cli-v*` and `mcp-v*`.
+**After the first trusted publish of each package:** on npmjs.com, package → Settings → Publishing access → "Require
+two-factor authentication and disallow tokens" (trusted publishing keeps working); then `npm token list` on the
+`siemko` account and revoke every token nothing needs any more (e.g. the one 0.1.0 was published with).
+
+### Going public
+
+In this order (each step is a setting of the repository, the npm packages or AWS; none needs a code change):
+
+1. **Rulesets** (Settings → Rules), before anyone else gets write access; if the plan refuses them while the repository
+   is private, create them right after step 5:
+   - `main`: require a pull request and the CI status check `validate`, block force pushes and deletion.
+   - Tags `cli-v*`, `mcp-v*` (and any deploy tags such as `cp-v*` / `iap-v*`): only repository admins may create,
+     update or delete them (a pushed release tag publishes to npm).
+2. **Environments** (Settings → Environments):
+   - `production`: deployments from `main` only (already), add yourself as required reviewer.
+   - `npm`: as in "Releasing the CLI and MCP server" (tags `cli-v*` / `mcp-v*` only, required reviewer).
+   - `smoke`: deployments from `main` only, holding `EASIER_SMOKE_TOKEN` (today a repository secret, readable by any
+     workflow a writer runs). Moving it means `environment: smoke` on the smoke jobs of `smoke.yml` and `deploy.yml`,
+     which changes their OIDC subject to `…:environment:smoke:job_workflow_ref:…`: the alerts role
+     (`infra/ops/easier-ops.yaml`, `GitHubAlertsRole`) must trust that subject in the same change, or the failure
+     alerts stop. Until that change is made, keep the repository secret.
+3. **Actions** (Settings → Actions → General): workflow permissions read-only, Actions can't create or approve pull
+   requests (both already so); after step 5, "Require approval for all external contributors" for fork pull requests.
+   Optionally require actions pinned to a full SHA (every workflow already is).
+4. **Re-scan the full history**; expect "no leaks found" (`.gitleaksignore` lists the reviewed test fixtures):
+
+   ```bash
+   docker run --rm -v "$PWD:/repo:ro" zricethezav/gitleaks:latest git /repo --log-opts="--all" --redact \
+     --gitleaks-ignore-path /repo/.gitleaksignore
+   ```
+
+5. **Flip** the repository to public (Settings → General → Danger zone).
+6. **Security** (Settings → Code security): private vulnerability reporting (SECURITY.md sends reporters there), secret
+   scanning with push protection, Dependabot alerts.
+7. **npm**: the trusted publishers and the tags (see "Releasing the CLI and MCP server"), then deprecate the versions
+   that predate production defaults:
+
+   ```bash
+   for p in easier-sh easier-sh-mcp; do
+     npm deprecate "$p@0.1.0" "Defaults to a local control plane; use 0.1.1 or later"
+     npm deprecate "$p@0.0.0-stage" "Placeholder; use the latest version"
+   done
+   ```
+
+8. **Check**: `curl -fsSL https://www.easier.sh/install.sh | sh` installs the released CLI; the dashboard's MCP
+   snippet works with a fresh agent token; and the next Deploy run still assumes its AWS role (the trust pins the
+   repository's immutable owner and repository IDs, which the visibility doesn't change; a failure prints the OIDC
+   subject to compare with the ops stack's `DeploySubject`).
 
 ### PR previews
 
 An app connected to a GitHub repository (`git_repo_url`, through `EASIER_GITHUB_WEBHOOK_SECRET`) gets a preview app
-`pr-<number>-<slug>` for each pull request, owned by the app's owner and with its sharing copied. Closing (or merging)
-the pull request deletes the preview, like the owner's delete; a reopened pull request doesn't bring it back. The
-preview's AWS resources follow the app-delete gaps above. The dashboard's own previews are Vercel's (one deployment per
-pull request push); Vercel doesn't delete them when the pull request closes, its deployment retention policy (project
-settings) does. Keep Deployment Protection on for previews and Git fork protection on, so a fork's pull request
-doesn't build with the project's environment variables until someone approves it.
+`pr-<number>-<slug>` for each pull request, owned by the app's owner and with its sharing copied. The association of
+parent app, repository (GitHub's immutable repository id) and pull request with the preview is stored
+(`pr_previews`), so only that preview is ever deployed into or deleted: an app that merely has a matching slug is
+never adopted. Closing (or merging) the pull request deletes the preview, like the owner's delete, and leaves a
+tombstone: an update still queued (the clone and build run in the background) neither creates the preview again nor
+publishes into it, and a close that lands during a publish deletes the preview again afterwards. Reopening the pull
+request clears the tombstone and restores the preview. A preview the owner deleted stays deleted while the pull
+request is open. The preview's AWS resources follow the app-delete gaps above. The dashboard's own previews are
+Vercel's (one deployment per pull request push); Vercel doesn't delete them when the pull request closes, its
+deployment retention policy (project settings) does. Keep Deployment Protection on for previews and Git fork
+protection on, so a fork's pull request doesn't build with the project's environment variables until someone approves
+it.
 
 ---
 

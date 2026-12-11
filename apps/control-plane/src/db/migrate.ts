@@ -497,6 +497,23 @@ export async function migrate(db: DbAdapter, options: { readonly defaultEnvId: s
     console.warn("[store] could not create unique (app_id, seq_num) index:", err);
   }
 
+  // Pull-request previews (routes/github-webhook.ts): which app is the preview of a parent app for one pull request of
+  // one repository (GitHub's immutable repository id), and the PR's closed tombstone. Every change to a PR's preview
+  // locks its row first, so a close and a queued create or deploy can't interleave.
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS pr_previews (
+      parent_app_id TEXT NOT NULL,
+      repo TEXT NOT NULL,
+      pr_number BIGINT NOT NULL,
+      preview_app_id TEXT NOT NULL DEFAULT '',
+      closed_at BIGINT NOT NULL DEFAULT 0,
+      created_at BIGINT NOT NULL,
+      updated_at BIGINT NOT NULL,
+      PRIMARY KEY (parent_app_id, repo, pr_number)
+    );
+    CREATE INDEX IF NOT EXISTS pr_previews_preview_idx ON pr_previews (preview_app_id);
+  `);
+
   // Rows created before env scoping defaulted to 'local'; adopt them into this deployment's environment.
   if (options.defaultEnvId !== "local") {
     await db.run("UPDATE apps SET env_id = ? WHERE env_id = 'local'", options.defaultEnvId);

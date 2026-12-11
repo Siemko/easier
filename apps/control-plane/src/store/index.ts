@@ -16,6 +16,7 @@ import { Environments } from "./environments.ts";
 import { IapActivity } from "./iap-activity.ts";
 import { IntegrationRequests } from "./integrations.ts";
 import { LambdaFunctions } from "./lambda-functions.ts";
+import { PrPreviews } from "./pr-previews.ts";
 import { Releases } from "./releases.ts";
 import { Sessions } from "./sessions.ts";
 import { Users } from "./users.ts";
@@ -91,6 +92,7 @@ export class ControlPlaneStore {
   readonly dataplane: DataPlane;
   readonly dataplaneTokens: DataPlaneTokens;
   readonly iapActivity: IapActivity;
+  readonly prPreviews: PrPreviews;
   readonly documents: ControlDocuments;
 
   /** Opens the database (Postgres when `databaseUrl` is a postgres URL, SQLite otherwise) and runs migrations. */
@@ -141,5 +143,6 @@ export class ControlPlaneStore {
     this.dataplane = new DataPlane(db, this.apps, this.connectors);
     this.dataplaneTokens = new DataPlaneTokens(db, this.audit);
     this.iapActivity = new IapActivity(db);
+    this.prPreviews = new PrPreviews(db, this.apps);
   }
 }

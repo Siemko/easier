@@ -2,7 +2,8 @@ name: Production smoke test
 
 on:
   schedule:
-    # Every 30 minutes: the repo is private, so Actions minutes count (each run bills at least one).
+    # Every 30 minutes. Standard GitHub-hosted runners are free for public repositories (a private repo bills at least
+    # a minute per run), so this could run more often once the repository is public.
     - cron: "*/30 * * * *"
   workflow_dispatch:
 

@@ -40,21 +40,21 @@ mkdir -p "$INSTALL_DIR"
 echo "Installing easier (${OS}/${ARCH}) to ${INSTALL_DIR}/easier ..."
 curl -fsSL "${BASE_URL}/${ASSET}" -o "${TMP_DIR}/${ASSET}"
 
-if curl -fsSL "${BASE_URL}/SHA256SUMS" -o "${TMP_DIR}/SHA256SUMS" 2>/dev/null; then
-  EXPECTED="$(awk -v f="$ASSET" '$2 == f || $2 == "*" f {print $1; exit}' "${TMP_DIR}/SHA256SUMS")"
-  if [ -z "$EXPECTED" ]; then
-    echo "Error: no checksum for ${ASSET} in SHA256SUMS; refusing to install." >&2
-    exit 1
-  fi
-  ACTUAL="$(sha256_of "${TMP_DIR}/${ASSET}")"
-  if [ "$ACTUAL" != "$EXPECTED" ]; then
-    echo "Error: checksum mismatch for ${ASSET} (expected ${EXPECTED}, got ${ACTUAL}); refusing to install." >&2
-    exit 1
-  fi
-  echo "✓ Verified SHA-256 checksum"
-else
-  echo "Warning: SHA256SUMS not found for this release; skipping checksum verification." >&2
+if ! curl -fsSL "${BASE_URL}/SHA256SUMS" -o "${TMP_DIR}/SHA256SUMS"; then
+  echo "Error: could not download SHA256SUMS for this release; refusing to install an unverified binary." >&2
+  exit 1
 fi
+EXPECTED="$(awk -v f="$ASSET" '$2 == f || $2 == "*" f {print $1; exit}' "${TMP_DIR}/SHA256SUMS")"
+if [ -z "$EXPECTED" ]; then
+  echo "Error: no checksum for ${ASSET} in SHA256SUMS; refusing to install." >&2
+  exit 1
+fi
+ACTUAL="$(sha256_of "${TMP_DIR}/${ASSET}")"
+if [ "$ACTUAL" != "$EXPECTED" ]; then
+  echo "Error: checksum mismatch for ${ASSET} (expected ${EXPECTED}, got ${ACTUAL}); refusing to install." >&2
+  exit 1
+fi
+echo "✓ Verified SHA-256 checksum"
 
 chmod +x "${TMP_DIR}/${ASSET}"
 mv "${TMP_DIR}/${ASSET}" "${INSTALL_DIR}/easier"

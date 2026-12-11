@@ -37,6 +37,9 @@ jobs:
     name: Plan
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read # the npm environment's settings
     outputs:
       package: ${{ steps.plan.outputs.package }}
       dir: ${{ steps.plan.outputs.dir }}
@@ -77,8 +80,7 @@ jobs:
               echo "::error::Tag $GITHUB_REF_NAME doesn't match $name $version ($dir/package.json). Bump the version or tag $package-v$version."
               exit 1
             fi
-            # Only reviewed code gets published: the tagged commit must be on main.
-            git fetch --no-tags origin main
+            # Only reviewed code gets published: the tagged commit must be on main (fetch-depth 0 fetched origin/main).
             if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
               echo "::error::$GITHUB_REF_NAME (${GITHUB_SHA::12}) isn't on main; tag a commit of main"
               exit 1
@@ -92,6 +94,34 @@ jobs:
             echo "publish=$publish"
           } >> "$GITHUB_OUTPUT"
           echo "### $name $version ($([ "$publish" = true ] && echo publish || echo "dry run"))" >> "$GITHUB_STEP_SUMMARY"
+
+      # A job naming an environment that doesn't exist creates it, unprotected: check it before anything publishes.
+      # The trusted publishers name the `npm` environment; it must deploy release tags only.
+      - name: Check the npm environment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISH: ${{ steps.plan.outputs.publish }}
+        run: |
+          problem() {
+            if [ "$PUBLISH" = true ]; then echo "::error::$1"; exit 1; fi
+            echo "::warning::$1 (a tag run would stop here)"
+          }
+          howto='create it first: README "Releasing the CLI and MCP server"'
+          if ! env_json="$(gh api "repos/$GITHUB_REPOSITORY/environments/npm" 2>/dev/null)"; then
+            problem "The GitHub environment npm doesn't exist; $howto"
+            exit 0
+          fi
+          rules=""
+          if [ "$(jq -r '.deployment_branch_policy.custom_branch_policies // false' <<<"$env_json")" = true ]; then
+            rules="$(gh api "repos/$GITHUB_REPOSITORY/environments/npm/deployment-branch-policies" \
+              --jq '[.branch_policies[] | "\(.type) \(.name)"] | sort | join(", ")')"
+          fi
+          if [ "$rules" != "tag cli-v*, tag mcp-v*" ]; then
+            problem "The npm environment must allow deployments from tags cli-v* and mcp-v* only (now: ${rules:-any branch or tag}); $howto"
+          fi
+          if [ "$(jq '[.protection_rules[]? | select(.type == "required_reviewers")] | length' <<<"$env_json")" = 0 ]; then
+            echo "::warning::The npm environment has no required reviewer: a pushed release tag publishes without approval"
+          fi
 
   build:
     name: Build and test the tarball
@@ -267,6 +297,48 @@ jobs:
           fi
           npm publish "$tgz" --access public "$@"
           echo "- published $NAME@$VERSION $([ "$1" = --provenance ] && echo "with provenance")" >> "$GITHUB_STEP_SUMMARY"
+
+  # What users get: the version from the registry (not the tarball), installed and run the way npx runs it; and, from a
+  # public repository, its registry signature and provenance attestation.
+  verify:
+    name: Verify the published package
+    needs: [plan, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      NAME: ${{ needs.plan.outputs.name }}
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+
+      - name: Wait for the registry
+        run: |
+          for _ in $(seq 1 30); do
+            if [ "$(npm view "$NAME@$VERSION" version 2>/dev/null)" = "$VERSION" ]; then
+              npm view "$NAME@$VERSION" dist.integrity dist.attestations.url
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::$NAME@$VERSION isn't on the registry 5 minutes after the publish"
+          exit 1
+
+      - name: Install from the registry and run
+        env:
+          AUDIT_SIGNATURES: ${{ github.event.repository.visibility == 'public' && '1' || '' }}
+        run: |
+          bash scripts/release/smoke-npm-tarball.sh
+          if [ "$NAME" = easier-sh ]; then
+            actual="$(npx -y "easier-sh@$VERSION" version)"
+            [ "$actual" = "easier v$VERSION" ] || { echo "::error::npx easier-sh@$VERSION version printed '$actual'"; exit 1; }
+          fi
+          echo "- verified $NAME@$VERSION from the registry$([ -n "$AUDIT_SIGNATURES" ] && echo ", signatures and provenance audited")" >> "$GITHUB_STEP_SUMMARY"
 
   github-release:
     name: GitHub release

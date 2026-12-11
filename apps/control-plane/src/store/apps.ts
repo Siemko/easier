@@ -43,12 +43,14 @@ export class Apps {
     private readonly options: { readonly appDomain: string; readonly defaultEnvId: string },
   ) {}
 
+  /** Through `q` when it must commit with other changes (e.g. a PR preview's association). */
   async createOrGet(
     owner: UserRecord,
     slugInput: string,
+    q: DbQueries = this.db,
   ): Promise<{ readonly app: AppRecord; readonly created: boolean }> {
     const slug = slugify(slugInput);
-    const existing = await this.getBySlug(slug);
+    const existing = await this.getBySlug(slug, q);
     if (existing) {
       return { app: existing, created: false };
     }
@@ -58,7 +60,7 @@ export class Apps {
     const hostname = `${slug}.${this.options.appDomain}`;
     const now = new Date().toISOString();
 
-    await this.db.run(
+    await q.run(
       `INSERT INTO apps (id, short_id, slug, hostname, owner_user_id, owner_email, runtime_tier, db_engine, spa_fallback, visibility, org_domain, state, active_release_id, acl_epoch, env_id, created_at)
        VALUES (?, ?, ?, ?, ?, ?, 'static', 'none', 1, 'restricted', ?, 'active', '', 1, ?, ?)`,
       id,
@@ -72,7 +74,7 @@ export class Apps {
       now,
     );
 
-    await this.db.run(
+    await q.run(
       `INSERT INTO app_acl_grants (app_id, principal_type, principal_id, role, granted_by, created_at)
        VALUES (?, 'invite_email', ?, 'owner', ?, ?)`,
       id,
@@ -81,8 +83,16 @@ export class Apps {
       now,
     );
 
-    await this.audit.record(id, owner.email, "human", "app.created", `Created app ${slug} (visibility: restricted)`);
-    return { app: (await this.getById(id))!, created: true };
+    await this.audit.record(
+      id,
+      owner.email,
+      "human",
+      "app.created",
+      `Created app ${slug} (visibility: restricted)`,
+      {},
+      q,
+    );
+    return { app: (await this.getById(id, q))!, created: true };
   }
 
   async getById(id: string, q: DbQueries = this.db): Promise<AppRecord | null> {
@@ -90,8 +100,8 @@ export class Apps {
     return row ? mapAppRow(row) : null;
   }
 
-  async getBySlug(slug: string): Promise<AppRecord | null> {
-    const row = await this.db.get<Record<string, unknown>>("SELECT * FROM apps WHERE slug = ?", slugify(slug));
+  async getBySlug(slug: string, q: DbQueries = this.db): Promise<AppRecord | null> {
+    const row = await q.get<Record<string, unknown>>("SELECT * FROM apps WHERE slug = ?", slugify(slug));
     return row ? mapAppRow(row) : null;
   }
 

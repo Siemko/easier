@@ -1,20 +1,28 @@
 #!/usr/bin/env bash
-# Installs an npm tarball (easier-sh or easier-sh-mcp) into an empty project, the way `npx` installs it, and checks
-# that its command runs with the current Node: `npx easier-sh version`, and for the MCP server an MCP handshake over
-# stdio. Nothing talks to the network beyond npm itself.
+# Installs easier-sh or easier-sh-mcp into an empty project, the way `npx` installs it, and checks that its command
+# runs with the current Node: `npx easier-sh version`, and for the MCP server an MCP handshake over stdio. Nothing
+# talks to the network beyond npm itself.
 #
-#   TGZ=path/to/easier-sh-0.1.1.tgz NAME=easier-sh VERSION=0.1.1 scripts/release/smoke-npm-tarball.sh
+#   TGZ=path/to/easier-sh-0.1.1.tgz NAME=easier-sh VERSION=0.1.1 scripts/release/smoke-npm-tarball.sh   # before publishing
+#   NAME=easier-sh VERSION=0.1.1 scripts/release/smoke-npm-tarball.sh   # the published version, from the registry
+#
+# AUDIT_SIGNATURES=1 also runs `npm audit signatures` (registry signatures and provenance attestations).
 set -euo pipefail
 
-: "${TGZ:?TGZ is the tarball}" "${NAME:?NAME is the package name}" "${VERSION:?VERSION is the expected version}"
-TGZ="$(cd "$(dirname "$TGZ")" && pwd)/$(basename "$TGZ")"
+: "${NAME:?NAME is the package name}" "${VERSION:?VERSION is the expected version}"
+if [ -n "${TGZ:-}" ]; then
+  spec="$(cd "$(dirname "$TGZ")" && pwd)/$(basename "$TGZ")"
+else
+  spec="$NAME@$VERSION"
+fi
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 cd "$work"
 export npm_config_update_notifier=false npm_config_fund=false npm_config_audit=false
 npm init -y >/dev/null
-npm install --omit=dev "$TGZ" >/dev/null
+npm install --omit=dev "$spec" >/dev/null
+if [ "${AUDIT_SIGNATURES:-}" = 1 ]; then npm audit signatures; fi
 
 echo "node $(node --version), $NAME@$VERSION"
 deps="$(npm ls --all --parseable | wc -l | tr -d ' ')"
