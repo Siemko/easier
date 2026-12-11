@@ -1822,5 +1822,26 @@ describe("ContainerRuntime", () => {
       capacity: { perEnvironment: 25, perOwner: 3 },
     });
     expect(loadContainerRuntimeConfig({ ...withShim, EASIER_CONTAINER_RUNTIME: "disabled" }, null)).toBeNull();
+    // The wake fast path's kill switch: on unless EASIER_WAKE_FAST_PATH=0.
+    const lambda = loadLambdaRuntimeConfig(withShim);
+    expect(loadContainerRuntimeConfig(withShim, lambda)!.wakeFastPath).toBe(true);
+    expect(loadContainerRuntimeConfig({ ...withShim, EASIER_WAKE_FAST_PATH: "1" }, lambda)!.wakeFastPath).toBe(true);
+    expect(loadContainerRuntimeConfig({ ...withShim, EASIER_WAKE_FAST_PATH: "0" }, lambda)!.wakeFastPath).toBe(false);
+    expect(() => loadContainerRuntimeConfig({ ...withShim, EASIER_WAKE_FAST_PATH: "off" }, lambda)).toThrow(
+      "EASIER_WAKE_FAST_PATH must be '1' or '0'",
+    );
+  });
+
+  test("the control-plane stack's WakeFastPath parameter sets EASIER_WAKE_FAST_PATH (disabled → 0)", async () => {
+    const template = await Bun.file(
+      new URL("../../../infra/control-plane/easier-control-plane.yaml", import.meta.url),
+    ).text();
+    expect(template).toContain(
+      '  WakeFastPath:\n    Type: String\n    Default: enabled\n    AllowedValues: ["enabled", "disabled"]\n',
+    );
+    expect(template).toContain('  WakeFastPathDisabled: !Equals [!Ref WakeFastPath, "disabled"]\n');
+    expect(template).toContain(
+      '              - Name: EASIER_WAKE_FAST_PATH\n                Value: !If [WakeFastPathDisabled, "0", "1"]\n',
+    );
   });
 });

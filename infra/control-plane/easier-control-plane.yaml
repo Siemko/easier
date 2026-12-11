@@ -113,6 +113,14 @@ Parameters:
       With ContainerSleep=enabled: comma-separated app-owner emails whose apps really sleep, or "*" for everyone.
       Other owners' apps behave as in shadow (evaluated and logged, never slept). Empty allows nobody (and is
       rejected when ContainerSleep=enabled).
+  WakeFastPath:
+    Type: String
+    Default: enabled
+    AllowedValues: ["enabled", "disabled"]
+    Description: >-
+      With ContainerRuntime=ecs: "enabled" lets a wake right after a sleep scale the app's existing ECS deployment
+      0 -> 1 (one call, no new deployment). "disabled" is the kill switch: every wake forces a new deployment (the
+      two-step start). A parameter-only update (cfn-update --use-previous-template --set WakeFastPath=disabled).
   AppComputeSecurityGroupId:
     Type: String
     Default: ""
@@ -172,6 +180,7 @@ Conditions:
   HasSmokeToken: !Not [!Equals [!Ref SmokeTokenSecretArn, ""]]
   EnableLambdaRuntime: !Equals [!Ref DynamicRuntime, "lambda"]
   EnableContainerRuntime: !Equals [!Ref ContainerRuntime, "ecs"]
+  WakeFastPathDisabled: !Equals [!Ref WakeFastPath, "disabled"]
   HasRuntimeShimVersion: !Not [!Equals [!Ref RuntimeShimVersion, ""]]
   HasTaskSecrets: !Or [!Condition HasSmokeToken, !Condition EnableLambdaRuntime]
   HasLegacyDataPlaneToken: !Not [!Equals [!Ref DataPlaneToken, ""]]
@@ -531,6 +540,11 @@ Resources:
               - EnableContainerRuntime
               - Name: EASIER_CONTAINER_SLEEP_ALLOWLIST
                 Value: !Ref ContainerSleepAllowlist
+              - !Ref AWS::NoValue
+            - !If
+              - EnableContainerRuntime
+              - Name: EASIER_WAKE_FAST_PATH
+                Value: !If [WakeFastPathDisabled, "0", "1"]
               - !Ref AWS::NoValue
           Secrets: !If
             - HasTaskSecrets

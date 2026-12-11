@@ -670,17 +670,21 @@ the start back through stopping. The Starting page now says "usually about two m
 scales the service's deployment to 0, so a wake can scale that same deployment back to 1: no new deployment, so no
 predecessor turns ACTIVE, and there is no gate and no stray.
 - **When**: a `wake` op on the serving revision, not a forced restart or the retry of a failed wake
-  (`force_new_deployment`), with a Cloud Map service; the service on that revision; its PRIMARY deployment the only
-  one listed (others INACTIVE or gone) and not FAILED; desired, running and pending all 0, and every task STOPPED.
+  (`force_new_deployment`), with a Cloud Map service; the service and its PRIMARY deployment on that revision; that
+  deployment the only one listed (others INACTIVE or gone) and not FAILED; desired, running and pending all 0, and
+  every task STOPPED.
   Otherwise (a deploy, rollback or config change, a wake of a new revision, or a precondition failing) the two-step
-  start with the gate. Logged as `wake fast path: scaling deployment X 0 → 1` or `wake fast path not possible:
-  <reason>`; `app.woke` records `path: fast | forced`.
+  start with the gate. Logged as `wake fast path: scaling deployment X 0 → 1 (its rollout state: …)` or `wake fast
+  path not possible: <reason>`; the completion log line and `app.woke` record `path fast | forced`.
+- **Kill switch**: stack parameter `WakeFastPath=disabled` (`EASIER_WAKE_FAST_PATH=0`; default `enabled`), a
+  parameter-only update: every wake forces a new deployment again.
 - **The start**: the PRIMARY's id is recorded as the deployment the start judges, then `UpdateService(desiredCount=1)`.
   No marker: a lost answer is adopted on the next pass (desired 1 seen) or sent again, which only ever scales this
   deployment.
 - **Its tasks**: the deployment's earlier tasks (stopped before; ECS lists them for about an hour) carry the same
-  `startedBy`. Only tasks created after `task_baseline_at` (the newest task at the confirmed STOPPED the start began
-  from) count, for fast-fail and completion alike.
+  `startedBy`. The start's own tasks are that deployment's created after `task_baseline_at` (the newest task at the
+  confirmed STOPPED the start began from), for every check: the earlier ones are foreign, like another deployment's
+  (they must be down before the scale-up, and are drift after it), and never count for fast-fail or completion.
 - **Completion**: RUNNING, HEALTHY and healthy in Cloud Map. The deployment's rollout state is from before the sleep,
   so COMPLETED doesn't count; when Cloud Map can't be read, ECS's health check does. The 10-minute ceiling applies
   (a failed fast wake's retry forces a new deployment).

@@ -813,6 +813,9 @@ run the same way as `hold` above. Each wake is audited (`app.wake.requested`).
   still run.
 - An app left asleep still wakes on its next request: the wake endpoint works in every mode.
 
+**Wake fast path kill switch.** `--set WakeFastPath=disabled` (same command, with `--use-previous-template` once the
+live template has the parameter) makes every wake force a new deployment again (`EASIER_WAKE_FAST_PATH=0`).
+
 **Ghost IAP member** (sleep, shadow mode or later). Apps stay `sleep_blocked_by=stale_report`, and the control plane
 logs `IAP <task id>: silent, and ECS lookup failed (…AccessDenied…); kept` for an IAP task that is gone. ECS forgets
 stopped tasks after about an hour, and `DescribeTasks` on a forgotten task is denied by the tag condition instead of

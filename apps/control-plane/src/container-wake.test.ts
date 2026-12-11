@@ -1143,6 +1143,10 @@ for (const engine of ["sqlite", "postgres"] as const)
       expect([row.deployment_id, row.start_fast]).toEqual([deployment, 1]);
       expect(h.logs.some((l) => l.includes(`wake fast path: scaling deployment ${deployment} 0 → 1`))).toBe(true);
       expect(h.logs.some((l) => l.includes("(healthy in Cloud Map)"))).toBe(true);
+      expect(h.logs.some((l) => l.includes(`0 → 1 (its rollout state: COMPLETED)`))).toBe(true);
+      expect(h.logs.some((l) => l.includes("wake op starting → steady") && l.includes("path fast, gate 0 s"))).toBe(
+        true,
+      );
       expect(JSON.parse((await audits(h, "app.woke")).at(-1)!.metadata_json)).toMatchObject({
         path: "fast",
         gate_s: 0,
@@ -1183,7 +1187,79 @@ for (const engine of ["sqlite", "postgres"] as const)
           true,
         ]);
         expect(JSON.parse((await audits(h, "app.woke")).at(-1)!.metadata_json)).toMatchObject({ path: "forced" });
+        expect(h.logs.some((l) => l.includes("wake op starting → steady") && l.includes("path forced"))).toBe(true);
       }
+    });
+
+    // Council round (GPT): the PRIMARY deployment itself must be on the serving revision, not only the service.
+    test("a PRIMARY deployment on another revision rules the fast path out", async () => {
+      const h = await harness();
+      await asleep(h);
+      const name = await h.serviceName();
+      h.ecs.observeThrough = (o) => ({
+        ...o,
+        deployments: o.deployments.map((d) =>
+          d.status === "PRIMARY" ? { ...d, taskDefinition: `${d.taskDefinition}0` } : d,
+        ),
+      });
+      h.ecs.hooks.set("updateService", async () => {
+        h.ecs.observeThrough = null;
+        h.ecs.hooks.delete("updateService");
+      });
+      const created = h.ecs.deploymentsCreated;
+      await wake(h);
+      expect((await h.settle()).state).toBe("running");
+      expect(h.ecs.deploymentsCreated - created).toBe(1);
+      expect(h.logs.some((l) => /wake fast path not possible: deployment ecs-svc\/\d+ runs .*:10$/.test(l))).toBe(true);
+      expect(h.ecs.calls.some((c) => c.startsWith(`UpdateService ${name} td=`))).toBe(true);
+    });
+
+    // Council round (GPT): the reused deployment's earlier tasks are foreign for the safety checks too.
+    test("an earlier task of the reused deployment, still stopping, holds the fast path's scale-up until it's down", async () => {
+      const h = await harness();
+      await asleep(h);
+      const name = await h.serviceName();
+      const deployment = (await h.service()).deployment_id;
+      let earlier: ReturnType<typeof h.ecs.addTask> | null = null;
+      h.ecs.hooks.set("listTasks", async () => {
+        const row = await h.service();
+        if (earlier || !row.start_fast || row.start_scaled) return;
+        // Listed after the fast path was chosen: a task of the same deployment from before the start's baseline.
+        earlier = h.ecs.addTask(name, {
+          taskDefinitionArn: [...h.ecs.taskDefs.keys()][0]!,
+          startedBy: deployment,
+          lastStatus: "STOPPING",
+          desiredStatus: "STOPPED",
+          stopCode: "ServiceSchedulerInitiated",
+          createdAt: 1,
+          stuck: true,
+        });
+      });
+      const baseline = h.ecs.calls.length;
+      await wake(h);
+      await h.rounds(3);
+      h.ecs.hooks.delete("listTasks");
+      expect(earlier).not.toBeNull();
+      const id = earlier!.taskArn.split("/").pop();
+      expect(h.ecs.calls.slice(baseline).filter((c) => c.endsWith("desired=1"))).toEqual([]);
+      expect(h.logs.at(-1)).toContain(
+        `waiting to scale deployment ${deployment} to 1: task ${id} of this deployment (from before this start) is STOPPING`,
+      );
+      earlier!.lastStatus = "STOPPED";
+      const row = await h.settle();
+      expect([row.state, row.start_fast]).toEqual(["running", 1]);
+      expect(h.ecs.calls.slice(baseline).filter((c) => c.endsWith("desired=1"))).toHaveLength(1);
+    });
+
+    test("EASIER_WAKE_FAST_PATH=0 (WakeFastPath=disabled): every wake forces a new deployment", async () => {
+      const h = await harness({ wakeFastPath: false });
+      await asleep(h);
+      const created = h.ecs.deploymentsCreated;
+      await wake(h);
+      expect((await h.settle()).state).toBe("running");
+      expect(h.ecs.deploymentsCreated - created).toBe(1);
+      expect(h.logs.some((l) => l.includes("wake fast path"))).toBe(false);
+      expect(JSON.parse((await audits(h, "app.woke")).at(-1)!.metadata_json)).toMatchObject({ path: "forced" });
     });
 
     test("a deploy of a sleeping app (a new revision) takes the two-step start", async () => {

@@ -293,10 +293,13 @@ export class FakeEcs implements ContainerAws {
   readonly describes = new Map<string, number>();
   /** Answers the next DescribeServices through this (e.g. a stale read), once. */
   lagOnce: ((observed: ServiceObservation) => ServiceObservation) | null = null;
+  /** Answers every DescribeServices through this, until cleared (e.g. a state the fake can't otherwise reach). */
+  observeThrough: ((observed: ServiceObservation) => ServiceObservation) | null = null;
 
   async describeService(serviceName: string): Promise<ServiceObservation | null> {
     this.describes.set(serviceName, (this.describes.get(serviceName) ?? 0) + 1);
-    const observed = this.observe(serviceName);
+    const raw = this.observe(serviceName);
+    const observed = raw && this.observeThrough ? this.observeThrough(raw) : raw;
     const lag = this.lagOnce;
     if (!observed || !lag) return observed;
     this.lagOnce = null;

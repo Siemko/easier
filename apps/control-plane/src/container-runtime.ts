@@ -57,6 +57,8 @@ export interface ContainerRuntimeConfig {
   readonly sleep: ContainerSleepMode;
   /** EASIER_CONTAINER_SLEEP_ALLOWLIST: with `enabled`, whose apps really sleep (see sleepAllowlist). */
   readonly sleepAllowlist: string;
+  /** EASIER_WAKE_FAST_PATH (`1`, the default, or `0`): the kill switch of the wake fast path (stack: WakeFastPath). */
+  readonly wakeFastPath: boolean;
 }
 
 /** Whether semantic version `version` is at least `min` ('' and malformed versions are not). */
@@ -131,7 +133,14 @@ export function loadContainerRuntimeConfig(
     },
     sleep: loadContainerSleepMode(env),
     sleepAllowlist: env["EASIER_CONTAINER_SLEEP_ALLOWLIST"] ?? "",
+    wakeFastPath: loadWakeFastPath(env),
   };
+}
+
+function loadWakeFastPath(env: Record<string, string | undefined>): boolean {
+  const value = env["EASIER_WAKE_FAST_PATH"] || "1";
+  if (value === "1" || value === "0") return value === "1";
+  throw new Error("EASIER_WAKE_FAST_PATH must be '1' or '0'");
 }
 
 /** An AWS call failed; carries AWS's answer when there was one. */
@@ -249,7 +258,7 @@ export interface ContainerRuntimeSettings {
   readonly sleepAllowlist?: string;
   /** The environment's AWS account (IAP registrations must name it). */
   readonly accountId?: string;
-  /** Whether a wake may scale the existing deployment (default true; tests of the two-step start turn it off). */
+  /** Whether a wake may scale the existing deployment (default true; EASIER_WAKE_FAST_PATH=0 turns it off). */
   readonly wakeFastPath?: boolean;
 }
 
@@ -1522,7 +1531,10 @@ export class ContainerRuntime {
         const fast = await this.wakeFastPath(row, svc, target, name);
         if ("deploymentId" in fast) {
           // No marker: the scale-up only ever scales this deployment, so sending it again is safe (below).
-          this.info(app.id, `wake fast path: scaling deployment ${fast.deploymentId} 0 → 1`);
+          this.info(
+            app.id,
+            `wake fast path: scaling deployment ${fast.deploymentId} 0 → 1 (its rollout state: ${fast.rolloutState || "none"})`,
+          );
           await this.transition(lease, row, {
             deployment_id: fast.deploymentId,
             start_fast: 1,
@@ -1566,10 +1578,15 @@ export class ContainerRuntime {
     // What the start's own calls produce: the target revision in our PRIMARY deployment, desired 0 until we scale it
     // (1 after; 1 before we recorded it means our scale's answer was lost), and no other deployment's task that ECS
     // still wants running (tasks it is replacing or stopping are not drift).
-    // Tasks of another deployment that may still execute: only STOPPED and DEPROVISIONING (containers exited, the
-    // network interface being detached) are demonstrably down, whatever ECS's desired status for the task says.
+    // This start's tasks: its deployment's, created after the confirmed STOPPED it began from. On the fast path the
+    // deployment's earlier tasks carry the same id: they're foreign like any other deployment's, for every check.
+    const isOurs = (t: TaskObservation) => t.startedBy === row.deployment_id && t.createdAt > row.task_baseline_at;
+    const whose = (t: TaskObservation) =>
+      t.startedBy === row.deployment_id ? "this deployment (from before this start)" : "another deployment";
+    // Foreign tasks that may still execute: only STOPPED and DEPROVISIONING (containers exited, the network interface
+    // being detached) are demonstrably down, whatever ECS's desired status for the task says.
     const foreignUp = tasks.filter(
-      (t) => t.startedBy !== row.deployment_id && t.lastStatus !== "STOPPED" && t.lastStatus !== "DEPROVISIONING",
+      (t) => !isOurs(t) && t.lastStatus !== "STOPPED" && t.lastStatus !== "DEPROVISIONING",
     );
     // Strays: after our scale-up, while ours is the PRIMARY deployment, tasks of another deployment whose app container
     // never started, and that ECS is stopping (desired STOPPED) or that an older deployment of this service launched
@@ -1591,7 +1608,7 @@ export class ContainerRuntime {
             : svc.desiredCount > 1
               ? `desired count ${svc.desiredCount}`
               : persistent.some((t) => t.desiredStatus === "RUNNING")
-                ? "a task of another deployment is meant to run"
+                ? `a task of ${whose(persistent.find((t) => t.desiredStatus === "RUNNING")!)} is meant to run`
                 : "";
     if (driftReason) {
       // One mismatch right after an update may be ECS's read lag: act when seen on two passes in a row.
@@ -1608,7 +1625,7 @@ export class ContainerRuntime {
     // write. Not read lag (the task is listed): straight back through confirmed STOPPED.
     if (row.start_scaled && persistent.length > 0) {
       const t = persistent[0]!;
-      await backToStopping(`task ${taskId(t.taskArn)} of another deployment is ${t.lastStatus} while ours starts`);
+      await backToStopping(`task ${taskId(t.taskArn)} of ${whose(t)} is ${t.lastStatus} while ours starts`);
       return true;
     }
     // A stray is waited out, up to STRAY_WAIT_MS: ECS starts ours only once it's gone (maximum 100%). Its app never
@@ -1622,14 +1639,7 @@ export class ContainerRuntime {
         const reason =
           `Amazon ECS couldn't start the app within 10 minutes: task ${taskId(t.taskArn)} of an older deployment ` +
           `didn't stop`;
-        await this.failStart(
-          lease,
-          row,
-          app,
-          reason,
-          svc,
-          tasks.filter((o) => o.startedBy === row.deployment_id),
-        );
+        await this.failStart(lease, row, app, reason, svc, tasks.filter(isOurs));
         return true;
       }
       const what =
@@ -1658,7 +1668,7 @@ export class ContainerRuntime {
     if (row.start_stray_since) {
       const waited = this.now() - row.start_stray_since;
       const gone = tasks
-        .filter((t) => t.startedBy !== row.deployment_id && !foreignUp.includes(t))
+        .filter((t) => !isOurs(t) && !foreignUp.includes(t))
         .sort((a, b) => b.createdAt - a.createdAt)[0];
       this.info(
         app.id,
@@ -1667,9 +1677,7 @@ export class ContainerRuntime {
       await this.transition(lease, row, { start_stray_since: 0, start_stray_ms: row.start_stray_ms + waited });
       return true;
     }
-    // This start's tasks: its deployment's, created after the confirmed STOPPED it began from (on the fast path the
-    // deployment's earlier tasks, stopped before, are listed too, for about an hour).
-    const ours = tasks.filter((t) => t.startedBy === row.deployment_id && t.createdAt > row.task_baseline_at);
+    const ours = tasks.filter(isOurs);
     const stopped = ours.filter((t) => t.lastStatus === "STOPPED" || t.desiredStatus === "STOPPED");
     const unpullable = stopped.find((t) => PULL_OR_INIT_FAILURE.test(stopReasons(t)));
     if (unpullable) {
@@ -1715,7 +1723,7 @@ export class ContainerRuntime {
       const wait = older.some((d) => d.desiredCount > 0 || d.runningCount > 0 || d.pendingCount > 0)
         ? "an older deployment still wants or runs tasks"
         : notDown
-          ? `task ${taskId(notDown.taskArn)} of another deployment is ${notDown.lastStatus}`
+          ? `task ${taskId(notDown.taskArn)} of ${whose(notDown)} is ${notDown.lastStatus}`
           : svc.runningCount > 0 || svc.pendingCount > 0
             ? `the service reports ${svc.runningCount} running and ${svc.pendingCount} pending tasks`
             : "";
@@ -1780,8 +1788,7 @@ export class ContainerRuntime {
     const only = up.length === 1 ? up[0]! : null;
     if (
       only &&
-      only.startedBy === row.deployment_id &&
-      only.createdAt > row.task_baseline_at &&
+      isOurs(only) &&
       only.taskDefinitionArn === target &&
       only.lastStatus === "RUNNING" &&
       only.desiredStatus === "RUNNING" &&
@@ -1873,13 +1880,16 @@ export class ContainerRuntime {
     svc: ServiceObservation,
     target: string,
     name: string,
-  ): Promise<{ readonly deploymentId: string } | { readonly reason: string }> {
+  ): Promise<{ readonly deploymentId: string; readonly rolloutState: string } | { readonly reason: string }> {
     if (row.force_new_deployment) return { reason: "a new deployment is due (a retry or a restart)" };
     if (row.target_task_def_id !== row.serving_task_def_id) return { reason: "the wake starts another revision" };
     if (!row.discovery_service_arn) return { reason: "no Cloud Map service to confirm the task with" };
     if (svc.taskDefinition !== target) return { reason: `the service runs ${svc.taskDefinition.split("/").pop()}` };
     const primary = svc.deployments.find((d) => d.status === "PRIMARY");
     if (!primary) return { reason: "the service has no PRIMARY deployment" };
+    if (primary.taskDefinition !== target) {
+      return { reason: `deployment ${primary.id} runs ${primary.taskDefinition.split("/").pop()}` };
+    }
     if (primary.rolloutState === "FAILED") return { reason: `deployment ${primary.id} failed` };
     const others = svc.deployments.filter((d) => d.id !== primary.id && d.status !== "INACTIVE");
     if (others.length > 0) {
@@ -1892,7 +1902,7 @@ export class ContainerRuntime {
     }
     const live = (await this.aws.listTasks(name)).find((t) => t.lastStatus !== "STOPPED");
     if (live) return { reason: `task ${taskId(live.taskArn)} is ${live.lastStatus}` };
-    return { deploymentId: primary.id };
+    return { deploymentId: primary.id, rolloutState: primary.rolloutState };
   }
 
   private async stepSteady(lease: Lease, row: ContainerServiceRecord, app: AppRecord): Promise<boolean> {
@@ -2499,7 +2509,8 @@ export class ContainerRuntime {
       app.id,
       `${row.op_kind} op ${row.phase} → steady [${row.state} → running]: serving :${td.arn?.split(":").pop()} ` +
         `(${td.release_id}${updated ? ", now the active release" : ""}; ` +
-        `gate ${Math.round(row.start_gate_ms / 1000)} s, stray wait ${Math.round(row.start_stray_ms / 1000)} s)`,
+        `path ${row.start_fast ? "fast" : "forced"}, gate ${Math.round(row.start_gate_ms / 1000)} s, ` +
+        `stray wait ${Math.round(row.start_stray_ms / 1000)} s)`,
     );
     if (updated) await this.store.appConfig.writeRuntimeConfig(updated);
   }
