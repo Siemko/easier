@@ -30,6 +30,8 @@ export default defineConfig({
   use: {
     baseURL: WEB_URL,
     colorScheme: "dark",
+    // Animations off (the dashboard honours prefers-reduced-motion): axe never sees a half-faded dialog.
+    reducedMotion: "reduce",
     trace: "retain-on-failure",
     screenshot: "only-on-failure",
   },

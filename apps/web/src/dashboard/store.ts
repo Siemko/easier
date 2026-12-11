@@ -4,6 +4,7 @@
  */
 import type { Visibility } from "@easier/schema";
 import { createContext, createMemo, createSignal, onCleanup, useContext } from "solid-js";
+import { createStore, reconcile } from "solid-js/store";
 import { ApiError, apiRequest, describeError } from "../api.ts";
 import {
   formatAppUrl,
@@ -38,8 +39,11 @@ export type DeploySource =
 
 export function createDashboardStore(initialUser: UserSummary, hooks: { readonly onSignedOut: () => void }) {
   const [user, setUser] = createSignal<UserSummary>(initialUser);
-  const [apps, setApps] = createSignal<readonly AppSummary[]>([]);
-  const [approvals, setApprovals] = createSignal<readonly ApprovalSummary[]>([]);
+  // A store, reconciled by id on every refresh: an app or approval keeps its object identity across polls, so `<For>`
+  // rows (and their focus, open menus and drafts) survive, and views re-render only what changed.
+  const [data, setData] = createStore<{ apps: AppSummary[]; approvals: ApprovalSummary[] }>({ apps: [], approvals: [] });
+  const apps = (): readonly AppSummary[] => data.apps;
+  const approvals = (): readonly ApprovalSummary[] => data.approvals;
   const [loaded, setLoaded] = createSignal(false);
   const [offline, setOffline] = createSignal<string | null>(null);
   /** Release builds this tab is following, by app id, so lists can say "Building #4". */
@@ -56,9 +60,9 @@ export function createDashboardStore(initialUser: UserSummary, hooks: { readonly
         apiRequest<{ apps: AppSummary[] }>("/v1/apps"),
         apiRequest<{ approvals: ApprovalSummary[] }>("/v1/approvals"),
       ]);
-      setUser(me.user);
-      setApps(appsData.apps);
-      setApprovals(aprData.approvals);
+      setUser((prev) => (JSON.stringify(prev) === JSON.stringify(me.user) ? prev : me.user));
+      setData("apps", reconcile(appsData.apps, { key: "id" }));
+      setData("approvals", reconcile(aprData.approvals, { key: "id" }));
       setOffline(null);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) return;
@@ -189,7 +193,7 @@ export function createDashboardStore(initialUser: UserSummary, hooks: { readonly
     });
   };
 
-  const deleteApp = (app: AppSummary) =>
+  const deleteApp = (app: Pick<AppSummary, "id" | "slug">) =>
     run(`Could not delete ${app.slug}`, async () => {
       await apiRequest(`/v1/apps/${app.id}`, { method: "DELETE" });
       return `Deleted ${app.slug}`;

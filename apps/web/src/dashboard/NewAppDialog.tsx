@@ -8,7 +8,15 @@ import Terminal from "lucide-solid/icons/terminal";
 import Upload from "lucide-solid/icons/upload";
 import { createSignal, Match, Show, Switch } from "solid-js";
 import { SAMPLE_FULLSTACK_SQLITE_SERVER, SAMPLE_PROTOTYPE_HTML } from "../apps.ts";
-import { encodeFile, planUpload, type DeployFiles, type UploadPlan } from "../files.ts";
+import {
+  deployBodyBytes,
+  encodeFile,
+  planUpload,
+  UPLOAD_LIMITS,
+  uploadBudgetError,
+  type DeployFiles,
+  type UploadPlan,
+} from "../files.ts";
 import { isGithubRepoUrl, slugFromRepoUrl, slugify } from "./model.ts";
 import { type DeploySource, useStore } from "./store.ts";
 import { Button, CodeLine, Field, Modal } from "./ui.tsx";
@@ -61,8 +69,36 @@ export function NewAppDialog(props: {
   const pick = (list: FileList | null) => {
     const next = planUpload(pickedFrom(list));
     setPlan(next);
-    setErrors((e) => ({ ...e, files: next.kind === "empty" ? "Nothing to deploy in that selection." : undefined }));
+    setErrors((e) => ({
+      ...e,
+      files: next.kind === "empty" ? "Nothing to deploy in that selection." : (uploadBudgetError(next) ?? undefined),
+    }));
     if (next.kind !== "empty") suggest(next.suggestedName);
+  };
+
+  /** Reads the picked files into a deploy source; throws a message for the user when that fails. */
+  const readUpload = async (p: UploadPlan<Picked>): Promise<DeploySource | null> => {
+    // Limits first, so an oversized pick is never read into memory.
+    const tooBig = uploadBudgetError(p);
+    if (tooBig) throw new Error(tooBig);
+    if (p.kind === "empty") return null;
+    let source: DeploySource;
+    try {
+      if (p.kind === "zip") {
+        source = { kind: "zip", zip: await p.file.arrayBuffer() };
+      } else {
+        const files: DeployFiles = {};
+        for (const [path, file] of p.files) files[path] = await encodeFile(file);
+        source = { kind: "files", files };
+      }
+    } catch (err) {
+      const detail = err instanceof Error && err.message ? ` (${err.message})` : "";
+      throw new Error(`Couldn't read the files you picked${detail}. Pick them again and retry.`);
+    }
+    if (source.kind === "files" && deployBodyBytes(source.files) > UPLOAD_LIMITS.deployBodyBytes) {
+      throw new Error("Those files are too large to upload from the browser. Upload a .zip or deploy with the CLI instead.");
+    }
+    return source;
   };
 
   const selectionSummary = () => {
@@ -89,27 +125,25 @@ export function NewAppDialog(props: {
     if (Object.keys(errs).length) return;
 
     setBusy(true);
-    let source: DeploySource;
-    const p = plan();
-    if (m === "github") {
-      source = { kind: "github", repoUrl: repo().trim() };
-    } else if (m === "starter") {
-      source = {
-        kind: "files",
-        files: starter() === "static" ? { "index.html": SAMPLE_PROTOTYPE_HTML } : { "server.ts": SAMPLE_FULLSTACK_SQLITE_SERVER },
-      };
-    } else if (p.kind === "zip") {
-      source = { kind: "zip", zip: await p.file.arrayBuffer() };
-    } else if (p.kind === "files") {
-      const files: DeployFiles = {};
-      for (const [path, file] of p.files) files[path] = await encodeFile(file);
-      source = { kind: "files", files };
-    } else {
+    let app: Awaited<ReturnType<typeof store.deploy>> = null;
+    try {
+      let source: DeploySource | null;
+      if (m === "github") {
+        source = { kind: "github", repoUrl: repo().trim() };
+      } else if (m === "starter") {
+        source = {
+          kind: "files",
+          files: starter() === "static" ? { "index.html": SAMPLE_PROTOTYPE_HTML } : { "server.ts": SAMPLE_FULLSTACK_SQLITE_SERVER },
+        };
+      } else {
+        source = await readUpload(plan());
+      }
+      if (source) app = await store.deploy(slug, source);
+    } catch (err) {
+      setErrors({ files: err instanceof Error ? err.message : String(err) });
+    } finally {
       setBusy(false);
-      return;
     }
-    const app = await store.deploy(slug, source);
-    setBusy(false);
     if (app) {
       props.onOpenChange(false);
       reset();
@@ -189,7 +223,9 @@ export function NewAppDialog(props: {
                 {selectionSummary()}
               </p>
               <Show when={errors().files}>
-                <p class="ui-error">{errors().files}</p>
+                <p class="ui-error" role="alert">
+                  {errors().files}
+                </p>
               </Show>
             </div>
           </Tabs.Content>

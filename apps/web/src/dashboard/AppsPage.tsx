@@ -23,7 +23,7 @@ import { Avatar, Badge, Button, Callout, CodeLine, copyToClipboard, EmptyState, 
 const FILTERS: readonly { readonly value: StatusFilter; readonly label: string }[] = [
   { value: "all", label: "All" },
   { value: "live", label: "Live" },
-  { value: "sleeping", label: "Sleeping" },
+  { value: "sleeping", label: "Asleep" },
   { value: "paused", label: "Paused" },
 ];
 
@@ -208,22 +208,23 @@ function AppRow(props: { readonly app: AppSummary; readonly scope: "mine" | "sha
                 <DropdownMenu.Separator class="ui-menu-sep" />
                 <DropdownMenu.Item
                   class="ui-menu-item ui-menu-danger"
-                  onSelect={() =>
+                  onSelect={() => {
+                    const target = { id: props.app.id, slug: props.app.slug, url: url() };
                     ui.confirm({
-                      title: `Delete ${props.app.slug}?`,
+                      title: `Delete ${target.slug}?`,
                       body: (
                         <p>
-                          The app, its releases and its data are removed, and <strong>{url()}</strong> stops working
-                          for everyone. This can't be undone.
+                          The app, its releases and its data are removed, and <strong>{target.url}</strong> stops
+                          working for everyone. This can't be undone.
                         </p>
                       ),
                       confirmLabel: "Delete app",
                       destructive: true,
                       onConfirm: async () => {
-                        await store.deleteApp(props.app);
+                        await store.deleteApp(target);
                       },
-                    })
-                  }
+                    });
+                  }}
                 >
                   <Trash2 size={15} aria-hidden="true" /> Delete…
                 </DropdownMenu.Item>

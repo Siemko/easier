@@ -14,6 +14,8 @@
   --ui-surface-3: #1b1b20;
   --ui-line: rgba(255, 255, 255, 0.09);
   --ui-line-strong: rgba(255, 255, 255, 0.18);
+  /* Form control borders: #71717a is ≥ 3.5:1 on #050505–#1b1b20. */
+  --ui-input-line: #71717a;
   --ui-text: #fafafa;
   --ui-muted: #a1a1aa;
   --ui-dim: #8f8f99;
@@ -652,7 +654,8 @@
   min-height: 38px;
   padding: 0.45rem 0.7rem;
   background: var(--ui-bg);
-  border: 1px solid var(--ui-line-strong);
+  /* ≥ 3:1 against the input and the surfaces it sits on (WCAG 1.4.11). */
+  border: 1px solid var(--ui-input-line);
   border-radius: var(--ui-radius-sm);
   color: var(--ui-text);
   font: inherit;
@@ -663,11 +666,11 @@
 }
 
 .ui-input::placeholder {
-  color: #6f6f78;
+  color: var(--ui-dim);
 }
 
 .ui-input:hover {
-  border-color: rgba(255, 255, 255, 0.28);
+  border-color: var(--ui-dim);
 }
 
 .ui-input:focus {
@@ -2104,6 +2107,11 @@ div.ui-dialog-body.ui-dialog-desc {
   gap: 0.45rem;
 }
 
+.share-access-save {
+  justify-content: space-between;
+  margin-top: 0.6rem;
+}
+
 .newapp {
   display: grid;
   gap: 1.1rem;
@@ -2342,8 +2350,11 @@ div.ui-dialog-body.ui-dialog-desc {
   .dash *,
   .ui-overlay,
   .ui-dialog,
+  .ui-dialog *,
   .ui-menu,
+  .ui-menu *,
   .ui-toast,
+  .ui-toast *,
   .dash-drawer {
     animation-duration: 0.001ms !important;
     animation-iteration-count: 1 !important;

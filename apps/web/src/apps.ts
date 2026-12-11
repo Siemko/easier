@@ -15,6 +15,8 @@ export interface AppSummary {
   readonly active_release_id: string;
   readonly acl_epoch: number;
   readonly grants: readonly AclGrant[];
+  /** Container apps: what the app's task is doing ("" for other apps). A sleeping app stays `state: "active"`. */
+  readonly container_state?: ContainerRuntimeState["state"] | "";
 }
 
 export interface ApprovalSummary {
@@ -204,7 +206,7 @@ export async function waitForBuild(
 /** What a container app's task is doing (status API `runtime`, apps with persistent storage on ECS). */
 export interface ContainerRuntimeState {
   readonly kind: "container";
-  readonly state: "stopped" | "updating" | "running" | "restarting" | "failed";
+  readonly state: "stopped" | "updating" | "running" | "restarting" | "failed" | "asleep" | "waking";
   readonly pending_op?: string | null;
   readonly last_error?: string | null;
   /** Editors only. */

@@ -57,14 +57,30 @@ function ApprovalItem(props: { readonly apr: ApprovalSummary; readonly highlight
     if (props.highlighted) requestAnimationFrame(() => el?.scrollIntoView({ block: "center" }));
   });
 
+  /** What Approve and Deny act on, for their accessible names. */
+  const subject = () =>
+    isWiden()
+      ? `opening ${props.apr.app_slug} to ${target() === "public" ? "anyone with the link" : "everyone in your organization"}`
+      : `${props.apr.requested_by_email} for ${props.apr.app_slug}`;
+
   const decide = async (decision: "approved" | "denied") => {
+    // Where focus goes once this request leaves the list: the next one, else the previous one, else the heading.
+    const neighbour = (el?.nextElementSibling ?? el?.previousElementSibling) as HTMLElement | null;
     setBusy(true);
-    await store.decide(props.apr, decision, role());
+    const done = await store.decide(props.apr, decision, role());
     setBusy(false);
+    if (done && !el?.isConnected) {
+      (neighbour?.isConnected ? neighbour : document.querySelector<HTMLElement>("#main [data-page-title]"))?.focus();
+    }
   };
 
   return (
-    <li ref={el} class={`approval ${props.highlighted ? "highlighted" : ""}`} aria-current={props.highlighted ? "true" : undefined}>
+    <li
+      ref={el}
+      class={`approval ${props.highlighted ? "highlighted" : ""}`}
+      aria-current={props.highlighted ? "true" : undefined}
+      tabindex="-1"
+    >
       <span class="approval-icon" aria-hidden="true">
         {isWiden() ? <Bot size={18} /> : <UserRound size={18} />}
       </span>
@@ -99,10 +115,15 @@ function ApprovalItem(props: { readonly apr: ApprovalSummary; readonly highlight
             ]}
           />
         </Show>
-        <Button variant="ghost" disabled={busy()} onClick={() => void decide("denied")}>
+        <Button variant="ghost" disabled={busy()} onClick={() => void decide("denied")} aria-label={`Deny ${subject()}`}>
           Deny
         </Button>
-        <Button variant="primary" disabled={busy()} onClick={() => void decide("approved")}>
+        <Button
+          variant="primary"
+          disabled={busy()}
+          onClick={() => void decide("approved")}
+          aria-label={`Approve ${subject()}`}
+        >
           Approve
         </Button>
       </div>

@@ -35,6 +35,8 @@ interface DashboardUi {
   /** Pass the click event (or the opening element) so focus returns there when the dialog closes. */
   readonly openNewApp: (from?: Event | HTMLElement) => void;
   readonly openShare: (app: AppSummary, from?: Event | HTMLElement) => void;
+  /** Closes the app-wide dialogs (on navigation: a confirmation must not outlive the page it was asked on). */
+  readonly closeDialogs: () => void;
 }
 
 const UiContext = createContext<DashboardUi>();
@@ -75,6 +77,11 @@ export function Dashboard(props: {
       shareOpener = openerOf(from);
       setSharingId(app.id);
       setShareOpen(true);
+    },
+    closeDialogs: () => {
+      confirm.close();
+      setShareOpen(false);
+      setNewAppOpen(false);
     },
   };
 
@@ -125,13 +132,14 @@ function NotFound() {
 
 function ShellLayout(props: { readonly children?: JSX.Element; readonly onSwitchUser?: (email: string) => void }) {
   const store = useStore();
+  const ui = useUi();
   const location = useLocation();
   const [drawerOpen, setDrawerOpen] = createSignal(false);
   let main: HTMLElement | undefined;
 
-  // On navigation: close the drawer, scroll up, and move focus to the new page's heading so screen-reader and
-  // keyboard users land on the new content. Not on the first page (or its `/` → `/apps` redirect): there the skip link
-  // stays first in the tab order.
+  // On navigation: close the drawer and any open dialog, scroll up, and move focus to the new page's heading so
+  // screen-reader and keyboard users land on the new content. Not on the first page (or its `/` → `/apps` redirect):
+  // there the skip link stays first in the tab order.
   let previous: string | null = null;
   createEffect(
     on(
@@ -141,6 +149,7 @@ function ShellLayout(props: { readonly children?: JSX.Element; readonly onSwitch
         previous = path;
         const moveFocus = prev !== null && prev !== "/";
         setDrawerOpen(false);
+        if (prev !== null) ui.closeDialogs();
         if (moveFocus) {
           main?.scrollTo?.({ top: 0 });
           window.scrollTo?.({ top: 0 });

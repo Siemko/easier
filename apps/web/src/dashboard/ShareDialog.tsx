@@ -4,7 +4,7 @@ import Building2 from "lucide-solid/icons/building";
 import Globe from "lucide-solid/icons/globe";
 import Lock from "lucide-solid/icons/lock";
 import X from "lucide-solid/icons/x";
-import { createSignal, For, type JSX, Show } from "solid-js";
+import { createComputed, createSignal, For, type JSX, on, Show } from "solid-js";
 import { formatAppUrl, type AppSummary } from "../apps.ts";
 import { useStore } from "./store.ts";
 import { Avatar, Badge, Button, CopyButton, Field, IconButton, Modal, SelectField } from "./ui.tsx";
@@ -42,6 +42,22 @@ export function ShareDialog(props: {
   const [role, setRole] = createSignal<"user" | "editor">("user");
   const [error, setError] = createSignal("");
   const [busy, setBusy] = createSignal(false);
+  // General access is staged: moving through the radios (arrow keys select as they go) changes nothing until Save.
+  const [access, setAccess] = createSignal<Visibility>(props.app.visibility);
+  const [savingAccess, setSavingAccess] = createSignal(false);
+  const accessChanged = () => access() !== props.app.visibility;
+  let accessGroup: HTMLDivElement | undefined;
+  createComputed(on(() => props.open, (open) => open && setAccess(props.app.visibility)));
+
+  const saveAccess = async () => {
+    setSavingAccess(true);
+    await store.setVisibility(props.app, access());
+    setSavingAccess(false);
+    // Applied, or waiting for approval: either way the radios show what is in effect now.
+    setAccess(props.app.visibility);
+    // The Save button goes away: keep focus on the choice instead of dropping it to <body>.
+    accessGroup?.querySelector<HTMLInputElement>("input:checked")?.focus();
+  };
 
   const invite = async (e: SubmitEvent) => {
     e.preventDefault();
@@ -132,13 +148,7 @@ export function ShareDialog(props: {
         </For>
       </ul>
 
-      <RadioGroup
-        class="share-access"
-        value={props.app.visibility}
-        onChange={(v) => {
-          if (v !== props.app.visibility) void store.setVisibility(props.app, v as Visibility);
-        }}
-      >
+      <RadioGroup ref={accessGroup} class="share-access" value={access()} onChange={(v) => setAccess(v as Visibility)}>
         <RadioGroup.Label class="ui-section-label">General access</RadioGroup.Label>
         <div class="share-access-options">
           <For each={ACCESS_OPTIONS}>
@@ -160,6 +170,14 @@ export function ShareDialog(props: {
           </For>
         </div>
       </RadioGroup>
+      <Show when={accessChanged()}>
+        <div class="ui-row share-access-save">
+          <p class="ui-help">Not saved yet: who can open the app changes when you save.</p>
+          <Button size="sm" variant="primary" disabled={savingAccess()} onClick={() => void saveAccess()}>
+            {savingAccess() ? "Saving…" : "Save general access"}
+          </Button>
+        </div>
+      </Show>
     </Modal>
   );
 }

@@ -8,11 +8,21 @@ import Play from "lucide-solid/icons/play";
 import RotateCcw from "lucide-solid/icons/rotate-ccw";
 import SearchX from "lucide-solid/icons/search-x";
 import UserPlus from "lucide-solid/icons/user-plus";
-import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
-import { apiFetch, apiRequest, describeError } from "../api.ts";
+import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
+import { createStore, reconcile } from "solid-js/store";
+import { ApiError, apiFetch, apiRequest, describeError } from "../api.ts";
 import { containerBanner, formatAppUrl, type AppSummary, type ContainerRuntimeState } from "../apps.ts";
 import { useUi } from "./Dashboard.tsx";
-import { accessLabel, type AppTab, appStatus, canManage, parseAppTab, runtimeLabel, slugify } from "./model.ts";
+import {
+  accessLabel,
+  type AppTab,
+  appStatus,
+  canManage,
+  containerStateHint,
+  parseAppTab,
+  runtimeLabel,
+  slugify,
+} from "./model.ts";
 import { useStore } from "./store.ts";
 import {
   Badge,
@@ -22,6 +32,7 @@ import {
   CopyButton,
   EmptyState,
   Field,
+  LoadPanel,
   notify,
   PageHeader,
   Spinner,
@@ -80,6 +91,9 @@ interface CronItem {
   readonly path: string;
 }
 
+/** The app's detail requests; each panel shows its own load error. */
+type Source = "status" | "logs" | "db";
+
 interface Workspace {
   readonly releases: readonly ReleaseItem[];
   readonly env: readonly EnvEntry[];
@@ -90,6 +104,10 @@ interface Workspace {
   readonly container: ContainerRuntimeState | null;
   readonly logs: readonly LogItem[];
   readonly db: { readonly initialized: boolean; readonly tables: readonly DbTableInfo[] };
+  /** Whether each source loaded at least once (until then its panel shows no data, not empty data). */
+  readonly loaded: Readonly<Record<Source, boolean>>;
+  /** The last request's error, per source (null once it succeeds again). */
+  readonly errors: Readonly<Record<Source, string | null>>;
 }
 
 const TAB_LABELS: Record<AppTab, string> = {
@@ -107,9 +125,12 @@ export function AppPage() {
   const store = useStore();
   const app = () => store.appById(params.id);
 
+  // Keyed by id: another app (Back, a link) gets a fresh workspace (its own drafts, confirmations and requests), while
+  // data refreshes of the same app keep it, since the store keeps each app's identity.
   return (
     <Show
-      when={app()}
+      when={app() ? params.id : null}
+      keyed
       fallback={
         <Show when={store.loaded()} fallback={<Spinner label="Loading app" />}>
           <div class="ui-page">
@@ -123,9 +144,20 @@ export function AppPage() {
         </Show>
       }
     >
-      {(a) => <AppWorkspace app={a()} />}
+      {(id) => {
+        // The last known app while it disappears (deleted), until the Show above swaps in the fallback.
+        const current = createMemo<AppSummary>((prev) => store.appById(id) ?? prev, store.appById(id)!);
+        return <AppWorkspace app={current()} />;
+      }}
     </Show>
   );
+}
+
+/** A failed request's message for its panel; null for a 401, which signs out (see App.tsx) instead. */
+function loadError(result: PromiseSettledResult<unknown>): string | null {
+  if (result.status === "fulfilled") return null;
+  if (result.reason instanceof ApiError && result.reason.status === 401) return null;
+  return describeError(result.reason);
 }
 
 function AppWorkspace(props: { readonly app: AppSummary }) {
@@ -134,7 +166,9 @@ function AppWorkspace(props: { readonly app: AppSummary }) {
   const [search, setSearch] = useSearchParams<{ tab?: string }>();
   const manage = () => canManage(props.app);
   const tab = () => (manage() ? parseAppTab(search.tab) : "overview");
-  const [ws, setWs] = createSignal<Workspace | null>(null);
+  // Reconciled like the store's apps: a refresh keeps rows (releases, logs, tables) and their focus in place.
+  const [state, setState] = createStore<{ ws: Workspace | null }>({ ws: null });
+  const ws = () => state.ws;
 
   const load = async () => {
     const id = props.app.id;
@@ -154,7 +188,7 @@ function AppWorkspace(props: { readonly app: AppSummary }) {
     if (id !== props.app.id) return;
     const prev = ws();
     const s = status.status === "fulfilled" ? status.value : null;
-    setWs({
+    const next: Workspace = {
       releases: s?.releases ?? prev?.releases ?? [],
       env: s?.env_schema?.entries ?? prev?.env ?? [],
       webhooks: s?.webhooks ?? prev?.webhooks ?? [],
@@ -167,19 +201,27 @@ function AppWorkspace(props: { readonly app: AppSummary }) {
         db.status === "fulfilled"
           ? { initialized: db.value.initialized, tables: db.value.tables ?? [] }
           : (prev?.db ?? { initialized: false, tables: [] }),
-    });
+      loaded: {
+        status: status.status === "fulfilled" || !!prev?.loaded.status,
+        logs: logs.status === "fulfilled" || !!prev?.loaded.logs,
+        db: db.status === "fulfilled" || !!prev?.loaded.db,
+      },
+      errors: { status: loadError(status), logs: loadError(logs), db: loadError(db) },
+    };
+    setState("ws", reconcile(next, { key: "id" }));
   };
 
-  createEffect(() => {
-    void props.app.id;
-    if (!manage()) return;
-    setWs(null);
-    void load();
-    const timer = setInterval(() => {
-      if (document.visibilityState === "visible") void load();
-    }, 3000);
-    onCleanup(() => clearInterval(timer));
-  });
+  // Loads when the workspace opens (it is keyed by app id) and polls; never resets what is on screen.
+  createEffect(
+    on(manage, (canManageApp) => {
+      if (!canManageApp) return;
+      void load();
+      const timer = setInterval(() => {
+        if (document.visibilityState === "visible") void load();
+      }, 3000);
+      onCleanup(() => clearInterval(timer));
+    }),
+  );
 
   const status = () => appStatus(props.app);
   const url = () => formatAppUrl(props.app);
@@ -264,7 +306,7 @@ function AppWorkspace(props: { readonly app: AppSummary }) {
                 {([value, label]) => (
                   <Tabs.Trigger value={value} class="ui-tab">
                     {label}
-                    <Show when={value === "releases" && ws()}>
+                    <Show when={value === "releases" && ws()?.loaded.status}>
                       <span class="ui-tab-count">{ws()!.releases.length}</span>
                     </Show>
                   </Tabs.Trigger>
@@ -278,22 +320,34 @@ function AppWorkspace(props: { readonly app: AppSummary }) {
             {(w) => (
               <>
                 <Tabs.Content value="overview" class="ui-tab-panel">
-                  <OverviewTab app={props.app} ws={w()} liveSeq={liveRelease()?.seq_num ?? null} />
+                  <LoadPanel what="the app's details" error={w().errors.status} loaded={w().loaded.status} onRetry={load}>
+                    <OverviewTab app={props.app} ws={w()} liveSeq={liveRelease()?.seq_num ?? null} onRetry={load} />
+                  </LoadPanel>
                 </Tabs.Content>
                 <Tabs.Content value="releases" class="ui-tab-panel">
-                  <ReleasesTab app={props.app} ws={w()} onChanged={load} />
+                  <LoadPanel what="releases" error={w().errors.status} loaded={w().loaded.status} onRetry={load}>
+                    <ReleasesTab app={props.app} ws={w()} onChanged={load} />
+                  </LoadPanel>
                 </Tabs.Content>
                 <Tabs.Content value="logs" class="ui-tab-panel">
-                  <LogsTab ws={w()} />
+                  <LoadPanel what="logs" error={w().errors.logs} loaded={w().loaded.logs} onRetry={load}>
+                    <LogsTab ws={w()} />
+                  </LoadPanel>
                 </Tabs.Content>
                 <Tabs.Content value="config" class="ui-tab-panel">
-                  <ConfigTab app={props.app} ws={w()} onChanged={load} />
+                  <LoadPanel what="settings" error={w().errors.status} loaded={w().loaded.status} onRetry={load}>
+                    <ConfigTab app={props.app} ws={w()} onChanged={load} />
+                  </LoadPanel>
                 </Tabs.Content>
                 <Tabs.Content value="data" class="ui-tab-panel">
-                  <DataTab app={props.app} ws={w()} />
+                  <LoadPanel what="the database" error={w().errors.db} loaded={w().loaded.db} onRetry={load}>
+                    <DataTab app={props.app} ws={w()} />
+                  </LoadPanel>
                 </Tabs.Content>
                 <Tabs.Content value="jobs" class="ui-tab-panel">
-                  <JobsTab app={props.app} ws={w()} onChanged={load} />
+                  <LoadPanel what="jobs and webhooks" error={w().errors.status} loaded={w().loaded.status} onRetry={load}>
+                    <JobsTab app={props.app} ws={w()} onChanged={load} />
+                  </LoadPanel>
                 </Tabs.Content>
                 <Tabs.Content value="settings" class="ui-tab-panel">
                   <SettingsTab app={props.app} />
@@ -364,7 +418,12 @@ function Stat(props: { readonly label: string; readonly value: string; readonly 
   );
 }
 
-function OverviewTab(props: { readonly app: AppSummary; readonly ws: Workspace; readonly liveSeq: number | null }) {
+function OverviewTab(props: {
+  readonly app: AppSummary;
+  readonly ws: Workspace;
+  readonly liveSeq: number | null;
+  readonly onRetry: () => Promise<void>;
+}) {
   const ui = useUi();
   const missing = () => props.ws.env.filter((e) => e.required && !e.is_set);
   return (
@@ -379,7 +438,13 @@ function OverviewTab(props: { readonly app: AppSummary; readonly ws: Workspace; 
         <Stat
           label="Runtime"
           value={runtimeLabel(props.app)}
-          hint={props.ws.container ? `Task ${props.ws.container.state}` : props.app.runtime_tier === "static" || !props.app.runtime_tier ? "Served from the CDN" : undefined}
+          hint={
+            props.ws.container
+              ? containerStateHint(props.ws.container.state)
+              : props.app.runtime_tier === "static" || !props.app.runtime_tier
+                ? "Served from the CDN"
+                : undefined
+          }
         />
       </div>
 
@@ -409,21 +474,23 @@ function OverviewTab(props: { readonly app: AppSummary; readonly ws: Workspace; 
           </A>
         }
       >
-        <Show when={props.ws.logs.length > 0} fallback={<p class="ui-muted">Nothing yet. Activity shows up here as people deploy and use the app.</p>}>
-          <ul class="app-activity">
-            <For each={props.ws.logs.slice(0, 6)}>
-              {(l) => (
-                <li>
-                  <span class="app-activity-type">{l.event_type}</span>
-                  <span class="app-activity-msg">{l.message}</span>
-                  <span class="app-activity-time">
-                    <Time iso={l.created_at} />
-                  </span>
-                </li>
-              )}
-            </For>
-          </ul>
-        </Show>
+        <LoadPanel what="recent activity" error={props.ws.errors.logs} loaded={props.ws.loaded.logs} onRetry={props.onRetry}>
+          <Show when={props.ws.logs.length > 0} fallback={<p class="ui-muted">Nothing yet. Activity shows up here as people deploy and use the app.</p>}>
+            <ul class="app-activity">
+              <For each={props.ws.logs.slice(0, 6)}>
+                {(l) => (
+                  <li>
+                    <span class="app-activity-type">{l.event_type}</span>
+                    <span class="app-activity-msg">{l.message}</span>
+                    <span class="app-activity-time">
+                      <Time iso={l.created_at} />
+                    </span>
+                  </li>
+                )}
+              </For>
+            </ul>
+          </Show>
+        </LoadPanel>
       </Card>
 
       <Card title="People with access" actions={<Button size="sm" variant="ghost" onClick={(e) => ui.openShare(props.app, e)}>Manage</Button>}>
@@ -440,24 +507,28 @@ function OverviewTab(props: { readonly app: AppSummary; readonly ws: Workspace; 
 function ReleasesTab(props: { readonly app: AppSummary; readonly ws: Workspace; readonly onChanged: () => Promise<void> }) {
   const store = useStore();
   const ui = useUi();
-  const rollback = (rel: ReleaseItem) =>
+  const rollback = (rel: ReleaseItem) => {
+    // What the dialog asks about, fixed when it opens.
+    const appId = props.app.id;
+    const release = { id: rel.id, seq_num: rel.seq_num };
     ui.confirm({
-      title: `Roll back to release #${rel.seq_num}?`,
-      body: <p>Release #{rel.seq_num} becomes live again. Newer releases stay in the list, so you can roll forward later.</p>,
-      confirmLabel: `Roll back to #${rel.seq_num}`,
+      title: `Roll back to release #${release.seq_num}?`,
+      body: <p>Release #{release.seq_num} becomes live again. Newer releases stay in the list, so you can roll forward later.</p>,
+      confirmLabel: `Roll back to #${release.seq_num}`,
       onConfirm: async () => {
         await store.run("Rollback failed", async () => {
-          const res = await apiRequest<{ rollback?: { status: string } }>(`/v1/apps/${props.app.id}/rollback`, {
+          const res = await apiRequest<{ rollback?: { status: string } }>(`/v1/apps/${appId}/rollback`, {
             method: "POST",
-            body: JSON.stringify({ release_id: rel.id }),
+            body: JSON.stringify({ release_id: release.id }),
           });
           return res.rollback
-            ? `Rolling back to #${rel.seq_num}; it goes live once its task is running`
-            : `Release #${rel.seq_num} is live again`;
+            ? `Rolling back to #${release.seq_num}; it goes live once its task is running`
+            : `Release #${release.seq_num} is live again`;
         });
         await props.onChanged();
       },
     });
+  };
 
   return (
     <Show when={props.ws.releases.length > 0} fallback={<p class="ui-muted">No releases yet.</p>}>
@@ -850,9 +921,11 @@ function SettingsTab(props: { readonly app: AppSummary }) {
             <p class="ui-muted">Removes the app, its releases and its data. This can't be undone.</p>
             <Button
               variant="danger"
-              onClick={() =>
+              onClick={() => {
+                // The app the dialog names, fixed when it opens (not whatever page is showing when it is confirmed).
+                const target = { id: props.app.id, slug: props.app.slug };
                 ui.confirm({
-                  title: `Delete ${props.app.slug}?`,
+                  title: `Delete ${target.slug}?`,
                   body: (
                     <p>
                       The app, its releases and its data are removed, and its address stops working for everyone. This
@@ -862,10 +935,10 @@ function SettingsTab(props: { readonly app: AppSummary }) {
                   confirmLabel: "Delete app",
                   destructive: true,
                   onConfirm: async () => {
-                    if (await store.deleteApp(props.app)) navigate("/apps");
+                    if (await store.deleteApp(target)) navigate("/apps");
                   },
-                })
-              }
+                });
+              }}
             >
               Delete app…
             </Button>

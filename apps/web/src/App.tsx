@@ -7,7 +7,7 @@ import {
   shouldForgetLegacyToken,
   takeLegacyTokens,
 } from "./auth.ts";
-import { isDashboardPath } from "./dashboard/model.ts";
+import { isDashboardPath, signedOutReturnPath } from "./dashboard/model.ts";
 import { LandingPage } from "./LandingPage.tsx";
 
 // Loaded only once someone is signed in, so the landing page stays light.
@@ -87,8 +87,9 @@ export function App() {
       enterDashboard((await apiRequest<{ user: UserSummary }>("/v1/me")).user);
     } catch {
       // Not signed in (401) or the Control Plane is unreachable: show the landing page.
-      if (isDashboardPath(window.location.pathname)) {
-        rememberReturnTo(`${window.location.pathname}${window.location.search}`);
+      const back = signedOutReturnPath(window.location.pathname, window.location.search);
+      if (back) {
+        rememberReturnTo(back);
         window.history.replaceState(null, "", "/");
       }
     } finally {

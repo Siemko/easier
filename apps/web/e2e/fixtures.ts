@@ -47,10 +47,27 @@ export async function createStaticApp(page: Page, slug: string): Promise<AppRef>
   return app;
 }
 
+/**
+ * Waits for the dashboard's next background refresh (polling, not something the test did) to land: every listed GET
+ * has finished, and the page has rendered after it. Pass API paths, e.g. `/v1/apps` or `/v1/apps/<id>/status`.
+ */
+export async function nextRefresh(page: Page, paths: readonly string[]): Promise<void> {
+  await Promise.all(
+    paths.map(async (path) => {
+      const res = await page.waitForResponse(
+        (r) => r.request().method() === "GET" && new URL(r.url()).pathname === path,
+        { timeout: 15_000 },
+      );
+      await res.finished();
+    }),
+  );
+  await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+}
+
 /** Asserts the page has no WCAG 2.2 A/AA (and axe best-practice) violations. */
 export async function expectAccessible(page: Page, options: { disableRules?: readonly string[] } = {}): Promise<void> {
-  // Let open/close animations settle: mid-fade colours give false contrast failures.
-  await page.waitForTimeout(350);
+  // Motion is reduced (playwright.config.ts), but popups still unmount on `animationend`: let that happen.
+  await page.waitForFunction(() => document.getAnimations().every((a) => a.playState !== "running"));
   const result = await new AxeBuilder({ page })
     .withTags(WCAG_TAGS)
     .disableRules([...(options.disableRules ?? [])])

@@ -11,7 +11,7 @@ import { Toast, toaster } from "@kobalte/core/toast";
 import Check from "lucide-solid/icons/check";
 import Copy from "lucide-solid/icons/copy";
 import X from "lucide-solid/icons/x";
-import { createSignal, createUniqueId, type JSX, Show, splitProps } from "solid-js";
+import { createComputed, createSignal, createUniqueId, type JSX, on, Show, splitProps } from "solid-js";
 
 export type ButtonVariant = "primary" | "secondary" | "ghost" | "danger";
 
@@ -126,7 +126,39 @@ export function SelectField<T extends string>(props: {
   );
 }
 
-/** A modal dialog: focus-trapped, Escape and outside click close it, focus returns to the trigger. */
+/**
+ * Remembers what had focus when a dialog opened, and gives it back when the dialog closes (WCAG 2.4.3). Kobalte's own
+ * restore is unreliable for dialogs opened with the mouse and no Dialog.Trigger, which can leave focus on <body>.
+ * If the opener is gone by then (a menu item, a deleted row), focus goes to the menu's trigger, else the page heading.
+ * If the dialog closed because the page changed, focus goes to the new page's heading.
+ */
+function createFocusReturn() {
+  let opener: HTMLElement | null = null;
+  let fallback: HTMLElement | null = null;
+  let page = "";
+  return {
+    capture(from: Element | null = document.activeElement) {
+      opener = from instanceof HTMLElement && from !== document.body ? from : null;
+      const menu = opener?.closest<HTMLElement>('[role="menu"]');
+      const triggerId = menu?.getAttribute("aria-labelledby");
+      fallback = triggerId ? document.getElementById(triggerId) : null;
+      page = window.location.pathname;
+    },
+    /** Moves focus back; returns false when there was nowhere sensible to go. */
+    restore(preferred?: HTMLElement | null): boolean {
+      const samePage = window.location.pathname === page;
+      const el =
+        (samePage ? [preferred, opener, fallback].find((e) => e?.isConnected) : undefined) ??
+        document.querySelector<HTMLElement>("#main [data-page-title]") ??
+        document.querySelector<HTMLElement>("#main");
+      opener = fallback = null;
+      el?.focus();
+      return !!el;
+    },
+  };
+}
+
+/** A modal dialog: focus-trapped, Escape and outside click close it, focus returns to whatever opened it. */
 export function Modal(props: {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
@@ -135,12 +167,12 @@ export function Modal(props: {
   readonly children: JSX.Element;
   readonly footer?: JSX.Element;
   readonly size?: "md" | "lg";
-  /**
-   * Where focus goes when the dialog closes (normally the button that opened it). Kobalte's own restore is unreliable
-   * for dialogs opened with the mouse and no Dialog.Trigger, which can leave focus on <body>.
-   */
+  /** Where focus goes when the dialog closes; by default, what had focus when it opened. */
   readonly returnFocusTo?: () => HTMLElement | null | undefined;
 }) {
+  const focus = createFocusReturn();
+  // Synchronously on open, before the dialog mounts and moves focus inside.
+  createComputed(on(() => props.open, (open) => open && focus.capture()));
   return (
     <Dialog.Root open={props.open} onOpenChange={props.onOpenChange}>
       <Dialog.Portal>
@@ -149,11 +181,7 @@ export function Modal(props: {
           <Dialog.Content
             class={`ui-dialog ui-dialog-${props.size ?? "md"}`}
             onCloseAutoFocus={(e) => {
-              const target = props.returnFocusTo?.();
-              if (target?.isConnected) {
-                e.preventDefault();
-                target.focus();
-              }
+              if (focus.restore(props.returnFocusTo?.())) e.preventDefault();
             }}
           >
             <header class="ui-dialog-head">
@@ -192,22 +220,34 @@ export interface ConfirmRequest {
   readonly onConfirm: () => Promise<void> | void;
 }
 
-/** One app-wide confirmation dialog (alertdialog role), replacing window.confirm. */
+/**
+ * One app-wide confirmation dialog (alertdialog role), replacing window.confirm. `onConfirm` must act on what was
+ * shown when the dialog opened (capture ids and names then, not reactive props read later).
+ */
 export function createConfirm() {
   const [request, setRequest] = createSignal<ConfirmRequest | null>(null);
   const [busy, setBusy] = createSignal(false);
   // `request` keeps the last content while the dialog animates out; `open` drives visibility.
   const [open, setOpen] = createSignal(false);
+  const focus = createFocusReturn();
   const confirm = (r: ConfirmRequest) => {
+    focus.capture();
     setRequest(r);
     setOpen(true);
   };
+  /** Closes it without confirming (on navigation, say). An action already running keeps going. */
+  const close = () => setOpen(false);
   const view = () => (
     <AlertDialog.Root open={open()} onOpenChange={(next) => !next && !busy() && setOpen(false)}>
       <AlertDialog.Portal>
         <AlertDialog.Overlay class="ui-overlay" />
         <div class="ui-dialog-positioner">
-          <AlertDialog.Content class="ui-dialog ui-dialog-sm">
+          <AlertDialog.Content
+            class="ui-dialog ui-dialog-sm"
+            onCloseAutoFocus={(e) => {
+              if (focus.restore()) e.preventDefault();
+            }}
+          >
             <header class="ui-dialog-head">
               <AlertDialog.Title class="ui-dialog-title">{request()?.title}</AlertDialog.Title>
             </header>
@@ -242,14 +282,24 @@ export function createConfirm() {
       </AlertDialog.Portal>
     </AlertDialog.Root>
   );
-  return { confirm, view };
+  return { confirm, close, view };
 }
 
-// ── Toasts: one polite live region instead of banners that push the page around. ──
+// ── Toasts: a live region instead of banners that push the page around. Confirmations are announced politely and
+// fade; errors are announced assertively and stay until dismissed. ──
 
-function showToast(tone: "ok" | "err" | "info", title: string, description?: string) {
-  return toaster.show((props) => (
-    <Toast as="div" toastId={props.toastId} class={`ui-toast ui-toast-${tone}`} duration={tone === "err" ? 9000 : 5000}>
+type ToastTone = "ok" | "err" | "info";
+
+function toastView(tone: ToastTone, title: string, description?: string) {
+  return (props: { toastId: number }) => (
+    <Toast
+      as="div"
+      toastId={props.toastId}
+      class={`ui-toast ui-toast-${tone}`}
+      priority={tone === "err" ? "high" : "low"}
+      persistent={tone === "err"}
+      duration={5000}
+    >
       <div class="ui-toast-text">
         <Toast.Title class="ui-toast-title">{title}</Toast.Title>
         <Show when={description}>
@@ -260,27 +310,15 @@ function showToast(tone: "ok" | "err" | "info", title: string, description?: str
         <X size={16} aria-hidden="true" />
       </Toast.CloseButton>
     </Toast>
-  ));
+  );
 }
 
 export const notify = {
-  ok: (title: string, description?: string) => showToast("ok", title, description),
-  err: (title: string, description?: string) => showToast("err", title, description),
-  info: (title: string, description?: string) => showToast("info", title, description),
-  update: (id: number, tone: "ok" | "err" | "info", title: string, description?: string) =>
-    toaster.update(id, (props) => (
-      <Toast as="div" toastId={props.toastId} class={`ui-toast ui-toast-${tone}`} duration={tone === "err" ? 9000 : 5000}>
-        <div class="ui-toast-text">
-          <Toast.Title class="ui-toast-title">{title}</Toast.Title>
-          <Show when={description}>
-            <Toast.Description class="ui-toast-desc">{description}</Toast.Description>
-          </Show>
-        </div>
-        <Toast.CloseButton class="ui-icon-btn ui-btn-ghost" aria-label="Dismiss notification">
-          <X size={16} aria-hidden="true" />
-        </Toast.CloseButton>
-      </Toast>
-    )),
+  ok: (title: string, description?: string) => toaster.show(toastView("ok", title, description)),
+  err: (title: string, description?: string) => toaster.show(toastView("err", title, description)),
+  info: (title: string, description?: string) => toaster.show(toastView("info", title, description)),
+  update: (id: number, tone: ToastTone, title: string, description?: string) =>
+    toaster.update(id, toastView(tone, title, description)),
 };
 
 export function ToastRegion() {
@@ -358,15 +396,68 @@ export function Badge(props: { readonly children: JSX.Element; readonly tone?: T
   );
 }
 
+/**
+ * A part of a page whose data failed to load: says so, with a Retry, instead of passing off missing data as empty.
+ * `children` render once the data loaded at least once (they show the last data while a later refresh fails).
+ */
+export function LoadPanel(props: {
+  readonly what: string;
+  readonly error: string | null | undefined;
+  readonly loaded: boolean;
+  readonly onRetry: () => Promise<unknown>;
+  readonly children: JSX.Element;
+}) {
+  const [retrying, setRetrying] = createSignal(false);
+  let callout: HTMLDivElement | undefined;
+  const retry = async () => {
+    const panel =
+      callout?.closest<HTMLElement>('[role="tabpanel"]') ?? document.querySelector<HTMLElement>("#main [data-page-title]");
+    setRetrying(true);
+    try {
+      await props.onRetry();
+    } finally {
+      setRetrying(false);
+    }
+    // The callout (and its Retry button) is gone once the data loaded: keep focus nearby instead of on <body>.
+    if (!callout?.isConnected && document.activeElement === document.body) panel?.focus();
+  };
+  return (
+    <>
+      <Show when={props.error}>
+        {(message) => (
+          <Callout
+            ref={(el) => (callout = el)}
+            tone="err"
+            role="alert"
+            title={`Couldn't load ${props.what}`}
+            actions={
+              <Button size="sm" disabled={retrying()} onClick={() => void retry()}>
+                {retrying() ? "Retrying…" : "Retry"}
+              </Button>
+            }
+          >
+            <p>
+              {message()}
+              {props.loaded ? " Showing what we loaded before." : ""}
+            </p>
+          </Callout>
+        )}
+      </Show>
+      <Show when={props.loaded}>{props.children}</Show>
+    </>
+  );
+}
+
 export function Callout(props: {
   readonly tone: "info" | "err" | "pink";
   readonly title?: JSX.Element;
   readonly children?: JSX.Element;
   readonly actions?: JSX.Element;
   readonly role?: "status" | "alert";
+  readonly ref?: (el: HTMLDivElement) => void;
 }) {
   return (
-    <div class={`ui-callout ui-callout-${props.tone}`} role={props.role}>
+    <div ref={props.ref} class={`ui-callout ui-callout-${props.tone}`} role={props.role}>
       <div class="ui-callout-text">
         <Show when={props.title}>
           <div class="ui-callout-title">{props.title}</div>

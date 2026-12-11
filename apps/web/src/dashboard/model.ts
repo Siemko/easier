@@ -9,13 +9,18 @@ export interface AppStatus {
   readonly tone: StatusTone;
 }
 
-/** The plain-language status of an app (no AWS jargon). */
-export function appStatus(app: Pick<AppSummary, "state">): AppStatus {
+/**
+ * The plain-language status of an app (no AWS jargon). A sleeping container app is still `state: "active"`; only its
+ * `container_state` says it is asleep.
+ */
+export function appStatus(app: Pick<AppSummary, "state" | "container_state">): AppStatus {
   switch (app.state) {
     case "active":
-      return { key: "live", label: "Live", tone: "ok" };
+      return app.container_state === "asleep"
+        ? { key: "sleeping", label: "Asleep", tone: "muted" }
+        : { key: "live", label: "Live", tone: "ok" };
     case "sleeping":
-      return { key: "sleeping", label: "Sleeping", tone: "muted" };
+      return { key: "sleeping", label: "Asleep", tone: "muted" };
     case "creating":
       return { key: "creating", label: "Creating", tone: "warn" };
     case "quarantined":
@@ -38,6 +43,28 @@ export function accessLabel(app: Pick<AppSummary, "visibility" | "grants" | "org
 export function runtimeLabel(app: Pick<AppSummary, "runtime_tier" | "db_engine">): string {
   const tier = app.runtime_tier ?? "static";
   return app.db_engine && app.db_engine !== "none" ? `${tier} · ${app.db_engine}` : tier;
+}
+
+/** What a container app's task is doing, in plain words (the app page's Runtime hint). */
+export function containerStateHint(state: string | null | undefined): string | undefined {
+  switch (state) {
+    case "running":
+      return "Running";
+    case "asleep":
+      return "Asleep — wakes on the next visit, in about a minute";
+    case "waking":
+      return "Waking up — ready in about a minute";
+    case "updating":
+      return "Starting its new version";
+    case "restarting":
+      return "Restarting";
+    case "failed":
+      return "Not running";
+    case "stopped":
+      return "Stopped";
+    default:
+      return undefined;
+  }
 }
 
 export function canManage(app: Pick<AppSummary, "role">): boolean {
@@ -108,4 +135,17 @@ export const DASHBOARD_PATHS = ["/apps", "/shared", "/approvals", "/connectors",
 
 export function isDashboardPath(pathname: string): boolean {
   return DASHBOARD_PATHS.some((p) => pathname === p || pathname.startsWith(`${p}/`));
+}
+
+/**
+ * Where to continue after signing in, for a dashboard link opened while signed out (`null`: nowhere in particular).
+ * The Control Plane's root links (`/?approve=…`, `/?app=…`) resolve to their dashboard pages first; anything else
+ * must already be a dashboard path, so the stored path can never point off the dashboard.
+ */
+export function signedOutReturnPath(pathname: string, search: string): string | null {
+  if (pathname === "/") {
+    const params = new URLSearchParams(search);
+    return params.get("approve") || params.get("app") ? landingRedirect(search) : null;
+  }
+  return isDashboardPath(pathname) ? `${pathname}${search}` : null;
 }

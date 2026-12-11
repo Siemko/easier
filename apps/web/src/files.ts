@@ -23,10 +23,50 @@ export async function encodeFile(file: Blob): Promise<DeployFileContent> {
 
 const SKIPPED_DIRS = new Set([".git", "node_modules", ".turbo", ".easier-dev", ".venv"]);
 
+const MiB = 1024 * 1024;
+
+/** The Control Plane's deploy limits (apps/control-plane/src/limits.ts), checked before any file is read. */
+export const UPLOAD_LIMITS = {
+  /** Zip archive upload. */
+  zipBytes: 10 * MiB,
+  /** Files in a release. */
+  files: 5_000,
+  /** The JSON deploy request; text files go as is, binaries as base64 (about a third larger). */
+  deployBodyBytes: 25 * MiB,
+} as const;
+
 /** A file picked or dropped in the browser: its name and, for folder uploads, its path inside the folder. */
 export interface PickedFile {
   readonly name: string;
   readonly relativePath?: string;
+  /** Bytes; unknown sizes count as 0. */
+  readonly size?: number;
+}
+
+function formatLimit(bytes: number): string {
+  return `${Math.round(bytes / MiB)} MB`;
+}
+
+/** Why a planned upload can't be deployed from the browser, or null when it fits the limits. */
+export function uploadBudgetError(plan: UploadPlan<PickedFile>): string | null {
+  if (plan.kind === "zip") {
+    return (plan.file.size ?? 0) > UPLOAD_LIMITS.zipBytes
+      ? `That .zip is over ${formatLimit(UPLOAD_LIMITS.zipBytes)}. Deploy it with the CLI instead.`
+      : null;
+  }
+  if (plan.kind !== "files") return null;
+  if (plan.files.size > UPLOAD_LIMITS.files) {
+    return `That's ${plan.files.size} files; a release can have at most ${UPLOAD_LIMITS.files}. Deploy it with the CLI instead.`;
+  }
+  const bytes = [...plan.files.values()].reduce((n, f) => n + (f.size ?? 0), 0);
+  return bytes > UPLOAD_LIMITS.deployBodyBytes
+    ? `Those files are over ${formatLimit(UPLOAD_LIMITS.deployBodyBytes)}. Upload a .zip or deploy with the CLI instead.`
+    : null;
+}
+
+/** Bytes of the JSON deploy request for these files (checked after encoding, before sending). */
+export function deployBodyBytes(files: DeployFiles): number {
+  return new TextEncoder().encode(JSON.stringify({ files })).byteLength;
 }
 
 export type UploadPlan<F extends PickedFile> =

@@ -26,8 +26,13 @@ test("an agent's share request is approved from the approval email link", async 
   await expect(item).toContainText("everyone in your organization");
   await expectAccessible(page);
 
-  await item.getByRole("button", { name: "Approve" }).click();
+  // The buttons say what they act on.
+  const approve = item.getByRole("button", { name: "Approve opening agent-widen to everyone in your organization" });
+  await expect(item.getByRole("button", { name: "Deny opening agent-widen to everyone in your organization" })).toBeVisible();
+  await approve.click();
   await expect(page.getByRole("heading", { name: "You're all caught up" })).toBeVisible();
+  // The request left the list: focus goes to the page heading, not <body>.
+  await expect(page.getByRole("heading", { level: 1, name: "Approvals" })).toBeFocused();
   await page.goto(`/apps/${app.id}`);
   await expect(page.getByText("Anyone at acme.com").first()).toBeVisible();
 });
@@ -39,6 +44,11 @@ test("connectors: validated create dialog, then the connector is listed", async 
 
   await page.getByRole("button", { name: "New connector" }).first().click();
   const dialog = page.getByRole("dialog", { name: "New connector" });
+  // Closing returns focus to the button that opened it.
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(dialog).toBeHidden();
+  await expect(page.getByRole("button", { name: "New connector" }).first()).toBeFocused();
+  await page.getByRole("button", { name: "New connector" }).first().click();
   await dialog.getByRole("button", { name: "Save connector" }).click();
   await expect(dialog.getByLabel("Name")).toHaveAttribute("aria-invalid", "true");
   await expect(dialog.getByLabel("Upstream URL")).toHaveAttribute("aria-invalid", "true");
@@ -75,12 +85,14 @@ test("tokens: a new agent token is shown once, and revoking everything asks firs
   await expectAccessible(page);
   await reveal.getByRole("button", { name: "I've copied it" }).click();
   await expect(page.getByRole("table", { name: "Active sessions and tokens" }).getByText("Agent")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Create agent token" })).toBeFocused();
 
   await page.getByRole("button", { name: "Revoke everything…" }).click();
   const confirm = page.getByRole("alertdialog", { name: "Revoke everything?" });
   await expect(confirm).toBeVisible();
   await confirm.getByRole("button", { name: "Cancel" }).click();
   await expect(confirm).toBeHidden();
+  await expect(page.getByRole("button", { name: "Revoke everything…" })).toBeFocused();
   await expect(page.getByRole("heading", { level: 1, name: "Tokens & sessions" })).toBeVisible();
 });
 
@@ -116,4 +128,28 @@ test("signing out returns to the landing page; a deep link opened signed out sur
   // The magic link returns to `/`; the dashboard continues to where the user was going.
   await page.goto("/");
   await expect(page.getByRole("heading", { level: 1, name: "Tokens & sessions" })).toBeVisible();
+});
+
+test("an approval email link opened signed out opens that request after sign-in", async ({ page, request, user }) => {
+  const app = await createStaticApp(page, "after-login");
+  const { token } = await api<{ token: string }>(page, "/v1/auth/agent-tokens", {
+    method: "POST",
+    body: { expires_in_days: 7 },
+  });
+  await request.put(`${API_URL}/v1/apps/${app.id}/shares`, {
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    data: { visibility: "org" },
+  });
+  const { approvals } = await api<{ approvals: { id: string }[] }>(page, "/v1/approvals");
+  const id = approvals[0]!.id;
+
+  await page.context().clearCookies();
+  await page.goto(`/?approve=${id}`);
+  await expect(page.locator(".lp")).toBeVisible();
+  // Remembered for after sign-in; the landing page's own URL is clean.
+  await expect(page).toHaveURL(/\/$/);
+  await api(page, "/v1/auth/login", { method: "POST", body: { email: user.email } });
+  await page.goto("/");
+  await expect(page).toHaveURL(new RegExp(`/approvals\\?approve=${id}$`));
+  await expect(page.getByRole("listitem").filter({ hasText: "after-login" })).toHaveAttribute("aria-current", "true");
 });
