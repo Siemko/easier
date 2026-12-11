@@ -76,9 +76,10 @@ export function createControlPlaneHandler(
       // A token acts for its own environment only.
       const envId = params["envId"];
       if (envId !== undefined && dataplane.envId !== null && envId !== dataplane.envId) {
-        console.warn(
-          `[dataplane] refused ${req.method} ${route.pattern} for environment ${JSON.stringify(envId.slice(0, 64))}: ` +
-            `${dataplane.label} belongs to ${dataplane.envId}`,
+        ctx.noteDataPlaneRefusal(
+          dataplane.prefix,
+          `${dataplane.prefix}: env mismatch (it belongs to ${dataplane.envId}; ${req.method} ${route.pattern} for ` +
+            `${JSON.stringify(envId.slice(0, 64))})`,
         );
         return jsonResponse({ error: "dataplane_env_mismatch" }, 403);
       }

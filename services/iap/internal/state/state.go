@@ -133,6 +133,13 @@ type Store struct {
 	mu          sync.Mutex
 	ptr         atomic.Pointer[EnvState]
 	invalidator SecretsInvalidator
+	// synced is set by the first snapshot and never cleared: losing the stream later keeps the last known state.
+	synced atomic.Bool
+}
+
+// Synced reports whether a snapshot from the control plane was ever applied.
+func (s *Store) Synced() bool {
+	return s.synced.Load()
 }
 
 func NewStore() *Store {
@@ -156,7 +163,9 @@ func (s *Store) Load() *EnvState {
 // ApplySnapshot replaces the whole state. Events may have been missed while
 // disconnected, so every cached control document is invalidated too.
 func (s *Store) ApplySnapshot(snap Snapshot) {
-	if inv := s.applySnapshot(snap); inv != nil {
+	inv := s.applySnapshot(snap)
+	s.synced.Store(true)
+	if inv != nil {
 		inv.InvalidateAll()
 	}
 }

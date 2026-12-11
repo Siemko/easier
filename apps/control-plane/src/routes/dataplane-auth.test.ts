@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createControlPlaneHandler } from "../server.ts";
 import { IapSseHub } from "../sse.ts";
+import type { EnvLock } from "../store/dataplane-tokens.ts";
 import { ControlPlaneStore } from "../store/index.ts";
 import { hashSecret } from "../store/tokens.ts";
 
@@ -34,7 +35,7 @@ beforeAll(async () => {
   await hub.start();
   handle = createControlPlaneHandler(store, hub, { iapPort: 8080, webOrigin: "http://localhost:3000" });
   const issue = async (env: string) => {
-    const issued = await store.dataplaneTokens.issue(env, OPERATOR);
+    const issued = await locked(env, (lock) => store.dataplaneTokens.issue(lock, OPERATOR));
     if (!issued.ok) throw new Error(issued.error);
     return issued.token;
   };
@@ -59,6 +60,13 @@ afterAll(async () => {
   }
   rmSync(dir, { recursive: true, force: true });
 });
+
+/** Runs `fn` holding the environment's token lifecycle lock (as the ops script does). */
+async function locked<T>(env: string, fn: (lock: EnvLock) => Promise<T>): Promise<T> {
+  const result = await store.dataplaneTokens.withEnvLock(env, "test", fn);
+  if (!result.ok) throw new Error(`locked by ${result.holder}`);
+  return result.value;
+}
 
 const bearer = (token?: string): Record<string, string> => (token ? { Authorization: `Bearer ${token}` } : {});
 
@@ -140,10 +148,10 @@ describe("per-environment data-plane tokens", () => {
 
   test("two active tokens per environment (rotation); a third is refused; revoked tokens stop working", async () => {
     process.env["NODE_ENV"] = "production";
-    const next = await store.dataplaneTokens.issue("env-a", OPERATOR);
+    const next = await locked("env-a", (lock) => store.dataplaneTokens.issue(lock, OPERATOR));
     if (!next.ok) throw new Error(next.error);
     expect(next.token).toMatch(/^edp_[0-9a-f]{48}$/);
-    expect(await store.dataplaneTokens.issue("env-a", OPERATOR)).toEqual({
+    expect(await locked("env-a", (lock) => store.dataplaneTokens.issue(lock, OPERATOR))).toEqual({
       ok: false,
       error: "too_many_active_tokens",
       active: 2,
@@ -156,7 +164,11 @@ describe("per-environment data-plane tokens", () => {
     const reader = live.body!.getReader();
     expect(new TextDecoder().decode((await reader.read()).value)).toContain("event: snapshot");
 
-    expect(await store.dataplaneTokens.revokeAllButNewest("env-a", OPERATOR)).toEqual({
+    expect(
+      await locked("env-a", (lock) =>
+        store.dataplaneTokens.finishRotation(lock, next.prefix, [tokenA.slice(0, 12)], OPERATOR),
+      ),
+    ).toEqual({
       ok: true,
       revoked: [tokenA.slice(0, 12)],
     });
@@ -197,10 +209,101 @@ describe("per-environment data-plane tokens", () => {
       await stream("env-b", "legacy-shared-secret-value");
       await stream("env-a", "legacy-shared-secret-value");
       const logged = warn.mock.calls.flat().join("\n");
-      expect(logged).toContain("the shared token belongs to env-a");
+      expect(logged).toContain("refused data-plane token shared: env mismatch (it belongs to env-a;");
       expect(logged).toContain("DEPRECATED: environment env-a authenticated with the shared EASIER_DATAPLANE_TOKEN");
       expect(logged).not.toContain("legacy-shared-secret-value");
       expect(logged).not.toContain(tokenB.slice(0, 20));
+    } finally {
+      warn.mockRestore();
+    }
+  });
+});
+
+describe("council round 1", () => {
+  test("a token revoked between authentication and subscription gets no stream (its resync went by)", async () => {
+    process.env["NODE_ENV"] = "production";
+    const issued = await locked("env-c", (lock) => store.dataplaneTokens.issue(lock, OPERATOR));
+    if (!issued.ok) throw new Error(issued.error);
+    const original = store.dataplaneTokens.authenticate.bind(store.dataplaneTokens);
+    let interleaved = false;
+    const spy = spyOn(store.dataplaneTokens, "authenticate").mockImplementation(async (raw, now) => {
+      const result = await original(raw, now);
+      if (!interleaved && raw === issued.token) {
+        // The revocation lands right after this request authenticated: its resync marker is delivered (to no
+        // stream of this request yet) before the handler subscribes.
+        interleaved = true;
+        await locked("env-c", (lock) => store.dataplaneTokens.revoke(lock, issued.prefix, OPERATOR));
+        await hub.poll();
+      }
+      return result;
+    });
+    const warn = spyOn(console, "warn");
+    try {
+      const res = await stream("env-c", issued.token, false);
+      if (res.status === 200) await res.body?.cancel(); // without the re-check: a live stream on a revoked token
+      expect(await status(res)).toEqual([401, "unauthorized_dataplane"]);
+      expect(interleaved).toBe(true);
+      expect(warn.mock.calls.flat().join("\n")).toContain(
+        `refused data-plane token ${issued.prefix}: revoked while its stream`,
+      );
+      expect(hub.subscriberCount()).toBe(0);
+    } finally {
+      spy.mockRestore();
+      warn.mockRestore();
+    }
+  });
+
+  test("an auth code presented for another app or environment is not consumed; unknown apps are 404 first", async () => {
+    process.env["NODE_ENV"] = "production";
+    const alice = (await store.users.getByEmail("alice@acme.com"))!;
+    const sibling = (await store.apps.createOrGet(alice, "also-in-a")).app.id;
+    await store.db.run("UPDATE apps SET env_id = 'env-a' WHERE id = ?", sibling);
+    const code = await store.sessions.createAuthCode(appA, alice.id, alice.session_ver);
+
+    expect(await status(await post("/v1/auth/exchange", { code, app_id: sibling }, tokenA))).toEqual([
+      401,
+      "invalid_or_expired_code",
+    ]);
+    expect(await status(await post("/v1/auth/exchange", { code, app_id: "app_nope" }, tokenA))).toEqual([
+      404,
+      "app_not_found",
+    ]);
+    // The store constrains the DELETE itself to the app and the environment.
+    expect(await store.sessions.consumeAuthCode(code, appA, "env-b")).toBeNull();
+    const ok = await post("/v1/auth/exchange", { code, app_id: appA }, tokenA);
+    expect(ok.status).toBe(200);
+    expect(await store.sessions.consumeAuthCode(code, appA, "env-a")).toBeNull();
+  });
+
+  test("refused tokens are logged by prefix (never the token), at most once a minute per prefix", async () => {
+    process.env["NODE_ENV"] = "production";
+    const fresh = createControlPlaneHandler(store, hub, { iapPort: 8080, webOrigin: "http://localhost:3000" });
+    const get = (env: string, token?: string) =>
+      fresh(new Request(`${BASE}/v1/dataplane/environments/${env}/stream?oneshot=1`, { headers: bearer(token) }));
+    const issued = await locked("env-d", (lock) => store.dataplaneTokens.issue(lock, OPERATOR));
+    if (!issued.ok) throw new Error(issued.error);
+    await locked("env-d", (lock) => store.dataplaneTokens.revoke(lock, issued.prefix, OPERATOR));
+    const unknown = `edp_${"ab".repeat(24)}`;
+    const warn = spyOn(console, "warn");
+    try {
+      for (let i = 0; i < 3; i++) {
+        await get("env-d", issued.token);
+        await get("env-d", unknown);
+        await get("env-d", "not-a-data-plane-token-secret");
+        await get("env-b", tokenA);
+        await get("env-d");
+      }
+      const lines = warn.mock.calls.map((c) => String(c[0])).filter((l) => l.includes("refused data-plane token"));
+      expect(lines).toEqual([
+        `[dataplane] refused data-plane token ${issued.prefix}: revoked`,
+        `[dataplane] refused data-plane token ${unknown.slice(0, 12)}: unknown`,
+        expect.stringContaining(
+          `[dataplane] refused data-plane token ${tokenA.slice(0, 12)}: env mismatch (it belongs to env-a;`,
+        ),
+        "[dataplane] refused data-plane token none: no bearer token",
+      ]);
+      const all = warn.mock.calls.flat().join("\n");
+      for (const secret of [issued.token, unknown, "not-a-data-plane", tokenA]) expect(all).not.toContain(secret);
     } finally {
       warn.mockRestore();
     }

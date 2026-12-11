@@ -40,13 +40,37 @@ func TestStripUntrustedEasierHeaders(t *testing.T) {
 }
 
 func TestHealthz(t *testing.T) {
-	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
-	rec := httptest.NewRecorder()
+	get := func(h http.Handler) int {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+		return rec.Code
+	}
+	kr, _ := iapcrypto.NewKeyring("dev-default-secret")
 
-	NewHandler().ServeHTTP(rec, req)
+	// With a control plane: not ready before the first snapshot (e.g. its data-plane token is refused), so a
+	// deployment whose IAPs can't sync fails its health checks.
+	st := state.NewStore()
+	h := NewServer(Config{EnvID: "local", ControlPlaneURL: "http://localhost:4000"}, st, kr)
+	if code := get(h); code != http.StatusServiceUnavailable {
+		t.Fatalf("before the first snapshot: expected 503, got %d", code)
+	}
+	if err := st.ApplyEvent("snapshot", []byte(`{"env_id":"local","routes":[],"acls":[],"revoked_users":{}}`)); err != nil {
+		t.Fatal(err)
+	}
+	if code := get(h); code != http.StatusOK {
+		t.Fatalf("after the first snapshot: expected 200, got %d", code)
+	}
+	// Losing the stream later (further events, reconnects) never makes a running IAP unhealthy again.
+	if err := st.ApplyEvent("route.delete", []byte(`{"type":"route.delete","app_id":"x"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if code := get(h); code != http.StatusOK {
+		t.Fatalf("after a later event: expected 200, got %d", code)
+	}
 
-	if rec.Code != http.StatusOK {
-		t.Fatalf("expected 200, got %d", rec.Code)
+	// Without a control plane (bring-up), always ready.
+	if code := get(NewServer(Config{EnvID: "local", ControlPlaneURL: "none"}, state.NewStore(), kr)); code != http.StatusOK {
+		t.Fatalf("without a control plane: expected 200, got %d", code)
 	}
 }
 

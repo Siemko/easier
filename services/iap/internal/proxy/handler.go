@@ -152,6 +152,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if r.URL.Path == "/healthz" {
 		w.Header().Set("Content-Type", "application/json")
+		// Readiness: with a control plane, not before its first snapshot (a refused data-plane token then fails the
+		// deployment's health checks, and ECS rolls it back). Only the first: losing the stream later keeps serving.
+		if s.cfg.ControlPlaneURL != "" && s.cfg.ControlPlaneURL != "none" && !s.store.Synced() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":      false,
+				"service": "easier-iap",
+				"reason":  "waiting for the control plane's first snapshot",
+			})
+			return
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"ok":      true,
 			"service": "easier-iap",

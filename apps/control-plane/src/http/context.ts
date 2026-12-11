@@ -24,6 +24,9 @@ function authFailure(result: Extract<AuthResult, { ok: false }>): AuthFailure {
   return { error: "unauthorized", message: "Invalid or revoked credentials. Sign in again." };
 }
 
+/** Refused data-plane tokens are logged at most this often per token prefix (unknown tokens: all together). */
+const REFUSAL_LOG_INTERVAL_MS = 60_000;
+
 /** How often each process repeats the deprecation warning of the shared data-plane token (per environment). */
 const LEGACY_WARNING_INTERVAL_MS = 10 * 60_000;
 
@@ -107,6 +110,11 @@ export interface AppContext {
    */
   authenticateDataPlane(req: Request): Promise<DataPlaneCaller | null>;
   /**
+   * Logs `[dataplane] refused data-plane token <detail>` at most once a minute per `key` (a token prefix, or
+   * `unknown`). Never pass a token.
+   */
+  noteDataPlaneRefusal(key: string, detail: string): void;
+  /**
    * Whether a browser form post comes from our own pages (this API's origin) or an allowed origin: the Origin check of
    * cookie-authenticated API mutations, for the public auth forms.
    */
@@ -131,6 +139,16 @@ export function createAppContext(
       (process.env["NODE_ENV"] === "production" ? "https://api.easier.sh" : "http://localhost:4000")
     ).replace(/\/$/, "");
   const allowedOrigins = new Set([config.webOrigin, "https://easier.sh", "https://www.easier.sh"]);
+  const refusalLoggedAt = new Map<string, number>();
+  const noteDataPlaneRefusal = (key: string, detail: string) => {
+    const now = Date.now();
+    if (now - (refusalLoggedAt.get(key) ?? 0) < REFUSAL_LOG_INTERVAL_MS) return;
+    if (refusalLoggedAt.size >= 1_000) {
+      for (const [k, at] of refusalLoggedAt) if (now - at >= REFUSAL_LOG_INTERVAL_MS) refusalLoggedAt.delete(k);
+    }
+    refusalLoggedAt.set(key, now);
+    console.warn(`[dataplane] refused data-plane token ${detail}`);
+  };
   const legacyWarnedAt = new Map<string, number>();
   const warnLegacy = (key: string, message: string) => {
     const now = Date.now();
@@ -217,7 +235,15 @@ export function createAppContext(
       const legacy = legacyDataPlaneToken();
       if (raw) {
         const credential = await store.dataplaneTokens.authenticate(raw);
-        if (credential) return { envId: credential.envId, via: "env_token", label: `token ${credential.prefix}` };
+        if (credential) {
+          const { envId } = credential;
+          return {
+            envId,
+            via: "env_token",
+            prefix: credential.prefix,
+            recheck: async () => (await store.dataplaneTokens.authenticate(raw))?.envId === envId,
+          };
+        }
         if (legacy && secretsEqual(raw, legacy.token)) {
           if (!legacy.envId) {
             warnLegacy(
@@ -231,13 +257,33 @@ export function createAppContext(
             `[dataplane] DEPRECATED: environment ${legacy.envId} authenticated with the shared EASIER_DATAPLANE_TOKEN; ` +
               `give it its own token (README "Data-plane tokens")`,
           );
-          return { envId: legacy.envId, via: "legacy_shared_token", label: "the shared token" };
+          const { envId } = legacy;
+          return {
+            envId,
+            via: "legacy_shared_token",
+            prefix: "shared",
+            recheck: async () => {
+              const now = legacyDataPlaneToken();
+              return now !== null && now.envId === envId && secretsEqual(raw, now.token);
+            },
+          };
         }
       }
-      if (!legacy && process.env["NODE_ENV"] !== "production")
-        return { envId: null, via: "development", label: "development" };
+      if (!legacy && process.env["NODE_ENV"] !== "production") {
+        return { envId: null, via: "development", prefix: "development", recheck: async () => true };
+      }
+      if (!raw) {
+        noteDataPlaneRefusal("none", "none: no bearer token");
+      } else {
+        const refusal = await store.dataplaneTokens.refusal(raw);
+        if (refusal.reason === "revoked") noteDataPlaneRefusal(refusal.prefix, `${refusal.prefix}: revoked`);
+        // Unknown tokens share one key (they are unbounded); the prefix is shown only in the edp_ format.
+        else noteDataPlaneRefusal("unknown", `${refusal.prefix ?? "unknown"}: unknown`);
+      }
       return null;
     },
+
+    noteDataPlaneRefusal,
 
     isTrustedFormOrigin(req) {
       const origin = req.headers.get("origin");

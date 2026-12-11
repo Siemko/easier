@@ -36,11 +36,32 @@ export interface DataPlaneCredential {
 
 export type IssueResult =
   | { readonly ok: true; readonly token: string; readonly prefix: string; readonly active: number }
-  | { readonly ok: false; readonly error: "invalid_env" | "too_many_active_tokens"; readonly active: number };
+  | {
+      readonly ok: false;
+      readonly error: "invalid_env" | "too_many_active_tokens" | "lock_lost";
+      readonly active: number;
+    };
 
 export type RevokeResult =
   | { readonly ok: true; readonly revoked: readonly string[] }
-  | { readonly ok: false; readonly error: "not_found" | "ambiguous_prefix" };
+  | { readonly ok: false; readonly error: "not_found" | "ambiguous_prefix" | "changed" | "lock_lost" };
+
+/** How long an environment's lifecycle lock lasts at most (longer than a rotation's secret write can take). */
+export const DATAPLANE_TOKEN_LOCK_MS = 10 * 60_000;
+
+/** Held lifecycle lock of one environment (see DataPlaneTokens.withEnvLock). */
+export interface EnvLock {
+  readonly envId: string;
+  readonly holder: string;
+}
+
+/** Another operation holds the environment's lifecycle lock. */
+export type LockBusy = {
+  readonly ok: false;
+  readonly error: "locked";
+  readonly holder: string;
+  readonly until: number;
+};
 
 type StoredToken = DataPlaneTokenRecord & { readonly token_hash: string };
 
@@ -99,6 +120,27 @@ export class DataPlaneTokens {
     return { envId: row.env_id, prefix: row.token_prefix };
   }
 
+  /**
+   * Why `authenticate` refused a token, for logs: revoked (with its prefix) or unknown (with the presented token's
+   * first 12 characters only when they have the display-prefix format, `edp_` + 8 hex).
+   */
+  async refusal(
+    raw: string,
+  ): Promise<
+    | { readonly reason: "revoked"; readonly prefix: string }
+    | { readonly reason: "unknown"; readonly prefix: string | null }
+  > {
+    const row = raw.startsWith("edp_")
+      ? await this.db.get<{ token_prefix: string; revoked_at: unknown }>(
+          "SELECT token_prefix, revoked_at FROM dataplane_tokens WHERE token_hash = ?",
+          hashSecret(raw),
+        )
+      : null;
+    if (row && Number(row.revoked_at) !== 0) return { reason: "revoked", prefix: row.token_prefix };
+    const prefix = tokenPrefix(raw);
+    return { reason: "unknown", prefix: /^edp_[0-9a-f]{8}$/.test(prefix) ? prefix : null };
+  }
+
   /** The environment's tokens (every environment's without `envId`), oldest first; revoked ones included. */
   async list(envId?: string): Promise<DataPlaneTokenRecord[]> {
     const rows = await this.db.all<Record<string, unknown>>(
@@ -110,16 +152,57 @@ export class DataPlaneTokens {
   }
 
   /**
-   * Issues a new token for the environment (the first, or the next of a rotation), unless it already has
+   * Runs `fn` holding the environment's token lifecycle lock: a lease row (`dataplane_token_locks`), so issuing,
+   * writing the secret, finishing a rotation and revoking never interleave for one environment, across processes.
+   * The lease outlives a crashed holder by at most `leaseMs`. Every change `fn` makes through the lock re-checks,
+   * inside its transaction, that the lease is still held (`lock_lost` otherwise).
+   */
+  async withEnvLock<T>(
+    envId: string,
+    holder: string,
+    fn: (lock: EnvLock) => Promise<T>,
+    leaseMs = DATAPLANE_TOKEN_LOCK_MS,
+  ): Promise<{ readonly ok: true; readonly value: T } | LockBusy> {
+    const now = Date.now();
+    await this.db.run(
+      `INSERT INTO dataplane_token_locks (env_id, holder, locked_until) VALUES (?, ?, ?)
+       ON CONFLICT (env_id) DO UPDATE SET holder = excluded.holder, locked_until = excluded.locked_until
+       WHERE dataplane_token_locks.locked_until < ?`,
+      envId,
+      holder,
+      now + leaseMs,
+      now,
+    );
+    const row = await this.db.get<{ holder: string; locked_until: unknown }>(
+      "SELECT holder, locked_until FROM dataplane_token_locks WHERE env_id = ?",
+      envId,
+    );
+    if (!row || row.holder !== holder) {
+      return { ok: false, error: "locked", holder: row?.holder ?? "", until: Number(row?.locked_until ?? 0) };
+    }
+    try {
+      return { ok: true, value: await fn({ envId, holder }) };
+    } finally {
+      await this.db.run("DELETE FROM dataplane_token_locks WHERE env_id = ? AND holder = ?", envId, holder);
+    }
+  }
+
+  /** Whether `lock` is still held (e.g. right before an external write). */
+  holds(lock: EnvLock): Promise<boolean> {
+    return this.held(this.db, lock);
+  }
+
+  /**
+   * Issues a new token for the lock's environment (the first, or the next of a rotation), unless it already has
    * MAX_ACTIVE_DATAPLANE_TOKENS active ones. Returns the raw token: the only time it exists outside the IAP's secret.
    */
-  async issue(envId: string, actor: DataPlaneTokenActor, now = Date.now()): Promise<IssueResult> {
+  async issue(lock: EnvLock, actor: DataPlaneTokenActor, now = Date.now()): Promise<IssueResult> {
+    const { envId } = lock;
     if (!DATAPLANE_ENV_ID.test(envId)) return { ok: false, error: "invalid_env", active: 0 };
     const token = newDataPlaneToken();
     const prefix = tokenPrefix(token);
     return this.db.transaction(async (tx) => {
-      // Serializes issues and revokes (concurrent operators can't exceed the limit); readers aren't blocked.
-      if (this.db.kind === "postgres") await tx.exec("LOCK TABLE dataplane_tokens IN SHARE ROW EXCLUSIVE MODE");
+      if (!(await this.held(tx, lock))) return { ok: false, error: "lock_lost", active: 0 } as const;
       const active = await this.activeCount(tx, envId);
       if (active >= MAX_ACTIVE_DATAPLANE_TOKENS) return { ok: false, error: "too_many_active_tokens", active } as const;
       await tx.run(
@@ -144,18 +227,45 @@ export class DataPlaneTokens {
     });
   }
 
-  /** Revokes the environment's active token with this display prefix. */
-  revoke(envId: string, prefix: string, actor: DataPlaneTokenActor, now = Date.now()): Promise<RevokeResult> {
-    return this.revokeWhere(envId, actor, now, (active) => {
+  /** Revokes the lock environment's active token with this display prefix. */
+  revoke(lock: EnvLock, prefix: string, actor: DataPlaneTokenActor, now = Date.now()): Promise<RevokeResult> {
+    return this.revokeWhere(lock, actor, now, (active) => {
       const matches = active.filter((t) => t.token_prefix === prefix);
       if (matches.length === 0) return "not_found";
       return matches.length > 1 ? "ambiguous_prefix" : matches;
     });
   }
 
-  /** Ends a rotation: revokes every active token of the environment but the newest. */
-  revokeAllButNewest(envId: string, actor: DataPlaneTokenActor, now = Date.now()): Promise<RevokeResult> {
-    return this.revokeWhere(envId, actor, now, (active) => (active.length < 2 ? "not_found" : active.slice(0, -1)));
+  /**
+   * Ends a rotation the caller validated: revokes exactly `older`, keeping `survivor`. Refused (`changed`) unless the
+   * environment's active tokens are still exactly those, so a decision is never applied to a different set.
+   */
+  finishRotation(
+    lock: EnvLock,
+    survivor: string,
+    older: readonly string[],
+    actor: DataPlaneTokenActor,
+    now = Date.now(),
+  ): Promise<RevokeResult> {
+    return this.revokeWhere(lock, actor, now, (active) => {
+      const expected = new Set([survivor, ...older]);
+      const current = active.map((t) => t.token_prefix);
+      if (older.length === 0 || older.includes(survivor) || current.length !== expected.size) return "changed";
+      if (!current.every((p) => expected.has(p))) return "changed";
+      return active.filter((t) => t.token_prefix !== survivor);
+    });
+  }
+
+  private async held(q: DbQueries, lock: EnvLock): Promise<boolean> {
+    // Postgres: the lock row stays locked until commit, so the lease can't change hands in between.
+    const row = await q.get(
+      `SELECT 1 AS ok FROM dataplane_token_locks WHERE env_id = ? AND holder = ? AND locked_until > ?
+       ${this.db.kind === "postgres" ? "FOR UPDATE" : ""}`,
+      lock.envId,
+      lock.holder,
+      Date.now(),
+    );
+    return row !== null;
   }
 
   private async activeCount(q: DbQueries, envId: string): Promise<number> {
@@ -172,13 +282,14 @@ export class DataPlaneTokens {
    * revoked token doesn't outlive it (the IAPs reconnect and authenticate again).
    */
   private revokeWhere(
-    envId: string,
+    lock: EnvLock,
     actor: DataPlaneTokenActor,
     now: number,
-    pick: (active: StoredToken[]) => StoredToken[] | "not_found" | "ambiguous_prefix",
+    pick: (active: StoredToken[]) => StoredToken[] | "not_found" | "ambiguous_prefix" | "changed",
   ): Promise<RevokeResult> {
+    const { envId } = lock;
     return this.db.transaction(async (tx) => {
-      if (this.db.kind === "postgres") await tx.exec("LOCK TABLE dataplane_tokens IN SHARE ROW EXCLUSIVE MODE");
+      if (!(await this.held(tx, lock))) return { ok: false, error: "lock_lost" } as const;
       const active = (
         await tx.all<Record<string, unknown>>(
           `SELECT token_hash, token_prefix, env_id, created_by, created_at, last_used_at, revoked_at, revoked_by,

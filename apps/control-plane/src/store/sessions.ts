@@ -421,18 +421,26 @@ export class Sessions {
     return code;
   }
 
-  async consumeAuthCode(code: string, appId: string): Promise<UserRecord | null> {
-    // DELETE ... RETURNING makes consumption single-use even under concurrent exchanges.
+  /**
+   * Redeems an IAP callback's one-time code for `appId`, and only when that app is in `envId` (the caller's data-plane
+   * environment; null: any). One atomic DELETE ... RETURNING constrained by all three, so it is single-use even under
+   * concurrent exchanges, and a code presented for another app or environment is left untouched (still usable by its
+   * own app's IAP).
+   */
+  async consumeAuthCode(code: string, appId: string, envId: string | null = null): Promise<UserRecord | null> {
     const row = await this.db.get<{
-      app_id: string;
       user_id: string;
       expires_at: number | string;
       session_ver: number | string;
-    }>("DELETE FROM auth_codes WHERE code_hash = ? RETURNING app_id, user_id, expires_at, session_ver", hashSecret(code));
-    if (!row) return null;
-    if (row.app_id !== appId || Number(row.expires_at) < Date.now()) {
-      return null;
-    }
+    }>(
+      `DELETE FROM auth_codes WHERE code_hash = ? AND app_id = ?
+         ${envId === null ? "" : "AND EXISTS (SELECT 1 FROM apps WHERE apps.id = auth_codes.app_id AND apps.env_id = ?)"}
+       RETURNING user_id, expires_at, session_ver`,
+      hashSecret(code),
+      appId,
+      ...(envId === null ? [] : [envId]),
+    );
+    if (!row || Number(row.expires_at) < Date.now()) return null;
     const user = await this.users.getById(row.user_id);
     // The authorizing session was signed out everywhere since: its code is void too.
     return user && user.session_ver === Number(row.session_ver) ? user : null;

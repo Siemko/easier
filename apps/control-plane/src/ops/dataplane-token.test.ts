@@ -24,6 +24,7 @@ beforeEach(async () => {
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
 const OPS = ["--operator", "oncall@easier.sh", "--reason", "rotation"];
+const OPERATOR = { operator: "oncall@easier.sh", reason: "rotation" };
 
 function args(...argv: string[]): DataPlaneTokenArgs {
   const parsed = parseDataPlaneTokenArgs(argv);
@@ -189,6 +190,55 @@ describe("scripts/ops/dataplane-token.ts", () => {
     expect(
       (await dataPlaneToken(store, args("--env", "e2", "--rotate", ...OPS), { production: true })).message,
     ).toContain("No way to write");
+  });
+
+  test("lifecycle operations are serialized per environment, the secret write included; finish is pinned", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const written: string[] = [];
+    const slow: SecretWriter = async (_id, value) => {
+      await gate;
+      written.push(value);
+      return "v";
+    };
+    const rotate = args("--env", "e3", "--rotate", ...OPS);
+    const first = dataPlaneToken(store, rotate, { production: true, writeSecret: slow, holder: "first" });
+    await Bun.sleep(20);
+    // While the first rotation waits on its secret write: every other change to e3 is refused, not interleaved.
+    for (const action of [
+      rotate,
+      args("--env", "e3", "--finish", "--force", ...OPS),
+      args("--env", "e3", "--revoke", "edp_00000000", ...OPS),
+    ]) {
+      const refused = await dataPlaneToken(store, action, { production: true, writeSecret: slow });
+      expect(refused.ok).toBe(false);
+      expect(refused.message).toContain("Another data-plane token operation on e3 is in progress (first;");
+    }
+    // Other environments aren't blocked.
+    expect(
+      (await dataPlaneToken(store, args("--env", "e4", "--rotate", "--print", ...OPS), { production: false })).ok,
+    ).toBe(true);
+    release();
+    expect((await first).ok).toBe(true);
+    expect(written).toHaveLength(1);
+    expect(await store.db.get("SELECT * FROM dataplane_token_locks WHERE env_id = 'e3'")).toBeNull();
+
+    // finishRotation applies exactly the validated decision: a different active set is refused, nothing revoked.
+    await dataPlaneToken(store, rotate, { production: true, writeSecret: slow });
+    const [older, newer] = (await store.dataplaneTokens.list("e3")).map((t) => t.token_prefix) as [string, string];
+    const tokens = store.dataplaneTokens;
+    const attempt = (survivor: string, revoke: string[]) =>
+      tokens.withEnvLock("e3", "test", (lock) => tokens.finishRotation(lock, survivor, revoke, { ...OPERATOR }));
+    expect(await attempt(older, [newer, "edp_ffffffff"])).toEqual({ ok: true, value: { ok: false, error: "changed" } });
+    expect(await attempt(newer, [])).toEqual({ ok: true, value: { ok: false, error: "changed" } });
+    expect(await attempt(newer, [newer])).toEqual({ ok: true, value: { ok: false, error: "changed" } });
+    expect((await tokens.list("e3")).filter((t) => !t.revoked_at)).toHaveLength(2);
+    expect(await attempt(newer, [older])).toEqual({ ok: true, value: { ok: true, revoked: [older] } });
+    // Without the lock (or after it expired), nothing changes.
+    expect(await tokens.revoke({ envId: "e3", holder: "nobody" }, newer, OPERATOR)).toEqual({
+      ok: false,
+      error: "lock_lost",
+    });
   });
 
   test("the secret is written as the environment's role: a registered one's, or this deployment's own", async () => {

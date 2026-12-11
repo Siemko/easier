@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { IapSnapshot, IapSyncEvent } from "@easier/schema";
 import type { DbAdapter } from "./db/adapter.ts";
-import { IapSseHub, OutboxCursor, type OutboxRow } from "./sse.ts";
+import { appendResyncMarker, IapSseHub, OutboxCursor, type OutboxRow } from "./sse.ts";
 import { ControlPlaneStore } from "./store/index.ts";
 
 interface Frame {
@@ -138,6 +138,56 @@ describe("OutboxCursor", () => {
 });
 
 describe("IapSseHub outbox", () => {
+  test("subscribeAuthorized registers before it checks: a revocation's resync during the check is never missed", async () => {
+    const store = await openStore(tempDir());
+    const h = hub(store.db);
+    await h.poll();
+
+    // Refused: nothing stays subscribed.
+    expect(await h.subscribeAuthorized("env-a", async () => false, emptySnapshot("env-a"))).toBeNull();
+    expect(h.subscriberCount()).toBe(0);
+
+    // A resync for the env (a revocation) is delivered while the check runs: the check runs again, and its new
+    // answer decides (here: revoked).
+    let checks = 0;
+    let revoked = false;
+    const authorize = async () => {
+      checks += 1;
+      if (checks === 1) {
+        expect(h.subscriberCount()).toBe(1); // the placeholder is already there
+        await appendResyncMarker(store.db, "env-a");
+        revoked = true;
+        await h.poll();
+        return true; // read before the revocation committed
+      }
+      return !revoked;
+    };
+    expect(await h.subscribeAuthorized("env-a", authorize, emptySnapshot("env-a"))).toBeNull();
+    expect(checks).toBe(2);
+    expect(h.subscriberCount()).toBe(0);
+
+    // Another env's resync doesn't matter; a valid credential gets a live stream that later resyncs close.
+    checks = 0;
+    const res = await h.subscribeAuthorized(
+      "env-a",
+      async () => {
+        checks += 1;
+        await appendResyncMarker(store.db, "env-b");
+        await h.poll();
+        return true;
+      },
+      emptySnapshot("env-a"),
+    );
+    expect(checks).toBe(1);
+    const sub = sseReader(res!);
+    await sub.until((f) => f.length === 1);
+    expect(h.subscriberCount()).toBe(1);
+    await appendResyncMarker(store.db, "env-a");
+    await h.poll();
+    await sub.end();
+    expect(h.subscriberCount()).toBe(0);
+  });
+
   test("a subscriber on one process receives events published by another, filtered by env", async () => {
     const dir = tempDir();
     const [storeA, storeB] = [await openStore(dir), await openStore(dir)];

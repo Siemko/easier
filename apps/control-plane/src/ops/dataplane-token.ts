@@ -1,4 +1,5 @@
-import { DATAPLANE_ENV_ID, type DataPlaneTokenRecord } from "../store/dataplane-tokens.ts";
+import { randomBytes } from "node:crypto";
+import { DATAPLANE_ENV_ID, type DataPlaneTokenRecord, type EnvLock } from "../store/dataplane-tokens.ts";
 import type { ControlPlaneStore } from "../store/index.ts";
 
 export type DataPlaneTokenAction =
@@ -32,6 +33,8 @@ export interface DataPlaneTokenDeps {
   /** Absent: `--rotate` without `--print` fails before issuing anything. */
   readonly writeSecret?: SecretWriter;
   readonly now?: () => number;
+  /** Who holds the environment's lifecycle lock during the operation (default: operator, pid and a nonce). */
+  readonly holder?: string;
 }
 
 /** An older token used this recently still serves an IAP: `--finish` won't revoke it (without `--force`). */
@@ -101,7 +104,6 @@ export async function dataPlaneToken(
   deps: DataPlaneTokenDeps,
 ): Promise<DataPlaneTokenResult> {
   const now = deps.now?.() ?? Date.now();
-  const actor = { operator: args.operator, reason: args.reason };
   const tokens = store.dataplaneTokens;
   const action = args.action;
 
@@ -116,14 +118,43 @@ export async function dataPlaneToken(
     };
   }
 
+  if (action.kind === "rotate" && action.print && deps.production) {
+    return { ok: false, message: "--print is refused in production: the token would end up in this task's logs." };
+  }
+  if (action.kind === "rotate" && !action.print && !deps.writeSecret) {
+    return { ok: false, message: `No way to write ${action.secretId}: see the environment role requirements.` };
+  }
+
+  // Every change holds the environment's lifecycle lock, the secret write included: two operators can't interleave
+  // a rotation with another rotation, a finish or a revocation.
+  const holder = deps.holder ?? `${args.operator} (pid ${process.pid}, ${randomBytes(4).toString("hex")})`;
+  const locked = await tokens.withEnvLock(args.env, holder, (lock) => change(store, lock, args, deps, now));
+  if (!locked.ok) {
+    return {
+      ok: false,
+      message:
+        `Another data-plane token operation on ${args.env} is in progress (${locked.holder}; its lock expires ` +
+        `${new Date(locked.until).toISOString()} at the latest). Try again once it is done.`,
+    };
+  }
+  return locked.value;
+}
+
+const LOCK_LOST = "The environment's lock expired during the operation: nothing more was changed; check --list.";
+
+async function change(
+  store: ControlPlaneStore,
+  lock: EnvLock,
+  args: DataPlaneTokenArgs,
+  deps: DataPlaneTokenDeps,
+  now: number,
+): Promise<DataPlaneTokenResult> {
+  const actor = { operator: args.operator, reason: args.reason };
+  const tokens = store.dataplaneTokens;
+  const action = args.action;
+
   if (action.kind === "rotate") {
-    if (action.print && deps.production) {
-      return { ok: false, message: "--print is refused in production: the token would end up in this task's logs." };
-    }
-    if (!action.print && !deps.writeSecret) {
-      return { ok: false, message: `No way to write ${action.secretId}: see the environment role requirements.` };
-    }
-    const issued = await tokens.issue(args.env, actor, now);
+    const issued = await tokens.issue(lock, actor, now);
     if (!issued.ok) {
       return {
         ok: false,
@@ -131,7 +162,9 @@ export async function dataPlaneToken(
           issued.error === "too_many_active_tokens"
             ? `${args.env} already has ${issued.active} active tokens: finish the previous rotation first (--finish), ` +
               "or --revoke one."
-            : `Invalid environment ${args.env}.`,
+            : issued.error === "lock_lost"
+              ? LOCK_LOST
+              : `Invalid environment ${args.env}.`,
       };
     }
     if (action.print) {
@@ -140,6 +173,9 @@ export async function dataPlaneToken(
         token: issued.token,
         message: `Issued ${issued.prefix} for ${args.env} (${issued.active} active); the token is on stdout.`,
       };
+    }
+    if (!(await tokens.holds(lock))) {
+      return { ok: false, message: `${LOCK_LOST} ${issued.prefix} is active but was not written to the secret.` };
     }
     let versionId: string;
     try {
@@ -176,6 +212,8 @@ export async function dataPlaneToken(
   }
 
   if (action.kind === "finish") {
+    // Decided and applied under the lock; the revocation is pinned to exactly the tokens validated here.
+    // (`last_used_at` lags real use by up to ~2 minutes: written at most once a minute per control-plane task.)
     const active = (await tokens.list(args.env)).filter((t) => !t.revoked_at);
     if (active.length < 2)
       return { ok: false, message: `${args.env} has ${active.length} active token(s): no rotation to finish.` };
@@ -198,22 +236,33 @@ export async function dataPlaneToken(
         };
       }
     }
-    const result = await tokens.revokeAllButNewest(args.env, actor, now);
-    if (!result.ok) return { ok: false, message: `Nothing revoked (${result.error}).` };
+    const result = await tokens.finishRotation(
+      lock,
+      newest.token_prefix,
+      older.map((t) => t.token_prefix),
+      actor,
+      now,
+    );
+    if (!result.ok) {
+      return { ok: false, message: result.error === "lock_lost" ? LOCK_LOST : `Nothing revoked (${result.error}).` };
+    }
     return {
       ok: true,
       message: `Revoked ${result.revoked.join(", ")} of ${args.env}; ${newest.token_prefix} is its only token. Its IAP streams reconnect.`,
     };
   }
 
-  const result = await tokens.revoke(args.env, action.prefix, actor, now);
+  if (action.kind !== "revoke") return { ok: false, message: `Unexpected action ${action.kind}.` };
+  const result = await tokens.revoke(lock, action.prefix, actor, now);
   if (!result.ok) {
     return {
       ok: false,
       message:
-        result.error === "not_found"
-          ? `${args.env} has no active token ${action.prefix}.`
-          : `Several active tokens of ${args.env} start with ${action.prefix}: use --finish (or --list).`,
+        result.error === "lock_lost"
+          ? LOCK_LOST
+          : result.error === "not_found"
+            ? `${args.env} has no active token ${action.prefix}.`
+            : `Several active tokens of ${args.env} start with ${action.prefix}: use --finish (or --list).`,
     };
   }
   const left = (await tokens.list(args.env)).filter((t) => !t.revoked_at).length;

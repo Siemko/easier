@@ -14,8 +14,13 @@ export interface DataPlaneCaller {
   readonly envId: string | null;
   /** How it authenticated: its environment's token, the deprecated shared token, or nothing (development). */
   readonly via: "env_token" | "legacy_shared_token" | "development";
-  /** For logs: the token's display prefix (`edp_…`), or how it authenticated. Never the token. */
-  readonly label: string;
+  /** For logs: the token's display prefix (`edp_…`), `shared` or `development`. Never the token. */
+  readonly prefix: string;
+  /**
+   * Whether the credential is still valid for the same environment (a revocation may have committed since): a stream
+   * re-checks it once it is subscribed, so a revocation can't slip between authentication and subscription.
+   */
+  readonly recheck: () => Promise<boolean>;
 }
 
 export type Method = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";

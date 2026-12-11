@@ -961,6 +961,8 @@ Resources:
       TaskDefinition: !Ref IapTaskDefinition
       DesiredCount: 1
       LaunchType: FARGATE
+      # /healthz is 503 until the IAP's first snapshot (a refused data-plane token fails the deployment): time to sync.
+      HealthCheckGracePeriodSeconds: 60
       # Its tasks carry the tag, so the control plane may look them up (IAP membership, InspectIapTasks).
       Tags:
         - Key: easier:component

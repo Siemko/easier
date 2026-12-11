@@ -71,13 +71,16 @@ function parseReport(body: unknown): ActivityReport | null {
  * IAP-facing endpoints, authenticated with the environment's data-plane token: the router refuses (403) a route's
  * `:envId` other than the token's; `/v1/auth/exchange` (no `:envId`) checks the app's environment itself.
  */
-export function registerDataPlaneRoutes(router: AppRouter, { store, sse, containerRuntime }: AppContext): void {
+export function registerDataPlaneRoutes(
+  router: AppRouter,
+  { store, sse, containerRuntime, noteDataPlaneRefusal }: AppContext,
+): void {
   const now = () => containerRuntime?.now() ?? Date.now();
   const production = () => process.env["NODE_ENV"] === "production";
   /** Membership exists only while sleep is evaluated (see ContainerSleep.registerIap). */
   const membership = () => containerRuntime !== undefined && containerRuntime.sleep.mode !== "disabled";
 
-  router.get("/v1/dataplane/environments/:envId/stream", "dataplane", async ({ req, url, params }) => {
+  router.get("/v1/dataplane/environments/:envId/stream", "dataplane", async ({ req, url, params, dataplane }) => {
     const envId = params["envId"]!;
     const snapshotOnly = url.searchParams.get("oneshot") === "1";
     // An IAP on ECS registers as a member (its activity reports count for sleep decisions) before it gets any route.
@@ -102,7 +105,20 @@ export function registerDataPlaneRoutes(router: AppRouter, { store, sse, contain
         return jsonResponse({ error: "iap_task_rejected" }, 403);
       }
     }
-    return sse.subscribe(envId, () => store.dataplane.snapshot(envId), !snapshotOnly);
+    // Registration above may take a while: the credential is checked again once the stream is subscribed, so a token
+    // revoked since it authenticated (whose resync marker this stream would have missed) gets no snapshot.
+    const stream = await sse.subscribeAuthorized(
+      envId,
+      dataplane.recheck,
+      () => store.dataplane.snapshot(envId),
+      !snapshotOnly,
+    );
+    if (stream) return stream;
+    noteDataPlaneRefusal(
+      dataplane.prefix,
+      `${dataplane.prefix}: revoked while its stream was being opened (or reset repeatedly)`,
+    );
+    return jsonResponse({ error: "unauthorized_dataplane" }, 401);
   });
 
   // Activity reports of the environment's IAPs (docs/design/4b-ecs-efs.md §6.4): a cumulative snapshot every minute,
@@ -155,18 +171,20 @@ export function registerDataPlaneRoutes(router: AppRouter, { store, sse, contain
     if (typeof body?.code !== "string" || typeof body.app_id !== "string" || !body.code || !body.app_id) {
       return jsonResponse({ error: "invalid_request" }, 400);
     }
-    // Only the app's own environment may redeem its codes; checked before the (single-use) code is consumed.
+    // Only the app's own environment may redeem its codes; checked before the (single-use) code is consumed, and the
+    // consumption itself is constrained to the app and the environment.
     const app = await store.apps.getById(body.app_id);
-    if (app && dataplane.envId !== null && app.env_id !== dataplane.envId) {
-      console.warn(
-        `[dataplane] refused an auth code exchange for app ${app.id} (environment ${app.env_id}): ` +
-          `${dataplane.label} belongs to ${dataplane.envId}`,
+    if (!app) return jsonResponse({ error: "app_not_found" }, 404);
+    if (dataplane.envId !== null && app.env_id !== dataplane.envId) {
+      noteDataPlaneRefusal(
+        dataplane.prefix,
+        `${dataplane.prefix}: env mismatch (it belongs to ${dataplane.envId}; auth code exchange for app ${app.id} ` +
+          `of ${app.env_id})`,
       );
       return jsonResponse({ error: "dataplane_env_mismatch" }, 403);
     }
-    const user = await store.sessions.consumeAuthCode(body.code, body.app_id);
+    const user = await store.sessions.consumeAuthCode(body.code, app.id, dataplane.envId);
     if (!user) return jsonResponse({ error: "invalid_or_expired_code" }, 401);
-    if (!app) return jsonResponse({ error: "app_not_found" }, 404);
     const role = await store.apps.roleOf(app, user);
     if (!role) return jsonResponse({ error: "access_denied" }, 403);
     return jsonResponse({

@@ -270,6 +270,51 @@ export class IapSseHub {
   }
 
   /**
+   * `subscribe`, for a caller whose credential may be revoked meanwhile: registers a placeholder subscriber FIRST, then
+   * checks `authorize`, then hands over to the real stream (no await in between). A revocation committed before the
+   * check fails it (null: refuse the caller); one committed after it reaches this stream through its resync marker,
+   * which closes it. If a resync reached the placeholder during the check (it can't tell which commit came first),
+   * the check runs again. Gives up (null) after a few rounds.
+   */
+  async subscribeAuthorized(
+    envId: string,
+    authorize: () => Promise<boolean>,
+    loadSnapshot: () => Promise<IapSnapshot>,
+    keepOpen = true,
+  ): Promise<Response | null> {
+    for (let round = 0; round < 3; round++) {
+      let reset = false;
+      const placeholder: Subscriber = {
+        envId,
+        // Events before the snapshot are in it: nothing to buffer.
+        send: () => undefined,
+        close: () => {
+          reset = true;
+          this.subscribers.delete(placeholder);
+        },
+      };
+      this.subscribers.add(placeholder);
+      let authorized = false;
+      try {
+        authorized = await authorize();
+      } catch (err) {
+        this.subscribers.delete(placeholder);
+        throw err;
+      }
+      if (!authorized) {
+        this.subscribers.delete(placeholder);
+        return null;
+      }
+      if (reset) continue;
+      // The real subscriber is registered synchronously by `subscribe`, before the placeholder leaves.
+      const res = this.subscribe(envId, loadSnapshot, keepOpen);
+      this.subscribers.delete(placeholder);
+      return res;
+    }
+    return null;
+  }
+
+  /**
    * Appends the event to the outbox; pollers in every process deliver it. Publishes from one process are inserted in
    * call order, with retries. If an event still can't be stored, this env's local streams are closed at once and a
    * resync marker is written as soon as the database accepts writes again, so streams on other processes resync too.

@@ -431,6 +431,12 @@ export async function migrate(db: DbAdapter, options: { readonly defaultEnvId: s
       revoke_reason TEXT NOT NULL DEFAULT ''
     );
     CREATE INDEX IF NOT EXISTS dataplane_tokens_env_idx ON dataplane_tokens (env_id);
+
+    CREATE TABLE IF NOT EXISTS dataplane_token_locks (
+      env_id TEXT PRIMARY KEY,
+      holder TEXT NOT NULL,
+      locked_until BIGINT NOT NULL
+    );
   `);
   await ensureColumn(db, "apps", "env_schema_json", "TEXT");
   await ensureColumn(db, "apps", "env_config_json", "TEXT NOT NULL DEFAULT '{}'");

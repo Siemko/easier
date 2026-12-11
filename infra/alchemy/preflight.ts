@@ -1,4 +1,6 @@
 #!/usr/bin/env bun
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { Effect } from "effect";
 import { defaultHostedStackConfig, planHostedStack } from "./alchemy.run.ts";
@@ -27,6 +29,26 @@ if (!idRes.ok) {
 const identity = JSON.parse(idRes.stdout) as { Account: string; Arn: string };
 console.log(`1. AWS Identity OK: account=${identity.Account} arn=${identity.Arn}`);
 
+// Through the artifact bucket, like every deploy: the data-plane template is past the 51,200-byte inline limit of
+// --template-body (S3 URLs allow 1 MB). Content-addressed key; the bucket expires templates/ after 30 days.
+const artifactBucket = process.env["EASIER_CFN_ARTIFACT_BUCKET"] ?? "easier-cfn-artifacts-378529104742-euw1";
+const templateSha = createHash("sha256").update(readFileSync(templatePath)).digest("hex");
+const templateKey = `templates/preflight/${templateSha}/easier-dataplane.yaml`;
+const upload = await runAws([
+  "s3",
+  "cp",
+  "--profile",
+  profile,
+  "--region",
+  region,
+  "--only-show-errors",
+  templatePath,
+  `s3://${artifactBucket}/${templateKey}`,
+]);
+if (!upload.ok) {
+  console.error(`Could not upload the template to s3://${artifactBucket}/${templateKey}:`, upload.stderr);
+  process.exit(1);
+}
 const valRes = await runAws([
   "cloudformation",
   "validate-template",
@@ -34,8 +56,8 @@ const valRes = await runAws([
   profile,
   "--region",
   region,
-  "--template-body",
-  `file://${templatePath}`,
+  "--template-url",
+  `https://${artifactBucket}.s3.${region}.amazonaws.com/${templateKey}`,
   "--output",
   "json",
 ]);
