@@ -84,6 +84,11 @@ export interface AppContext {
   /** `authenticate`, for callers that only need the session. */
   resolveSession(req: Request): Promise<Session | null>;
   verifyDataPlaneBearer(req: Request): boolean;
+  /**
+   * Whether a browser form post comes from our own pages (this API's origin) or an allowed origin: the Origin check of
+   * cookie-authenticated API mutations, for the public auth forms.
+   */
+  isTrustedFormOrigin(req: Request): boolean;
   isDevAuthEnabled(): boolean;
 }
 
@@ -97,6 +102,13 @@ export function createAppContext(
   const isProduction = process.env["NODE_ENV"] === "production";
   const appUrl = (hostname: string) =>
     hostname.endsWith(".localhost") ? `http://${hostname}:${config.iapPort}` : `https://${hostname}`;
+
+  const publicCpOrigin = () =>
+    (
+      process.env["PUBLIC_CP_ORIGIN"] ??
+      (process.env["NODE_ENV"] === "production" ? "https://api.easier.sh" : "http://localhost:4000")
+    ).replace(/\/$/, "");
+  const allowedOrigins = new Set([config.webOrigin, "https://easier.sh", "https://www.easier.sh"]);
 
   const authenticate: AppContext["authenticate"] = async (req) => {
     const authHeader = req.headers.get("authorization");
@@ -125,15 +137,11 @@ export function createAppContext(
     containerRuntime,
     config,
     isProduction,
-    allowedOrigins: new Set([config.webOrigin, "https://easier.sh", "https://www.easier.sh"]),
+    allowedOrigins,
     appUrl,
     approvalUrl: (approvalId) => `${config.webOrigin}/?approve=${encodeURIComponent(approvalId)}`,
     // Security (H2): Never trust req.headers.host for magic link origin!
-    publicCpOrigin: () =>
-      (
-        process.env["PUBLIC_CP_ORIGIN"] ??
-        (process.env["NODE_ENV"] === "production" ? "https://api.easier.sh" : "http://localhost:4000")
-      ).replace(/\/$/, ""),
+    publicCpOrigin,
     sessionCookie: (token) => sessionCookie(token, isProduction),
     clearSessionCookie: () => clearSessionCookie(isProduction),
 
@@ -180,6 +188,11 @@ export function createAppContext(
       const auth = req.headers.get("authorization") ?? "";
       if (!auth.startsWith("Bearer ")) return false;
       return secretsEqual(auth.slice("Bearer ".length).trim(), expected);
+    },
+
+    isTrustedFormOrigin(req) {
+      const origin = req.headers.get("origin");
+      return origin !== null && (origin === publicCpOrigin() || allowedOrigins.has(origin));
     },
 
     isDevAuthEnabled: () => process.env["EASIER_DEV_AUTH"] === "true" && process.env["NODE_ENV"] !== "production",

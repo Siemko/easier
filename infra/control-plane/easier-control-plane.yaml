@@ -121,6 +121,14 @@ Parameters:
     Type: String
     Default: ""
     Description: With ContainerRuntime=ecs, the data plane's output EfsFileSystemId.
+  CircuitBreakerRollback:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Whether ECS rolls a failed control-plane deployment back to the previous task definition. Set "false" only for
+      a roll-forward-only release (one whose database migration the previous image can't run against, e.g. hashed
+      tokens), then back to "true" once it is verified (README "Roll-forward-only releases").
 
 Rules:
   LambdaRuntimeNeedsExternalId:
@@ -156,6 +164,7 @@ Rules:
 
 Conditions:
   HasHttpsCert: !Not [!Equals [!Ref CertificateArn, ""]]
+  CircuitBreakerRollbackEnabled: !Equals [!Ref CircuitBreakerRollback, "true"]
   HasSmokeToken: !Not [!Equals [!Ref SmokeTokenSecretArn, ""]]
   EnableLambdaRuntime: !Equals [!Ref DynamicRuntime, "lambda"]
   EnableContainerRuntime: !Equals [!Ref ContainerRuntime, "ecs"]
@@ -544,7 +553,7 @@ Resources:
       DeploymentConfiguration:
         DeploymentCircuitBreaker:
           Enable: true
-          Rollback: true
+          Rollback: !If [CircuitBreakerRollbackEnabled, true, false]
       NetworkConfiguration:
         AwsvpcConfiguration:
           AssignPublicIp: ENABLED

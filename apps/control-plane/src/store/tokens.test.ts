@@ -49,7 +49,7 @@ describe("tokens at rest", () => {
   test("IAP auth codes are stored hashed and stay single-use", async () => {
     const alice = await store.users.upsert("alice@acme.com");
     const { app } = await store.apps.createOrGet(alice, "codes");
-    const code = await store.sessions.createAuthCode(app.id, alice.id);
+    const code = await store.sessions.createAuthCode(app.id, alice.id, alice.session_ver);
     const rows = await store.db.all<Record<string, unknown>>("SELECT * FROM auth_codes");
     expect(rows.map((r) => r["code_hash"])).toEqual([hashSecret(code)]);
     expect(JSON.stringify(rows)).not.toContain(code);
@@ -147,7 +147,7 @@ describe("expiry", () => {
 
     // Expired, but within the retention window: kept (clients still get "expired").
     expect((await store.sessions.cleanupExpired(t0 + 2 * DAY)).tokens).toBe(0);
-    await store.sessions.createAuthCode(app.id, alice.id);
+    await store.sessions.createAuthCode(app.id, alice.id, alice.session_ver);
     await store.sessions.createMagicLink("alice@acme.com");
     // Live codes and links are kept.
     expect(await store.sessions.cleanupExpired(t0)).toEqual({ tokens: 0, magicLinks: 0, authCodes: 0 });
@@ -161,6 +161,79 @@ describe("expiry", () => {
 });
 
 describe("sign out", () => {
+  test("an authenticated request can't mint after the user signed out everywhere", async () => {
+    const alice = await store.users.upsert("alice@acme.com");
+    const cli = await store.sessions.createToken(alice.id, "cli");
+    // The request authenticated with `cli` before the sign-out…
+    const authed = await store.sessions.authenticate(cli.token);
+    expect(authed.ok).toBe(true);
+    await store.sessions.signOutEverywhere(alice.id);
+    // …and mints after it commits: refused for every kind, the legacy exchange included.
+    for (const kind of ["cli", "agent", "session"] as const) {
+      expect(await store.sessions.mintFrom(hashSecret(cli.token), alice.id, kind)).toBeNull();
+    }
+    expect(
+      await store.sessions.mintFrom(hashSecret(cli.token), alice.id, "session", { consumeSource: true }),
+    ).toBeNull();
+    expect(await store.sessions.listTokens(alice.id)).toEqual([]);
+
+    // A valid source mints, bound to the current version.
+    const fresh = await store.sessions.createToken(alice.id, "session");
+    const minted = await store.sessions.mintFrom(hashSecret(fresh.token), alice.id, "cli");
+    expect(minted?.session_ver).toBe(2);
+    expect(await store.sessions.resolveToken(minted!.token)).not.toBeNull();
+    // Expired sources can't mint either.
+    const old = await store.sessions.createToken(alice.id, "agent", { agentDays: 1, now: Date.now() - 2 * DAY });
+    expect(await store.sessions.mintFrom(hashSecret(old.token), alice.id, "agent")).toBeNull();
+  });
+
+  test("a mint racing a sign-out everywhere waits for it and is refused", async () => {
+    const alice = await store.users.upsert("alice@acme.com");
+    const cli = await store.sessions.createToken(alice.id, "cli");
+    let release!: () => void;
+    let entered!: () => void;
+    const inside = new Promise<void>((r) => (entered = r));
+    const gate = new Promise<void>((r) => (release = r));
+    const signOut = store.sessions.signOutEverywhere(alice.id, {
+      agentTokens: true,
+      inTx: async () => {
+        entered();
+        await gate;
+      },
+    });
+    await inside;
+    const mint = store.sessions.mintFrom(hashSecret(cli.token), alice.id, "agent");
+    release();
+    await signOut;
+    expect(await mint).toBeNull();
+    expect(await store.sessions.listTokens(alice.id)).toEqual([]);
+  });
+
+  test("the legacy-token exchange is single-use", async () => {
+    const alice = await store.users.upsert("alice@acme.com");
+    const legacy = await store.sessions.createToken(alice.id, "cli");
+    const results = await Promise.all(
+      [1, 2, 3].map(() =>
+        store.sessions.mintFrom(hashSecret(legacy.token), alice.id, "session", { consumeSource: true }),
+      ),
+    );
+    expect(results.filter(Boolean)).toHaveLength(1);
+    expect(await store.sessions.resolveToken(legacy.token)).toBeNull();
+    expect(await store.sessions.resolveToken(results.find(Boolean)!.token)).toMatchObject({ kind: "session" });
+  });
+
+  test("an IAP auth code issued before a sign-out everywhere can't be redeemed after it", async () => {
+    const alice = await store.users.upsert("alice@acme.com");
+    const { app } = await store.apps.createOrGet(alice, "codes-after-signout");
+    const code = await store.sessions.createAuthCode(app.id, alice.id, alice.session_ver);
+    const kept = await store.sessions.createAuthCode(app.id, alice.id, alice.session_ver);
+    expect((await store.sessions.consumeAuthCode(kept, app.id))?.id).toBe(alice.id);
+    await store.sessions.signOutEverywhere(alice.id);
+    expect(await store.sessions.consumeAuthCode(code, app.id)).toBeNull();
+    const after = await store.sessions.createAuthCode(app.id, alice.id, 2);
+    expect((await store.sessions.consumeAuthCode(after, app.id))?.session_ver).toBe(2);
+  });
+
   test("sign out everywhere revokes sessions and CLI tokens, bumps session_ver, keeps agent tokens", async () => {
     const alice = await store.users.upsert("alice@acme.com");
     const bob = await store.users.upsert("bob@acme.com");
@@ -264,7 +337,8 @@ describe("migration of plaintext tokens", () => {
     ]);
     // Expiries start at the migration, so nobody is signed out by it.
     expect(Number(rows[0]!["expires_at"])).toBeGreaterThanOrEqual(t0 + CLI_TOKEN_TTL_MS);
-    expect(Number(rows[1]!["expires_at"])).toBeGreaterThanOrEqual(t0 + 90 * DAY);
+    // Migrated agent tokens get the 1-year maximum (no shared 90-day cliff).
+    expect(Number(rows[1]!["expires_at"])).toBeGreaterThanOrEqual(t0 + 365 * DAY);
     expect(Number(rows[2]!["expires_at"])).toBe(0);
 
     expect(await migrated.sessions.resolveToken(human)).toMatchObject({ actorType: "human", kind: "cli" });

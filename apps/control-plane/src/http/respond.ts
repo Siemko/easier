@@ -16,9 +16,10 @@ export function htmlResponse(html: string, status = 200, extraHeaders?: Record<s
       "X-Frame-Options": "DENY",
       "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'",
       // Auth pages may carry a one-time sign-in token (the magic link's URL, the confirmation form): never cache
-      // them, and never send their URL as a Referer.
+      // them, and never send their URL as a Referer to another origin. (Not `no-referrer`: it would also blank the
+      // Origin of their own form posts, which the server checks.)
       "Cache-Control": "no-store",
-      "Referrer-Policy": "no-referrer",
+      "Referrer-Policy": "same-origin",
       ...extraHeaders,
     },
   });

@@ -14,10 +14,10 @@ export class ApiError extends Error {
   }
 }
 
-let unauthorizedHandler: () => void = () => {};
+let unauthorizedHandler: (error: ApiError) => void = () => {};
 
 /** The session is the API's HttpOnly cookie (sent with every request); the dashboard never handles a token. */
-export function configureApi(options: { readonly onUnauthorized: () => void }): void {
+export function configureApi(options: { readonly onUnauthorized: (error: ApiError) => void }): void {
   unauthorizedHandler = options.onUnauthorized;
 }
 
@@ -57,7 +57,7 @@ export async function apiFetch(path: string, init: RequestInit = {}): Promise<Re
   });
   if (res.ok) return res;
   const error = toApiError(res.status, await parseBody(res));
-  if (res.status === 401) unauthorizedHandler();
+  if (res.status === 401) unauthorizedHandler(error);
   throw error;
 }
 

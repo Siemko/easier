@@ -46,13 +46,20 @@ describe("api helper", () => {
 
   test("throws ApiError on non-2xx and invokes the 401 handler", async () => {
     let loggedOut = 0;
-    configureApi({ onUnauthorized: () => loggedOut++ });
+    const codes: string[] = [];
+    configureApi({
+      onUnauthorized: (err) => {
+        loggedOut++;
+        codes.push(err.code);
+      },
+    });
 
-    mockFetch(() => Response.json({ error: "unauthorized" }, { status: 401 }));
+    mockFetch(() => Response.json({ error: "token_expired", message: "Your session expired." }, { status: 401 }));
     const unauthorized = await apiRequest("/v1/me").catch((e: unknown) => e);
     expect(unauthorized).toBeInstanceOf(ApiError);
     expect((unauthorized as ApiError).status).toBe(401);
     expect(loggedOut).toBe(1);
+    expect(codes).toEqual(["token_expired"]);
 
     mockFetch(() =>
       Response.json(

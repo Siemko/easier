@@ -123,7 +123,11 @@ export function formatHelp(): string {
     "Commands:",
     "  easier login --token <token>                       Sign in with a token from the dashboard (or EASIER_TOKEN)",
     "  easier login --email <email> [--name <name>]       Dev-only sign in (local Control Plane)",
-    "  easier logout [--all [--agent-tokens]]             Sign out (--all: every browser session and CLI token)",
+    "  easier logout                                      Sign out here (revokes this CLI token)",
+    "  easier logout --all                                Sign out everywhere: every browser/app session and CLI token",
+    "  easier logout --all --agent-tokens                 Revoke everything, agent tokens included",
+    "  easier tokens list                                 Your sessions and tokens (prefix, kind, expiry, last use)",
+    "  easier tokens revoke <prefix>                      Revoke one token by its prefix",
     "  easier deploy [dir|file] [--name <slug>]           Varlock scan + deploy (static, or a server app) (Private by default)",
     "  easier apps                                        List your apps and shared apps",
     "  easier share <app> <email> [--role user|editor]    Share app with a colleague",
@@ -339,10 +343,11 @@ export async function runCli(
     return await runAuthenticated(cmd, rest, cfg, creds);
   } catch (err) {
     if (!(err instanceof UnauthorizedError)) throw err;
-    return {
-      exitCode: 1,
-      output: `${err.message}\nSign in again: create a CLI token at ${DASHBOARD_URL}, then run: easier login --token <token>`,
-    };
+    // The server's message may already say how to sign in again: say it once.
+    const hint = err.message.includes("easier login")
+      ? ""
+      : `\nSign in again: create a CLI token at ${DASHBOARD_URL}, then run: easier login --token <token>`;
+    return { exitCode: 1, output: `${err.message}${hint}` };
   }
 }
 
@@ -364,6 +369,38 @@ async function runAuthenticated(
     Authorization: `Bearer ${creds.token}`,
     "Content-Type": "application/json",
   };
+
+  if (cmd === "tokens") {
+    if (rest[0] === "revoke") {
+      const prefix = rest[1];
+      if (!prefix) return { exitCode: 1, output: "Usage: easier tokens revoke <prefix>" };
+      const res = await doFetch(`${apiUrl}/v1/auth/tokens/${encodeURIComponent(prefix)}`, {
+        method: "DELETE",
+        headers: authHeaders,
+      });
+      if (!res.ok) return { exitCode: 1, output: `Revoke failed (${res.status}): ${await res.text()}` };
+      return { exitCode: 0, output: `Revoked ${prefix}…` };
+    }
+    if (rest[0] !== undefined && rest[0] !== "list") {
+      return { exitCode: 1, output: "Usage: easier tokens list | easier tokens revoke <prefix>" };
+    }
+    const res = await doFetch(`${apiUrl}/v1/auth/tokens`, { headers: authHeaders });
+    if (!res.ok) return { exitCode: 1, output: `Failed to list tokens (${res.status}): ${await res.text()}` };
+    const { tokens } = (await res.json()) as {
+      tokens: Array<{ prefix: string; kind: string; expires_at: string | null; last_used_at: string | null }>;
+    };
+    if (tokens.length === 0) return { exitCode: 0, output: "No active tokens." };
+    const day = (iso: string | null, none: string) => (iso ? iso.slice(0, 10) : none);
+    return {
+      exitCode: 0,
+      output: [
+        `${"PREFIX".padEnd(14)} ${"KIND".padEnd(8)} ${"EXPIRES".padEnd(10)} LAST USED`,
+        ...tokens.map(
+          (t) => `${`${t.prefix}…`.padEnd(14)} ${t.kind.padEnd(8)} ${day(t.expires_at, "never").padEnd(10)} ${day(t.last_used_at, "-")}`,
+        ),
+      ].join("\n"),
+    };
+  }
 
   if (cmd === "logout") {
     if (rest.includes("--all")) {

@@ -359,11 +359,22 @@ describe("@easier/cli", () => {
         if (url.endsWith("/v1/me")) return Response.json({ user: { email: "alice@acme.com" }, actor_type: "human" });
         if (url.endsWith("/v1/apps")) {
           return Response.json(
-            { error: "token_expired", message: "This CLI token expired. Create a new one in the dashboard." },
+            {
+              error: "token_expired",
+              message: "This CLI token expired. Create a new one in the dashboard and run `easier login --token <token>`.",
+            },
             { status: 401 },
           );
         }
         if (url.endsWith("/v1/auth/logout-all")) return Response.json({ ok: true, revoked: 3, session_ver: 2 });
+        if (url.endsWith("/v1/auth/tokens")) {
+          return Response.json({
+            tokens: [
+              { prefix: "eas_1a2b3c4d", kind: "cli", expires_at: "2027-03-01T00:00:00.000Z", last_used_at: null },
+              { prefix: "eas_99aa88bb", kind: "agent", expires_at: "2027-12-01T00:00:00.000Z", last_used_at: "2026-12-10T08:00:00.000Z" },
+            ],
+          });
+        }
         if (url.endsWith("/v1/auth/logout")) return Response.json({ ok: true });
         throw new Error(`Unexpected network call: ${url}`);
       }) as typeof fetch;
@@ -373,7 +384,15 @@ describe("@easier/cli", () => {
       const expired = await runCli(["apps"], cfg(mockFetch));
       expect(expired.exitCode).toBe(1);
       expect(expired.output).toContain("This CLI token expired");
-      expect(expired.output).toContain("easier login --token");
+      expect(expired.output.match(/easier login/g)).toHaveLength(1);
+
+      const listed = await runCli(["tokens", "list"], cfg(mockFetch));
+      expect(listed.exitCode).toBe(0);
+      expect(listed.output.split("\n")).toEqual([
+        "PREFIX         KIND     EXPIRES    LAST USED",
+        "eas_1a2b3c4d…  cli      2027-03-01 -",
+        "eas_99aa88bb…  agent    2027-12-01 2026-12-10",
+      ]);
 
       const all = await runCli(["logout", "--all"], cfg(mockFetch));
       expect(all.exitCode).toBe(0);

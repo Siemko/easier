@@ -1,5 +1,7 @@
 import { randomBytes } from "node:crypto";
 import type { DbAdapter, DbQueries } from "../db/adapter.ts";
+import { appendOutboxEvent } from "../sse.ts";
+import { listEnvIds } from "./dataplane.ts";
 import { mapUserRow, type UserRecord } from "./records.ts";
 import {
   AUTH_CODE_TTL_MS,
@@ -40,7 +42,11 @@ export interface IssuedToken {
   readonly actor_type: "human" | "agent";
   /** Epoch milliseconds (0: never). */
   readonly expires_at: number;
+  /** The user's session version the token (and anything authorized with it) is bound to. */
+  readonly session_ver: number;
 }
+
+type MintKind = Exclude<TokenKind, "service">;
 
 /** An authenticated token. */
 export interface ResolvedToken {
@@ -91,38 +97,46 @@ export class Sessions {
   ) {}
 
   /**
-   * Mints a token for `userId`: a browser `session`, a `cli` token (both human, bound to the user's current
-   * `session_ver`), or an `agent` token living `agentDays` days (default 90).
+   * Mints a token for a fresh sign-in (a magic link, the dev login): a browser `session`, a `cli` token (both human,
+   * bound to the user's current `session_ver`), or an `agent` token living `agentDays` days (default 90). Requests
+   * that are already authenticated mint with `mintFrom`, which re-checks their credential.
    */
   async createToken(
     userId: string,
-    kind: Exclude<TokenKind, "service">,
+    kind: MintKind,
     options: { readonly agentDays?: number; readonly now?: number } = {},
   ): Promise<IssuedToken> {
+    const issued = await insertToken(this.db, userId, kind, options);
+    if (!issued) throw new Error(`cannot mint a token: unknown user ${userId}`);
+    return issued;
+  }
+
+  /**
+   * Mints a token on behalf of the authenticated credential `sourceHash`. Under the user-row lock "sign out
+   * everywhere" takes, it re-checks that the source still exists, hasn't expired and (browser sessions, CLI tokens)
+   * belongs to the user's current `session_ver`: nothing minted after a sign-out-everywhere commit comes from a
+   * credential it revoked. With `consumeSource` the source is deleted in the same transaction (a single-use
+   * exchange: of concurrent exchanges exactly one succeeds). Returns null when the source is no longer valid.
+   */
+  async mintFrom(
+    sourceHash: string,
+    userId: string,
+    kind: MintKind,
+    options: { readonly agentDays?: number; readonly now?: number; readonly consumeSource?: boolean } = {},
+  ): Promise<IssuedToken | null> {
     const now = options.now ?? Date.now();
-    const token = newToken();
-    const actorType = kind === "agent" ? "agent" : "human";
-    const expiresAt =
-      kind === "agent"
-        ? now + (options.agentDays ?? AGENT_TOKEN_DEFAULT_DAYS) * DAY_MS
-        : now + (kind === "session" ? SESSION_TTL_MS : CLI_TOKEN_TTL_MS);
-    // session_ver is read in the same statement: a concurrent "sign out everywhere" either deletes this row or leaves
-    // it bound to the old version (rejected on use).
-    const res = await this.db.run(
-      `INSERT INTO tokens (token_hash, token_prefix, user_id, actor_type, kind, created_at, expires_at, last_used_at,
-         session_ver)
-       SELECT ?, ?, id, ?, ?, ?, ?, ?, session_ver FROM users WHERE id = ?`,
-      hashSecret(token),
-      tokenPrefix(token),
-      actorType,
-      kind,
-      new Date(now).toISOString(),
-      expiresAt,
-      now,
-      userId,
-    );
-    if (res.changes !== 1) throw new Error(`cannot mint a token: unknown user ${userId}`);
-    return { token, prefix: tokenPrefix(token), kind, actor_type: actorType, expires_at: expiresAt };
+    return this.db.transaction(async (tx) => {
+      const user = await lockUser(tx, userId);
+      if (!user) return null;
+      const valid = `token_hash = ? AND user_id = ? AND kind <> 'service' AND (expires_at = 0 OR expires_at > ?)
+        AND (kind NOT IN ('session', 'cli') OR session_ver = ?)`;
+      const params = [sourceHash, userId, now, user.sessionVer];
+      const source = options.consumeSource
+        ? await tx.get(`DELETE FROM tokens WHERE ${valid} RETURNING kind`, ...params)
+        : await tx.get(`SELECT kind FROM tokens WHERE ${valid}`, ...params);
+      if (!source) return null;
+      return insertToken(tx, userId, kind, { ...options, now });
+    });
   }
 
   /**
@@ -342,15 +356,16 @@ export class Sessions {
   }
 
   /**
-   * "Sign out everywhere": bumps the user's `session_ver` (which also ends their app sessions at the IAPs, once told)
-   * and revokes every browser session and CLI token; agent tokens too when `agentTokens` is set.
+   * "Sign out everywhere": bumps the user's `session_ver` and revokes every browser session and CLI token (agent
+   * tokens too with `agentTokens`). In the same transaction it tells every environment's IAPs (`user.revoked`), which
+   * then drop the user's app sessions, and runs `inTx` (e.g. an audit record). Minting from an authenticated
+   * credential (`mintFrom`) takes the same user-row lock, so it can't slip a token past this.
    */
   async signOutEverywhere(
     userId: string,
     options: {
       readonly agentTokens?: boolean;
-      /** Runs in the same transaction with the new version (to publish it to the IAPs atomically). */
-      readonly publish?: (tx: DbQueries, sessionVer: number) => Promise<void>;
+      readonly inTx?: (tx: DbQueries, result: { sessionVer: number; revoked: number }) => Promise<void>;
     } = {},
   ): Promise<{ readonly sessionVer: number; readonly revoked: number }> {
     return this.db.transaction(async (tx) => {
@@ -362,8 +377,11 @@ export class Sessions {
       const kinds = options.agentTokens ? "('session', 'cli', 'agent')" : "('session', 'cli')";
       const res = await tx.run(`DELETE FROM tokens WHERE user_id = ? AND kind IN ${kinds}`, userId);
       const sessionVer = Number(row.session_ver);
-      await options.publish?.(tx, sessionVer);
-      return { sessionVer, revoked: res.changes };
+      const event = { type: "user.revoked", user_id: userId, min_session_ver: sessionVer } as const;
+      for (const envId of await listEnvIds(tx)) await appendOutboxEvent(tx, event, envId);
+      const result = { sessionVer, revoked: res.changes };
+      await options.inTx?.(tx, result);
+      return result;
     });
   }
 
@@ -386,30 +404,38 @@ export class Sessions {
     return { tokens: tokens.changes, magicLinks: magicLinks.changes, authCodes: authCodes.changes };
   }
 
-  /** A one-time code for an IAP callback (single use, 30 seconds); only its hash is stored. */
-  async createAuthCode(appId: string, userId: string): Promise<string> {
+  /**
+   * A one-time code for an IAP callback (single use, 30 seconds); only its hash is stored. `sessionVer` is the
+   * version of the session that authorized it: redeeming it after a sign-out-everywhere fails.
+   */
+  async createAuthCode(appId: string, userId: string, sessionVer: number): Promise<string> {
     const code = `code_${randomBytes(20).toString("hex")}`;
     await this.db.run(
-      "INSERT INTO auth_codes (code_hash, app_id, user_id, expires_at) VALUES (?, ?, ?, ?)",
+      "INSERT INTO auth_codes (code_hash, app_id, user_id, expires_at, session_ver) VALUES (?, ?, ?, ?, ?)",
       hashSecret(code),
       appId,
       userId,
       Date.now() + AUTH_CODE_TTL_MS,
+      sessionVer,
     );
     return code;
   }
 
   async consumeAuthCode(code: string, appId: string): Promise<UserRecord | null> {
     // DELETE ... RETURNING makes consumption single-use even under concurrent exchanges.
-    const row = await this.db.get<{ app_id: string; user_id: string; expires_at: number | string }>(
-      "DELETE FROM auth_codes WHERE code_hash = ? RETURNING app_id, user_id, expires_at",
-      hashSecret(code),
-    );
+    const row = await this.db.get<{
+      app_id: string;
+      user_id: string;
+      expires_at: number | string;
+      session_ver: number | string;
+    }>("DELETE FROM auth_codes WHERE code_hash = ? RETURNING app_id, user_id, expires_at, session_ver", hashSecret(code));
     if (!row) return null;
     if (row.app_id !== appId || Number(row.expires_at) < Date.now()) {
       return null;
     }
-    return this.users.getById(row.user_id);
+    const user = await this.users.getById(row.user_id);
+    // The authorizing session was signed out everywhere since: its code is void too.
+    return user && user.session_ver === Number(row.session_ver) ? user : null;
   }
 
   async createMagicLink(
@@ -476,6 +502,54 @@ export class Sessions {
       tokenHash,
     );
   }
+}
+
+/** Takes the user-row lock "sign out everywhere" takes (a no-op update); returns the user's session version. */
+async function lockUser(tx: DbQueries, userId: string): Promise<{ readonly sessionVer: number } | null> {
+  const row = await tx.get<{ session_ver: number | string }>(
+    "UPDATE users SET session_ver = session_ver WHERE id = ? RETURNING session_ver",
+    userId,
+  );
+  return row ? { sessionVer: Number(row.session_ver) } : null;
+}
+
+/** Inserts a new token bound to the user's current session version (read in the same statement). */
+async function insertToken(
+  q: DbQueries,
+  userId: string,
+  kind: MintKind,
+  options: { readonly agentDays?: number; readonly now?: number },
+): Promise<IssuedToken | null> {
+  const now = options.now ?? Date.now();
+  const token = newToken();
+  const actorType = kind === "agent" ? "agent" : "human";
+  const expiresAt =
+    kind === "agent"
+      ? now + (options.agentDays ?? AGENT_TOKEN_DEFAULT_DAYS) * DAY_MS
+      : now + (kind === "session" ? SESSION_TTL_MS : CLI_TOKEN_TTL_MS);
+  const row = await q.get<{ session_ver: number | string }>(
+    `INSERT INTO tokens (token_hash, token_prefix, user_id, actor_type, kind, created_at, expires_at, last_used_at,
+       session_ver)
+     SELECT ?, ?, id, ?, ?, ?, ?, ?, session_ver FROM users WHERE id = ?
+     RETURNING session_ver`,
+    hashSecret(token),
+    tokenPrefix(token),
+    actorType,
+    kind,
+    new Date(now).toISOString(),
+    expiresAt,
+    now,
+    userId,
+  );
+  if (!row) return null;
+  return {
+    token,
+    prefix: tokenPrefix(token),
+    kind,
+    actor_type: actorType,
+    expires_at: expiresAt,
+    session_ver: Number(row.session_ver),
+  };
 }
 
 /** Deletes every token of the account except the configured one at its current generation (none if disabled). */

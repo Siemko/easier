@@ -188,7 +188,11 @@ describe("@easier/control-plane", () => {
       const form1 = new FormData();
       form1.set("token", rawToken);
       const verify1 = await handle(
-        new Request("http://localhost:4000/auth/magic/verify", { method: "POST", body: form1 }),
+        new Request("http://localhost:4000/auth/magic/verify", {
+          method: "POST",
+          body: form1,
+          headers: { Origin: "http://localhost:4000" },
+        }),
       );
       expect(verify1.status).toBe(302);
       expect(verify1.headers.get("set-cookie")).toContain("easier_cp_sess=");
@@ -197,7 +201,11 @@ describe("@easier/control-plane", () => {
       const form2 = new FormData();
       form2.set("token", rawToken);
       const verify2 = await handle(
-        new Request("http://localhost:4000/auth/magic/verify", { method: "POST", body: form2 }),
+        new Request("http://localhost:4000/auth/magic/verify", {
+          method: "POST",
+          body: form2,
+          headers: { Origin: "http://localhost:4000" },
+        }),
       );
       expect(verify2.status).toBe(401);
 
@@ -332,7 +340,7 @@ describe("@easier/control-plane", () => {
       const bob = await store.users.upsert("bob@acme.com");
       const { app } = await store.apps.createOrGet(alice, "single-use");
 
-      const code = await store.sessions.createAuthCode(app.id, alice.id);
+      const code = await store.sessions.createAuthCode(app.id, alice.id, alice.session_ver);
       const results = await Promise.all([store.sessions.consumeAuthCode(code, app.id), store.sessions.consumeAuthCode(code, app.id)]);
       expect(results.filter(Boolean)).toHaveLength(1);
 
@@ -431,7 +439,7 @@ describe("@easier/control-plane", () => {
       const form = await handle(
         new Request("http://localhost:4000/auth/authorize", {
           method: "POST",
-          headers: { "Content-Type": "multipart/form-data; boundary=nope" },
+          headers: { "Content-Type": "multipart/form-data; boundary=nope", Origin: "http://localhost:4000" },
           body: "garbage",
         }),
       );

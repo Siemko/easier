@@ -16,6 +16,14 @@ function routeContainerState(state: string): NonNullable<IapRouteRecord["contain
   return (ROUTE_CONTAINER_STATES.has(state) ? state : "updating") as NonNullable<IapRouteRecord["container_state"]>;
 }
 
+/** Every environment IAPs may stream (any with apps, and every registered one). */
+export async function listEnvIds(q: DbQueries): Promise<string[]> {
+  const rows = await q.all<{ env_id: string }>(
+    "SELECT DISTINCT env_id FROM apps UNION SELECT id AS env_id FROM environments",
+  );
+  return rows.map((r) => r.env_id);
+}
+
 /** Builds the route/ACL records the IAP consumes, individually and as an environment snapshot. */
 export class DataPlane {
   constructor(
@@ -94,11 +102,8 @@ export class DataPlane {
   }
 
   /** Every environment IAPs may stream (any with apps, and every registered one). */
-  async envIds(q: DbQueries = this.db): Promise<string[]> {
-    const rows = await q.all<{ env_id: string }>(
-      "SELECT DISTINCT env_id FROM apps UNION SELECT id AS env_id FROM environments",
-    );
-    return rows.map((r) => r.env_id);
+  envIds(q: DbQueries = this.db): Promise<string[]> {
+    return listEnvIds(q);
   }
 
   private toAclRecord(app: AppRecord, grants: IapAclRecord["grants"]): IapAclRecord {

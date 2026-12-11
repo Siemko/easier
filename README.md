@@ -99,29 +99,41 @@ For local development (`bun run dev`), point it at the local control plane inste
   `HttpOnly` cookie on the API origin, then redirects to the dashboard with **no token in the URL**. The dashboard
   (`www.easier.sh`) and the API (`api.easier.sh`) are the same site, so its credentialed requests carry the cookie;
   it never sees a token. Keep them same-site (`VITE_API_URL`) or the dashboard can't sign in. Cookie-authenticated
-  mutations must come from an allowed `Origin`.
+  API mutations must come from an allowed `Origin`, and so must the auth pages' own form posts (magic-link confirm,
+  `/auth/authorize`, request access, sign out: their `Origin` must be the API's own or an allowed one), which blocks
+  login CSRF and forced sign-outs. `GET /auth/logout` only shows a confirmation; its form's POST signs out.
 - **Tokens at rest.** Only the SHA-256 of every token (browser session, CLI, agent, service) and of every magic link
   and IAP auth code is stored, plus a 12-character display prefix (`eas_1a2b3c4d`) that identifies a token
-  (`GET /v1/auth/tokens`, `DELETE /v1/auth/tokens/<prefix>`). Tokens are shown once, at creation, and never logged.
+  (`GET /v1/auth/tokens`, humans only; `DELETE /v1/auth/tokens/<prefix>`; `easier tokens list` / `easier tokens
+  revoke <prefix>`; the dashboard's **Tokens**). Tokens are shown once, at creation, and never logged.
 - **Lifetimes.** Browser sessions: 30 days, renewed on use. CLI tokens: 90 days, renewed on use. Agent tokens: an
   expiry chosen at creation (`POST /v1/auth/agent-tokens {"expires_in_days": N}`, default 90, at most 365; the
   dashboard has a 7d/30d/90d/1y picker), not renewed. An expired token gets `401 {"error":"token_expired"}` with a
-  message saying which kind expired; expired rows are deleted 30 days later (hourly cleanup, with spent magic links
-  and auth codes). The smoke service account's token has no expiry: it is rotated by bumping its `generation`
-  (see [Production smoke test](#production-smoke-test)), lives only in Secrets Manager, and a TTL would just make the
-  smoke test fail silently when nobody rotates it.
+  message saying which kind expired (the dashboard shows "Your session expired — sign in again"); expired rows are
+  deleted 30 days later (hourly cleanup, with spent magic links and auth codes). The smoke service account's token has
+  no expiry: it is rotated by bumping its `generation` (see [Production smoke test](#production-smoke-test)), lives
+  only in Secrets Manager, and a TTL would just make the smoke test fail silently when nobody rotates it.
 - **Sign out.** `POST /v1/auth/logout` (dashboard **Sign out**, `easier logout`) revokes the token used.
-  `POST /v1/auth/logout-all` (dashboard **Sign out everywhere**, `easier logout --all`) bumps the user's
-  `session_ver`: every browser session and CLI token is revoked, and the IAPs drop the user's app sessions (the
-  `user.revoked` event, and the snapshot on reconnect). Agent tokens are separate credentials of unattended agents
-  (MCP, CI) and keep working unless asked: `{"agent_tokens": true}` / `easier logout --all --agent-tokens`, or
-  **Revoke all agent tokens** (`POST /v1/auth/agent-tokens/revoke-all`). Only humans can sign out everywhere.
-- **Upgrading.** On startup the control plane hashes existing plaintext tokens and auth codes in place (SQLite and
-  Postgres, in one transaction under a table lock). Nobody is signed out: existing human tokens become CLI tokens
-  and agent tokens get 90 days, both counted from the migration; the smoke token keeps working. A dashboard still
-  holding a token from the old `?token=` redirect strips it from the URL and `localStorage`, trades it for a cookie
-  session (`POST /v1/auth/session`) and the exposed token is revoked. During the rolling deploy, requests reaching a
-  task still on the old version fail (500) until it drains: the old code looks tokens up in plaintext.
+  **Sign out everywhere** (`POST /v1/auth/logout-all`, `easier logout --all`) bumps the user's `session_ver`: every
+  browser session and CLI token is revoked, IAP auth codes not yet redeemed become void, and the IAPs drop the
+  user's app sessions (the `user.revoked` event, in the same transaction, and the snapshot on reconnect). Agent tokens
+  are separate credentials of unattended agents (MCP, CI) and keep working; **Revoke everything (incl. agent tokens)**
+  (`{"agent_tokens": true}`, `easier logout --all --agent-tokens`) revokes them too, and **Revoke agent tokens only**
+  (`POST /v1/auth/agent-tokens/revoke-all`) just them. Only humans can do any of this. Minting from an authenticated
+  request (CLI and agent tokens, the legacy exchange) re-checks its credential under the user-row lock that sign out
+  everywhere takes, so a request authenticated just before it can't mint anything valid after it. Incidents:
+  `scripts/ops/revoke-tokens.ts` (below).
+- **Upgrading.** On startup the control plane hashes existing plaintext tokens and auth codes in place, in one
+  transaction (Postgres: under a table lock, with set-based statements so the lock is brief; SQLite: waits and
+  retries, bounded, while another process holds the file). Nobody is signed out: existing human tokens become CLI
+  tokens (90 days, renewed on use) and agent tokens get the 1-year maximum, both counted from the migration; the smoke
+  token keeps working. A dashboard still holding a token from the old `?token=` redirect strips it from the URL at
+  once and trades it for a cookie session (`POST /v1/auth/session`, single use: the exposed token is consumed); the
+  `localStorage` copy is removed once that exchange succeeded (or was refused). This release is **roll-forward
+  only**: see [Roll-forward-only releases](#roll-forward-only-releases).
+- **Follow-up.** The session cookie keeps its name `easier_cp_sess`; renaming it to `__Host-easier_cp_sess` (no
+  `Domain`, `Path=/`, `Secure` enforced by the browser) would sign everyone out, so it waits for a release that does
+  that on purpose.
 
 ---
 
@@ -166,6 +178,65 @@ needs resources outside the CI service role's limits (below) goes through an adm
 back by the circuit breaker, a failed stack update by CloudFormation, and both alert. If the deploy job can't assume
 its role, it prints the OIDC token's decoded `sub` and `aud` (never the token) to compare with the ops stack's
 `DeploySubject` output.
+
+### Roll-forward-only releases
+
+A release whose database migration the previous image can't run against, like the token-hashing release (item 6:
+the old code looks tokens up in plaintext, so every authenticated request fails on it), must not be rolled back below
+itself: no `reuse_images` rollback to an older `cp_version`, and no ECS circuit-breaker rollback. For such a release:
+
+1. Snapshot the database (Aurora cluster `easier-hosted-dev-cp-pg`) and wait for it:
+
+   ```bash
+   SNAP="easier-hosted-dev-cp-pg-pre-$(date -u +%Y%m%d%H%M)"
+   aws rds create-db-cluster-snapshot --profile private --region eu-west-1 \
+     --db-cluster-identifier easier-hosted-dev-cp-pg --db-cluster-snapshot-identifier "$SNAP"
+   aws rds wait db-cluster-snapshot-available --profile private --region eu-west-1 --db-cluster-snapshot-identifier "$SNAP"
+   ```
+
+2. Turn the circuit breaker's rollback off (an admin; the running image stays). The first time, the stack doesn't
+   have the parameter yet: ship this commit's template, which only adds it, with the image unchanged:
+
+   ```bash
+   SHA=$(git rev-parse HEAD)
+   aws s3 cp --profile private infra/control-plane/easier-control-plane.yaml \
+     "s3://easier-cfn-artifacts-378529104742-euw1/templates/manual/$SHA/easier-control-plane.yaml"
+   AWS_PROFILE=private AWS_REGION=eu-west-1 bun scripts/deploy/cfn-update.ts --stack easier-hosted-dev-cp \
+     --role-arn arn:aws:iam::378529104742:role/easier-hosted-dev-cfn \
+     --template-url "https://easier-cfn-artifacts-378529104742-euw1.s3.eu-west-1.amazonaws.com/templates/manual/$SHA/easier-control-plane.yaml" \
+     --set CircuitBreakerRollback=false
+   ```
+
+   (Later roll-forward-only releases: `--use-previous-template --set CircuitBreakerRollback=false`.)
+3. Deploy the control plane as usual (`gh workflow run deploy.yml -f component=cp -f cp_version=…`); the parameter keeps
+   `false`. Expect a short window of 5xx on authenticated requests while the old task drains (it can't read the
+   migrated tokens); the new task migrates at startup.
+4. Verify: the run's rollout check and smoke test pass; sign in to the dashboard; an existing CLI token still works
+   (`easier apps`); `easier tokens list` shows expiries. If the new image fails, fix forward (a new version), or
+   restore the snapshot together with the old image as a last resort (tokens issued since are lost).
+5. Turn the rollback back on:
+
+   ```bash
+   AWS_PROFILE=private AWS_REGION=eu-west-1 bun scripts/deploy/cfn-update.ts --stack easier-hosted-dev-cp \
+     --role-arn arn:aws:iam::378529104742:role/easier-hosted-dev-cfn --use-previous-template \
+     --set CircuitBreakerRollback=true
+   ```
+
+A failed stack update is still rolled back by CloudFormation (to the previous task definition): for this release
+that means the 5xx window lasts until a fixed version is deployed.
+
+### Revoking credentials in an incident
+
+`scripts/ops/revoke-tokens.ts` signs one user, or everyone, out everywhere through the same path as the API
+(`session_ver` bump, browser/app sessions and CLI tokens revoked, `user.revoked` to the IAPs), agent tokens too with
+`--agent-tokens`, and records each user's revocation in the audit log with the operator and reason. Service
+accounts' configured credentials are not touched (rotate those by generation). Run it as a one-off task of the
+control plane's task definition (it has `DATABASE_URL`), like the other `scripts/ops` tools:
+
+```bash
+bun scripts/ops/revoke-tokens.ts --user alice@acme.com --operator you@example.com --reason "laptop stolen"
+bun scripts/ops/revoke-tokens.ts --all --confirm-all --agent-tokens --operator you@example.com --reason "…" --dry-run
+```
 
 **AWS access.** The ops stack (`infra/ops/easier-ops.yaml`, stack `easier-hosted-dev-ops`) holds:
 

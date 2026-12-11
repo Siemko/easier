@@ -1,6 +1,6 @@
 import { mkdirSync } from "node:fs";
 import { S3Client } from "@aws-sdk/client-s3";
-import { PostgresAdapter, SqliteAdapter, type DbAdapter } from "../db/adapter.ts";
+import { PostgresAdapter, retryWhileSqliteBusy, SqliteAdapter, type DbAdapter } from "../db/adapter.ts";
 import { migrate } from "../db/migrate.ts";
 import { AppConfig } from "./app-config.ts";
 import { Apps } from "./apps.ts";
@@ -99,7 +99,8 @@ export class ControlPlaneStore {
         ? new PostgresAdapter(options.databaseUrl)
         : new SqliteAdapter(options.dbPath);
     const defaultEnvId = options.defaultEnvId ?? "local";
-    await migrate(db, { defaultEnvId });
+    // Every migration is idempotent: a SQLite database another process keeps busy is retried (bounded).
+    await retryWhileSqliteBusy(db, () => migrate(db, { defaultEnvId }));
     const documents = options.s3Bucket
       ? new S3ControlDocuments(
           options.s3Client ??
