@@ -1,0 +1,307 @@
+/**
+ * The signed-in dashboard's shared state (user, apps, approvals) and the actions every view uses. Feedback goes
+ * through toasts (`notify`); every action resolves to a boolean so callers can close dialogs on success.
+ */
+import type { Visibility } from "@easier/schema";
+import { createContext, createMemo, createSignal, onCleanup, useContext } from "solid-js";
+import { createStore, reconcile } from "solid-js/store";
+import { ApiError, apiRequest, describeError } from "../api.ts";
+import {
+  formatAppUrl,
+  type ApprovalSummary,
+  type AppSummary,
+  type BuildState,
+  type DeployResponse,
+  type UserSummary,
+  waitForBuild,
+} from "../apps.ts";
+import type { DeployFiles } from "../files.ts";
+import { notify } from "./ui.tsx";
+
+export interface TokenSummary {
+  readonly prefix: string;
+  readonly kind: "session" | "cli" | "agent";
+  readonly created_at: string;
+  readonly expires_at: string | null;
+  readonly last_used_at: string | null;
+}
+
+export interface IssuedToken {
+  readonly kind: "cli" | "agent";
+  readonly token: string;
+  readonly expires_at: string | null;
+}
+
+export type DeploySource =
+  | { readonly kind: "files"; readonly files: DeployFiles }
+  | { readonly kind: "zip"; readonly zip: ArrayBuffer }
+  | { readonly kind: "github"; readonly repoUrl: string };
+
+export function createDashboardStore(initialUser: UserSummary, hooks: { readonly onSignedOut: () => void }) {
+  const [user, setUser] = createSignal<UserSummary>(initialUser);
+  // A store, reconciled by id on every refresh: an app or approval keeps its object identity across polls, so `<For>`
+  // rows (and their focus, open menus and drafts) survive, and views re-render only what changed.
+  const [data, setData] = createStore<{ apps: AppSummary[]; approvals: ApprovalSummary[] }>({ apps: [], approvals: [] });
+  const apps = (): readonly AppSummary[] => data.apps;
+  const approvals = (): readonly ApprovalSummary[] => data.approvals;
+  const [loaded, setLoaded] = createSignal(false);
+  const [offline, setOffline] = createSignal<string | null>(null);
+  /** Release builds this tab is following, by app id, so lists can say "Building #4". */
+  const [builds, setBuilds] = createSignal<Readonly<Record<string, { seq: number; status: BuildState["status"] }>>>({});
+
+  const myApps = createMemo(() => apps().filter((a) => a.owner_email === user().email));
+  const sharedApps = createMemo(() => apps().filter((a) => a.owner_email !== user().email));
+  const appById = (id: string) => apps().find((a) => a.id === id) ?? null;
+
+  const refresh = async () => {
+    try {
+      const [me, appsData, aprData] = await Promise.all([
+        apiRequest<{ user: UserSummary }>("/v1/me"),
+        apiRequest<{ apps: AppSummary[] }>("/v1/apps"),
+        apiRequest<{ approvals: ApprovalSummary[] }>("/v1/approvals"),
+      ]);
+      setUser((prev) => (JSON.stringify(prev) === JSON.stringify(me.user) ? prev : me.user));
+      setData("apps", reconcile(appsData.apps, { key: "id" }));
+      setData("approvals", reconcile(aprData.approvals, { key: "id" }));
+      setOffline(null);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) return;
+      setOffline(describeError(err));
+    } finally {
+      setLoaded(true);
+    }
+  };
+
+  // Poll while the tab is visible, and catch up when it regains focus.
+  void refresh();
+  const timer = setInterval(() => {
+    if (document.visibilityState === "visible") void refresh();
+  }, 5000);
+  const onFocus = () => void refresh();
+  window.addEventListener("focus", onFocus);
+  onCleanup(() => {
+    clearInterval(timer);
+    window.removeEventListener("focus", onFocus);
+  });
+
+  /** Runs an API action with toast feedback; returns whether it succeeded. */
+  const run = async (failTitle: string, action: () => Promise<string | void>): Promise<boolean> => {
+    try {
+      const msg = await action();
+      if (msg) notify.ok(msg);
+      await refresh();
+      return true;
+    } catch (err) {
+      notify.err(failTitle, describeError(err));
+      return false;
+    }
+  };
+
+  /**
+   * Server apps answer 202 while their release builds; the previous release stays live meanwhile, so "Live" is only
+   * announced once the build succeeded.
+   */
+  const followBuild = async (app: AppSummary, res: DeployResponse) => {
+    const url = formatAppUrl(app);
+    if (!res.build || res.build.status === "succeeded") {
+      notify.ok(`${app.slug} is live`, url);
+      return;
+    }
+    const seq = res.release.seq_num;
+    const setBuild = (status: BuildState["status"] | null) =>
+      setBuilds((b) => {
+        const next = { ...b };
+        if (status) next[app.id] = { seq, status };
+        else delete next[app.id];
+        return next;
+      });
+    setBuild(res.build.status);
+    const toast = notify.info(`Building release #${seq} of ${app.slug}`, "The previous release stays live until it is deployed.");
+    const outcome = await waitForBuild(
+      res.release.id,
+      async () => (await apiRequest<{ build?: BuildState | null }>(`/v1/apps/${app.id}/status`)).build,
+      (status) => setBuild(status),
+    );
+    setBuild(null);
+    if (outcome.ok) notify.update(toast, "ok", `${app.slug} release #${seq} is live`, url);
+    else notify.update(toast, "err", `Release #${seq} of ${app.slug} is not live`, outcome.message);
+    await refresh();
+  };
+
+  /** Creates the app (or reuses one you own with that slug) and deploys a release to it. Returns the app. */
+  const deploy = async (slug: string, source: DeploySource): Promise<AppSummary | null> => {
+    try {
+      const { app } = await apiRequest<{ app: AppSummary }>("/v1/apps", {
+        method: "POST",
+        body: JSON.stringify({ name: slug }),
+      });
+      const res =
+        source.kind === "zip"
+          ? await apiRequest<DeployResponse>(`/v1/apps/${app.id}/deploy-zip`, {
+              method: "POST",
+              headers: { "Content-Type": "application/zip" },
+              body: source.zip,
+            })
+          : source.kind === "github"
+            ? await apiRequest<DeployResponse>(`/v1/apps/${app.id}/deploy-github`, {
+                method: "POST",
+                body: JSON.stringify({ repo_url: source.repoUrl }),
+              })
+            : await apiRequest<DeployResponse>(`/v1/apps/${app.id}/deploy`, {
+                method: "POST",
+                body: JSON.stringify({ files: source.files }),
+              });
+      await refresh();
+      void followBuild(app, res);
+      return app;
+    } catch (err) {
+      notify.err(`Could not deploy ${slug}`, describeError(err));
+      return null;
+    }
+  };
+
+  const updateShares = (app: AppSummary, body: Record<string, unknown>) =>
+    apiRequest<{ status?: string }>(`/v1/apps/${app.id}/shares`, { method: "PUT", body: JSON.stringify(body) });
+
+  const setVisibility = (app: AppSummary, visibility: Visibility) =>
+    run(`Could not change who can open ${app.slug}`, async () => {
+      const res = await updateShares(app, { visibility });
+      return res.status === "approval_required"
+        ? `Approval requested to change ${app.slug} access`
+        : `Updated who can open ${app.slug}`;
+    });
+
+  const grant = (app: AppSummary, email: string, role: "user" | "editor") =>
+    run(`Could not share ${app.slug}`, async () => {
+      const res = await updateShares(app, { grant: { email, role } });
+      return res.status === "approval_required"
+        ? `Approval requested to share ${app.slug} with ${email}`
+        : `Shared ${app.slug} with ${email}`;
+    });
+
+  const revokeGrant = (app: AppSummary, email: string) =>
+    run(`Could not remove ${email}`, async () => {
+      await updateShares(app, { remove_email: email });
+      return `Removed ${email} from ${app.slug}`;
+    });
+
+  const togglePause = (app: AppSummary) => {
+    const action = app.state === "quarantined" ? "resume" : "quarantine";
+    return run(`Could not ${action === "resume" ? "resume" : "pause"} ${app.slug}`, async () => {
+      await apiRequest(`/v1/apps/${app.id}/${action}`, { method: "POST" });
+      return action === "resume" ? `${app.slug} is running again` : `${app.slug} is paused`;
+    });
+  };
+
+  const deleteApp = (app: Pick<AppSummary, "id" | "slug">) =>
+    run(`Could not delete ${app.slug}`, async () => {
+      await apiRequest(`/v1/apps/${app.id}`, { method: "DELETE" });
+      return `Deleted ${app.slug}`;
+    });
+
+  const renameApp = (app: AppSummary, slug: string) =>
+    run("Rename failed", async () => {
+      await apiRequest(`/v1/apps/${app.id}`, { method: "PATCH", body: JSON.stringify({ slug }) });
+      return `Renamed ${app.slug} to ${slug}`;
+    });
+
+  const decide = (apr: ApprovalSummary, decision: "approved" | "denied", role: "user" | "editor" = "user") =>
+    run("Could not record your decision", async () => {
+      await apiRequest(`/v1/approvals/${apr.id}/decide`, { method: "POST", body: JSON.stringify({ decision, role }) });
+      return `${decision === "approved" ? "Approved" : "Denied"}: ${describeApproval(apr)}`;
+    });
+
+  const createToken = async (kind: "cli" | "agent", days: number): Promise<IssuedToken | null> => {
+    try {
+      const data = await apiRequest<{ token: string; expires_at: string | null }>(
+        kind === "cli" ? "/v1/auth/cli-tokens" : "/v1/auth/agent-tokens",
+        { method: "POST", body: kind === "agent" ? JSON.stringify({ expires_in_days: days }) : undefined },
+      );
+      return { kind, token: data.token, expires_at: data.expires_at };
+    } catch (err) {
+      notify.err("Could not create the token", describeError(err));
+      return null;
+    }
+  };
+
+  const listTokens = async (): Promise<readonly TokenSummary[] | null> => {
+    try {
+      return (await apiRequest<{ tokens: TokenSummary[] }>("/v1/auth/tokens")).tokens;
+    } catch (err) {
+      notify.err("Could not list your tokens", describeError(err));
+      return null;
+    }
+  };
+
+  const revokeToken = (prefix: string) =>
+    run("Could not revoke the token", async () => {
+      await apiRequest(`/v1/auth/tokens/${encodeURIComponent(prefix)}`, { method: "DELETE" });
+      return `Revoked ${prefix}…`;
+    });
+
+  const revokeAgentTokens = () =>
+    run("Could not revoke agent tokens", async () => {
+      const data = await apiRequest<{ revoked: number }>("/v1/auth/agent-tokens/revoke-all", { method: "POST" });
+      return `Revoked ${data.revoked} agent token${data.revoked === 1 ? "" : "s"}`;
+    });
+
+  const signOut = async () => {
+    await apiRequest("/v1/auth/logout", { method: "POST" }).catch(() => {});
+    hooks.onSignedOut();
+  };
+
+  const signOutEverywhere = async (agentTokens: boolean) => {
+    try {
+      await apiRequest("/v1/auth/logout-all", { method: "POST", body: JSON.stringify({ agent_tokens: agentTokens }) });
+      hooks.onSignedOut();
+    } catch (err) {
+      notify.err("Could not sign out everywhere", describeError(err));
+    }
+  };
+
+  return {
+    user,
+    apps,
+    myApps,
+    sharedApps,
+    approvals,
+    loaded,
+    offline,
+    builds,
+    appById,
+    refresh,
+    run,
+    deploy,
+    setVisibility,
+    grant,
+    revokeGrant,
+    togglePause,
+    deleteApp,
+    renameApp,
+    decide,
+    createToken,
+    listTokens,
+    revokeToken,
+    revokeAgentTokens,
+    signOut,
+    signOutEverywhere,
+  };
+}
+
+export type DashboardStore = ReturnType<typeof createDashboardStore>;
+
+export function describeApproval(apr: ApprovalSummary): string {
+  if (apr.action_kind === "share_widen") {
+    const target = apr.payload?.target_visibility ?? "org";
+    return `widen ${apr.app_slug} to ${target === "public" ? "anyone with the link" : "your organization"}`;
+  }
+  return `${apr.requested_by_email} access to ${apr.app_slug}`;
+}
+
+export const StoreContext = createContext<DashboardStore>();
+
+export function useStore(): DashboardStore {
+  const store = useContext(StoreContext);
+  if (!store) throw new Error("useStore outside the dashboard");
+  return store;
+}

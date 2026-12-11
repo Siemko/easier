@@ -1,0 +1,168 @@
+import { describe, expect, test } from "bun:test";
+import type { AppSummary } from "../apps.ts";
+import { deployBodyBytes, planUpload, UPLOAD_LIMITS, uploadBudgetError } from "../files.ts";
+import {
+  accessLabel,
+  appStatus,
+  containerStateHint,
+  filterApps,
+  isDashboardPath,
+  isGithubRepoUrl,
+  landingRedirect,
+  parseAppTab,
+  signedOutReturnPath,
+  slugFromRepoUrl,
+  slugify,
+} from "./model.ts";
+
+const app = (over: Partial<AppSummary>): AppSummary => ({
+  id: "app_1",
+  slug: "kpi-board",
+  hostname: "kpi-board.apps.acme.com",
+  url: "",
+  owner_email: "alice@acme.com",
+  org_domain: "acme.com",
+  visibility: "restricted",
+  state: "active",
+  role: "owner",
+  active_release_id: "rel_1",
+  acl_epoch: 1,
+  grants: [{ principal_type: "user", principal_id: "alice@acme.com", role: "owner" }],
+  ...over,
+  ...(over.slug && !over.hostname ? { hostname: `${over.slug}.apps.acme.com` } : {}),
+});
+
+describe("dashboard model", () => {
+  test("statuses speak plainly", () => {
+    expect(appStatus({ state: "active" }).label).toBe("Live");
+    expect(appStatus({ state: "quarantined" })).toMatchObject({ key: "paused", tone: "err" });
+    expect(appStatus({ state: "budget_paused" }).key).toBe("budget");
+  });
+
+  test("a sleeping container app (still state active) reads as asleep, and the filter finds it", () => {
+    expect(appStatus({ state: "active", container_state: "asleep" })).toMatchObject({ key: "sleeping", label: "Asleep" });
+    expect(appStatus({ state: "active", container_state: "running" }).label).toBe("Live");
+    expect(appStatus({ state: "active", container_state: "" }).label).toBe("Live");
+    const apps = [app({ id: "1" }), app({ id: "2", container_state: "asleep" })];
+    expect(filterApps(apps, "", "sleeping").map((a) => a.id)).toEqual(["2"]);
+    expect(filterApps(apps, "", "live").map((a) => a.id)).toEqual(["1"]);
+    expect(containerStateHint("asleep")).toBe("Asleep — wakes on the next visit, in about a minute");
+    expect(containerStateHint("running")).toBe("Running");
+    expect(containerStateHint(null)).toBeUndefined();
+  });
+
+  test("access reads like the share dialog", () => {
+    expect(accessLabel(app({}))).toBe("Only you");
+    expect(
+      accessLabel(
+        app({
+          grants: [
+            { principal_type: "user", principal_id: "alice@acme.com", role: "owner" },
+            { principal_type: "user", principal_id: "bob@acme.com", role: "user" },
+          ],
+        }),
+      ),
+    ).toBe("2 people");
+    expect(accessLabel(app({ visibility: "org" }))).toBe("Anyone at acme.com");
+    expect(accessLabel(app({ visibility: "public" }))).toBe("Anyone with the link");
+  });
+
+  test("filters by text and status; paused covers budget pauses", () => {
+    const apps = [
+      app({ id: "1", slug: "kpi-board" }),
+      app({ id: "2", slug: "standup", state: "quarantined" }),
+      app({ id: "3", slug: "costs", state: "budget_paused", owner_email: "bob@acme.com" }),
+      app({ id: "4", slug: "wiki", state: "sleeping" }),
+    ];
+    expect(filterApps(apps, "", "all")).toHaveLength(4);
+    expect(filterApps(apps, "KPI", "all").map((a) => a.id)).toEqual(["1"]);
+    expect(filterApps(apps, "bob@", "all").map((a) => a.id)).toEqual(["3"]);
+    expect(filterApps(apps, "", "paused").map((a) => a.id)).toEqual(["2", "3"]);
+    expect(filterApps(apps, "", "sleeping").map((a) => a.id)).toEqual(["4"]);
+  });
+
+  test("slugs and repo URLs", () => {
+    expect(slugify("My Cool App.zip")).toBe("my-cool-app");
+    expect(slugify("--weird__name--")).toBe("weird-name");
+    expect(slugFromRepoUrl("https://github.com/acme/KPI-Board.git/")).toBe("kpi-board");
+    expect(isGithubRepoUrl("https://github.com/acme/kpi-board")).toBe(true);
+    expect(isGithubRepoUrl("https://github.com/acme/kpi-board.git")).toBe(true);
+    expect(isGithubRepoUrl("https://gitlab.com/acme/kpi-board")).toBe(false);
+    expect(isGithubRepoUrl("https://github.com/acme")).toBe(false);
+  });
+
+  test("links the Control Plane sends keep working", () => {
+    expect(landingRedirect("")).toBe("/apps");
+    expect(landingRedirect("?approve=apr_1")).toBe("/approvals?approve=apr_1");
+    expect(landingRedirect("?app=app_9")).toBe("/apps/app_9?tab=config");
+    expect(parseAppTab("logs")).toBe("logs");
+    expect(parseAppTab("nope")).toBe("overview");
+    expect(isDashboardPath("/apps/app_1")).toBe(true);
+    expect(isDashboardPath("/approvals")).toBe(true);
+    expect(isDashboardPath("/")).toBe(false);
+    expect(isDashboardPath("/appsx")).toBe(false);
+  });
+
+  test("links opened signed out continue after sign-in, root links resolved, nothing off the dashboard", () => {
+    expect(signedOutReturnPath("/", "?approve=apr_1")).toBe("/approvals?approve=apr_1");
+    expect(signedOutReturnPath("/", "?app=app_9")).toBe("/apps/app_9?tab=config");
+    expect(signedOutReturnPath("/", "?app=..%2F..%2Fevil")).toBe("/apps/..%2F..%2Fevil?tab=config");
+    expect(signedOutReturnPath("/", "")).toBeNull();
+    expect(signedOutReturnPath("/", "?next=https://evil.example")).toBeNull();
+    expect(signedOutReturnPath("/settings", "")).toBe("/settings");
+    expect(signedOutReturnPath("/apps/app_1", "?tab=logs")).toBe("/apps/app_1?tab=logs");
+    expect(signedOutReturnPath("//evil.example/apps", "")).toBeNull();
+    expect(signedOutReturnPath("/login", "?approve=apr_1")).toBeNull();
+  });
+});
+
+describe("upload planning", () => {
+  test("a single zip deploys as is", () => {
+    const plan = planUpload([{ name: "Team Board.zip" }]);
+    expect(plan).toMatchObject({ kind: "zip", suggestedName: "Team Board" });
+  });
+
+  test("a lone html file becomes index.html", () => {
+    const plan = planUpload([{ name: "prototype.html" }]);
+    expect(plan.kind).toBe("files");
+    if (plan.kind === "files") {
+      expect([...plan.files.keys()]).toEqual(["index.html"]);
+      expect(plan.suggestedName).toBe("prototype");
+    }
+  });
+
+  test("folders drop their root, dependencies and local env files", () => {
+    const plan = planUpload([
+      { name: "index.html", relativePath: "kpi/index.html" },
+      { name: "app.js", relativePath: "kpi/src/app.js" },
+      { name: "x.js", relativePath: "kpi/node_modules/x/x.js" },
+      { name: "HEAD", relativePath: "kpi/.git/HEAD" },
+      { name: ".env", relativePath: "kpi/.env" },
+      { name: ".env.local", relativePath: "kpi/.env.local" },
+    ]);
+    expect(plan.kind).toBe("files");
+    if (plan.kind === "files") {
+      expect([...plan.files.keys()].sort()).toEqual(["index.html", "src/app.js"]);
+      expect(plan.skipped).toBe(4);
+      expect(plan.suggestedName).toBe("kpi");
+    }
+  });
+
+  test("nothing deployable is empty", () => {
+    expect(planUpload([]).kind).toBe("empty");
+    expect(planUpload([{ name: ".env", relativePath: "kpi/.env" }]).kind).toBe("empty");
+  });
+
+  test("uploads over the Control Plane's limits are refused before anything is read", () => {
+    const MiB = 1024 * 1024;
+    expect(uploadBudgetError(planUpload([{ name: "site.zip", size: 2 * MiB }]))).toBeNull();
+    expect(uploadBudgetError(planUpload([{ name: "site.zip", size: UPLOAD_LIMITS.zipBytes + 1 }]))).toMatch(/over 10 MB/);
+    expect(uploadBudgetError(planUpload([{ name: "a.html", size: 1000 }, { name: "b.js", size: 2000 }]))).toBeNull();
+    expect(
+      uploadBudgetError(planUpload([{ name: "a.bin", size: 20 * MiB }, { name: "b.bin", size: 6 * MiB }])),
+    ).toMatch(/over 25 MB/);
+    const many = Array.from({ length: UPLOAD_LIMITS.files + 1 }, (_, i) => ({ name: `f${i}.txt`, relativePath: `site/f${i}.txt`, size: 1 }));
+    expect(uploadBudgetError(planUpload(many))).toMatch(/at most 5000/);
+    expect(deployBodyBytes({ "index.html": "<h1>é</h1>" })).toBe(JSON.stringify({ files: { "index.html": "<h1>é</h1>" } }).length + 1);
+  });
+});
