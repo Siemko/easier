@@ -183,6 +183,9 @@ describe("@easier/control-plane", () => {
       expect(get1.status).toBe(200);
       const get2 = await handle(new Request(dev_preview_url));
       expect(get2.status).toBe(200);
+      // Browsers apply form-action to the redirect after the POST: the web app must be allowed, or the redirect is
+      // blocked after the token was already consumed and every retry reports the link as expired.
+      expect(get1.headers.get("content-security-policy")).toContain("form-action 'self' http://localhost:3000");
 
       // 4. POST /auth/magic/verify consumes once and redirects with session cookie
       const form1 = new FormData();

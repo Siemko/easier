@@ -7,7 +7,7 @@ import {
 } from "../auth-pages.ts";
 import { optionalString, readForm, readJson } from "../http/body.ts";
 import type { AppContext, AppRouter } from "../http/context.ts";
-import { htmlResponse, jsonResponse, parseCookies, SESSION_COOKIE } from "../http/respond.ts";
+import { htmlCsp, htmlResponse, jsonResponse, parseCookies, SESSION_COOKIE } from "../http/respond.ts";
 import { sendMagicLinkEmail } from "../mailer.ts";
 import type { AppRecord, UserRecord } from "../store/index.ts";
 import type { IssuedToken } from "../store/sessions.ts";
@@ -42,6 +42,12 @@ export function registerAuthRoutes(router: AppRouter, ctx: AppContext): void {
       extraHeaders,
     );
 
+  // The login form's POST redirects to the app's IAP callback when dev auth is on.
+  const loginPage = (app: AppRecord, returnTo: string, error?: string, status = 200) =>
+    htmlResponse(renderLoginPage({ appSlug: app.slug, appId: app.id, returnTo, error }), status, {
+      "Content-Security-Policy": htmlCsp([ctx.appUrl(app.hostname)]),
+    });
+
   // Browser flows (auth broker for the IAPs)
   router.get("/auth/authorize", "public", async ({ req, url }) => {
     const appId = url.searchParams.get("app") ?? "";
@@ -49,9 +55,7 @@ export function registerAuthRoutes(router: AppRouter, ctx: AppContext): void {
     const app = await store.apps.getById(appId);
     if (!app) return htmlResponse("<h1>App not found</h1>", 404);
     const session = await ctx.resolveSession(req);
-    if (!session) {
-      return htmlResponse(renderLoginPage({ appSlug: app.slug, appId: app.id, returnTo }));
-    }
+    if (!session) return loginPage(app, returnTo);
     const role = await store.apps.roleOf(app, session.user);
     if (!role) return requestAccessPage(app, session.user);
     // Bound to the version this session was validated at: void once the user signs out everywhere.
@@ -71,12 +75,7 @@ export function registerAuthRoutes(router: AppRouter, ctx: AppContext): void {
     const returnTo = String(form.get("return_to") ?? "/");
     const app = await store.apps.getById(appId);
     if (!app) return htmlResponse("<h1>App not found</h1>", 404);
-    if (!email || !email.includes("@")) {
-      return htmlResponse(
-        renderLoginPage({ appSlug: app.slug, appId: app.id, returnTo, error: "Enter a valid email address." }),
-        400,
-      );
-    }
+    if (!email || !email.includes("@")) return loginPage(app, returnTo, "Enter a valid email address.", 400);
 
     // Security (C1): In production, POST /auth/authorize ALWAYS sends a verified Magic Link!
     if (!ctx.isDevAuthEnabled()) {
@@ -116,10 +115,14 @@ export function registerAuthRoutes(router: AppRouter, ctx: AppContext): void {
     );
   });
 
-  // GET only asks (a link or a prefetch can't sign anyone out); the confirmation form's POST signs out.
-  router.get("/auth/logout", "public", ({ url }) =>
-    htmlResponse(renderLogoutPage({ appId: url.searchParams.get("app") ?? "" })),
-  );
+  // GET only asks (a link or a prefetch can't sign anyone out); the confirmation form's POST signs out and, without
+  // an app, redirects to the web app, so the page's CSP must allow that destination.
+  router.get("/auth/logout", "public", ({ url }) => {
+    const appId = url.searchParams.get("app") ?? "";
+    return htmlResponse(renderLogoutPage({ appId }), 200, {
+      "Content-Security-Policy": htmlCsp(appId ? [] : [config.webOrigin]),
+    });
+  });
 
   router.post("/auth/logout", "public", async ({ req }) => {
     const refused = foreignForm(req);
@@ -168,7 +171,11 @@ export function registerAuthRoutes(router: AppRouter, ctx: AppContext): void {
     const peeked = rawToken ? await store.sessions.peekMagicLink(rawToken) : null;
     if (!peeked) return htmlResponse(LINK_EXPIRED_HTML, 401);
     const app = peeked.app_id ? await store.apps.getById(peeked.app_id) : null;
-    return htmlResponse(renderMagicConfirmPage({ email: peeked.email, token: rawToken, appSlug: app?.slug }));
+    // The confirmation POST redirects to the app's IAP callback or to the web app.
+    const destination = app ? ctx.appUrl(app.hostname) : config.webOrigin;
+    return htmlResponse(renderMagicConfirmPage({ email: peeked.email, token: rawToken, appSlug: app?.slug }), 200, {
+      "Content-Security-Policy": htmlCsp([destination]),
+    });
   });
 
   router.post("/auth/magic/verify", "public", async ({ req }) => {

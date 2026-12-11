@@ -152,6 +152,8 @@ describe("browser forms", () => {
     expect(page.status).toBe(200);
     expect(page.headers.get("set-cookie")).toBeNull();
     expect(await page.text()).toContain('method="POST" action="/auth/logout"');
+    // Browsers apply form-action to the redirect after the POST, so the web app must be allowed.
+    expect(page.headers.get("content-security-policy")).toContain(`form-action 'self' ${WEB}`);
     expect((await browser(cookie, "GET", "/v1/me")).status).toBe(200);
     const out = await post("/auth/logout", BASE, {}, cookie);
     expect(out.status).toBe(302);
