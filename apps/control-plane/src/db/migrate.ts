@@ -392,6 +392,9 @@ export async function migrate(db: DbAdapter, options: { readonly defaultEnvId: s
   // another deployment that ECS is replacing after it (both bounded; 0: not waiting).
   await ensureColumn(db, "container_services", "start_gate_since", "BIGINT NOT NULL DEFAULT 0");
   await ensureColumn(db, "container_services", "start_stray_since", "BIGINT NOT NULL DEFAULT 0");
+  // How long this start window waited at the gate and for strays (the completion log and `app.woke` report them).
+  await ensureColumn(db, "container_services", "start_gate_ms", "BIGINT NOT NULL DEFAULT 0");
+  await ensureColumn(db, "container_services", "start_stray_ms", "BIGINT NOT NULL DEFAULT 0");
   await ensureColumn(db, "iap_members", "wake_version", "INTEGER NOT NULL DEFAULT 0");
   await ensureColumn(db, "apps", "always_on", "INTEGER NOT NULL DEFAULT 0");
   // Anonymous wake budgets (§6.6), shared by every control-plane task: one counter per key and hourly window.

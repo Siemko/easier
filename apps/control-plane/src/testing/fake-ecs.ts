@@ -44,6 +44,10 @@ interface FakeTask {
   fresh: boolean;
   /** Never finishes stopping on its own (a slow shutdown); StopTask ends it. */
   stuck: boolean;
+  /** Its app container started (by default: once the task ran; a task added as RUNNING or stopping did). */
+  appRan: boolean;
+  /** A stray ECS keeps (its older deployment holds the desired count): it starts, and isn't replaced. */
+  kept?: boolean;
   stopRequested: boolean;
   /** advance() rounds it has been RUNNING and HEALTHY (Cloud Map follows after discoveryLag of them). */
   healthyRounds: number;
@@ -124,6 +128,8 @@ export class FakeEcs implements ContainerAws {
    * 40 s); by default they go once the desired-0 PRIMARY completed.
    */
   lingerOlderDeployments = false;
+  /** Strays start and stay (as ECS might keep them: the older deployment got the desired count); default: replaced. */
+  keepStrays = false;
   /** As on ECS: a finished older deployment is DRAINING for this many rounds before it goes (0: it goes at once). */
   drainRounds = 0;
   /**
@@ -346,7 +352,7 @@ export class FakeEcs implements ContainerAws {
         { name: "proxy", lastStatus: t.lastStatus, exitCode: null, reason: "", healthStatus: "HEALTHY" },
         {
           name: "app",
-          lastStatus: t.lastStatus,
+          lastStatus: t.lastStatus === "STOPPED" ? "STOPPED" : t.appRan ? "RUNNING" : "PENDING",
           exitCode: t.exitCode,
           reason: t.containerReason,
           healthStatus: t.appHealth ?? t.healthStatus,
@@ -446,6 +452,7 @@ export class FakeEcs implements ContainerAws {
       stuck: false,
       stopRequested: false,
       healthyRounds: 0,
+      appRan: !["PROVISIONING", "PENDING", "ACTIVATING"].includes(task.lastStatus ?? "PENDING"),
       ...task,
     };
     this.tasks.get(serviceName)!.push(created);
@@ -494,22 +501,26 @@ export class FakeEcs implements ContainerAws {
       // A previous deployment's stray launches (see applyUpdate).
       for (const d of svc.deployments) {
         for (; d.strays > 0; d.strays--) {
-          this.addTask(name, { taskDefinitionArn: d.taskDefinition, startedBy: d.id }).fresh = true;
+          const stray = this.addTask(name, { taskDefinitionArn: d.taskDefinition, startedBy: d.id });
+          stray.fresh = true;
+          stray.kept = this.keepStrays;
         }
       }
       // Pending tasks start (or fail) according to their revision's behaviour. An older deployment's pending task
       // doesn't: the PRIMARY replaces it first (on ECS the strays never pulled their image).
       for (const t of tasks) {
         if (t.lastStatus !== "PENDING" || t.fresh || t.desiredStatus !== "RUNNING") continue;
-        if (t.startedBy !== primary.id && svc.deployments.some((d) => d.id === t.startedBy)) continue;
+        if (t.startedBy !== primary.id && !t.kept && svc.deployments.some((d) => d.id === t.startedBy)) continue;
         const behaviour = this.behaviourOf(t.taskDefinitionArn);
         if (behaviour === "healthy" || behaviour === "unhealthy" || behaviour === "health-check-failure") {
           t.lastStatus = "RUNNING";
+          t.appRan = true;
           t.healthStatus = behaviour === "healthy" ? "HEALTHY" : "UNHEALTHY";
           continue;
         }
         this.stop(t, now);
         if (behaviour === "crash") {
+          t.appRan = true;
           t.stopCode = "EssentialContainerExited";
           t.stoppedReason = "Essential container in task exited";
           t.exitCode = 1;
@@ -539,7 +550,7 @@ export class FakeEcs implements ContainerAws {
       }
       // The PRIMARY deployment replaces the tasks of older ones (minimum healthy 0%), same revision or not.
       for (const t of tasks) {
-        if (t.desiredStatus !== "RUNNING" || t.startedBy === primary.id || t.fresh) continue;
+        if (t.desiredStatus !== "RUNNING" || t.startedBy === primary.id || t.fresh || t.kept) continue;
         const reason = `Scaling activity initiated by (deployment ${primary.id})`;
         if (t.lastStatus === "PENDING") {
           this.abort(t, reason);

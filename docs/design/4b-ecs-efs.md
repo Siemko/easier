@@ -363,10 +363,13 @@ start/stop safety rules are unchanged throughout.
   foreign task that is not down blocks the scale-up; while idle, a stale write is undone (checks back off
   1 → 10 minutes, deleted apps included).
 - **Strays** (§6.8, wake loop): the scale-up also waits, up to 2 minutes, for older ACTIVE deployments to drain.
-  After it, a foreign task ECS is replacing (desired STOPPED), or one an older deployment launched that doesn't run
-  yet, is waited out for up to 90 s; still meant to run after that: back through STOPPED; still stopping: StopTask.
-  A foreign task that runs and isn't being replaced is drift, as before. Residual: should a stray overlap with ours,
-  the writer lock keeps a single writer (ours waits for it, acquire timeout 120 s).
+  After it, a foreign task whose `app` container never started (container PENDING), and that ECS is stopping or an
+  older deployment launched, is waited out for up to 90 s and within the start's 10-minute ceiling (then the start
+  fails: for a wake, one infrastructure retry, then asleep with a cooldown). Still meant to run after 90 s: back
+  through STOPPED; still stopping: StopTask. Any other foreign task, one whose app ran included (even while ECS
+  replaces it), goes back through confirmed STOPPED, and one that comes to run is drift: single writer stays an
+  orchestration guarantee, the writer lock its defence in depth. The log says when a stray is gone and after how
+  long; the completion log and `app.woke` report the gate and stray waits (`gate_s`, `stray_wait_s`).
 - **Capacity**: reserved atomically before a start (`runtime_capacity` row lock); released at idle after confirmed
   STOPPED and a 2-minute grace; kept under a maintenance hold.
 
@@ -563,7 +566,8 @@ wake:
 - **Browser requests** (`Accept: text/html`, any method): a "Starting <app>…" page at once.
   - The page polls `/__easier/status` every 3 s. The status endpoint is authenticated like the app, can request a
     wake when the app is asleep (subject to §6.6), and is not activity.
-  - After 3 minutes the page says "taking longer than usual"; it ends in the app or in the failed page.
+  - It says a start usually takes about two minutes; after 4 minutes, "taking longer than usual". It ends in the
+    app or in the failed page.
 - **Everything else**: 503 `{"error":"app_starting"}` with `Retry-After: 15` at once, while the wake proceeds.
 - **`X-Easier-Undelivered: 1`** marks every IAP-generated response for a request that never reached the app:
   `app_starting`, the sidecar-marker 503, the dial-failure page, the capacity and failed pages.
@@ -657,8 +661,12 @@ at desired 1), so ECS's reaction to the scale-up is now the largest single step;
   after its last task stopped; DRAINING deployments were gone within ~42 s.
 
 Fix: the scale-up waits for older ACTIVE deployments to drain (bounded at 2 minutes, logged with how long it took;
-then it scales anyway), and a stray that still appears is waited out (bounded at 90 s, §6.1) instead of sending the
-start back through stopping.
+then it scales anyway), and a stray whose app never started is waited out (bounded at 90 s, §6.1) instead of sending
+the start back through stopping. The Starting page now says "usually about two minutes" ("taking longer" after 4).
+
+**Follow-up** (not built): a wake could scale the existing PRIMARY (the deployment scaled to 0 at sleep) from 0 to 1
+instead of creating a deployment, so no predecessor turns ACTIVE and there is no gate. Adopt it if the canary logs
+"scaling anyway", or a gate p50 above ~20 s (`gate_s` in `app.woke`).
 
 No request waits for the wake (§6.7): API clients retry after `Retry-After`, and browsers watch the Starting page.
 
@@ -806,7 +814,8 @@ really sleep. The others behave as in shadow, so the smoke account goes first.
   the reason) once the wake ended without starting the app.
 - **Slot release** (`stepIdle`) is conditional on `next_gen` and `capacity_reserved_at`: a wake that reserved the
   slot meanwhile keeps it.
-- **`app.woke`** (trigger and `wake_duration_ms`) is written by the start's completion when it began from `asleep`
+- **`app.woke`** (trigger, `wake_duration_ms`, and `gate_s` / `stray_wait_s`: how much of it was the deployment gate
+  and stray waits) is written by the start's completion when it began from `asleep`
   (`wake_trigger`: request, anonymous, cron, webhook, status, run_now, operator, always_on, or the op: deploy,
   rollback, resume).
 - **`always_on`**: `PUT /v1/apps/:id/always-on` (owner, humans only). On, one transaction, under the activity lock

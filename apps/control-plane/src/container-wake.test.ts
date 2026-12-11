@@ -1026,8 +1026,75 @@ for (const engine of ["sqlite", "postgres"] as const)
       // ECS launched the stray (and replaced it); the start waited it out instead of going back through stopping.
       expect(h.ecs.abortedPending).toHaveLength(1);
       expect(h.logs.some((l) => l.includes("older deployments still ACTIVE after 12"))).toBe(true);
-      expect(h.logs.some((l) => l.includes("which ECS is replacing"))).toBe(true);
+      expect(h.logs.some((l) => l.includes("waiting out task") && l.includes("of an older deployment"))).toBe(true);
+      expect(h.logs.some((l) => /stray task t\d+ gone after \d+ s/.test(l))).toBe(true);
       expect(h.logs.some((l) => l.includes("back") && l.includes("stopping"))).toBe(false);
+      // Wake time = gate + start, readable from the completion log and app.woke alike.
+      const woke = JSON.parse((await audits(h, "app.woke")).at(-1)!.metadata_json);
+      expect(woke.gate_s).toBeGreaterThanOrEqual(120);
+      expect(woke.stray_wait_s).toBeGreaterThan(0);
+      expect(h.logs.some((l) => l.includes(`gate ${woke.gate_s} s, stray wait ${woke.stray_wait_s} s)`))).toBe(true);
+    });
+
+    // Council round (GPT): a stray ECS keeps, which starts, is a task of another deployment meant to run: drift.
+    test("a stray that reaches RUNNING (desired RUNNING) is drift: two observations, back through confirmed STOPPED", async () => {
+      const h = await harness();
+      await asleep(h);
+      h.ecs.lingerOlderDeployments = true;
+      h.ecs.keepStrays = true;
+      const logged = h.logs.length;
+      await wake(h);
+      let row = await h.service();
+      for (let i = 0; i < 60 && row.phase !== "stopping"; i++) {
+        await h.rounds(1);
+        row = await h.service();
+      }
+      const logs = h.logs.slice(logged);
+      expect(row.phase).toBe("stopping");
+      const waited = logs.findIndex((l) => l.includes("waiting out task") && l.includes("PENDING, desired RUNNING"));
+      const once = logs.findIndex((l) => l.includes("drift seen once while starting (a task of another deployment"));
+      expect(waited).toBeGreaterThanOrEqual(0);
+      expect(once).toBeGreaterThan(waited);
+      expect(logs.some((l) => l.includes("drift while starting: a task of another deployment is meant to run"))).toBe(
+        true,
+      );
+      h.ecs.keepStrays = false;
+      expect((await h.settle(h.appId, 120)).state).toBe("running");
+      expect(h.ecs.running(await h.serviceName())).toHaveLength(1);
+    });
+
+    // Council round (GPT blocker): a stray that never stops can't keep a wake pending past the start's ceiling.
+    test("a stray that never stops fails the wake at the 10-minute ceiling (one infrastructure retry)", async () => {
+      const h = await harness();
+      await asleep(h);
+      const name = await h.serviceName();
+      await wake(h);
+      let row = await h.service();
+      for (let i = 0; i < 10 && !(row.phase === "starting" && row.start_scaled); i++) {
+        await h.rounds(1);
+        row = await h.service();
+      }
+      expect([row.phase, row.start_scaled]).toEqual(["starting", 1]);
+      h.ecs.ignoreStopTask = true;
+      const stray = h.ecs.addTask(name, {
+        taskDefinitionArn: [...h.ecs.taskDefs.keys()][0]!,
+        startedBy: "ecs-svc/older",
+        lastStatus: "STOPPING",
+        desiredStatus: "STOPPED",
+        appRan: false,
+        stuck: true,
+      });
+      for (let i = 0; i < 15 && !row.wake_retried; i++) {
+        await h.rounds(1, 60_000);
+        row = await h.service();
+      }
+      expect([row.phase, row.wake_retried]).toEqual(["stopping", 1]);
+      expect(row.last_error).toBe(
+        "The app failed to wake (retrying once): Amazon ECS couldn't start the app within 10 minutes: task " +
+          `${stray.taskArn.split("/").pop()} of an older deployment didn't stop`,
+      );
+      stray.lastStatus = "STOPPED";
+      expect((await h.settle()).state).toBe("running");
     });
 
     test("a DRAINING older deployment (as on ECS) doesn't hold a wake's scale-up", async () => {

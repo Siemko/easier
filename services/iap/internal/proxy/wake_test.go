@@ -90,6 +90,10 @@ func TestASleepingAppIsWokenAndNoRequestIsHeld(t *testing.T) {
 		strings.Contains(body, `http-equiv="refresh"`) {
 		t.Fatalf("browser: %d %v %s", page.Code, page.Header(), body)
 	}
+	// Wakes take ~2 minutes (the deployment gate included); "taking longer" only after 4.
+	if !strings.Contains(body, "usually takes about two minutes") || !strings.Contains(body, "> 240000") {
+		t.Fatalf("starting page copy: %s", body)
+	}
 	if cp.callCount() != 1 || cp.paths[0] != "/v1/dataplane/environments/test/apps/app_c/wake" {
 		t.Fatalf("wake calls: %v", cp.paths)
 	}

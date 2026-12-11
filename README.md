@@ -489,18 +489,19 @@ checks once, or exits twice, while starting fails the deploy.
   task of other deployments is down (STOPPED or DEPROVISIONING, whatever ECS's desired status for it; StopTask after
   5 minutes), and once no older deployment is ACTIVE (up to 2 minutes, then anyway: a scale-up next to one makes ECS
   launch the task from that deployment, as every wake did in the cp-v0.1.31 canary). After the scale-up, a task of
-  another deployment that ECS is replacing, or that an older deployment launched and that doesn't run yet, is waited
-  out for up to 90 s (should it overlap with ours, the writer lock keeps a single writer); one that runs, or is still
-  meant to run after that, sends the start back through confirmed STOPPED. Only the deployment's own tasks count for
-  fast-fail: the first stop for failed health checks fails the start, as does a second crash or any image pull / EFS
-  setup error. The service counts as changed behind the control
-  plane's back only when seen on two passes in a row. AWS rejecting the start (a 4xx, throttling included) is reported and retried with backoff, and fails
-  the start after 5 attempts; every start attempt is bounded by 10 minutes, round trips through stopping included.
-  A start completes once the deployment's only task is RUNNING and HEALTHY and Cloud Map answers it as healthy
-  (env role: `servicediscovery:GetInstancesHealthStatus`; without it, once ECS calls the deployment COMPLETED, 1.5–3
-  minutes later); a deployment ECS fails after that restores the app through confirmed STOPPED. Pending starts are
-  polled every 3 s ± 0.5 s (at most 8 at once per control-plane task, others every 5 s); the scale-up follows the new
-  deployment in the same pass when nothing else runs.
+  another deployment whose app container never started, and that ECS is stopping or an older deployment launched, is
+  waited out for up to 90 s, within the start's 10-minute ceiling; any other (one whose app ran, even while ECS
+  replaces it), one that comes to run, or one still meant to run after 90 s sends the start back through confirmed
+  STOPPED. The completion log and `app.woke` report the gate and stray waits (`gate_s`, `stray_wait_s`). Only the
+  deployment's own tasks count for fast-fail: the first stop for failed health checks fails the start, as does a
+  second crash or any image pull / EFS setup error. The service counts as changed behind the control plane's back only
+  when seen on two passes in a row. AWS rejecting the start (a 4xx, throttling included) is reported and retried with
+  backoff, and fails the start after 5 attempts; every start attempt is bounded by 10 minutes, round trips through
+  stopping included. A start completes once the deployment's only task is RUNNING and HEALTHY and Cloud Map answers it
+  as healthy (env role: `servicediscovery:GetInstancesHealthStatus`; without it, once ECS calls the deployment
+  COMPLETED, 1.5–3 minutes later); a deployment ECS fails after that restores the app through confirmed STOPPED.
+  Pending starts are polled every 3 s ± 0.5 s (at most 8 at once per control-plane task, others every 5 s); the
+  scale-up follows the new deployment in the same pass when nothing else runs and no older deployment is ACTIVE.
   ECS is also checked while an app is stopped, deleted apps included (every 1 to 10 minutes): a late or stale change
   that starts it again is undone and reported. Every phase transition and ECS write is logged at info level
   (`[container-runtime] <app>: …`) in the control plane's log group.

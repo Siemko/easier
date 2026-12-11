@@ -1290,7 +1290,40 @@ describe("ContainerRuntime", () => {
   }
 
   // Production canary (December 2026): ECS replaces such tasks on its own; going back through STOPPED looped.
-  test("a task of another deployment that ECS is replacing after the scale-up is waited out (bounded)", async () => {
+  test("a stray (its app never started) that ECS is stopping after the scale-up is waited out (bounded)", async () => {
+    const h = await harness();
+    await h.deployLive();
+    const name = await h.serviceName();
+    await built(h);
+    await untilScaled(h);
+    const foreign = h.ecs.addTask(name, {
+      taskDefinitionArn: [...h.ecs.taskDefs.keys()][0]!,
+      startedBy: "ecs-svc/stale",
+      lastStatus: "STOPPING",
+      desiredStatus: "STOPPED",
+      stopCode: "ServiceSchedulerInitiated",
+      appRan: false,
+      stuck: true,
+    });
+    const id = foreign.taskArn.split("/").pop();
+    const baseline = h.ecs.calls.length;
+    h.clock.now += 5_000;
+    await h.reconcile();
+    expect((await h.service()).phase).toBe("starting");
+    expect(h.logs.at(-1)).toContain(`waiting out task ${id} of an older deployment (ecs-svc/stale; STOPPING`);
+    // Past the bound it's still stopping: StopTask, and the start waits on (only a task meant to run goes back).
+    h.clock.now += 91_000;
+    await h.reconcile();
+    expect((await h.service()).phase).toBe("starting");
+    expect(h.ecs.calls.slice(baseline)).toEqual([`StopTask ${id}`]);
+    foreign.lastStatus = "STOPPED";
+    await h.settle();
+    expect((await h.service()).state).toBe("running");
+    expect(h.logs.some((l) => l.includes(`stray task ${id} gone after 96 s`))).toBe(true);
+  });
+
+  // Council round (Opus): single writer by orchestration. A task whose app ran may still be writing while it stops.
+  test("a task of another deployment whose app ran, even while ECS replaces it, sends the start back through STOPPED", async () => {
     const h = await harness();
     await h.deployLive();
     const name = await h.serviceName();
@@ -1304,16 +1337,13 @@ describe("ContainerRuntime", () => {
       stopCode: "ServiceSchedulerInitiated",
       stuck: true,
     });
-    const baseline = h.ecs.calls.length;
     h.clock.now += 5_000;
     await h.reconcile();
-    expect((await h.service()).phase).toBe("starting");
-    expect(h.logs.at(-1)).toContain(`waiting out task ${foreign.taskArn.split("/").pop()} of ecs-svc/stale (STOPPING`);
-    // Past the bound it's still stopping: StopTask, and the start waits on (only a task meant to run goes back).
-    h.clock.now += 91_000;
-    await h.reconcile();
-    expect((await h.service()).phase).toBe("starting");
-    expect(h.ecs.calls.slice(baseline)).toEqual([`StopTask ${foreign.taskArn.split("/").pop()}`]);
+    const row = await h.service();
+    expect([row.phase, row.deployment_id, row.start_scaled]).toEqual(["stopping", "", 0]);
+    expect(
+      h.logs.some((l) => l.includes(`task ${foreign.taskArn.split("/").pop()} of another deployment is STOPPING`)),
+    ).toBe(true);
     foreign.lastStatus = "STOPPED";
     await h.settle();
     expect((await h.service()).state).toBe("running");

@@ -274,7 +274,7 @@ func startingPage(w http.ResponseWriter, route state.RouteRecord) {
 	title := html.EscapeString("Starting " + route.Slug + "…")
 	_, _ = fmt.Fprintf(w, `<!doctype html><html><head><meta charset="utf-8"><title>%s</title></head>`+
 		`<body style="font-family:system-ui,sans-serif;max-width:32rem;margin:4rem auto;padding:0 1rem">`+
-		`<h1>%s</h1><p id="msg">This app was asleep. It usually takes about a minute to start; this page loads it `+
+		`<h1>%s</h1><p id="msg">This app was asleep. It usually takes about two minutes to start; this page loads it `+
 		`once it runs.</p><script>
 const started = Date.now();
 async function poll() {
@@ -283,7 +283,7 @@ async function poll() {
     const s = await res.json();
     if (s.state === "running" || s.state === "failed" || s.state === "refused") { location.href = location.href; return; }
   } catch (e) {}
-  if (Date.now() - started > 180000) {
+  if (Date.now() - started > 240000) {
     document.getElementById("msg").textContent = "This is taking longer than usual. The page keeps trying.";
   }
   setTimeout(poll, 3000);
