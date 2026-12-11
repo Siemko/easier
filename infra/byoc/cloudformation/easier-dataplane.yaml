@@ -52,7 +52,8 @@ Parameters:
     Type: String
     NoEcho: true
     Default: ""
-    Description: Shared bearer token authenticating this IAP to the Control Plane SSE & exchange APIs.
+    Description: >-
+      DEPRECATED (migration only). Empty: the IAP reads easier/<EnvId>/dataplane-token.
 
   RuntimeShimVersion:
     Type: String
@@ -65,6 +66,7 @@ Parameters:
 
 Conditions:
   DeployIapService: !Not [!Equals [!Ref IapImageUri, ""]]
+  UseLegacyDataPlaneToken: !Not [!Equals [!Ref DataPlaneToken, ""]]
   HasHttpsCert: !And
     - !Condition DeployIapService
     - !Not [!Equals [!Ref CertificateArn, ""]]
@@ -777,6 +779,16 @@ Resources:
         PasswordLength: 48
         ExcludePunctuation: true
 
+  # Written by scripts/ops/dataplane-token.ts; never change GenerateSecretString.
+  DataPlaneTokenSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub "easier/${EnvId}/dataplane-token"
+      KmsKeyId: !GetAtt EnvKmsKey.Arn
+      GenerateSecretString:
+        PasswordLength: 48
+        ExcludePunctuation: true
+
   IapHttpListener:
     Type: AWS::ElasticLoadBalancingV2::Listener
     Condition: DeployIapService
@@ -834,6 +846,7 @@ Resources:
                   - !Ref IapSecrets
                   - !Ref IapCronSecret
                   - !Ref IapConnectorSecret
+                  - !Ref DataPlaneTokenSecret
               - Effect: Allow
                 Action:
                   - kms:Decrypt
@@ -910,8 +923,11 @@ Resources:
               Value: "/tmp/easier"
             - Name: CONTROL_PLANE_URL
               Value: !Ref ControlPlaneUrl
-            - Name: EASIER_DATAPLANE_TOKEN
-              Value: !Ref DataPlaneToken
+            - !If
+              - UseLegacyDataPlaneToken
+              - Name: EASIER_DATAPLANE_TOKEN
+                Value: !Ref DataPlaneToken
+              - !Ref AWS::NoValue
             - Name: EASIER_SECURE_COOKIES
               Value: !If [HasHttpsCert, "true", "false"]
             - Name: EASIER_LOCAL_RUNTIME
@@ -923,6 +939,11 @@ Resources:
               ValueFrom: !Sub "${IapCronSecret}:cron_secret::"
             - Name: EASIER_CONNECTOR_SECRET
               ValueFrom: !Sub "${IapConnectorSecret}:connector_secret::"
+            - !If
+              - UseLegacyDataPlaneToken
+              - !Ref AWS::NoValue
+              - Name: EASIER_DATAPLANE_TOKEN
+                ValueFrom: !Ref DataPlaneTokenSecret
           LogConfiguration:
             LogDriver: awslogs
             Options:
@@ -1284,7 +1305,24 @@ Resources:
                 Action:
                   - secretsmanager:GetSecretValue
                   - secretsmanager:BatchGetSecretValue
-                Resource: !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:easier/${EnvId}/apps/*"
+                Resource:
+                  - !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:easier/${EnvId}/apps/*"
+                  - !Ref DataPlaneTokenSecret
+              - Sid: WriteDataPlaneToken
+                Effect: Allow
+                Action:
+                  - secretsmanager:PutSecretValue
+                Resource: !Ref DataPlaneTokenSecret
+              - Sid: KmsForDataPlaneTokenWrites
+                Effect: Allow
+                Action:
+                  - kms:GenerateDataKey
+                  - kms:Decrypt
+                Resource: !GetAtt EnvKmsKey.Arn
+                Condition:
+                  StringEquals:
+                    "kms:ViaService": !Sub "secretsmanager.${AWS::Region}.amazonaws.com"
+                    "kms:EncryptionContext:SecretARN": !Ref DataPlaneTokenSecret
       Tags:
         - Key: easier:managed
           Value: "true"
@@ -1333,3 +1371,5 @@ Outputs:
   IapAlbDnsName:
     Condition: DeployIapService
     Value: !GetAtt IapAlb.DNSName
+  DataPlaneTokenSecretArn:
+    Value: !Ref DataPlaneTokenSecret

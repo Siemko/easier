@@ -429,8 +429,8 @@ start/stop safety rules are unchanged throughout.
   - In production the header is **required**: the stream answers 400 without a valid one. The IAP **fails closed**:
     in production or on ECS, it exits if 5 metadata lookups fail. Only local development streams without (and
     neither registers nor reports).
-  - **Verified**, because until per-environment data-plane tokens (item 7) the shared token doesn't say which
-    environment an IAP belongs to. **Serving never depends on AWS answering**: only deterministic mismatches and
+  - **Verified**: since item 7 the data-plane token names the IAP's environment (another environment's path is 403
+    before any of this), but a token says nothing about which task holds it. **Serving never depends on AWS answering**: only deterministic mismatches and
     conclusive answers refuse the stream (no routes).
     - **Deterministic**: the ARN's cluster must be `easier-<env>` of the stream's path, in every mode, and its
       account the environment's (403). A missing or malformed header in production gets 400.

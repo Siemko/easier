@@ -25,6 +25,7 @@ import {
 import { ECSClient } from "@aws-sdk/client-ecs";
 import { EFSClient } from "@aws-sdk/client-efs";
 import { PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
+import { PutSecretValueCommand, SecretsManagerClient } from "@aws-sdk/client-secrets-manager";
 import { ServiceDiscoveryClient } from "@aws-sdk/client-servicediscovery";
 import { AssumeRoleCommand, STSClient } from "@aws-sdk/client-sts";
 import { fromIni, fromTemporaryCredentials } from "@aws-sdk/credential-providers";
@@ -296,6 +297,14 @@ export interface AwsReconcilerService {
       readonly beforeMutation?: () => Promise<void>;
     }>,
   ) => Effect.Effect<void, ReconcileError | StsAssumeRoleError>;
+
+  /**
+   * Stores `value` as the new current version of one of the environment's secrets (the IAP's data-plane token,
+   * `easier/<env>/dataplane-token`). Write-only: the role can't read the secret back.
+   */
+  readonly putEnvironmentSecretValue: (
+    input: WithEnv<{ readonly secretId: string; readonly value: string }>,
+  ) => Effect.Effect<{ readonly versionId: string }, ReconcileError | StsAssumeRoleError>;
 }
 
 export class AwsReconciler extends Context.Tag("@easier/AwsReconciler")<
@@ -367,6 +376,7 @@ interface EnvClients {
   readonly iam: IAMClient;
   readonly logs: CloudWatchLogsClient;
   readonly s3: S3Client;
+  readonly secrets: SecretsManagerClient;
 }
 
 const envClientCache = new Map<string, EnvClients>();
@@ -401,6 +411,7 @@ function envClients(env: EnvironmentCredentials): EnvClients {
       iam: new IAMClient(config),
       logs: new CloudWatchLogsClient(config),
       s3: new S3Client(config),
+      secrets: new SecretsManagerClient(config),
     };
     envClientCache.set(key, clients);
   }
@@ -912,6 +923,15 @@ export const AwsReconcilerLive = Layer.succeed(AwsReconciler, {
   listAppEcsTasks: (input) => awsCall(input.serviceName, () => listServiceTasksWith(envClients(input.env).ecs, input)),
   describeEcsTasks: (input) => awsCall(input.cluster, () => describeTasksWith(envClients(input.env).ecs, input)),
   stopAppEcsTask: (input) => awsCall(input.taskArn, () => stopTaskWith(envClients(input.env).ecs, input)),
+
+  // AWS errors name the secret, never the value.
+  putEnvironmentSecretValue: (input) =>
+    awsCall(input.secretId, async () => {
+      const res = await envClients(input.env).secrets.send(
+        new PutSecretValueCommand({ SecretId: input.secretId, SecretString: input.value }),
+      );
+      return { versionId: res.VersionId ?? "" };
+    }),
 });
 
 export const AwsReconcilerStubLive = Layer.succeed(AwsReconciler, {
@@ -970,4 +990,5 @@ export const AwsReconcilerStubLive = Layer.succeed(AwsReconciler, {
   listAppEcsTasks: () => Effect.succeed([]),
   describeEcsTasks: (input) => Effect.succeed({ tasks: [], missing: [...input.taskArns] }),
   stopAppEcsTask: () => Effect.void,
+  putEnvironmentSecretValue: () => Effect.succeed({ versionId: "stub-version" }),
 });

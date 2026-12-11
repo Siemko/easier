@@ -7,7 +7,7 @@ import type { AppRecord, ControlPlaneStore, UserRecord } from "../store/index.ts
 import type { AuthResult } from "../store/sessions.ts";
 import { secretsEqual, type TokenKind } from "../store/tokens.ts";
 import { clearSessionCookie, jsonResponse, parseCookies, SESSION_COOKIE, sessionCookie } from "./respond.ts";
-import type { Router } from "./router.ts";
+import type { DataPlaneCaller, Router } from "./router.ts";
 
 const EXPIRED_MESSAGES: Record<TokenKind, string> = {
   session: "Your session expired. Sign in again.",
@@ -22,6 +22,23 @@ function authFailure(result: Extract<AuthResult, { ok: false }>): AuthFailure {
     return { error: "token_expired", message: `${EXPIRED_MESSAGES[result.kind ?? "cli"]}${when}` };
   }
   return { error: "unauthorized", message: "Invalid or revoked credentials. Sign in again." };
+}
+
+/** How often each process repeats the deprecation warning of the shared data-plane token (per environment). */
+const LEGACY_WARNING_INTERVAL_MS = 10 * 60_000;
+
+/**
+ * The shared data-plane token from before per-environment tokens (`EASIER_DATAPLANE_TOKEN`), during the migration:
+ * accepted for exactly one environment, `EASIER_LEGACY_DATAPLANE_ENV` (outside production it defaults to this
+ * deployment's environment). In production without it the token is refused (`envId` null). Read on every call.
+ */
+function legacyDataPlaneToken(): { readonly token: string; readonly envId: string | null } | null {
+  const token = (process.env["EASIER_DATAPLANE_TOKEN"] ?? "").trim();
+  if (!token) return null;
+  const envId = (process.env["EASIER_LEGACY_DATAPLANE_ENV"] ?? "").trim();
+  if (envId) return { token, envId };
+  if (process.env["NODE_ENV"] === "production") return { token, envId: null };
+  return { token, envId: process.env["EASIER_DEFAULT_ENV_ID"] || "local" };
 }
 
 export interface ControlPlaneConfig {
@@ -83,7 +100,12 @@ export interface AppContext {
   authenticate(req: Request): Promise<{ readonly session: Session } | { readonly failure: AuthFailure } | null>;
   /** `authenticate`, for callers that only need the session. */
   resolveSession(req: Request): Promise<Session | null>;
-  verifyDataPlaneBearer(req: Request): boolean;
+  /**
+   * The data-plane caller (an IAP): its environment's token (`edp_…`, by hash), or the deprecated shared token for its
+   * one configured environment. Outside production with no shared token configured, anything passes (development).
+   * Null: refused.
+   */
+  authenticateDataPlane(req: Request): Promise<DataPlaneCaller | null>;
   /**
    * Whether a browser form post comes from our own pages (this API's origin) or an allowed origin: the Origin check of
    * cookie-authenticated API mutations, for the public auth forms.
@@ -109,6 +131,13 @@ export function createAppContext(
       (process.env["NODE_ENV"] === "production" ? "https://api.easier.sh" : "http://localhost:4000")
     ).replace(/\/$/, "");
   const allowedOrigins = new Set([config.webOrigin, "https://easier.sh", "https://www.easier.sh"]);
+  const legacyWarnedAt = new Map<string, number>();
+  const warnLegacy = (key: string, message: string) => {
+    const now = Date.now();
+    if (now - (legacyWarnedAt.get(key) ?? 0) < LEGACY_WARNING_INTERVAL_MS) return;
+    legacyWarnedAt.set(key, now);
+    console.warn(message);
+  };
 
   const authenticate: AppContext["authenticate"] = async (req) => {
     const authHeader = req.headers.get("authorization");
@@ -182,12 +211,32 @@ export function createAppContext(
       return result && "session" in result ? result.session : null;
     },
 
-    verifyDataPlaneBearer(req) {
-      const expected = process.env["EASIER_DATAPLANE_TOKEN"] ?? "";
-      if (!expected) return process.env["NODE_ENV"] !== "production";
+    async authenticateDataPlane(req) {
       const auth = req.headers.get("authorization") ?? "";
-      if (!auth.startsWith("Bearer ")) return false;
-      return secretsEqual(auth.slice("Bearer ".length).trim(), expected);
+      const raw = auth.startsWith("Bearer ") ? auth.slice("Bearer ".length).trim() : "";
+      const legacy = legacyDataPlaneToken();
+      if (raw) {
+        const credential = await store.dataplaneTokens.authenticate(raw);
+        if (credential) return { envId: credential.envId, via: "env_token", label: `token ${credential.prefix}` };
+        if (legacy && secretsEqual(raw, legacy.token)) {
+          if (!legacy.envId) {
+            warnLegacy(
+              "",
+              "[dataplane] refused the shared EASIER_DATAPLANE_TOKEN: EASIER_LEGACY_DATAPLANE_ENV names no environment",
+            );
+            return null;
+          }
+          warnLegacy(
+            legacy.envId,
+            `[dataplane] DEPRECATED: environment ${legacy.envId} authenticated with the shared EASIER_DATAPLANE_TOKEN; ` +
+              `give it its own token (README "Data-plane tokens")`,
+          );
+          return { envId: legacy.envId, via: "legacy_shared_token", label: "the shared token" };
+        }
+      }
+      if (!legacy && process.env["NODE_ENV"] !== "production")
+        return { envId: null, via: "development", label: "development" };
+      return null;
     },
 
     isTrustedFormOrigin(req) {

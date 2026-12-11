@@ -338,6 +338,111 @@ parameters of the ops stack.
 
 The smoke token is the existing repository secret `EASIER_SMOKE_TOKEN`; the deploy workflow needs no other secret.
 
+### Data-plane tokens
+
+Each environment's IAPs authenticate to the control plane's data-plane API (`/v1/dataplane/environments/<env>/…`:
+the sync stream, activity reports and wakes; and the auth-code exchange `/v1/auth/exchange`) with **that
+environment's own token**, `edp_` + 48 hex characters:
+
+- The control plane looks the bearer up by its SHA-256 (table `dataplane_tokens`: the hash, the display prefix
+  `edp_1a2b3c4d`, who issued it, last use, revocation; never the token) and resolves it to exactly one environment.
+  Every data-plane route refuses another environment's path with 403 `dataplane_env_mismatch`, and the exchange
+  refuses another environment's app (before the single-use code is consumed). Unknown or revoked: 401
+  `unauthorized_dataplane`. A user token is never a data-plane token, nor the other way round.
+- Tokens don't expire. An environment has at most **two** active tokens (current and next), so a rotation needs no
+  downtime. Revoking one closes the environment's IAP streams on every control-plane task, so nothing keeps streaming
+  on a revoked token (the IAPs reconnect and authenticate again).
+- Issuing, writing the secret and revoking are audited (`dataplane_token.issued|secret_written|revoked`, under
+  `env:<env>`, with the operator and reason). Logs name tokens by prefix only.
+
+**Where the token lives.** The data-plane stack creates the secret `easier/<EnvId>/dataplane-token` (environment KMS
+key; output `DataPlaneTokenSecretArn`) with a random placeholder that matches no token. The IAP's task definition
+injects it as `EASIER_DATAPLANE_TOKEN` (ECS `Secrets` / `valueFrom`, resolved at every task start): it is no stack
+parameter and isn't visible in the task definition. IAM:
+
+- the IAP's execution role (`EasierIapExecRole-<env>`): `secretsmanager:GetSecretValue` on that secret, and
+  `kms:Decrypt` on the environment key (as for its other secrets);
+- the environment's `EasierControlPlaneRole-<env>`: `secretsmanager:PutSecretValue` on that secret only, with
+  `kms:GenerateDataKey`/`kms:Decrypt` on the environment key only through Secrets Manager and for that secret
+  (`kms:EncryptionContext:SecretARN`); reading it (`GetSecretValue`) is explicitly denied. The control plane writes the
+  token as that role and keeps only its hash.
+
+Locally the IAP reads a plain `EASIER_DATAPLANE_TOKEN` (or none: a development control plane without
+`EASIER_DATAPLANE_TOKEN` accepts any data-plane call). The IAP logs which kind of token it has (`per-environment
+token edp_1a2b3c4d`), and a refused stream says whether the token is unknown/revoked (401) or another
+environment's (403).
+
+**`scripts/ops/dataplane-token.ts`** manages them. Run it as a one-off task of the control plane's task definition,
+like `hold` in [Maintenance hold](#maintenance-hold-and-restoring-an-apps-data): it has `DATABASE_URL` and the
+environment role (`EASIER_ENV_ROLE_ARN`, `EASIER_ENV_EXTERNAL_ID`; the control-plane stack sets them with
+`DynamicRuntime=lambda`). Its output never contains a token (`--print`, which writes it to stdout instead of the
+secret, is refused in production):
+
+```bash
+bun scripts/ops/dataplane-token.ts --env hosted-dev --list
+bun scripts/ops/dataplane-token.ts --env hosted-dev --rotate --operator you@example.com --reason "quarterly rotation"
+bun scripts/ops/dataplane-token.ts --env hosted-dev --finish --operator you@example.com --reason "IAPs switched"
+bun scripts/ops/dataplane-token.ts --env hosted-dev --revoke edp_1a2b3c4d --operator you@example.com --reason "leaked"
+```
+
+**Rotation** (also the first token of a new environment):
+
+1. `--rotate`: issues the next token (refused while two are active) and writes it to `easier/<env>/dataplane-token`
+   as its new current version. Both tokens work from now on. If the write fails, the new token stays active (harmless
+   while unused); the message says how to check the secret's versions.
+2. Roll the IAPs so new tasks read it: `aws ecs update-service --cluster easier-<env> --service easier-<env>-iap
+   --force-new-deployment`, then `aws ecs wait services-stable` with the same names.
+3. `--list` until the new token shows a use and the old one none for 3 minutes, then `--finish`: revokes all but the
+   newest. It refuses while the new token is unused or the old one was used in the last 3 minutes (an IAP still on
+   it); `--force` overrides both. For a leaked token, rotate and roll, then `--revoke` it at once.
+
+A new environment: create its stack, run `--rotate` (the IAP keeps retrying with 401s until then), then roll the IAP.
+Any IAP task that restarts after step 1 already gets the new token.
+
+**Migration from the shared token (cutover).** Before this, one `DataPlaneToken` parameter on both stacks
+authenticated every IAP for every environment. During the migration the control plane still accepts it, **for its
+own environment only** (`EASIER_LEGACY_DATAPLANE_ENV`, set to `EnvId` while `DataPlaneToken` is non-empty; refused in
+production without it), and logs `[dataplane] DEPRECATED: …` every 10 minutes while it is used. The data-plane stack
+injects the shared token while its `DataPlaneToken` is non-empty and the secret once it is empty. For `hosted-dev`,
+one step at a time:
+
+1. **Control plane.** Deploy it as usual (`gh workflow run deploy.yml -f component=cp -f cp_version=<next>`). CI keeps
+   `DataPlaneToken` (`UsePreviousValue`); the new task definition adds `EASIER_LEGACY_DATAPLANE_ENV=hosted-dev`. The
+   IAP keeps working on the shared token. The migration only adds a table: rolling back is still safe here.
+2. **Data-plane template (admin).** It touches IAM (the two roles above), so CI refuses it: an admin deploys it with
+   the admin service role, keeping every parameter (the template is too large to pass inline):
+
+   ```bash
+   aws cloudformation deploy --profile private --region eu-west-1 --stack-name easier-hosted-dev \
+     --template-file infra/byoc/cloudformation/easier-dataplane.yaml \
+     --s3-bucket easier-cfn-artifacts-378529104742-euw1 --s3-prefix templates/admin \
+     --capabilities CAPABILITY_NAMED_IAM --no-execute-changeset \
+     --role-arn arn:aws:iam::378529104742:role/easier-hosted-dev-cfn-admin
+   ```
+
+   Review the change set (expect: `DataPlaneTokenSecret` added, `IapExecutionRole` and `ControlPlaneRole` modified,
+   the IAP task definition unchanged), then execute it. Until this is done, CI deploys of the IAP are refused.
+3. **Token.** `dataplane-token.ts --env hosted-dev --rotate …` (as above). Nothing uses it yet.
+4. **Switch the IAP (admin, parameter only).** Clear the data-plane stack's `DataPlaneToken`, which replaces the IAP
+   task definition with one reading the secret and rolls the service:
+
+   ```bash
+   AWS_PROFILE=private AWS_REGION=eu-west-1 bun scripts/deploy/cfn-update.ts --stack easier-hosted-dev \
+     --role-arn arn:aws:iam::378529104742:role/easier-hosted-dev-cfn --use-previous-template --set DataPlaneToken=
+   ```
+
+   Verify: `--list` shows the token used; the IAP logs `data-plane credential: per-environment token edp_…`; the
+   `DEPRECATED` warnings stop; an app sign-in through the IAP works; the smoke test passes. To undo, set
+   `DataPlaneToken` back to the shared value (the control-plane task definition still has it).
+5. **Stop accepting the shared token.** The same command for `--stack easier-hosted-dev-cp` with
+   `--set DataPlaneToken=`: the control plane's task definition no longer carries the token or
+   `EASIER_LEGACY_DATAPLANE_ENV`. From now on, don't roll the control plane back below the release of step 1 (an
+   older one only knows the shared token and would refuse every IAP). The manual `.easier-dev/deploy.ts` passes
+   `DataPlaneToken` explicitly: make it pass an empty value, or the next manual deploy brings the shared token back.
+6. **Later.** Remove the `DataPlaneToken` parameters from both templates and the shared-token path from the control
+   plane. Dropping a parameter is a template change for an admin to review (CI simply stops passing it); do it only
+   once both stacks have it empty.
+
 ### Production smoke test
 
 `scripts/smoke.ts` checks production end to end, as the `smoke@smoke.invalid` service account:

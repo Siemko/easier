@@ -62,6 +62,18 @@ export function createRuntimeAws(config: LambdaRuntimeConfig): RuntimeAws {
   };
 }
 
+/**
+ * Writes one of an environment's secrets as its control-plane role (the IAP's data-plane token, see
+ * ops/dataplane-token.ts); resolves to the new version's id.
+ */
+export function createEnvSecretWriter(
+  env: EnvironmentCredentials,
+): (secretId: string, value: string) => Promise<string> {
+  const reconciler = Effect.runSync(AwsReconciler.pipe(Effect.provide(AwsReconcilerLive)));
+  return async (secretId, value) =>
+    (await run(reconciler.putEnvironmentSecretValue({ env, secretId, value }))).versionId;
+}
+
 /** IAM needs a few seconds before ECS can assume a role it just created. */
 const ROLE_PROPAGATION_MS = 10_000;
 

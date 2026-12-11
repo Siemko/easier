@@ -67,7 +67,10 @@ function parseReport(body: unknown): ActivityReport | null {
   };
 }
 
-/** IAP-facing endpoints, authenticated with EASIER_DATAPLANE_TOKEN. */
+/**
+ * IAP-facing endpoints, authenticated with the environment's data-plane token: the router refuses (403) a route's
+ * `:envId` other than the token's; `/v1/auth/exchange` (no `:envId`) checks the app's environment itself.
+ */
 export function registerDataPlaneRoutes(router: AppRouter, { store, sse, containerRuntime }: AppContext): void {
   const now = () => containerRuntime?.now() ?? Date.now();
   const production = () => process.env["NODE_ENV"] === "production";
@@ -88,7 +91,7 @@ export function registerDataPlaneRoutes(router: AppRouter, { store, sse, contain
       if (production()) return jsonResponse({ error: task ? "invalid_iap_task" : "iap_task_required" }, 400);
       if (task) console.warn(`[dataplane] ignoring a malformed X-Easier-Iap-Task: ${task.slice(0, 200)}`);
     } else if (task.split("/")[1] !== `easier-${envId}`) {
-      // The shared token says nothing about the environment: an IAP may only stream (and register) as its own.
+      // Its token is the environment's; the task must be too: an IAP may only stream (and register) as its own.
       console.warn(`[dataplane] refused the stream of ${task}: its cluster isn't easier-${envId}`);
       return jsonResponse({ error: "iap_task_rejected" }, 403);
     } else {
@@ -147,14 +150,22 @@ export function registerDataPlaneRoutes(router: AppRouter, { store, sse, contain
   });
 
   // Backchannel exchange of the one-time code an IAP received on its /__easier/callback.
-  router.post("/v1/auth/exchange", "dataplane", async ({ req }) => {
+  router.post("/v1/auth/exchange", "dataplane", async ({ req, dataplane }) => {
     const body = await readJson<{ code: string; app_id: string }>(req);
     if (typeof body?.code !== "string" || typeof body.app_id !== "string" || !body.code || !body.app_id) {
       return jsonResponse({ error: "invalid_request" }, 400);
     }
+    // Only the app's own environment may redeem its codes; checked before the (single-use) code is consumed.
+    const app = await store.apps.getById(body.app_id);
+    if (app && dataplane.envId !== null && app.env_id !== dataplane.envId) {
+      console.warn(
+        `[dataplane] refused an auth code exchange for app ${app.id} (environment ${app.env_id}): ` +
+          `${dataplane.label} belongs to ${dataplane.envId}`,
+      );
+      return jsonResponse({ error: "dataplane_env_mismatch" }, 403);
+    }
     const user = await store.sessions.consumeAuthCode(body.code, body.app_id);
     if (!user) return jsonResponse({ error: "invalid_or_expired_code" }, 401);
-    const app = await store.apps.getById(body.app_id);
     if (!app) return jsonResponse({ error: "app_not_found" }, 404);
     const role = await store.apps.roleOf(app, user);
     if (!role) return jsonResponse({ error: "access_denied" }, 403);

@@ -38,7 +38,11 @@ Parameters:
     Type: String
     NoEcho: true
     Default: ""
-    Description: Shared bearer token authenticating Data Plane IAPs to the Control Plane.
+    Description: >-
+      DEPRECATED, for the migration to per-environment data-plane tokens only: the shared token IAPs used to
+      authenticate. While set, it is accepted for this stack's EnvId only (with a deprecation warning); every
+      environment's own tokens work regardless. Clear it once the data plane reads its token from its secret (README
+      "Data-plane tokens").
   SmokeTokenSecretArn:
     Type: String
     Default: ""
@@ -170,6 +174,7 @@ Conditions:
   EnableContainerRuntime: !Equals [!Ref ContainerRuntime, "ecs"]
   HasRuntimeShimVersion: !Not [!Equals [!Ref RuntimeShimVersion, ""]]
   HasTaskSecrets: !Or [!Condition HasSmokeToken, !Condition EnableLambdaRuntime]
+  HasLegacyDataPlaneToken: !Not [!Equals [!Ref DataPlaneToken, ""]]
 
 Resources:
   CpLogGroup:
@@ -416,8 +421,17 @@ Resources:
               Value: "false"
             - Name: EASIER_ALLOW_INPROCESS_BUILD
               Value: "false"
-            - Name: EASIER_DATAPLANE_TOKEN
-              Value: !Ref DataPlaneToken
+            # The shared data-plane token during the migration, accepted for this environment only.
+            - !If
+              - HasLegacyDataPlaneToken
+              - Name: EASIER_DATAPLANE_TOKEN
+                Value: !Ref DataPlaneToken
+              - !Ref AWS::NoValue
+            - !If
+              - HasLegacyDataPlaneToken
+              - Name: EASIER_LEGACY_DATAPLANE_ENV
+                Value: !Ref EnvId
+              - !Ref AWS::NoValue
             - Name: AWS_REGION
               Value: !Ref AWS::Region
             - Name: DATABASE_URL

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	gosync "sync"
 	"testing"
 	"time"
@@ -72,6 +73,26 @@ func TestStreamOnceSendsTheTaskARNAndSignalsAcceptedStreams(t *testing.T) {
 	}
 	if calls != 1 {
 		t.Fatalf("OnConnected ran %d times", calls)
+	}
+}
+
+func TestARefusedTokenIsExplainedWithoutBeingLogged(t *testing.T) {
+	const token = "edp_0123456789abcdef0123456789abcdef0123456789abcdef"
+	for _, tc := range []struct {
+		status int
+		want   string
+	}{
+		{http.StatusUnauthorized, "unknown or revoked"},
+		{http.StatusForbidden, "belongs to another"},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(tc.status)
+		}))
+		_, err := streamOnce(context.Background(), srv.URL, "env_1", token, state.NewStore(), Options{})
+		srv.Close()
+		if err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), "edp_") {
+			t.Fatalf("status %d: err = %v", tc.status, err)
+		}
 	}
 }
 

@@ -2,9 +2,21 @@
  * How a route authenticates its caller:
  * - `public`: no credentials required (the handler may still check its own, e.g. webhook signatures)
  * - `session`: a user session (bearer token or cookie); cookie-authenticated mutations must pass the Origin check
- * - `dataplane`: the shared data-plane bearer token presented by IAPs
+ * - `dataplane`: an environment's data-plane token presented by its IAPs. It resolves to exactly one environment: a
+ *   route with an `:envId` parameter is refused (403) for any other, and routes without one check the environment of
+ *   what they touch themselves (`RouteContext.dataplane.envId`)
  */
 export type AuthMode = "public" | "session" | "dataplane";
+
+/** The authenticated caller of a `dataplane` route. */
+export interface DataPlaneCaller {
+  /** The one environment the caller may act for; null only in local development without any data-plane token. */
+  readonly envId: string | null;
+  /** How it authenticated: its environment's token, the deprecated shared token, or nothing (development). */
+  readonly via: "env_token" | "legacy_shared_token" | "development";
+  /** For logs: the token's display prefix (`edp_…`), or how it authenticated. Never the token. */
+  readonly label: string;
+}
 
 export type Method = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 
@@ -14,6 +26,7 @@ export interface RouteContext<S, A extends AuthMode = AuthMode> {
   /** Decoded `:name` path segments. */
   readonly params: Readonly<Record<string, string>>;
   readonly session: A extends "session" ? S : null;
+  readonly dataplane: A extends "dataplane" ? DataPlaneCaller : null;
 }
 
 export type RouteHandler<S, A extends AuthMode> = (ctx: RouteContext<S, A>) => Response | Promise<Response>;

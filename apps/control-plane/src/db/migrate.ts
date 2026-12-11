@@ -416,6 +416,22 @@ export async function migrate(db: DbAdapter, options: { readonly defaultEnvId: s
   await ensureColumn(db, "tokens", "service_generation", "BIGINT NOT NULL DEFAULT 0");
   // Tokens and auth codes hashed at rest, with a kind, an expiry and the session version they belong to.
   await migrateTokens(db);
+  // Per-environment data-plane tokens (the IAPs' credentials, see store/dataplane-tokens.ts): hashed, at most two
+  // active per environment (current and next, for rotation without downtime).
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS dataplane_tokens (
+      token_hash TEXT PRIMARY KEY,
+      token_prefix TEXT NOT NULL,
+      env_id TEXT NOT NULL,
+      created_by TEXT NOT NULL,
+      created_at BIGINT NOT NULL,
+      last_used_at BIGINT NOT NULL DEFAULT 0,
+      revoked_at BIGINT NOT NULL DEFAULT 0,
+      revoked_by TEXT NOT NULL DEFAULT '',
+      revoke_reason TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX IF NOT EXISTS dataplane_tokens_env_idx ON dataplane_tokens (env_id);
+  `);
   await ensureColumn(db, "apps", "env_schema_json", "TEXT");
   await ensureColumn(db, "apps", "env_config_json", "TEXT NOT NULL DEFAULT '{}'");
   await ensureColumn(db, "apps", "env_keys_set_json", "TEXT NOT NULL DEFAULT '[]'");

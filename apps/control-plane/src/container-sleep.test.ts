@@ -454,10 +454,15 @@ for (const engine of ["sqlite", "postgres"] as const)
       const h = await harness();
       expect((await stream(h, null)).status).toBe(200);
       const off = await harness({ sleep: "disabled" });
-      const saved = { env: process.env["NODE_ENV"], token: process.env["EASIER_DATAPLANE_TOKEN"] };
+      const saved = {
+        env: process.env["NODE_ENV"],
+        token: process.env["EASIER_DATAPLANE_TOKEN"],
+        legacyEnv: process.env["EASIER_LEGACY_DATAPLANE_ENV"],
+      };
       const token = "t".repeat(40);
       process.env["NODE_ENV"] = "production";
       process.env["EASIER_DATAPLANE_TOKEN"] = token;
+      process.env["EASIER_LEGACY_DATAPLANE_ENV"] = "test-env";
       try {
         const auth = { Authorization: `Bearer ${token}` };
         expect(await stream(h, null, "test-env", auth)).toMatchObject({ status: 400, error: "iap_task_required" });
@@ -468,11 +473,16 @@ for (const engine of ["sqlite", "postgres"] as const)
         // contract, so an IAP without the header (a rolled-back image) still gets its routes.
         expect((await stream(off, null, "test-env", auth)).status).toBe(200);
         expect((await stream(off, "iap-1", "test-env", auth)).status).toBe(200);
-        expect((await stream(off, ARN(15), "wrong-env", auth)).status).toBe(200);
+        // The token is test-env's: another environment's stream is refused before any task check.
+        expect(await stream(off, ARN(15), "wrong-env", auth)).toMatchObject({
+          status: 403,
+          error: "dataplane_env_mismatch",
+        });
       } finally {
         for (const [key, value] of [
           ["NODE_ENV", saved.env],
           ["EASIER_DATAPLANE_TOKEN", saved.token],
+          ["EASIER_LEGACY_DATAPLANE_ENV", saved.legacyEnv],
         ] as const) {
           if (value === undefined) delete process.env[key];
           else process.env[key] = value;

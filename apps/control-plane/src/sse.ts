@@ -17,6 +17,19 @@ export async function appendOutboxEvent(q: DbQueries, event: IapSyncEvent, envId
   );
 }
 
+/**
+ * Has every control-plane process close the env's IAP streams (inside a transaction: iff it commits). The IAPs
+ * reconnect, authenticating again: used when one of the env's data-plane tokens is revoked.
+ */
+export async function appendResyncMarker(q: DbQueries, envId: string): Promise<void> {
+  await q.run(
+    "INSERT INTO iap_events (env_id, event_json, created_at) VALUES (?, ?, ?)",
+    envId,
+    JSON.stringify({ type: RESYNC_EVENT, reason: "a data-plane token was revoked" }),
+    Date.now(),
+  );
+}
+
 export interface OutboxRow {
   readonly seq: number;
   readonly env_id: string;
@@ -490,7 +503,11 @@ export class IapSseHub {
       return;
     }
     if ((event as { type: string }).type === RESYNC_EVENT) {
-      this.resyncLocal((sub) => sub.envId === row.env_id, "a publish failed on some control-plane process");
+      const reason = (event as { reason?: unknown }).reason;
+      this.resyncLocal(
+        (sub) => sub.envId === row.env_id,
+        typeof reason === "string" ? reason : "a publish failed on some control-plane process",
+      );
       return;
     }
     for (const sub of this.subscribers) {

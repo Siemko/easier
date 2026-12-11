@@ -39,6 +39,14 @@ export function newToken(): string {
   return `eas_${randomBytes(24).toString("hex")}`;
 }
 
+/**
+ * A new data-plane token (one environment's IAP credential): `edp_` + 48 hex characters (192 bits). Its own prefix,
+ * so it can't be mistaken for a user token (and secret scanners can tell them apart); same display prefix length.
+ */
+export function newDataPlaneToken(): string {
+  return `edp_${randomBytes(24).toString("hex")}`;
+}
+
 /** What is stored for a token (or one-time code): its SHA-256, hex. The raw value never reaches the database. */
 export function hashSecret(raw: string): string {
   return createHash("sha256").update(raw).digest("hex");

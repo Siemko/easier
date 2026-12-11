@@ -10,6 +10,7 @@ import { Builds } from "./builds.ts";
 import { Connectors } from "./connectors.ts";
 import { ContainerServices } from "./container-services.ts";
 import { DataPlane } from "./dataplane.ts";
+import { DataPlaneTokens } from "./dataplane-tokens.ts";
 import { FsControlDocuments, S3ControlDocuments, type ControlDocuments, type S3Sender } from "./documents.ts";
 import { Environments } from "./environments.ts";
 import { IapActivity } from "./iap-activity.ts";
@@ -88,6 +89,7 @@ export class ControlPlaneStore {
   readonly environments: Environments;
   readonly integrations: IntegrationRequests;
   readonly dataplane: DataPlane;
+  readonly dataplaneTokens: DataPlaneTokens;
   readonly iapActivity: IapActivity;
   readonly documents: ControlDocuments;
 
@@ -137,6 +139,7 @@ export class ControlPlaneStore {
     this.environments = new Environments(db);
     this.integrations = new IntegrationRequests(db);
     this.dataplane = new DataPlane(db, this.apps, this.connectors);
+    this.dataplaneTokens = new DataPlaneTokens(db, this.audit);
     this.iapActivity = new IapActivity(db);
   }
 }

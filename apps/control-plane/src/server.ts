@@ -7,7 +7,7 @@ import {
   type Session,
 } from "./http/context.ts";
 import { jsonResponse, withCors } from "./http/respond.ts";
-import { Router } from "./http/router.ts";
+import { type DataPlaneCaller, Router } from "./http/router.ts";
 import { registerAppDataRoutes } from "./routes/app-data.ts";
 import { registerAppRoutes } from "./routes/apps.ts";
 import { registerAuthRoutes } from "./routes/auth.ts";
@@ -66,13 +66,22 @@ export function createControlPlaneHandler(
     if (match.kind === "method_not_allowed") {
       return jsonResponse({ error: "method_not_allowed" }, 405, { Allow: match.allow.join(", ") });
     }
-    const {
-      route: { auth, handler },
-      params,
-    } = match;
+    const { route, params } = match;
+    const { auth, handler } = route;
 
-    if (auth === "dataplane" && !ctx.verifyDataPlaneBearer(req)) {
-      return jsonResponse({ error: "unauthorized_dataplane" }, 401);
+    let dataplane: DataPlaneCaller | null = null;
+    if (auth === "dataplane") {
+      dataplane = await ctx.authenticateDataPlane(req);
+      if (!dataplane) return jsonResponse({ error: "unauthorized_dataplane" }, 401);
+      // A token acts for its own environment only.
+      const envId = params["envId"];
+      if (envId !== undefined && dataplane.envId !== null && envId !== dataplane.envId) {
+        console.warn(
+          `[dataplane] refused ${req.method} ${route.pattern} for environment ${JSON.stringify(envId.slice(0, 64))}: ` +
+            `${dataplane.label} belongs to ${dataplane.envId}`,
+        );
+        return jsonResponse({ error: "dataplane_env_mismatch" }, 403);
+      }
     }
     let session: Session | null = null;
     if (auth === "session") {
@@ -88,7 +97,7 @@ export function createControlPlaneHandler(
         return jsonResponse({ error: "csrf_origin_mismatch" }, 403);
       }
     }
-    const res = await handler({ req, url, params, session });
+    const res = await handler({ req, url, params, session, dataplane });
     // A renewed cookie session slides the cookie too, unless the handler set (or cleared) it itself.
     if (session?.refreshCookie && !res.headers.has("set-cookie")) {
       const headers = new Headers(res.headers);

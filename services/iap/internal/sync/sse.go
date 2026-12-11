@@ -81,6 +81,18 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 	}
 }
 
+// statusError explains a refused stream: the data-plane token's problems are the operator's to fix.
+func statusError(code int) error {
+	switch code {
+	case http.StatusUnauthorized:
+		return fmt.Errorf("unexpected status %d: the control plane refused EASIER_DATAPLANE_TOKEN (unknown or revoked)", code)
+	case http.StatusForbidden:
+		return fmt.Errorf("unexpected status %d: refused for this environment (EASIER_DATAPLANE_TOKEN belongs to another, or the task isn't this environment's IAP)", code)
+	default:
+		return fmt.Errorf("unexpected status %d", code)
+	}
+}
+
 // streamOnce consumes one SSE connection. connected reports whether the
 // control plane accepted the stream (HTTP 200), regardless of how it ended.
 func streamOnce(ctx context.Context, controlPlaneURL, envID, bearerToken string, store *state.Store, opts Options) (connected bool, err error) {
@@ -104,7 +116,7 @@ func streamOnce(ctx context.Context, controlPlaneURL, envID, bearerToken string,
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return false, fmt.Errorf("unexpected status %d", resp.StatusCode)
+		return false, statusError(resp.StatusCode)
 	}
 	log.Printf("[iap-sse] connected to %s", endpoint)
 	if opts.OnConnected != nil {

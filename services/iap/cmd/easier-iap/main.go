@@ -71,7 +71,11 @@ func main() {
 	port := envOr("IAP_PORT", "8080")
 	cpURL := envOr("CONTROL_PLANE_URL", "http://localhost:4000")
 	envID := envOr("EASIER_ENV_ID", "local")
-	dpToken := os.Getenv("EASIER_DATAPLANE_TOKEN")
+	dpToken, dpTokenKind, err := loadDataPlaneToken(os.Getenv, devMode, cpURL)
+	if err != nil {
+		log.Fatalf("FATAL: %v", err)
+	}
+	log.Printf("easier-iap data-plane credential: %s", dpTokenKind)
 
 	masterSecret := requireSecret("EASIER_IAP_MASTER_SECRET", "dev-local-master-secret-change-in-prod", devMode)
 	cronSecret := requireSecret("EASIER_CRON_SECRET", "dev-local-cron-secret", devMode)
@@ -82,9 +86,6 @@ func main() {
 	allowLocalRuntime := os.Getenv("EASIER_LOCAL_RUNTIME") == "true"
 	if !devMode && allowLocalRuntime {
 		log.Fatalf("FATAL: EASIER_LOCAL_RUNTIME=true is forbidden when EASIER_DEV_MODE!=true")
-	}
-	if !devMode && cpURL != "" && cpURL != "none" && strings.TrimSpace(dpToken) == "" {
-		log.Fatalf("FATAL: EASIER_DATAPLANE_TOKEN must be set in production")
 	}
 
 	storageDir := os.Getenv("EASIER_STORAGE_DIR")
