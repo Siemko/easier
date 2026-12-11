@@ -52,7 +52,9 @@ interface FakeTask {
 interface FakeDeployment {
   id: string;
   taskDefinition: string;
-  status: "PRIMARY" | "ACTIVE";
+  status: "PRIMARY" | "ACTIVE" | "DRAINING";
+  /** Rounds left until a DRAINING deployment is gone. */
+  drainingRounds?: number;
   rolloutState: string;
   reason: string;
   createdAt: number;
@@ -117,6 +119,13 @@ export class FakeEcs implements ContainerAws {
   deploymentsCreated = 0;
   /** Pending tasks ECS stopped before they ran (replaced by a newer deployment, or scaled in). */
   readonly abortedPending: string[] = [];
+  /**
+   * Older deployments stay listed while the PRIMARY is at desired 0 (as seen on ECS, where they lingered for at least
+   * 40 s); by default they go once the desired-0 PRIMARY completed.
+   */
+  lingerOlderDeployments = false;
+  /** As on ECS: a finished older deployment is DRAINING for this many rounds before it goes (0: it goes at once). */
+  drainRounds = 0;
   /**
    * Deployments stay IN_PROGRESS once their task is healthy (on ECS, COMPLETED came 1.5–3 minutes after the task was
    * HEALTHY in the canaries), until this is cleared.
@@ -257,6 +266,14 @@ export class FakeEcs implements ContainerAws {
       this.deploymentsCreated++;
     } else if (input.desiredCount !== undefined && svc.deployment.rolloutState === "COMPLETED") {
       svc.deployment.rolloutState = "IN_PROGRESS";
+    }
+    if (!newDeployment && scaleUp) {
+      // Observed on ECS (production canary, December 2026, wakes): scaling up while an older deployment of the same
+      // task definition is still listed makes that one launch the task (a stray), which ECS then replaces.
+      const twin = svc.deployments
+        .slice(1)
+        .find((d) => d.status === "ACTIVE" && d.taskDefinition === svc.taskDefinition);
+      if (twin) twin.strays = svc.desiredCount;
     }
   }
 
@@ -480,9 +497,11 @@ export class FakeEcs implements ContainerAws {
           this.addTask(name, { taskDefinitionArn: d.taskDefinition, startedBy: d.id }).fresh = true;
         }
       }
-      // Pending tasks start (or fail) according to their revision's behaviour.
+      // Pending tasks start (or fail) according to their revision's behaviour. An older deployment's pending task
+      // doesn't: the PRIMARY replaces it first (on ECS the strays never pulled their image).
       for (const t of tasks) {
         if (t.lastStatus !== "PENDING" || t.fresh || t.desiredStatus !== "RUNNING") continue;
+        if (t.startedBy !== primary.id && svc.deployments.some((d) => d.id === t.startedBy)) continue;
         const behaviour = this.behaviourOf(t.taskDefinitionArn);
         if (behaviour === "healthy" || behaviour === "unhealthy" || behaviour === "health-check-failure") {
           t.lastStatus = "RUNNING";
@@ -554,7 +573,8 @@ export class FakeEcs implements ContainerAws {
       const running = tasks.filter((t) => t.desiredStatus === "RUNNING");
       if (
         primary.rolloutState === "IN_PROGRESS" &&
-        !this.holdRollout &&
+        // Held only once it has tasks: a desired-0 deployment completes at once.
+        !(this.holdRollout && svc.desiredCount > 0) &&
         running.length === svc.desiredCount &&
         running.every(
           (t) => t.lastStatus === "RUNNING" && t.healthStatus === "HEALTHY" && t.startedBy === primary.id,
@@ -566,9 +586,14 @@ export class FakeEcs implements ContainerAws {
       }
       for (const t of tasks) if (t.lastStatus === "RUNNING" && t.healthStatus === "HEALTHY") t.healthyRounds++;
       // Older deployments go once the PRIMARY completed and nothing of theirs is left.
-      if (primary.rolloutState === "COMPLETED") {
+      if (primary.rolloutState === "COMPLETED" && !(this.lingerOlderDeployments && svc.desiredCount === 0)) {
         for (const d of svc.deployments.slice(1)) {
           if (!d.strays && tasks.every((t) => t.startedBy !== d.id || t.lastStatus === "STOPPED")) {
+            if (this.drainRounds && d.status === "ACTIVE") {
+              d.status = "DRAINING";
+              d.drainingRounds = this.drainRounds;
+            }
+            if (d.status === "DRAINING" && d.drainingRounds && d.drainingRounds-- > 0) continue;
             svc.deployments.splice(svc.deployments.indexOf(d), 1);
           }
         }
@@ -698,14 +723,20 @@ export async function containerHarness(options: HarnessOptions) {
   const logs: string[] = [];
   /** Another control-plane task on the same database (e.g. after a configuration change: other sleep settings). */
   const newRuntime = (overrides: Partial<typeof settings> = {}) =>
-    new ContainerRuntime(store, sse, ecs, { ...settings, ...overrides }, {
-      now: () => clock.now,
-      stopBuilds: (ids) => lambda.stopBuildsById(ids),
-      log: (line) => logs.push(line),
-      fastPollLimit: options.fastPollLimit,
-      random: options.random,
-      beforeSleepWrites: options.beforeSleepWrites,
-    });
+    new ContainerRuntime(
+      store,
+      sse,
+      ecs,
+      { ...settings, ...overrides },
+      {
+        now: () => clock.now,
+        stopBuilds: (ids) => lambda.stopBuildsById(ids),
+        log: (line) => logs.push(line),
+        fastPollLimit: options.fastPollLimit,
+        random: options.random,
+        beforeSleepWrites: options.beforeSleepWrites,
+      },
+    );
   const runtime = newRuntime();
 
   const saved = {

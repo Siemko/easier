@@ -487,9 +487,13 @@ checks once, or exits twice, while starting fails the deploy.
   desired 0, marked in the database before it is sent (if its outcome is lost, the app goes back through confirmed
   STOPPED instead of being started again blind), then a desired-count-only scale of that deployment to 1 once every
   task of other deployments is down (STOPPED or DEPROVISIONING, whatever ECS's desired status for it; StopTask after
-  5 minutes). Such a task appearing after the scale-up sends the start back through confirmed STOPPED. (Scaling up in the same call makes ECS launch a task from the previous deployment too and then
-  replace it.) Only the deployment's own tasks count for fast-fail: the first stop for failed health checks fails the
-  start, as does a second crash or any image pull / EFS setup error. The service counts as changed behind the control
+  5 minutes), and once no older deployment is ACTIVE (up to 2 minutes, then anyway: a scale-up next to one makes ECS
+  launch the task from that deployment, as every wake did in the cp-v0.1.31 canary). After the scale-up, a task of
+  another deployment that ECS is replacing, or that an older deployment launched and that doesn't run yet, is waited
+  out for up to 90 s (should it overlap with ours, the writer lock keeps a single writer); one that runs, or is still
+  meant to run after that, sends the start back through confirmed STOPPED. Only the deployment's own tasks count for
+  fast-fail: the first stop for failed health checks fails the start, as does a second crash or any image pull / EFS
+  setup error. The service counts as changed behind the control
   plane's back only when seen on two passes in a row. AWS rejecting the start (a 4xx, throttling included) is reported and retried with backoff, and fails
   the start after 5 attempts; every start attempt is bounded by 10 minutes, round trips through stopping included.
   A start completes once the deployment's only task is RUNNING and HEALTHY and Cloud Map answers it as healthy

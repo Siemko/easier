@@ -50,6 +50,10 @@ export interface ContainerServiceRecord {
   readonly start_window_at: number;
   /** 1 once this start scaled its deployment (created at desired 0) to 1. */
   readonly start_scaled: number;
+  /** When this start began waiting for older deployments to leave before its scale-up (0: not waiting). */
+  readonly start_gate_since: number;
+  /** When this start began waiting out another deployment's task that ECS is replacing (0: not waiting). */
+  readonly start_stray_since: number;
   readonly next_op_kind: QueuedOpKind | "";
   readonly next_release_id: string;
   readonly next_env_gen: number;
@@ -153,6 +157,8 @@ const NUMERIC = new Set([
   "start_attempts",
   "start_window_at",
   "start_scaled",
+  "start_gate_since",
+  "start_stray_since",
   "maintenance_hold",
   "lease_until",
   "attempts",

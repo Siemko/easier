@@ -360,8 +360,13 @@ start/stop safety rules are unchanged throughout.
 - **Stop** = desired 0, then confirmed STOPPED (every listed task STOPPED, counts 0); StopTask after 5 minutes. The
   task stops gracefully: SIGTERM to the app, the sidecar serving until the app exits, `stopTimeout` 30 s.
 - **Drift**: steady re-applies through STOPPED; while starting, read-lag mismatches act after two passes, and a
-  foreign task that is not down blocks the scale-up (after it: back through STOPPED); while idle, a stale write is
-  undone (checks back off 1 → 10 minutes, deleted apps included).
+  foreign task that is not down blocks the scale-up; while idle, a stale write is undone (checks back off
+  1 → 10 minutes, deleted apps included).
+- **Strays** (§6.8, wake loop): the scale-up also waits, up to 2 minutes, for older ACTIVE deployments to drain.
+  After it, a foreign task ECS is replacing (desired STOPPED), or one an older deployment launched that doesn't run
+  yet, is waited out for up to 90 s; still meant to run after that: back through STOPPED; still stopping: StopTask.
+  A foreign task that runs and isn't being replaced is drift, as before. Residual: should a stray overlap with ours,
+  the writer lock keeps a single writer (ours waits for it, acquire timeout 120 s).
 - **Capacity**: reserved atomically before a start (`runtime_capacity` row lock); released at idle after confirmed
   STOPPED and a 2-minute grace; kept under a maintenance hold.
 
@@ -638,6 +643,23 @@ A stray from an older deployment adds ~45 s. Gate for enabling sleep: canary p50
 "healthy in Cloud Map" at +106 s. The task appeared as PROVISIONING at +42 s again (t0: the PRIMARY deployment seen
 at desired 1), so ECS's reaction to the scale-up is now the largest single step; the 4b.2 canary logs it per start.
 
+**Wake loop** (canary of cp-v0.1.31, `easier-smoke`, 00:43–00:49Z; CloudTrail, service events, DescribeTasks):
+- A wake reuses the serving revision: a forced deployment of :17 at desired 0, then the scale to 1 at once. The
+  predecessor (the deployment scaled to 0 at sleep) had just turned ACTIVE.
+- Every scale-up went to the predecessor: ECS gave the ACTIVE deployment desired 1 / pending 1, ours stayed at 0/0/0.
+  Its task (same :17, `startedBy` the predecessor) appeared ~10 s after the scale-up and never pulled its image.
+- The CP saw it on two passes (desired RUNNING, PENDING) and went back through stopping. Each stray stopped 1–3 s
+  after that `desired=0`, so this canary shows no replacement by ECS itself (cp-v0.1.26's stray, another revision,
+  was replaced in 9 s).
+- Each retry's deployment made the previous one ACTIVE, which strayed again: 7 attempts in 6 minutes, until the
+  app was moved back to static.
+- Strays came only from the ACTIVE predecessor, never from a DRAINING one. A predecessor turned DRAINING 5–10 s
+  after its last task stopped; DRAINING deployments were gone within ~42 s.
+
+Fix: the scale-up waits for older ACTIVE deployments to drain (bounded at 2 minutes, logged with how long it took;
+then it scales anyway), and a stray that still appears is waited out (bounded at 90 s, §6.1) instead of sending the
+start back through stopping.
+
 No request waits for the wake (§6.7): API clients retry after `Retry-After`, and browsers watch the Starting page.
 
 **Follow-ups**, only if the canary shows they dominate:
@@ -821,7 +843,7 @@ really sleep. The others behave as in shadow, so the smoke account goes first.
 2. `always_on`: owner only, through the API.
 3. Webhook senders that don't retry: documented, with `always_on` recommended; no body queuing.
 4. Cancelled-sleep back-off: moot (no handshake; a failed confirmation simply starts over).
-5. Scale-up after older deployments go INACTIVE: no experiment; the canary logs their ACTIVE → INACTIVE timing.
+5. Scale-up after older deployments drain: done after the wake loop (§6.8); the CP logs how long each wait took.
 6. Dialling the task's IP directly: only if Cloud Map's lag dominates in the canary.
 
 ## 7. IAM

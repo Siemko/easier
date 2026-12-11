@@ -297,6 +297,14 @@ const RESERVATION_GRACE_MS = 2 * MINUTE;
 const PORT_HINT = "the app must listen on $PORT (8080)";
 /** A sleep op stops the task this long after the `asleep` route went out, so the IAPs have it first (§6.5). */
 export const SLEEP_ROUTE_GRACE_MS = 5_000;
+/**
+ * Before scaling its deployment to 1, a start waits this long at most for older ACTIVE deployments to drain: a
+ * scale-up next to one makes ECS launch the task from that deployment (a stray; on every wake in the canary of
+ * cp-v0.1.31). Then it scales anyway.
+ */
+export const DEPLOYMENT_SETTLE_WAIT_MS = 120_000;
+/** After the scale-up, a task of another deployment that ECS is replacing (a stray) is waited out this long at most. */
+export const STRAY_WAIT_MS = 90_000;
 const WAKE_COOLDOWN_MS = 5 * MINUTE;
 const MAX_WAKE_COOLDOWN_MS = 30 * MINUTE;
 
@@ -1415,6 +1423,8 @@ export class ContainerRuntime {
           start_requested_at: 0,
           start_drift_seen: 0,
           start_scaled: 0,
+          start_gate_since: 0,
+          start_stray_since: 0,
           start_window_at: row.start_window_at || this.now(),
           start_attempts: row.start_window_at ? row.start_attempts : 0,
           retry_at: 0,
@@ -1478,6 +1488,8 @@ export class ContainerRuntime {
           start_requested_at: 0,
           start_drift_seen: 0,
           start_scaled: 0,
+          start_gate_since: 0,
+          start_stray_since: 0,
           retry_at: 0,
         },
         { reason },
@@ -1532,6 +1544,18 @@ export class ContainerRuntime {
     const foreignUp = tasks.filter(
       (t) => t.startedBy !== row.deployment_id && t.lastStatus !== "STOPPED" && t.lastStatus !== "DEPROVISIONING",
     );
+    // Strays: after our scale-up, while ours is the PRIMARY deployment, tasks of another deployment that ECS is
+    // replacing (desired STOPPED), or that an older deployment of this service just launched and that don't run yet
+    // (ECS launches one when scaling up next to an ACTIVE older deployment, then stops it as pending ~7-10 s later).
+    // They're waited out (bounded, below). A foreign task that runs and isn't being replaced stays drift.
+    const olderIds = new Set(svc.deployments.filter((d) => d.id !== row.deployment_id).map((d) => d.id));
+    const strays =
+      row.start_scaled && primary?.id === row.deployment_id
+        ? foreignUp.filter(
+            (t) => t.desiredStatus === "STOPPED" || (olderIds.has(t.startedBy) && t.lastStatus !== "RUNNING"),
+          )
+        : [];
+    const persistent = foreignUp.filter((t) => !strays.includes(t));
     const driftReason =
       svc.taskDefinition !== target
         ? `the service runs ${svc.taskDefinition.split("/").pop()}`
@@ -1541,7 +1565,7 @@ export class ContainerRuntime {
             ? `desired count ${svc.desiredCount}`
             : svc.desiredCount > 1
               ? `desired count ${svc.desiredCount}`
-              : foreignUp.some((t) => t.desiredStatus === "RUNNING")
+              : persistent.some((t) => t.desiredStatus === "RUNNING")
                 ? "a task of another deployment is meant to run"
                 : "";
     if (driftReason) {
@@ -1555,13 +1579,42 @@ export class ContainerRuntime {
       return false;
     }
     if (row.start_drift_seen) await this.transition(lease, row, { start_drift_seen: 0 });
-    // Ours runs (or may), and another deployment's task is not down: they could both write. Not read lag (the task is
-    // listed): straight back through confirmed STOPPED.
-    if (row.start_scaled && foreignUp.length > 0) {
-      const t = foreignUp[0]!;
+    // Ours runs (or may), and another deployment's task is not down nor being replaced: they could both write. Not
+    // read lag (the task is listed): straight back through confirmed STOPPED.
+    if (row.start_scaled && persistent.length > 0) {
+      const t = persistent[0]!;
       await backToStopping(`task ${taskId(t.taskArn)} of another deployment is ${t.lastStatus} while ours starts`);
       return true;
     }
+    // A stray is waited out, up to STRAY_WAIT_MS: ECS replaces it on its own, and starts ours only once it's gone
+    // (maximum 100%). Should one still overlap with ours, the writer lock keeps a single writer (ours waits for it).
+    // Still meant to run after the bound: back through confirmed STOPPED. Still stopping: StopTask, and wait on.
+    if (strays.length > 0) {
+      const since = row.start_stray_since || this.now();
+      const waited = this.now() - since;
+      const t = strays[0]!;
+      const what = `task ${taskId(t.taskArn)} of ${t.startedBy || "another deployment"} (${t.lastStatus}, desired ${t.desiredStatus})`;
+      if (waited > STRAY_WAIT_MS) {
+        const running = strays.find((s) => s.desiredStatus === "RUNNING");
+        if (running) {
+          await backToStopping(
+            `task ${taskId(running.taskArn)} of another deployment is still meant to run after ${STRAY_WAIT_MS / 1000} s`,
+          );
+          return true;
+        }
+        for (const s of strays) await this.stopTask(lease, s.taskArn, "Easier: replaced by the app's new deployment");
+      }
+      this.info(app.id, `waiting out ${what}, which ECS is replacing (${Math.round(waited / 1000)} s)`);
+      if (!row.start_stray_since) {
+        await this.transition(lease, row, {
+          start_stray_since: since,
+          retry_at: this.now() + this.startPollMs(app.id),
+        });
+        return false;
+      }
+      return this.scheduleNext(lease, row, this.startPollMs(app.id));
+    }
+    if (row.start_stray_since) await this.transition(lease, row, { start_stray_since: 0 });
     const ours = tasks.filter((t) => t.startedBy === row.deployment_id);
     const stopped = ours.filter((t) => t.lastStatus === "STOPPED" || t.desiredStatus === "STOPPED");
     const unpullable = stopped.find((t) => PULL_OR_INIT_FAILURE.test(stopReasons(t)));
@@ -1615,6 +1668,36 @@ export class ContainerRuntime {
       if (wait) {
         this.info(app.id, `waiting to scale deployment ${row.deployment_id} to 1: ${wait}`);
         return this.scheduleNext(lease, row, this.startPollMs(app.id));
+      }
+      // An older ACTIVE deployment (even at zero): a scale-up now would make ECS launch a stray from it. Waited for
+      // up to DEPLOYMENT_SETTLE_WAIT_MS, then the scale-up goes ahead (a stray is then waited out, above). DRAINING
+      // ones don't hold it: on ECS strays came only from the ACTIVE predecessor, which turned DRAINING within 10 s of
+      // its last task stopping, while DRAINING lasted up to ~40 s more.
+      const listed = older.filter((d) => d.status === "ACTIVE");
+      const gateSince = row.start_gate_since || this.now();
+      const gated = this.now() - gateSince;
+      if (listed.length > 0 && gated < DEPLOYMENT_SETTLE_WAIT_MS) {
+        this.info(
+          app.id,
+          `waiting to scale deployment ${row.deployment_id} to 1: older deployment(s) ` +
+            `${listed.map((d) => d.id).join(", ")} still ACTIVE (${Math.round(gated / 1000)} s)`,
+        );
+        if (!row.start_gate_since) {
+          await this.transition(lease, row, {
+            start_gate_since: gateSince,
+            retry_at: this.now() + this.startPollMs(app.id),
+          });
+          return false;
+        }
+        return this.scheduleNext(lease, row, this.startPollMs(app.id));
+      }
+      if (row.start_gate_since) {
+        this.info(
+          app.id,
+          listed.length > 0
+            ? `older deployments still ACTIVE after ${Math.round(gated / 1000)} s; scaling anyway`
+            : `older deployments drained after ${Math.round(gated / 1000)} s`,
+        );
       }
       try {
         await this.updateService(

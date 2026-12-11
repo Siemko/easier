@@ -991,4 +991,70 @@ for (const engine of ["sqlite", "postgres"] as const)
       expect([row.state, row.slept_at, row.sleep_mode]).toEqual(["asleep", slept, "enabled"]);
       expect(await h.store.db.all("SELECT 1 FROM container_sleep_shadow WHERE woke_at > 0")).toEqual([]);
     });
+    // Production canary (cp-v0.1.31): every wake looped. Scaling up next to the older deployment of the same task
+    // definition made ECS launch a stray from it; the start went back through stopping; the next deployment's
+    // predecessor strayed again.
+    test("a wake waits for the older deployment to leave before scaling: no stray, one start, no loop", async () => {
+      const h = await harness();
+      await asleep(h);
+      const name = await h.serviceName();
+      const baseline = h.ecs.calls.length;
+      const created = h.ecs.deploymentsCreated;
+      await wake(h);
+      expect((await h.settle()).state).toBe("running");
+      const calls = h.ecs.calls.slice(baseline);
+      expect(h.ecs.deploymentsCreated - created).toBe(1);
+      expect(calls.filter((c) => c === `UpdateService ${name} desired=1`)).toHaveLength(1);
+      expect(calls.filter((c) => c === `UpdateService ${name} desired=0`)).toEqual([]);
+      expect(calls.filter((c) => c.startsWith("Register"))).toEqual([]);
+      expect(h.ecs.abortedPending).toEqual([]);
+    });
+
+    test("with older deployments lingering (as on ECS), a wake scales after the bounded wait and waits out the stray", async () => {
+      const h = await harness();
+      await asleep(h);
+      const name = await h.serviceName();
+      h.ecs.lingerOlderDeployments = true;
+      const baseline = h.ecs.calls.length;
+      const created = h.ecs.deploymentsCreated;
+      await wake(h);
+      expect((await h.settle(h.appId, 60)).state).toBe("running");
+      const calls = h.ecs.calls.slice(baseline);
+      expect(h.ecs.deploymentsCreated - created).toBe(1);
+      expect(calls.filter((c) => c === `UpdateService ${name} desired=1`)).toHaveLength(1);
+      expect(calls.filter((c) => c === `UpdateService ${name} desired=0`)).toEqual([]);
+      // ECS launched the stray (and replaced it); the start waited it out instead of going back through stopping.
+      expect(h.ecs.abortedPending).toHaveLength(1);
+      expect(h.logs.some((l) => l.includes("older deployments still ACTIVE after 12"))).toBe(true);
+      expect(h.logs.some((l) => l.includes("which ECS is replacing"))).toBe(true);
+      expect(h.logs.some((l) => l.includes("back") && l.includes("stopping"))).toBe(false);
+    });
+
+    test("a DRAINING older deployment (as on ECS) doesn't hold a wake's scale-up", async () => {
+      const h = await harness();
+      await asleep(h);
+      const name = await h.serviceName();
+      h.ecs.drainRounds = 20;
+      const baseline = h.ecs.calls.length;
+      const logged = h.logs.length;
+      await wake(h);
+      expect((await h.settle()).state).toBe("running");
+      expect(h.ecs.calls.slice(baseline).filter((c) => c === `UpdateService ${name} desired=1`)).toHaveLength(1);
+      expect(h.ecs.abortedPending).toEqual([]);
+      // One pass while the predecessor is still ACTIVE; scaled as soon as it drains (not when it's gone, 20 rounds on).
+      expect(h.logs.slice(logged).filter((l) => l.includes("still ACTIVE ("))).toHaveLength(1);
+    });
+
+    test("a deploy (a new task definition) with older deployments lingering still starts once", async () => {
+      const h = await harness();
+      await h.deployLive();
+      const name = await h.serviceName();
+      h.ecs.lingerOlderDeployments = true;
+      const baseline = h.ecs.calls.length;
+      const release = await h.deployLive();
+      expect((await h.service()).serving_release_id).toBe(release);
+      const calls = h.ecs.calls.slice(baseline);
+      expect(calls.filter((c) => c.endsWith("force"))).toHaveLength(1);
+      expect(calls.filter((c) => c === `UpdateService ${name} desired=1`)).toHaveLength(1);
+    });
   });

@@ -59,13 +59,16 @@ describe("ContainerRuntime", () => {
     const name = await h.serviceName();
     expect(name).toBe(`easier-test-env-app-${(await h.app()).short_id}`);
     // Revision registered first, service created at 0, then a new deployment of it at desired 0 (nothing was running
-    // to stop), scaled to 1 in the same pass since nothing else runs.
+    // to stop); scaled to 1 once the service's first deployment left (no stray from it), here one ECS round later.
     expect(h.ecs.calls).toEqual([
       `Register arn:aws:ecs:eu-west-1:123456789012:task-definition/${name}:1`,
       `CreateService ${name} desired=0`,
       `UpdateService ${name} td=1 desired=0 force`,
-      `UpdateService ${name} desired=1`,
     ]);
+    h.ecs.advance();
+    h.clock.now += 5_000;
+    await h.reconcile();
+    expect(h.ecs.calls.at(-1)).toBe(`UpdateService ${name} desired=1`);
     const row = await h.service();
     expect(row.phase).toBe("starting");
     const td = (await h.store.containerServices.getTaskDef(row.target_task_def_id))!;
@@ -1264,7 +1267,9 @@ describe("ContainerRuntime", () => {
     expect(h.ecs.calls.slice(baseline)).toContain(`StopTask ${foreign.taskArn.split("/").pop()}`);
     expect(scaled()).toBe(false);
 
+    // Down: the scale-up goes ahead once the service's older deployment left too (one ECS round here).
     foreign.lastStatus = "DEPROVISIONING";
+    h.ecs.advance();
     h.clock.now += 5_000;
     await h.reconcile();
     expect(scaled()).toBe(true);
@@ -1273,12 +1278,24 @@ describe("ContainerRuntime", () => {
     expect((await h.service()).state).toBe("running");
   });
 
-  test("a task of another deployment that is not down after the scale-up sends the start back through STOPPED", async () => {
+  /** Runs passes (and ECS rounds) until the start scaled its deployment to 1. */
+  async function untilScaled(h: Harness) {
+    await untilDeploymentCreated(h);
+    for (let i = 0; i < 5 && !(await h.service()).start_scaled; i++) {
+      h.ecs.advance();
+      h.clock.now += 5_000;
+      await h.reconcile();
+    }
+    expect((await h.service()).start_scaled).toBe(1);
+  }
+
+  // Production canary (December 2026): ECS replaces such tasks on its own; going back through STOPPED looped.
+  test("a task of another deployment that ECS is replacing after the scale-up is waited out (bounded)", async () => {
     const h = await harness();
     await h.deployLive();
     const name = await h.serviceName();
     await built(h);
-    expect((await untilDeploymentCreated(h)).start_scaled).toBe(1);
+    await untilScaled(h);
     const foreign = h.ecs.addTask(name, {
       taskDefinitionArn: [...h.ecs.taskDefs.keys()][0]!,
       startedBy: "ecs-svc/stale",
@@ -1290,23 +1307,60 @@ describe("ContainerRuntime", () => {
     const baseline = h.ecs.calls.length;
     h.clock.now += 5_000;
     await h.reconcile();
-    const row = await h.service();
-    expect([row.phase, row.deployment_id, row.start_scaled]).toEqual(["stopping", "", 0]);
-    expect(h.ecs.calls.slice(baseline)).toEqual([`UpdateService ${name} desired=0`]);
-    expect(h.logs.some((l) => l.includes(`of another deployment is STOPPING while ours starts`))).toBe(true);
+    expect((await h.service()).phase).toBe("starting");
+    expect(h.logs.at(-1)).toContain(`waiting out task ${foreign.taskArn.split("/").pop()} of ecs-svc/stale (STOPPING`);
+    // Past the bound it's still stopping: StopTask, and the start waits on (only a task meant to run goes back).
+    h.clock.now += 91_000;
+    await h.reconcile();
+    expect((await h.service()).phase).toBe("starting");
+    expect(h.ecs.calls.slice(baseline)).toEqual([`StopTask ${foreign.taskArn.split("/").pop()}`]);
     foreign.lastStatus = "STOPPED";
     await h.settle();
     expect((await h.service()).state).toBe("running");
   });
 
-  // Council round 5 (Sonnet): the scale-up is a start call too.
+  test("a task of another deployment that runs (not being replaced) after the scale-up sends the start back through STOPPED", async () => {
+    const h = await harness();
+    await h.deployLive();
+    const name = await h.serviceName();
+    await built(h);
+    await untilScaled(h);
+    const foreign = h.ecs.addTask(name, {
+      taskDefinitionArn: [...h.ecs.taskDefs.keys()][0]!,
+      startedBy: "ecs-svc/stale",
+      lastStatus: "RUNNING",
+      desiredStatus: "RUNNING",
+      stuck: true,
+    });
+    const baseline = h.ecs.calls.length;
+    // Drift, acted on when seen on two passes in a row (one may be ECS's read lag).
+    for (let i = 0; i < 2; i++) {
+      h.clock.now += 5_000;
+      await h.reconcile();
+    }
+    const row = await h.service();
+    expect([row.phase, row.deployment_id, row.start_scaled]).toEqual(["stopping", "", 0]);
+    expect(h.ecs.calls.slice(baseline)[0]).toBe(`UpdateService ${name} desired=0`);
+    expect(h.logs.some((l) => l.includes("drift while starting: a task of another deployment is meant to run"))).toBe(
+      true,
+    );
+    foreign.desiredStatus = "STOPPED";
+    foreign.lastStatus = "STOPPED";
+    await h.settle();
+    expect((await h.service()).state).toBe("running");
+  });
+
   test("a rejected scale-up is reported, retried with backoff, and fails the start after 5 attempts", async () => {
     const h = await harness();
     const release1 = await h.deployLive();
     const name = await h.serviceName();
     const release2 = await built(h);
     h.ecs.rejectScaleUp = 5;
-    let row = await untilDeploymentCreated(h);
+    await untilDeploymentCreated(h);
+    h.ecs.advance();
+    h.clock.now += 5_000;
+    await h.reconcile();
+    let row = await h.service();
     expect([row.phase, row.start_scaled, row.start_attempts]).toEqual(["starting", 0, 1]);
     expect(row.last_error).toBe("Amazon ECS refused to start the app: ThrottlingException: Rate exceeded");
     await h.rounds(12, 60_000);
@@ -1383,7 +1437,7 @@ describe("ContainerRuntime", () => {
     const name = await h.serviceName();
     h.ecs.holdRollout = true;
     await built(h);
-    await h.rounds(2);
+    await untilScaled(h);
     expect((await h.service()).phase).toBe("starting");
     // A task of our own deployment, alongside ours (not foreign, so only the single-task check stands in the way).
     const row = await h.service();
@@ -1503,6 +1557,7 @@ describe("ContainerRuntime", () => {
       await h.reconcile();
       const rows = await Promise.all([h.service(), h.service(second)]);
       if (rows.every((r) => r.start_scaled === 1)) break;
+      h.ecs.advance();
       h.clock.now += 5_000;
     }
     const rows = await Promise.all([h.service(), h.service(second)]);
@@ -1514,6 +1569,7 @@ describe("ContainerRuntime", () => {
     for (let i = 0; i < 10; i++) {
       await jittered.reconcile();
       if ((await jittered.service()).start_scaled) break;
+      jittered.ecs.advance();
       jittered.clock.now += 5_000;
     }
     const delay = (await jittered.service()).retry_at - jittered.clock.now;

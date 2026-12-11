@@ -388,6 +388,10 @@ export async function migrate(db: DbAdapter, options: { readonly defaultEnvId: s
   // The sleep mode (shadow or enabled, per owner) the app's sleep bookkeeping was recorded under: a switch starts the
   // decision over (except for a real sleep). '' predates it: shadow.
   await ensureColumn(db, "container_services", "sleep_mode", "TEXT NOT NULL DEFAULT ''");
+  // When this start began waiting for older deployments to leave the service before its scale-up, and for a task of
+  // another deployment that ECS is replacing after it (both bounded; 0: not waiting).
+  await ensureColumn(db, "container_services", "start_gate_since", "BIGINT NOT NULL DEFAULT 0");
+  await ensureColumn(db, "container_services", "start_stray_since", "BIGINT NOT NULL DEFAULT 0");
   await ensureColumn(db, "iap_members", "wake_version", "INTEGER NOT NULL DEFAULT 0");
   await ensureColumn(db, "apps", "always_on", "INTEGER NOT NULL DEFAULT 0");
   // Anonymous wake budgets (§6.6), shared by every control-plane task: one counter per key and hourly window.
