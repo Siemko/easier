@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -238,6 +238,150 @@ describe("scripts/ops/dataplane-token.ts", () => {
     expect(await tokens.revoke({ envId: "e3", holder: "nobody" }, newer, OPERATOR)).toEqual({
       ok: false,
       error: "lock_lost",
+    });
+  });
+
+  describe("the secret write under the environment's lease (council round 2)", () => {
+    const rotate = () => args("--env", "e5", "--rotate", ...OPS);
+    const steal = (holder = "thief") =>
+      store.db.run(
+        "UPDATE dataplane_token_locks SET holder = ?, locked_until = ? WHERE env_id = 'e5'",
+        holder,
+        Date.now() + 60_000,
+      );
+
+    test("the lease is renewed while a slow write is in flight: no one can revoke or replace meanwhile", async () => {
+      const first = await dataPlaneToken(store, rotate(), { production: true, writeSecret: fakeSecrets().write });
+      expect(first.ok).toBe(true);
+      const [existing] = await store.dataplaneTokens.list("e5");
+      let interleaved: string[] = [];
+      const slow: SecretWriter = async () => {
+        // Well past the 150 ms lease: only the heartbeat keeps it.
+        await Bun.sleep(250);
+        interleaved = await Promise.all(
+          [args("--env", "e5", "--revoke", existing!.token_prefix, ...OPS), rotate()].map(
+            async (action) =>
+              (await dataPlaneToken(store, action, { production: true, writeSecret: fakeSecrets().write })).message,
+          ),
+        );
+        await Bun.sleep(100);
+        return "v-slow";
+      };
+      const result = await dataPlaneToken(store, rotate(), {
+        production: true,
+        writeSecret: slow,
+        leaseMs: 150,
+        heartbeatMs: 30,
+        holder: "slow-writer",
+      });
+      expect(result.ok).toBe(true);
+      expect(interleaved).toHaveLength(2);
+      for (const message of interleaved) expect(message).toContain("in progress (slow-writer;");
+      expect((await store.dataplaneTokens.list("e5")).filter((t) => !t.revoked_at)).toHaveLength(2);
+    });
+
+    test("a write past its deadline is aborted and never sent; the lease outlives it", async () => {
+      let sent = false;
+      let sawAbort = false;
+      const hanging: SecretWriter = async (_id, _value, signal) => {
+        await Promise.race([Bun.sleep(1_000), new Promise((r) => signal.addEventListener("abort", r))]);
+        sawAbort = signal.aborted;
+        if (!signal.aborted) sent = true;
+        return "never";
+      };
+      const started = Date.now();
+      const result = await dataPlaneToken(store, rotate(), {
+        production: true,
+        writeSecret: hanging,
+        writeTimeoutMs: 100,
+      });
+      expect(Date.now() - started).toBeLessThan(900);
+      expect(result.ok).toBe(false);
+      expect(result.message).toContain("timed out after 100 ms");
+      expect(result.message).not.toContain("LEASE LOST");
+      await Bun.sleep(50);
+      expect(sawAbort).toBe(true);
+      expect(sent).toBe(false);
+      const list = await dataPlaneToken(store, args("--env", "e5", "--list"), { production: true });
+      expect(list.message).toContain("(FAILED: it may or may not have landed)");
+    });
+
+    test("a lease lost during the write is reported loudly, and --list shows what the secret should hold", async () => {
+      const error = spyOn(console, "error").mockImplementation(() => undefined);
+      try {
+        let stale = "";
+        let replacement = "";
+        const stolen: SecretWriter = async (_id, value) => {
+          // Database or clock trouble: the lease changed hands; the other operator issued a newer token.
+          await steal();
+          const issued = await store.dataplaneTokens.issue({ envId: "e5", holder: "thief" }, { ...OPERATOR });
+          if (!issued.ok) throw new Error(issued.error);
+          replacement = issued.prefix;
+          stale = value.slice(0, 12);
+          return "v-stale";
+        };
+        const result = await dataPlaneToken(store, rotate(), {
+          production: true,
+          writeSecret: stolen,
+          heartbeatMs: 60_000,
+        });
+        expect(result.ok).toBe(false);
+        expect(result.message).toContain(
+          `LEASE LOST during the write to easier/e5/dataplane-token: it now holds ${stale}`,
+        );
+        expect(result.message).toContain("Do NOT roll the IAPs");
+        expect(error.mock.calls.flat().join("\n")).toContain("LEASE LOST");
+        const list = await dataPlaneToken(store, args("--env", "e5", "--list"), { production: true });
+        expect(list.message).toContain(`The secret easier/e5/dataplane-token should hold ${replacement}`);
+        expect(list.message).toContain(`Last recorded secret write: ${stale}`);
+        expect(list.message).toContain("(LEASE LOST during the write)");
+        expect(list.message).toContain(`WARNING: the secret may not hold ${replacement}`);
+        await store.db.run("DELETE FROM dataplane_token_locks WHERE env_id = 'e5'");
+
+        // Detected by the heartbeat while the write is still pending: the write is aborted before it is sent.
+        let sent = false;
+        const pending: SecretWriter = async (_id, _value, signal) => {
+          await steal("thief-2");
+          await new Promise((r) => signal.addEventListener("abort", r));
+          sent = !signal.aborted;
+          throw signal.reason as Error;
+        };
+        await store.dataplaneTokens.withEnvLock("e5", "cleanup", async (lock) => {
+          const active = (await store.dataplaneTokens.list("e5")).filter((t) => !t.revoked_at);
+          for (const t of active.slice(0, -1)) await store.dataplaneTokens.revoke(lock, t.token_prefix, OPERATOR);
+        });
+        const aborted = await dataPlaneToken(store, rotate(), {
+          production: true,
+          writeSecret: pending,
+          heartbeatMs: 20,
+        });
+        expect(sent).toBe(false);
+        expect(aborted.ok).toBe(false);
+        expect(aborted.message).toContain("LEASE LOST during the write to easier/e5/dataplane-token: it may now hold");
+      } finally {
+        error.mockRestore();
+        await store.db.run("DELETE FROM dataplane_token_locks WHERE env_id = 'e5'");
+      }
+    });
+
+    test("a lease lost before the write: nothing is written", async () => {
+      const tokens = store.dataplaneTokens;
+      const original = tokens.issue.bind(tokens);
+      const spy = spyOn(tokens, "issue").mockImplementation(async (lock, actor, now) => {
+        const issued = await original(lock, actor, now);
+        await steal();
+        return issued;
+      });
+      const secrets = fakeSecrets();
+      try {
+        const result = await dataPlaneToken(store, rotate(), { production: true, writeSecret: secrets.write });
+        expect(result.ok).toBe(false);
+        expect(result.message).toContain("was NOT written to easier/e5/dataplane-token");
+        expect(secrets.written).toHaveLength(0);
+      } finally {
+        spy.mockRestore();
+        await store.db.run("DELETE FROM dataplane_token_locks WHERE env_id = 'e5'");
+      }
     });
   });
 

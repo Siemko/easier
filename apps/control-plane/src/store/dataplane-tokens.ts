@@ -53,6 +53,8 @@ export const DATAPLANE_TOKEN_LOCK_MS = 10 * 60_000;
 export interface EnvLock {
   readonly envId: string;
   readonly holder: string;
+  /** The lease's length; `renew` extends it by this much (default DATAPLANE_TOKEN_LOCK_MS). */
+  readonly leaseMs?: number;
 }
 
 /** Another operation holds the environment's lifecycle lock. */
@@ -181,7 +183,7 @@ export class DataPlaneTokens {
       return { ok: false, error: "locked", holder: row?.holder ?? "", until: Number(row?.locked_until ?? 0) };
     }
     try {
-      return { ok: true, value: await fn({ envId, holder }) };
+      return { ok: true, value: await fn({ envId, holder, leaseMs }) };
     } finally {
       await this.db.run("DELETE FROM dataplane_token_locks WHERE env_id = ? AND holder = ?", envId, holder);
     }
@@ -190,6 +192,23 @@ export class DataPlaneTokens {
   /** Whether `lock` is still held (e.g. right before an external write). */
   holds(lock: EnvLock): Promise<boolean> {
     return this.held(this.db, lock);
+  }
+
+  /**
+   * Extends a lease this holder still has (not expired, not taken over) by its length from now. False: the lease is
+   * lost, and whatever it protected may have changed hands.
+   */
+  async renew(lock: EnvLock): Promise<boolean> {
+    const now = Date.now();
+    const row = await this.db.get(
+      `UPDATE dataplane_token_locks SET locked_until = ?
+       WHERE env_id = ? AND holder = ? AND locked_until > ? RETURNING env_id`,
+      now + (lock.leaseMs ?? DATAPLANE_TOKEN_LOCK_MS),
+      lock.envId,
+      lock.holder,
+      now,
+    );
+    return row !== null;
   }
 
   /**

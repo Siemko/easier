@@ -303,7 +303,7 @@ export interface AwsReconcilerService {
    * `easier/<env>/dataplane-token`). Write-only: the role can't read the secret back.
    */
   readonly putEnvironmentSecretValue: (
-    input: WithEnv<{ readonly secretId: string; readonly value: string }>,
+    input: WithEnv<{ readonly secretId: string; readonly value: string; readonly abortSignal?: AbortSignal }>,
   ) => Effect.Effect<{ readonly versionId: string }, ReconcileError | StsAssumeRoleError>;
 }
 
@@ -927,8 +927,10 @@ export const AwsReconcilerLive = Layer.succeed(AwsReconciler, {
   // AWS errors name the secret, never the value.
   putEnvironmentSecretValue: (input) =>
     awsCall(input.secretId, async () => {
+      // Aborted (the caller's deadline): never sent if it hadn't been yet, credential resolution included.
       const res = await envClients(input.env).secrets.send(
         new PutSecretValueCommand({ SecretId: input.secretId, SecretString: input.value }),
+        { abortSignal: input.abortSignal },
       );
       return { versionId: res.VersionId ?? "" };
     }),

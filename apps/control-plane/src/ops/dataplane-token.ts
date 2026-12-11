@@ -24,8 +24,11 @@ export interface DataPlaneTokenResult {
   readonly token?: string;
 }
 
-/** Stores `value` as the new current version of the secret; resolves to that version's id. */
-export type SecretWriter = (secretId: string, value: string) => Promise<string>;
+/**
+ * Stores `value` as the new current version of the secret; resolves to that version's id. Once `abortSignal` fires it
+ * must not send the write anymore (the AWS SDK: `send(…, { abortSignal })`).
+ */
+export type SecretWriter = (secretId: string, value: string, abortSignal: AbortSignal) => Promise<string>;
 
 export interface DataPlaneTokenDeps {
   /** Production refuses `--print` (a one-off task's output goes to its logs). */
@@ -35,7 +38,16 @@ export interface DataPlaneTokenDeps {
   readonly now?: () => number;
   /** Who holds the environment's lifecycle lock during the operation (default: operator, pid and a nonce). */
   readonly holder?: string;
+  /** The lock's lease (default DATAPLANE_TOKEN_LOCK_MS, 10 minutes). */
+  readonly leaseMs?: number;
+  /** How often the lease is renewed while the secret write is in flight (default 30 s). */
+  readonly heartbeatMs?: number;
+  /** Hard deadline of the whole secret write, credential resolution included (default 60 s). */
+  readonly writeTimeoutMs?: number;
 }
+
+export const SECRET_WRITE_TIMEOUT_MS = 60_000;
+export const LEASE_HEARTBEAT_MS = 30_000;
 
 /** An older token used this recently still serves an IAP: `--finish` won't revoke it (without `--force`). */
 export const RECENTLY_USED_MS = 3 * 60_000;
@@ -112,9 +124,11 @@ export async function dataPlaneToken(
     if (list.length === 0) return { ok: true, message: `Environment ${args.env} has no data-plane tokens.` };
     return {
       ok: true,
-      message: [`Data-plane tokens of ${args.env} (oldest first):`, ...list.map((t) => describeToken(t, now))].join(
-        "\n",
-      ),
+      message: [
+        `Data-plane tokens of ${args.env} (oldest first):`,
+        ...list.map((t) => describeToken(t, now)),
+        ...(await secretExpectation(store, args.env, list)),
+      ].join("\n"),
     };
   }
 
@@ -128,7 +142,12 @@ export async function dataPlaneToken(
   // Every change holds the environment's lifecycle lock, the secret write included: two operators can't interleave
   // a rotation with another rotation, a finish or a revocation.
   const holder = deps.holder ?? `${args.operator} (pid ${process.pid}, ${randomBytes(4).toString("hex")})`;
-  const locked = await tokens.withEnvLock(args.env, holder, (lock) => change(store, lock, args, deps, now));
+  const locked = await tokens.withEnvLock(
+    args.env,
+    holder,
+    (lock) => change(store, lock, args, deps, now),
+    deps.leaseMs,
+  );
   if (!locked.ok) {
     return {
       ok: false,
@@ -141,6 +160,99 @@ export async function dataPlaneToken(
 }
 
 const LOCK_LOST = "The environment's lock expired during the operation: nothing more was changed; check --list.";
+
+type LeasedWrite =
+  | { readonly outcome: "lease_lost_before" }
+  | { readonly outcome: "written"; readonly versionId: string; readonly leaseLost: boolean }
+  | { readonly outcome: "failed"; readonly error: string; readonly leaseLost: boolean };
+
+/**
+ * The secret write, under the environment's lease: renewed right before (not held: nothing is written), every
+ * `heartbeatMs` while the write is in flight (a failed renewal aborts the write if it isn't sent yet), and checked
+ * after. The write, credential resolution included, has a hard deadline far below the lease (60 s vs 10 min), after
+ * which it is aborted and never sent; so the lease can't lapse during a write unless the database or the clocks fail,
+ * and then `leaseLost` says so.
+ */
+async function writeUnderLease(
+  tokens: ControlPlaneStore["dataplaneTokens"],
+  lock: EnvLock,
+  deps: DataPlaneTokenDeps,
+  write: (signal: AbortSignal) => Promise<string>,
+): Promise<LeasedWrite> {
+  if (!(await tokens.renew(lock).catch(() => false))) return { outcome: "lease_lost_before" };
+  const controller = new AbortController();
+  let lost = false;
+  const heartbeat = setInterval(() => {
+    void tokens
+      .renew(lock)
+      .catch(() => false)
+      .then((held) => {
+        if (held || lost) return;
+        lost = true;
+        controller.abort(new Error("the environment's lock was lost"));
+      });
+  }, deps.heartbeatMs ?? LEASE_HEARTBEAT_MS);
+  const timeoutMs = deps.writeTimeoutMs ?? SECRET_WRITE_TIMEOUT_MS;
+  const deadline = setTimeout(() => controller.abort(new Error(`timed out after ${timeoutMs} ms`)), timeoutMs);
+  const aborted = new Promise<never>((_, reject) =>
+    controller.signal.addEventListener("abort", () => reject(controller.signal.reason as Error), { once: true }),
+  );
+  aborted.catch(() => undefined);
+  let result: { ok: true; versionId: string } | { ok: false; error: string };
+  try {
+    result = { ok: true, versionId: await Promise.race([write(controller.signal), aborted]) };
+  } catch (err) {
+    result = { ok: false, error: (err as Error).message };
+  } finally {
+    clearInterval(heartbeat);
+    clearTimeout(deadline);
+    controller.abort(new Error("done"));
+  }
+  const leaseLost = lost || !(await tokens.holds(lock).catch(() => false));
+  return result.ok
+    ? { outcome: "written", versionId: result.versionId, leaseLost }
+    : { outcome: "failed", error: result.error, leaseLost };
+}
+
+/**
+ * What `--list` (and the pre-check) needs about the secret: the prefix it should hold (the newest active token), and
+ * the last recorded write, with a warning when they differ.
+ */
+async function secretExpectation(
+  store: ControlPlaneStore,
+  env: string,
+  list: readonly DataPlaneTokenRecord[],
+): Promise<string[]> {
+  const active = list.filter((t) => !t.revoked_at);
+  const newest = active[active.length - 1];
+  const lines = [
+    newest
+      ? `The secret ${defaultSecretId(env)} should hold ${newest.token_prefix} (the newest active token; the ` +
+        "pre-check compares the secret's first 12 characters with it)."
+      : `No active token: the environment's IAPs can't authenticate (--rotate).`,
+  ];
+  const last = await store.db.get<{ event_type: string; metadata_json: string; created_at: string }>(
+    `SELECT event_type, metadata_json, created_at FROM audit_events
+     WHERE app_id = ? AND event_type IN ('dataplane_token.secret_written', 'dataplane_token.secret_write_failed')
+     ORDER BY created_at DESC LIMIT 1`,
+    `env:${env}`,
+  );
+  if (!last) return lines;
+  const meta = JSON.parse(last.metadata_json) as { prefix?: string; lease_lost?: boolean };
+  const failed = last.event_type === "dataplane_token.secret_write_failed";
+  lines.push(
+    `Last recorded secret write: ${meta.prefix ?? "?"} at ${last.created_at}` +
+      (failed ? " (FAILED: it may or may not have landed)" : "") +
+      (meta.lease_lost ? " (LEASE LOST during the write)" : ""),
+  );
+  if (newest && (meta.prefix !== newest.token_prefix || failed || meta.lease_lost)) {
+    lines.push(
+      `WARNING: the secret may not hold ${newest.token_prefix}. Pre-check it; if it differs, --rotate again before ` +
+        "any IAP deployment.",
+    );
+  }
+  return lines;
+}
 
 async function change(
   store: ControlPlaneStore,
@@ -174,31 +286,65 @@ async function change(
         message: `Issued ${issued.prefix} for ${args.env} (${issued.active} active); the token is on stdout.`,
       };
     }
-    if (!(await tokens.holds(lock))) {
-      return { ok: false, message: `${LOCK_LOST} ${issued.prefix} is active but was not written to the secret.` };
+    const write = await writeUnderLease(tokens, lock, deps, (signal) =>
+      deps.writeSecret!(action.secretId, issued.token, signal),
+    );
+    const audit = (event: string, message: string, extra: Record<string, unknown>) =>
+      store.audit.record(`env:${args.env}`, args.operator, "operator", event, message, {
+        env_id: args.env,
+        prefix: issued.prefix,
+        secret_id: action.secretId,
+        ...extra,
+      });
+    if (write.outcome === "lease_lost_before") {
+      return {
+        ok: false,
+        message: `${LOCK_LOST} ${issued.prefix} is active but was NOT written to ${action.secretId}.`,
+      };
     }
-    let versionId: string;
-    try {
-      versionId = await deps.writeSecret!(action.secretId, issued.token);
-    } catch (err) {
-      // Not revoked: the write may have landed (a lost response), and then the next IAP start would use a revoked
-      // token. An unused active token is harmless.
+    if (write.leaseLost) {
+      // Another operator may have revoked or replaced tokens meanwhile: the secret may now hold one that isn't the
+      // environment's newest active token (or a revoked one). Loud: IAPs started from it might not authenticate.
+      const landed = write.outcome === "written" ? "now holds" : "may now hold (the write's outcome is unknown)";
+      const warning =
+        `LEASE LOST during the write to ${action.secretId}: it ${landed} ${issued.prefix}, which may not be ` +
+        `${args.env}'s newest active token. Do NOT roll the IAPs. Run --list (it shows which prefix the secret should ` +
+        "hold and the last recorded write), then --rotate again (after revoking an unused token if two are active), " +
+        "so the secret holds the newest active token, and pre-check it before any force-deploy.";
+      console.error(`[dataplane-token] ERROR: ${warning}`);
+      await audit(
+        write.outcome === "written" ? "dataplane_token.secret_written" : "dataplane_token.secret_write_failed",
+        `Operator wrote data-plane token ${issued.prefix} to ${action.secretId} after losing the environment's lock`,
+        write.outcome === "written"
+          ? { version_id: write.versionId, lease_lost: true }
+          : { error: write.error, lease_lost: true },
+      );
+      return { ok: false, message: warning };
+    }
+    if (write.outcome === "failed") {
+      await audit(
+        "dataplane_token.secret_write_failed",
+        `Writing data-plane token ${issued.prefix} to ${action.secretId} failed`,
+        { error: write.error },
+      );
+      // Not revoked: the write may have landed (a lost response or a deadline after sending), and then the next IAP
+      // start would use a revoked token. An unused active token is harmless.
       return {
         ok: false,
         message:
-          `Issued ${issued.prefix} for ${args.env}, but writing it to ${action.secretId} failed: ${(err as Error).message}\n` +
+          `Issued ${issued.prefix} for ${args.env}, but writing it to ${action.secretId} failed: ${write.error}\n` +
           `It stays active (harmless while unused). If the secret has no new AWSCURRENT version ` +
           `(aws secretsmanager list-secret-version-ids --secret-id ${action.secretId}), revoke it ` +
-          `(--revoke ${issued.prefix}) and rotate again; otherwise go on with the rollout.`,
+          `(--revoke ${issued.prefix}) and rotate again; otherwise go on with the rollout (pre-check first).`,
       };
     }
-    await store.audit.record(
-      `env:${args.env}`,
-      args.operator,
-      "operator",
+    const versionId = write.versionId;
+    await audit(
       "dataplane_token.secret_written",
       `Operator wrote data-plane token ${issued.prefix} to ${action.secretId}`,
-      { env_id: args.env, prefix: issued.prefix, secret_id: action.secretId, version_id: versionId },
+      {
+        version_id: versionId,
+      },
     );
     return {
       ok: true,

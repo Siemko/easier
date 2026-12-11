@@ -68,10 +68,10 @@ export function createRuntimeAws(config: LambdaRuntimeConfig): RuntimeAws {
  */
 export function createEnvSecretWriter(
   env: EnvironmentCredentials,
-): (secretId: string, value: string) => Promise<string> {
+): (secretId: string, value: string, abortSignal: AbortSignal) => Promise<string> {
   const reconciler = Effect.runSync(AwsReconciler.pipe(Effect.provide(AwsReconcilerLive)));
-  return async (secretId, value) =>
-    (await run(reconciler.putEnvironmentSecretValue({ env, secretId, value }))).versionId;
+  return async (secretId, value, abortSignal) =>
+    (await run(reconciler.putEnvironmentSecretValue({ env, secretId, value, abortSignal }))).versionId;
 }
 
 /** IAM needs a few seconds before ECS can assume a role it just created. */

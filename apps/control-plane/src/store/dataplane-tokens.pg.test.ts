@@ -139,6 +139,23 @@ describe.skipIf(!databaseUrl)("data-plane tokens on Postgres", () => {
         10,
       );
       expect(outcome).toEqual({ ok: true, value: { ok: false, error: "lock_lost", active: 0 } });
+
+      // Renewal (the heartbeat during a secret write) works from any process for the holder only, and never revives
+      // a lease another operation took over.
+      const renewed = await a.dataplaneTokens.withEnvLock(
+        "lease-env",
+        "renewer",
+        async (lock) => {
+          await Bun.sleep(120);
+          const kept = await b.dataplaneTokens.renew(lock); // before it expired
+          await Bun.sleep(120); // past the original lease
+          const busy = await b.dataplaneTokens.withEnvLock("lease-env", "intruder", async () => "ran");
+          const stolen = await a.dataplaneTokens.renew({ ...lock, holder: "intruder" });
+          return { kept, busy: busy.ok, stolen, still: await a.dataplaneTokens.holds(lock) };
+        },
+        200,
+      );
+      expect(renewed).toEqual({ ok: true, value: { kept: true, busy: false, stolen: false, still: true } });
       expect((await a.dataplaneTokens.list("lease-env")).length).toBe(1);
     } finally {
       for (const s of [a, b]) await (s.db as PostgresAdapter).close();

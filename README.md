@@ -390,19 +390,32 @@ bun scripts/ops/dataplane-token.ts --env hosted-dev --revoke edp_1a2b3c4d --oper
 Changes to one environment's tokens are serialized: `--rotate` (issue and secret write), `--finish` and `--revoke`
 hold the environment's lock (`dataplane_token_locks`, a 10-minute lease) for their whole run, so a second operator
 gets "another data-plane token operation … is in progress" instead of interleaving; `--finish` revokes exactly the
-tokens it checked. Refused tokens are logged by prefix, at most once a minute per prefix (unknown tokens: once a
+tokens it checked. `--rotate` renews the lease right before its secret write (nothing is written if it was lost) and
+every 30 s while the write is in flight, and the write (credential resolution included) is aborted after 60 s, before
+it is sent if it wasn't yet. A one-off task that crashes or is stopped mid-operation leaves its lock behind: token
+changes for that environment are refused ("in progress (<holder>; its lock expires …)") until the lease runs out, at
+most 10 minutes after its last renewal. Wait, then `--list` and the audit trail (below) show what it got done. Refused tokens are logged by prefix, at most once a minute per prefix (unknown tokens: once a
 minute in all): `[dataplane] refused data-plane token edp_1a2b3c4d: revoked` (or `unknown`, `env mismatch (…)`,
 `none: no bearer token`).
 
-Run the tools as one-off tasks; this helper takes any command (the output is in the control plane's log group,
-stream `cp/control-plane/<task id>`):
+Run the tools as one-off tasks. This helper takes any command, waits for the task to stop, and prints its exit code
+and the end of its output (the control plane's log group, stream `cp/control-plane/<task id>`), so a refused or failed
+operation (lock busy, secret write failed, lease lost) shows at once; check the exit code before going on:
 
 ```bash
 ops() {  # ops <command> [args…]
-  aws ecs run-task --profile private --region eu-west-1 --cluster easier-hosted-dev --launch-type FARGATE \
+  local aws=(aws --profile private --region eu-west-1) task
+  task=$("${aws[@]}" ecs run-task --cluster easier-hosted-dev --launch-type FARGATE \
     --task-definition easier-hosted-dev-cp \
     --network-configuration "awsvpcConfiguration={subnets=[subnet-0a6971c6e8d872095],securityGroups=[<CpTaskSecurityGroup id>],assignPublicIp=ENABLED}" \
-    --overrides "$(jq -nc '{containerOverrides:[{name:"control-plane",command:$ARGS.positional}]}' --args -- "$@")"
+    --overrides "$(jq -nc '{containerOverrides:[{name:"control-plane",command:$ARGS.positional}]}' --args -- "$@")" \
+    --query 'tasks[0].taskArn' --output text) || return
+  echo "task ${task##*/}: waiting for it to stop…"
+  "${aws[@]}" ecs wait tasks-stopped --cluster easier-hosted-dev --tasks "$task"
+  "${aws[@]}" ecs describe-tasks --cluster easier-hosted-dev --tasks "$task" \
+    --query 'tasks[0].[containers[0].exitCode, stoppedReason]' --output text | sed 's/^/exit code, stop reason: /'
+  "${aws[@]}" logs get-log-events --log-group-name /easier/hosted-dev/control-plane \
+    --log-stream-name "cp/control-plane/${task##*/}" --limit 60 --query 'events[].message' --output text | tr '\t' '\n'
 }
 ops bun scripts/ops/dataplane-token.ts --env hosted-dev --list
 # The environment's token audit trail:
@@ -416,12 +429,13 @@ authenticate never becomes healthy: a deployment rolling out a bad token (the cu
 and the ECS circuit breaker rolls it back (after 3 failed tasks, a few minutes), while the old tasks keep serving.
 
 **Pre-check a token before IAPs use it** (an admin, after `--rotate` and before rolling the IAPs). The secret must
-hold the newest token `--list` shows, and the control plane must accept it for this environment:
+hold the token `--list` names ("The secret … should hold edp_…": the newest active one; `--list` also shows the last
+recorded write and warns when they may differ), and the control plane must accept it for this environment:
 
 ```bash
 TOKEN=$(aws secretsmanager get-secret-value --profile private --region eu-west-1 \
   --secret-id easier/hosted-dev/dataplane-token --query SecretString --output text)
-echo "${TOKEN:0:12}"   # must equal the newest prefix of --list
+echo "${TOKEN:0:12}"   # must equal the prefix --list says the secret should hold
 curl -s -o /dev/null -w '%{http_code}\n' -X POST https://api.easier.sh/v1/dataplane/environments/hosted-dev/activity \
   -H @<(printf 'Authorization: Bearer %s\n' "$TOKEN") -H 'Content-Type: application/json' -d '{}'
 unset TOKEN
@@ -435,7 +449,10 @@ accepted, but can't tell another environment's token from a valid one.)
 
 1. `--rotate`: issues the next token (refused while two are active) and writes it to `easier/<env>/dataplane-token`
    as its new current version. Both tokens work from now on. If the write fails, the new token stays active (harmless
-   while unused); the message says how to check the secret's versions.
+   while unused); the message says how to check the secret's versions. If it reports **LEASE LOST** (the lock
+   changed hands during the write: database or clock trouble), the secret may hold a token that isn't the newest
+   active one: don't roll the IAPs; `--list`, then `--rotate` again (after revoking an unused token if two are
+   active), so the secret holds the newest active token.
 2. Pre-check it (above).
 3. Roll the IAPs so new tasks read it: `aws ecs update-service --cluster easier-<env> --service easier-<env>-iap
    --force-new-deployment`, then `aws ecs wait services-stable` with the same names.
