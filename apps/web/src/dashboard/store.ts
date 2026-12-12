@@ -15,6 +15,7 @@ import {
   type UserSummary,
   waitForBuild,
 } from "../apps.ts";
+import { withGrantKeys } from "./model.ts";
 import type { DeployFiles } from "../files.ts";
 import { notify } from "./ui.tsx";
 
@@ -61,7 +62,7 @@ export function createDashboardStore(initialUser: UserSummary, hooks: { readonly
         apiRequest<{ approvals: ApprovalSummary[] }>("/v1/approvals"),
       ]);
       setUser((prev) => (JSON.stringify(prev) === JSON.stringify(me.user) ? prev : me.user));
-      setData("apps", reconcile(appsData.apps, { key: "id" }));
+      setData("apps", reconcile(withGrantKeys(appsData.apps), { key: "id" }));
       setData("approvals", reconcile(aprData.approvals, { key: "id" }));
       setOffline(null);
     } catch (err) {

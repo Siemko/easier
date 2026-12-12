@@ -13,6 +13,7 @@ import {
   signedOutReturnPath,
   slugFromRepoUrl,
   slugify,
+  withGrantKeys,
 } from "./model.ts";
 
 const app = (over: Partial<AppSummary>): AppSummary => ({
@@ -33,6 +34,19 @@ const app = (over: Partial<AppSummary>): AppSummary => ({
 });
 
 describe("dashboard model", () => {
+  test("grants get a key per principal, so the store matches a person to their own row", () => {
+    const [keyed] = withGrantKeys([
+      app({
+        grants: [
+          { principal_type: "user", principal_id: "alice@acme.com", role: "editor" },
+          { principal_type: "invite_email", principal_id: "bob@acme.com", role: "user" },
+        ],
+      }),
+    ]);
+    expect(keyed!.grants.map((g) => (g as { id?: string }).id)).toEqual(["user:alice@acme.com", "invite_email:bob@acme.com"]);
+    expect(keyed!.grants[0]).toMatchObject({ principal_id: "alice@acme.com", role: "editor" });
+  });
+
   test("statuses speak plainly", () => {
     expect(appStatus({ state: "active" }).label).toBe("Live");
     expect(appStatus({ state: "quarantined" })).toMatchObject({ key: "paused", tone: "err" });
@@ -40,10 +54,10 @@ describe("dashboard model", () => {
   });
 
   test("a sleeping container app (still state active) reads as asleep, and the filter finds it", () => {
-    expect(appStatus({ state: "active", container_state: "asleep" })).toMatchObject({ key: "sleeping", label: "Asleep" });
-    expect(appStatus({ state: "active", container_state: "running" }).label).toBe("Live");
-    expect(appStatus({ state: "active", container_state: "" }).label).toBe("Live");
-    const apps = [app({ id: "1" }), app({ id: "2", container_state: "asleep" })];
+    expect(appStatus({ state: "active", runtime_tier: "container", container_state: "asleep" })).toMatchObject({ key: "sleeping", label: "Asleep" });
+    expect(appStatus({ state: "active", runtime_tier: "container", container_state: "running" }).label).toBe("Live");
+    expect(appStatus({ state: "active", runtime_tier: "container", container_state: "" }).label).toBe("Live");
+    const apps = [app({ id: "1" }), app({ id: "2", runtime_tier: "container", container_state: "asleep" })];
     expect(filterApps(apps, "", "sleeping").map((a) => a.id)).toEqual(["2"]);
     expect(filterApps(apps, "", "live").map((a) => a.id)).toEqual(["1"]);
     expect(containerStateHint("asleep")).toBe("Asleep — wakes on the next visit, in about a minute");
@@ -51,8 +65,18 @@ describe("dashboard model", () => {
     expect(containerStateHint(null)).toBeUndefined();
   });
 
+  test("a container state left over from an earlier tier doesn't describe a static or serverless app", () => {
+    // A failed container app redeployed as static files keeps container_state "failed" in the API.
+    for (const runtime_tier of ["static", "serverless", undefined] as const) {
+      expect(appStatus({ state: "active", runtime_tier, container_state: "failed" }).label).toBe("Live");
+    }
+    const apps = [app({ id: "1", runtime_tier: "static", container_state: "asleep" })];
+    expect(filterApps(apps, "", "live").map((a) => a.id)).toEqual(["1"]);
+    expect(filterApps(apps, "", "sleeping")).toEqual([]);
+  });
+
   test("every container state reads plainly, like the app page's Runtime hint, and never as Live unless running", () => {
-    const status = (container_state: AppSummary["container_state"]) => appStatus({ state: "active", container_state });
+    const status = (container_state: AppSummary["container_state"]) => appStatus({ state: "active", runtime_tier: "container", container_state });
     expect(status("waking")).toEqual({ key: "waking", label: "Waking up", tone: "warn" });
     expect(containerStateHint("waking")).toStartWith("Waking up");
     expect(status("updating")).toEqual({ key: "updating", label: "Updating", tone: "warn" });
@@ -69,7 +93,7 @@ describe("dashboard model", () => {
     expect(status("rebooting" as AppSummary["container_state"]).label).toBe("Updating");
 
     // A waking app was asleep: the Asleep filter still finds it; Live doesn't.
-    const apps = [app({ id: "1" }), app({ id: "2", container_state: "waking" }), app({ id: "3", container_state: "failed" })];
+    const apps = [app({ id: "1" }), app({ id: "2", runtime_tier: "container", container_state: "waking" }), app({ id: "3", runtime_tier: "container", container_state: "failed" })];
     expect(filterApps(apps, "", "sleeping").map((a) => a.id)).toEqual(["2"]);
     expect(filterApps(apps, "", "live").map((a) => a.id)).toEqual(["1"]);
   });

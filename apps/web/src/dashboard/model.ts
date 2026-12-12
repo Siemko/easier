@@ -48,12 +48,13 @@ function activeStatus(containerState: AppSummary["container_state"]): AppStatus 
 
 /**
  * The plain-language status of an app (no AWS jargon). A container app that is asleep, waking up or restarting is
- * still `state: "active"`; only its `container_state` says what it is doing.
+ * still `state: "active"`; only its `container_state` says what it is doing. Only a container app's: an app that moved
+ * to another tier keeps its last `container_state`, which no longer describes it.
  */
-export function appStatus(app: Pick<AppSummary, "state" | "container_state">): AppStatus {
+export function appStatus(app: Pick<AppSummary, "state" | "container_state" | "runtime_tier">): AppStatus {
   switch (app.state) {
     case "active":
-      return activeStatus(app.container_state);
+      return activeStatus(app.runtime_tier === "container" ? app.container_state : "");
     case "sleeping":
       return { key: "sleeping", label: "Asleep", tone: "muted" };
     case "creating":
@@ -65,6 +66,14 @@ export function appStatus(app: Pick<AppSummary, "state" | "container_state">): A
     default:
       return { key: "archived", label: "Archived", tone: "muted" };
   }
+}
+
+/**
+ * The store reconciles apps by `id`, and reconcile's key also matches nested arrays: each grant gets one (its
+ * principal), so a person removed elsewhere drops their own row instead of relabelling another person's.
+ */
+export function withGrantKeys<T extends Pick<AppSummary, "grants">>(apps: readonly T[]): T[] {
+  return apps.map((a) => ({ ...a, grants: a.grants.map((g) => ({ ...g, id: `${g.principal_type}:${g.principal_id}` })) }));
 }
 
 /** Who can open the app, the way the share dialog says it: "Only you", "3 people", "Anyone at acme.com", "Public". */
