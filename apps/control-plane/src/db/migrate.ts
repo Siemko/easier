@@ -1,14 +1,19 @@
 import type { DbAdapter } from "./adapter.ts";
 import { migrateTokens } from "./migrate-tokens.ts";
 
-async function ensureColumn(db: DbAdapter, table: string, col: string, ddl: string): Promise<void> {
+export async function ensureColumn(db: DbAdapter, table: string, col: string, ddl: string): Promise<void> {
   if (db.kind === "postgres") {
     await db.exec(`ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS ${col} ${ddl}`);
     return;
   }
   const cols = await db.all<{ name: string }>(`PRAGMA table_info(${table})`);
   if (!cols.some((c) => c.name === col)) {
-    await db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${ddl}`);
+    try {
+      await db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${ddl}`);
+    } catch (err) {
+      // Another process starting on the same file added it since the check (SQLite has no ADD COLUMN IF NOT EXISTS).
+      if (!/duplicate column name/i.test(String((err as Error)?.message))) throw err;
+    }
   }
 }
 

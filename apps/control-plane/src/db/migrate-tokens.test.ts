@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ControlPlaneStore } from "../store/index.ts";
 import { hashSecret } from "../store/tokens.ts";
+import { SqliteAdapter, type DbAdapter } from "./adapter.ts";
+import { ensureColumn } from "./migrate.ts";
 
 const LEGACY_TOKEN = `eas_${"44".repeat(24)}`;
 
@@ -67,6 +69,23 @@ describe("token migration on SQLite with another process", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  // The race behind an occasional failure of the test below: both processes saw the column missing, the second ALTER
+  // then failed with "duplicate column name".
+  test("a column another process added between the check and the ALTER is not an error", async () => {
+    const db = new SqliteAdapter(":memory:");
+    await db.exec("CREATE TABLE t (id TEXT, extra TEXT)");
+    // The check reads the table as it was before the other process's ALTER.
+    const stale = {
+      kind: "sqlite",
+      all: async () => [{ name: "id" }],
+      exec: (sql: string) => db.exec(sql),
+    } as unknown as DbAdapter;
+    await ensureColumn(stale, "t", "extra", "TEXT");
+    expect((await db.all<{ name: string }>("PRAGMA table_info(t)")).map((c) => c.name)).toEqual(["id", "extra"]);
+    // Anything else still fails.
+    await expect(ensureColumn(stale, "missing_table", "extra", "TEXT")).rejects.toThrow("no such table");
   });
 
   test("two processes starting at once both come up and hash the tokens exactly once", async () => {
