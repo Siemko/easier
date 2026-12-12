@@ -56,6 +56,13 @@ publishing until the trusted publisher is changed too.
    both installers refuse a binary without a matching `SHA256SUMS` entry). A version already on npm is skipped, so a
    failed run can be retried: `gh workflow run release-npm.yml --ref cli-v0.1.1`.
 
+   A retry runs the workflow file of the tagged commit. If the workflow itself was broken and nothing was published
+   (`npm view <package> version` still shows the previous version, no GitHub release), fix it on main, wait for green
+   CI on that commit, then move the tag there (only admins may: the tag ruleset); the push starts a new run:
+   `git tag -fa cli-v0.1.1 -m "easier-sh 0.1.1" <new main sha> && git push --force origin cli-v0.1.1`. Never move a
+   tag whose version is already on npm. If the trusted publisher was created more than 2 days ago and never used,
+   create it again first.
+
 **After the first trusted publish of each package:** on npmjs.com, package → Settings → Publishing access → "Require
 two-factor authentication and disallow tokens" (trusted publishing keeps working); then `npm token list` on the
 `siemko` account and revoke every token nothing needs any more (e.g. the one 0.1.0 was published with).

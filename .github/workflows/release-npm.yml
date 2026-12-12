@@ -369,7 +369,9 @@ jobs:
         run: |
           bash scripts/release/smoke-npm-tarball.sh
           if [ "$NAME" = easier-sh ]; then
-            actual="$(npx -y "easier-sh@$VERSION" version)"
+            # From an empty directory: in the checkout, npx resolves the workspace's own easier-sh (apps/cli), whose
+            # bin isn't installed, instead of the registry's.
+            actual="$(cd "$RUNNER_TEMP" && npx -y "easier-sh@$VERSION" version)"
             [ "$actual" = "easier v$VERSION" ] || { echo "::error::npx easier-sh@$VERSION version printed '$actual'"; exit 1; }
           fi
           echo "- verified $NAME@$VERSION from the registry$([ -n "$AUDIT_SIGNATURES" ] && echo ", signatures and provenance audited")" >> "$GITHUB_STEP_SUMMARY"
