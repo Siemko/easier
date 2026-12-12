@@ -428,7 +428,7 @@ describe("production session cookie (__Host- prefix)", () => {
       expect((await call(`${name}=${token}`, "GET", "/v1/me")).status).toBe(401);
     }
     // Space and tab are stripped, as browsers do.
-    expect((await call(` \t__Host-easier_cp_sess=${token}`, "GET", "/v1/me")).status).toBe(200);
+    expect((await call(`other=1; \t__Host-easier_cp_sess=${token} \t`, "GET", "/v1/me")).status).toBe(200);
   });
 
   test("a legacy cookie with an undecodable value is still cleared", async () => {
