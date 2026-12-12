@@ -42,7 +42,7 @@ notify the alerts topic `easier-hosted-dev-alerts` (email, `[easier] …`), and 
 - The slow-wake alarm only sees wakes that completed.
 
 The metrics are best effort: each outcome is written once, after its transaction commits, so a control-plane crash
-between the commit and the log line loses that one data point (never a duplicate). The audit log (`app.woke`,
+between the commit and the log line loses that one data point (the control plane never writes one twice; CloudWatch's own delivery isn't guaranteed exactly once). The audit log (`app.woke`,
 `app.wake_failed`) is the exact record.
 
 **The alarms only exist once an admin has deployed the ops stack** with this change (`ALERT_EMAIL=… scripts/deploy/ops-stack.sh`,
