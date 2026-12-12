@@ -149,6 +149,12 @@ export class FakeEcs implements ContainerAws {
   readonly discoveryInstances = new Map<string, string>();
   /** Cloud Map doesn't list the tasks yet (ECS's registration not done; with no other instance: InstanceNotFound). */
   discoveryUnlisted = false;
+  /** Cost tag requests (tagAppResources), in order; what they report as failed, or throw. */
+  readonly tagged: Array<Parameters<ContainerAws["tagAppResources"]>[0]> = [];
+  tagFailures: readonly string[] = [];
+  tagError: Error | null = null;
+  /** The cost tags each ensureService call asked a new service to be created with, by service name. */
+  readonly createTags = new Map<string, Parameters<ContainerAws["ensureService"]>[0]["costTags"]>();
   private seq = 0;
   private lastTime = 0;
 
@@ -210,7 +216,14 @@ export class FakeEcs implements ContainerAws {
       this.calls.push(`CreateService ${input.serviceName} desired=0`);
     }
     this.services.get(input.serviceName)!.discoveryServiceArn = input.discoveryServiceArn;
+    this.createTags.set(input.serviceName, input.costTags);
     return { serviceArn: `arn:aws:ecs:eu-west-1:123456789012:service/easier-test-env/${input.serviceName}` };
+  }
+
+  async tagAppResources(input: Parameters<ContainerAws["tagAppResources"]>[0]): Promise<readonly string[]> {
+    this.tagged.push(input);
+    if (this.tagError) throw this.tagError;
+    return this.tagFailures;
   }
 
   async updateService(
@@ -686,6 +699,10 @@ export class FakeBuilder implements RuntimeAws {
   }
 
   async deployFunction(): Promise<{ readonly versionArn: string }> {
+    throw new Error("unexpected Lambda call");
+  }
+
+  async tagFunction(): Promise<readonly string[]> {
     throw new Error("unexpected Lambda call");
   }
 

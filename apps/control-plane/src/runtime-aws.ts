@@ -59,7 +59,23 @@ export function createRuntimeAws(config: LambdaRuntimeConfig): RuntimeAws {
         }),
       ),
     deployFunction: (spec, fence) => run(reconciler.deployLambdaImage({ env, ...spec, beforeMutation: fence })),
+    tagFunction: async (input) => {
+      const { failed } = await run(
+        reconciler.tagAppResources({
+          env,
+          tags: input.tags,
+          lambdaFunctionArn: `arn:aws:lambda:${config.region}:${config.accountId}:function:${input.functionName}`,
+          logGroupArn: logGroupArn(config, input.logGroupName),
+          roleNames: [input.roleName],
+        }),
+      );
+      return failed.map((f) => `${f.resource}: ${f.error}`);
+    },
   };
+}
+
+function logGroupArn(config: { readonly region: string; readonly accountId: string }, name: string): string {
+  return `arn:aws:logs:${config.region}:${config.accountId}:log-group:${name}`;
 }
 
 /**
@@ -97,6 +113,7 @@ export function createContainerAws(config: ContainerRuntimeConfig): ContainerAws
           appId: input.appId,
           fileSystemId: config.fileSystemId,
           accessPointId: input.accessPointId || undefined,
+          costTags: input.costTags,
           beforeMutation: fence,
         }),
       );
@@ -150,6 +167,19 @@ export function createContainerAws(config: ContainerRuntimeConfig): ContainerAws
           beforeMutation: fence,
         }),
       ),
+    tagAppResources: async (input) => {
+      const { failed } = await run(
+        reconciler.tagAppResources({
+          env,
+          tags: input.costTags,
+          logGroupArn: logGroupArn(config, input.logGroupName),
+          roleNames: [input.roleName],
+          ecsResourceArns: input.serviceArn ? [input.serviceArn] : [],
+          ...(input.accessPointId ? { accessPointId: input.accessPointId } : {}),
+        }),
+      );
+      return failed.map((f) => `${f.resource}: ${f.error}`);
+    },
     updateService: (input, fence) =>
       run(reconciler.updateAppEcsService({ env, cluster, ...input, beforeMutation: fence })),
     describeService: (serviceName) => run(reconciler.describeAppEcsService({ env, cluster, serviceName })),

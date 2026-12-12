@@ -1,7 +1,7 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
   Easier operations for one environment: the alerts topic (ECS deployment failures and rollbacks, stack rollbacks,
-  ALB 5xx and no-healthy-target alarms, container wake alarms), the GitHub OIDC provider, the CI deploy role, the CloudFormation service role
+  ALB 5xx and no-healthy-target alarms, container wake alarms, the account's monthly budget), the GitHub OIDC provider, the CI deploy role, the CloudFormation service role
   it passes, and the role the smoke tests publish alerts with. Deployed by an admin (docs/operations/deploys-and-alerts.md).
 
 Parameters:
@@ -104,11 +104,19 @@ Parameters:
     Description: >-
       Container app wakes still in progress 15 minutes after their op started (StuckWakes, counted every minute),
       seen in two 5-minute periods in a row.
+  MonthlyBudgetUsd:
+    Type: Number
+    Default: 250
+    MinValue: 0
+    Description: >-
+      The account's monthly cost budget (USD, all services, tax included). Alerts at 80% and 100% actual and 100%
+      forecast. 0: no budget (e.g. a second environment in the same account).
 
 Conditions:
   HasAlertEmail: !Not [!Equals [!Ref AlertEmail, ""]]
   CreateOidcProvider: !Equals [!Ref CreateGitHubOidcProvider, "true"]
   ProtectStateful: !Equals [!Ref ProtectStatefulResources, "true"]
+  HasBudget: !Not [!Equals [!Ref MonthlyBudgetUsd, "0"]]
 
 Resources:
   # ---------------------------------------------------------------- alerts
@@ -159,6 +167,51 @@ Resources:
                 aws:SourceArn: !Sub "arn:aws:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:easier-${EnvId}-*"
               StringEquals:
                 aws:SourceAccount: !Ref AWS::AccountId
+          - Sid: Budget
+            Effect: Allow
+            Principal:
+              Service: budgets.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref AlertsTopic
+            Condition:
+              ArnLike:
+                aws:SourceArn: !Sub "arn:aws:budgets::${AWS::AccountId}:budget/easier-${EnvId}-monthly"
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+
+  # The whole account's spend (Budgets is global: billing data, evaluated a few times a day). Forecast alerts need
+  # some billing history before AWS forecasts. docs/operations/deploys-and-alerts.md, "Budget".
+  MonthlyBudget:
+    Type: AWS::Budgets::Budget
+    Condition: HasBudget
+    DependsOn: AlertsTopicPolicy
+    Properties:
+      Budget:
+        BudgetName: !Sub "easier-${EnvId}-monthly"
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit:
+          Amount: !Ref MonthlyBudgetUsd
+          Unit: USD
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 80
+            ThresholdType: PERCENTAGE
+          Subscribers: [{ SubscriptionType: SNS, Address: !Ref AlertsTopic }]
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers: [{ SubscriptionType: SNS, Address: !Ref AlertsTopic }]
+        - Notification:
+            NotificationType: FORECASTED
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers: [{ SubscriptionType: SNS, Address: !Ref AlertsTopic }]
 
   # Messages carry the event's whole detail object rather than single fields: a path missing from an event (e.g.
   # `reason` on SERVICE_TASK_START_IMPAIRED) would otherwise be dropped from the text. One quoted line per line.

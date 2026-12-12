@@ -1,4 +1,4 @@
-import type { ServiceObservation, TaskObservation } from "@easier/aws-reconciler";
+import type { CostTags, ServiceObservation, TaskObservation } from "@easier/aws-reconciler";
 import { publishAppChangeInTx } from "./app-events.ts";
 import { requestWake, type WakeAnswer, type WakeRequest } from "./container-wake.ts";
 import {
@@ -204,6 +204,7 @@ export interface TaskDefinitionInput {
   /** Fargate task size (a valid ARM combination, see `taskSize`). */
   readonly cpu: number;
   readonly memoryMiB: number;
+  readonly costTags: CostTags;
 }
 
 /** Fargate task size for `resources.memory` in easier.toml: 0.25 vCPU / 512 MiB unless more memory is asked for. */
@@ -230,6 +231,8 @@ export interface ContainerAws extends ContainerSleepAws {
       readonly logGroupName: string;
       readonly accessPointId: string;
       readonly discoveryServiceArn: string;
+      /** For a new access point. */
+      readonly costTags: CostTags;
     },
     fence: Fence,
   ): Promise<{ readonly accessPointId: string; readonly taskRoleArn: string; readonly discoveryServiceArn: string }>;
@@ -241,9 +244,22 @@ export interface ContainerAws extends ContainerSleepAws {
       readonly serviceName: string;
       readonly taskDefinitionArn: string;
       readonly discoveryServiceArn: string;
+      /** For a new service (its tasks inherit them). */
+      readonly costTags: CostTags;
     },
     fence: Fence,
   ): Promise<{ readonly serviceArn: string }>;
+  /**
+   * Adds the cost allocation tags to the app's existing service, task role, log group and access point
+   * (docs/operations/costs.md). Best effort: resolves with what couldn't be tagged.
+   */
+  tagAppResources(input: {
+    readonly serviceArn: string;
+    readonly roleName: string;
+    readonly logGroupName: string;
+    readonly accessPointId: string;
+    readonly costTags: CostTags;
+  }): Promise<readonly string[]>;
   updateService(
     input: {
       readonly serviceName: string;
@@ -551,6 +567,31 @@ export class ContainerRuntime {
 
   private logGroupName(appId: string): string {
     return `/easier/${this.config.envId}/apps/${appId}`;
+  }
+
+  private costTags(app: AppRecord): CostTags {
+    return { appId: app.id, ownerUserId: app.owner_user_id, envId: this.config.envId };
+  }
+
+  /**
+   * After every prepared op (so apps created before cost tags get them at their next deploy, config change or
+   * restart). Never fails the op: an untagged resource is only missing from cost reports.
+   */
+  private async tagAppResources(
+    app: AppRecord,
+    targets: { readonly serviceArn: string; readonly accessPointId: string },
+  ): Promise<void> {
+    try {
+      const failed = await this.aws.tagAppResources({
+        ...targets,
+        roleName: this.taskRoleName(app),
+        logGroupName: this.logGroupName(app.id),
+        costTags: this.costTags(app),
+      });
+      if (failed.length > 0) console.warn(`[container-runtime] cost tags of ${app.id} incomplete: ${failed.join("; ")}`);
+    } catch (err) {
+      console.warn(`[container-runtime] tagging the resources of ${app.id} failed:`, describeError(err));
+    }
   }
 
   private shimImage(version: string): string {
@@ -1259,6 +1300,7 @@ export class ContainerRuntime {
     const fence = () => this.fence(lease);
     const secrets = await this.store.documents.read(ControlDocs.appSecrets(app.id));
     let serviceArn: string;
+    let accessPointId = row.access_point_id;
     try {
       const resources = await this.aws.ensureAppResources(
         {
@@ -1268,9 +1310,11 @@ export class ContainerRuntime {
           logGroupName: this.logGroupName(app.id),
           accessPointId: row.access_point_id,
           discoveryServiceArn: row.discovery_service_arn,
+          costTags: this.costTags(app),
         },
         fence,
       );
+      accessPointId = resources.accessPointId;
       if (
         resources.accessPointId !== row.access_point_id ||
         resources.discoveryServiceArn !== row.discovery_service_arn
@@ -1299,6 +1343,7 @@ export class ContainerRuntime {
             accessPointId: resources.accessPointId,
             logGroupName: this.logGroupName(app.id),
             ...taskSize(release.manifest_json),
+            costTags: this.costTags(app),
           },
           fence,
         );
@@ -1312,6 +1357,7 @@ export class ContainerRuntime {
           serviceName: this.serviceName(app),
           taskDefinitionArn: td.arn!,
           discoveryServiceArn: resources.discoveryServiceArn,
+          costTags: this.costTags(app),
         },
         fence,
       ));
@@ -1330,6 +1376,7 @@ export class ContainerRuntime {
       return false;
     }
 
+    await this.tagAppResources(app, { serviceArn, accessPointId });
     return this.takeDown(lease, row, app, kind, release.id, td, serviceArn);
   }
 
@@ -1565,7 +1612,13 @@ export class ContainerRuntime {
     const svc = await this.aws.describeService(name);
     if (!svc) {
       await this.aws.ensureService(
-        { appId: app.id, serviceName: name, taskDefinitionArn: target, discoveryServiceArn: row.discovery_service_arn },
+        {
+          appId: app.id,
+          serviceName: name,
+          taskDefinitionArn: target,
+          discoveryServiceArn: row.discovery_service_arn,
+          costTags: this.costTags(app),
+        },
         fence,
       );
       this.info(app.id, `CreateService ${name} desired=0 (if missing)`);

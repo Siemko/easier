@@ -15,6 +15,7 @@ import {
   GetInstancesHealthStatusCommand,
   GetServiceCommand,
 } from "@aws-sdk/client-servicediscovery";
+import { costTagMap, type CostTags } from "./tags.ts";
 
 /** The part of an SDK client these operations use (lets tests fake AWS). */
 export interface AwsApi {
@@ -29,8 +30,14 @@ function errorName(err: unknown): string | undefined {
   return (err as { name?: string } | null)?.name;
 }
 
-function appTags(appId: string, extra: Readonly<Record<string, string>> = {}) {
-  return Object.entries({ "easier-app-id": appId, "easier:managed": "true", ...extra });
+/** The authorization tags, the cost allocation tags when given (the create calls may carry them), and `extra`. */
+function appTags(appId: string, extra: Readonly<Record<string, string>> = {}, cost?: CostTags) {
+  return Object.entries({
+    "easier-app-id": appId,
+    "easier:managed": "true",
+    ...extra,
+    ...(cost ? costTagMap(cost) : {}),
+  });
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -41,6 +48,8 @@ export interface EnsureAccessPointInput {
   readonly fileSystemId: string;
   /** The access point recorded for the app, if any. */
   readonly accessPointId?: string;
+  /** Cost allocation tags for a new access point (an existing one is tagged by tagAppResourcesWith). */
+  readonly costTags?: CostTags;
   readonly waitTimeoutMs?: number;
   readonly pollMs?: number;
   readonly beforeMutation?: Fence;
@@ -66,7 +75,10 @@ export async function ensureAccessPointWith(efs: AwsApi, input: EnsureAccessPoin
             Path: `/app-data/${input.appId}`,
             CreationInfo: { OwnerUid: 1000, OwnerGid: 1000, Permissions: "0750" },
           },
-          Tags: appTags(input.appId, { Name: `easier-app-${input.appId}` }).map(([Key, Value]) => ({ Key, Value })),
+          Tags: appTags(input.appId, { Name: `easier-app-${input.appId}` }, input.costTags).map(([Key, Value]) => ({
+            Key,
+            Value,
+          })),
         }),
       );
       id = created.AccessPointId as string | undefined;
@@ -279,6 +291,7 @@ export interface AppTaskDefinitionSpec {
   readonly logGroupName: string;
   readonly cpu: number;
   readonly memoryMiB: number;
+  readonly costTags?: CostTags;
 }
 
 export const APP_PORT = 8080;
@@ -362,7 +375,10 @@ export function appTaskDefinitionInput(spec: AppTaskDefinitionSpec): RegisterTas
         logConfiguration: logs("app"),
       },
     ],
-    tags: appTags(spec.appId, { "easier-release-id": spec.releaseId }).map(([key, value]) => ({ key, value })),
+    tags: appTags(spec.appId, { "easier-release-id": spec.releaseId }, spec.costTags).map(([key, value]) => ({
+      key,
+      value,
+    })),
   };
 }
 
@@ -395,6 +411,8 @@ export interface EnsureEcsServiceInput {
   readonly subnets: readonly string[];
   readonly securityGroups: readonly string[];
   readonly discoveryServiceArn: string;
+  /** Cost allocation tags for a new service (propagated to its tasks); an existing one: tagAppResourcesWith. */
+  readonly costTags?: CostTags;
   readonly beforeMutation?: Fence;
 }
 
@@ -489,7 +507,7 @@ export async function ensureEcsServiceWith(
         enableExecuteCommand: false,
         enableECSManagedTags: true,
         propagateTags: "SERVICE",
-        tags: appTags(input.appId).map(([key, value]) => ({ key, value })),
+        tags: appTags(input.appId, {}, input.costTags).map(([key, value]) => ({ key, value })),
       }),
     );
     return { serviceArn: res.service?.serviceArn ?? "" };

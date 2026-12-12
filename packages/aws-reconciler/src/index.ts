@@ -53,8 +53,10 @@ import {
   type TaskObservation,
   type UpdateEcsServiceInput,
 } from "./containers.ts";
+import { tagAppResourcesWith, type TagAppResourcesInput, type TagAppResourcesResult } from "./tags.ts";
 
 export * from "./containers.ts";
+export * from "./tags.ts";
 
 export class StsAssumeRoleError extends Data.TaggedError("StsAssumeRoleError")<{
   readonly roleArn: string;
@@ -305,6 +307,11 @@ export interface AwsReconcilerService {
   readonly putEnvironmentSecretValue: (
     input: WithEnv<{ readonly secretId: string; readonly value: string; readonly abortSignal?: AbortSignal }>,
   ) => Effect.Effect<{ readonly versionId: string }, ReconcileError | StsAssumeRoleError>;
+
+  /** Adds the cost allocation tags to an app's resources; best effort (failures are in the result, not raised). */
+  readonly tagAppResources: (
+    input: WithEnv<TagAppResourcesInput>,
+  ) => Effect.Effect<TagAppResourcesResult, ReconcileError | StsAssumeRoleError>;
 }
 
 export class AwsReconciler extends Context.Tag("@easier/AwsReconciler")<
@@ -934,6 +941,8 @@ export const AwsReconcilerLive = Layer.succeed(AwsReconciler, {
       );
       return { versionId: res.VersionId ?? "" };
     }),
+
+  tagAppResources: (input) => awsCall(input.tags.appId, () => tagAppResourcesWith(envClients(input.env), input)),
 });
 
 export const AwsReconcilerStubLive = Layer.succeed(AwsReconciler, {
@@ -993,4 +1002,5 @@ export const AwsReconcilerStubLive = Layer.succeed(AwsReconciler, {
   describeEcsTasks: (input) => Effect.succeed({ tasks: [], missing: [...input.taskArns] }),
   stopAppEcsTask: () => Effect.void,
   putEnvironmentSecretValue: () => Effect.succeed({ versionId: "stub-version" }),
+  tagAppResources: () => Effect.succeed({ tagged: [], failed: [] }),
 });

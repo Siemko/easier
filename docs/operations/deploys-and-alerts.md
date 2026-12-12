@@ -102,10 +102,34 @@ apply to admins too.
 | `easier-hosted-dev-{iap,cp}-no-healthy-targets` | no healthy task for 3 minutes, even without traffic |
 | Smoke test (`smoke.yml`) | the first failing run and the first passing run after it, never while a Deploy runs |
 | Smoke test (`deploy.yml`) | every failure right after a deploy |
+| Budget `easier-hosted-dev-monthly` | the account's spend this month passing 80% and 100% of `MonthlyBudgetUsd`, or its forecast passing 100% |
 
-Alarms also notify when they clear. Aurora has no alarm of its own: it auto-pauses, so its metrics go missing in
-normal operation, and a database problem shows up as control-plane 5xx and a failing smoke test. Thresholds are
-parameters of the ops stack.
+Alarms also notify when they clear (the budget doesn't). Aurora has no alarm of its own: it auto-pauses, so its
+metrics go missing in normal operation, and a database problem shows up as control-plane 5xx and a failing smoke
+test. Thresholds are parameters of the ops stack.
+
+**Budget.** Usage by anyone with an account is billed to this AWS account, so the ops stack sets a monthly cost
+budget on it (`MonthlyBudget`, AWS Budgets): all services, tax included, the whole account (not just this
+environment). It alerts the topic once per threshold and month: actual spend above 80% and above 100% of
+`MonthlyBudgetUsd`, and AWS's forecast for the month above 100%. Budgets reads billing data, which lags by up to a
+day and is updated up to three times a day, so it is a guardrail against a runaway month, not a real-time alarm; the
+forecast alert needs some billing history before AWS forecasts at all. The topic policy lets
+`budgets.amazonaws.com` publish only for this account's `easier-hosted-dev-monthly` budget.
+
+- **Default $250.** In December 2026 the account ran at about $6.10–6.30 a day (≈ $190 a month, tax included) once
+  the environment was up: Aurora ≈ $2.60, load balancers ≈ $1.20, public IPv4 ≈ $0.75, Fargate ≈ $0.80, Route 53
+  $0.50 a day. October and November were about $13.40 each (S3 and Route 53 only). Raise the budget when usage grows
+  for a known reason; an alert without one is worth a look at Cost Explorer by service, then by the `easier:account`
+  tag ([Costs](costs.md)).
+- **Changing the threshold:** `scripts/deploy/ops-stack.sh MonthlyBudgetUsd=400` (an update in place; the
+  notifications keep their percentages). Parameters not passed keep their values. `MonthlyBudgetUsd=0` removes the
+  budget, e.g. for a second environment in the same account (one budget per account is enough).
+- **Test-firing it:** set the budget below this month's spend, e.g. `scripts/deploy/ops-stack.sh MonthlyBudgetUsd=5`;
+  the 80% and 100% actual alerts arrive at Budgets' next evaluation (it updates up to three times a day, so allow up
+  to a day). Then set it back. An
+  `aws sns publish` test checks the subscription, not the budget's permission to publish.
+- The budget is visible with `aws budgets describe-budget --profile private --account-id 378529104742
+  --budget-name easier-hosted-dev-monthly` (Budgets is global; the stack declares it from `eu-west-1`).
 
 **Setup**, in this order (an admin, with `gh` authenticated and the `private` AWS profile):
 

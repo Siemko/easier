@@ -81,6 +81,17 @@ class FakeAws implements RuntimeAws {
     return { versionArn };
   }
 
+  /** Cost tag requests, in order; what they report as failed, or throw. */
+  readonly tagged: Array<Parameters<RuntimeAws["tagFunction"]>[0]> = [];
+  tagFailures: readonly string[] = [];
+  tagError: Error | null = null;
+
+  async tagFunction(input: Parameters<RuntimeAws["tagFunction"]>[0]): Promise<readonly string[]> {
+    this.tagged.push(input);
+    if (this.tagError) throw this.tagError;
+    return this.tagFailures;
+  }
+
   buildId(releaseId: string): string {
     return `easier-test-env-builder:${releaseId}`;
   }
@@ -238,6 +249,35 @@ describe("LambdaRuntime", () => {
 
     await h.reconcile();
     expect(h.aws.deploys).toHaveLength(1);
+  });
+
+  test("every rollout tags the function, its role and log group for cost allocation; tagging never fails it", async () => {
+    const h = await harness();
+    await h.deployLive({ "server.ts": SERVER_TS });
+    const app = await h.app();
+    const name = h.runtime.functionName(app);
+    expect(h.aws.tagged).toEqual([
+      {
+        functionName: name,
+        roleName: name,
+        logGroupName: `/easier/test-env/apps/${h.appId}`,
+        // The owner's user id, never the email.
+        tags: { appId: h.appId, ownerUserId: (await h.alice()).id, envId: "test-env" },
+      },
+    ]);
+
+    // Functions deployed before cost tags get them at their next rollout (here a config change).
+    h.aws.tagFailures = ["role/x: AccessDenied"];
+    const res = await h.api("POST", `/v1/apps/${h.appId}/secrets`, { secrets: { API_TOKEN: "tok-123456" } });
+    expect(res.status).toBe(200);
+    await h.reconcile();
+    expect(h.aws.tagged).toHaveLength(2);
+    expect(h.aws.versions.size).toBe(2);
+
+    h.aws.tagError = new Error("socket hang up");
+    const releaseId = await h.deployLive({ "server.ts": `${SERVER_TS}// v3\n` });
+    expect(h.aws.tagged).toHaveLength(3);
+    expect((await h.app()).active_release_id).toBe(releaseId);
   });
 
   test("activation events go to the outbox in the activation transaction, not through broadcast()", async () => {

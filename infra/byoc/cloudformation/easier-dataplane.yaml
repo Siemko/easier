@@ -1278,6 +1278,32 @@ Resources:
                 Condition:
                   StringEquals:
                     servicediscovery:NamespaceArn: !GetAtt AppServiceNamespace.Arn
+              # Cost allocation tags on an app's existing resources (docs/operations/costs.md). Only these keys: the
+              # authorization tag easier-app-id can't be added or changed this way.
+              - Sid: CostTagAppResources
+                Effect: Allow
+                Action:
+                  - lambda:TagResource
+                  - logs:TagResource
+                  - ecs:TagResource
+                  - iam:TagRole
+                Resource:
+                  - !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:easier-${EnvId}-app-*"
+                  - !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/easier/${EnvId}/apps/*"
+                  - !Sub "arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:service/easier-${EnvId}/easier-${EnvId}-app-*"
+                  - !Sub "arn:aws:iam::${AWS::AccountId}:role/easier-${EnvId}-app-*"
+                Condition:
+                  ForAllValues:StringEquals:
+                    aws:TagKeys: ["easier:app", "easier:account", "easier:env"]
+              - Sid: CostTagAppAccessPoints
+                Effect: Allow
+                Action: elasticfilesystem:TagResource
+                Resource: !Sub "arn:aws:elasticfilesystem:${AWS::Region}:${AWS::AccountId}:access-point/*"
+                Condition:
+                  "Null":
+                    aws:ResourceTag/easier-app-id: "false"
+                  ForAllValues:StringEquals:
+                    aws:TagKeys: ["easier:app", "easier:account", "easier:env"]
               - Sid: TagAppDiscoveryServices
                 Effect: Allow
                 Action: servicediscovery:TagResource
