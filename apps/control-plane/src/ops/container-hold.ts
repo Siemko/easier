@@ -47,8 +47,8 @@ function describe(row: NonNullable<Awaited<ReturnType<ControlPlaneStore["contain
 }
 
 /**
- * The operator's maintenance hold (restore runbook, README "Operations"): only for container apps, recorded in the
- * app's audit log. The control plane's reconcile loop applies it as a `stop` once the current op settles.
+ * The operator's maintenance hold (restore runbook, docs/operations/containers.md): only for container apps, recorded
+ * in the app's audit log. The control plane's reconcile loop applies it as a `stop` once the current op settles.
  */
 export async function containerHold(store: ControlPlaneStore, args: ContainerHoldArgs): Promise<ContainerHoldResult> {
   const app = await store.apps.getByKey(args.app);

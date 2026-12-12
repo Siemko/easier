@@ -42,9 +42,9 @@ function describe(app: AppRecord, answer: WakeAnswer): string {
 }
 
 /**
- * Wakes sleeping container apps (README "Operations"), e.g. before setting ContainerSleep back to shadow or
- * disabled: each through the same path as a request (the caps apply; the failed-wake cooldown doesn't), recorded in
- * its audit log. The control plane's reconcile loop starts them.
+ * Wakes sleeping container apps (docs/operations/containers.md), e.g. before setting ContainerSleep back to
+ * shadow or disabled: each through the same path as a request (the caps apply; the failed-wake cooldown doesn't),
+ * recorded in its audit log. The control plane's reconcile loop starts them.
  */
 export async function containerWake(
   store: ControlPlaneStore,

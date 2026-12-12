@@ -105,9 +105,9 @@ function describeToken(t: DataPlaneTokenRecord, now: number): string {
 }
 
 /**
- * Operator tool for an environment's data-plane tokens (README "Data-plane tokens"): list them; rotate (issue the next
- * token and write it to the environment's secret, which the IAP task reads at start); finish a rotation (revoke the
- * older token once the IAPs use the new one); revoke one. Every change is audited; no token is ever printed except
+ * Operator tool for an environment's data-plane tokens (docs/operations/dataplane-tokens.md): list them; rotate (issue
+ * the next token and write it to the environment's secret, which the IAP task reads at start); finish a rotation
+ * (revoke the older token once the IAPs use the new one); revoke one. Every change is audited; no token is ever printed except
  * with `--print` outside production.
  */
 export async function dataPlaneToken(

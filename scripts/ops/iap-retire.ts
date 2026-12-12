@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 // Retires a ghost IAP member: one whose task is gone but that ECS can't confirm STOPPED, so it keeps blocking every
-// container app's sleep (README "Operations"). Refuses a member that reported in the last 2 minutes; audited.
+// container app's sleep (docs/operations/containers.md). Refuses a member that reported in the last 2 minutes; audited.
 //
 //   bun scripts/ops/iap-retire.ts --task <IAP task ARN> --status
 //   bun scripts/ops/iap-retire.ts --task <IAP task ARN> --retire --operator you@example.com --reason "task gone since …"

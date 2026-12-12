@@ -15,7 +15,7 @@ COPY packages/schema packages/schema
 COPY packages/varlock-bridge packages/varlock-bridge
 COPY packages/aws-reconciler packages/aws-reconciler
 COPY apps/control-plane apps/control-plane
-# Operator scripts run as one-off tasks of the control plane's task definition (README "Operations").
+# Operator scripts run as one-off tasks of the control plane's task definition (docs/operations).
 COPY scripts/ops scripts/ops
 
 ENV CONTROL_PLANE_PORT=4000

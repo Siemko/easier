@@ -41,8 +41,8 @@ Parameters:
     Description: >-
       DEPRECATED, for the migration to per-environment data-plane tokens only: the shared token IAPs used to
       authenticate. While set, it is accepted for this stack's EnvId only (with a deprecation warning); every
-      environment's own tokens work regardless. Clear it once the data plane reads its token from its secret (README
-      "Data-plane tokens").
+      environment's own tokens work regardless. Clear it once the data plane reads its token from its secret
+      (docs/operations/dataplane-tokens.md).
   SmokeTokenSecretArn:
     Type: String
     Default: ""
@@ -149,7 +149,7 @@ Parameters:
     Description: >-
       Whether ECS rolls a failed control-plane deployment back to the previous task definition. Set "false" only for
       a roll-forward-only release (one whose database migration the previous image can't run against, e.g. hashed
-      tokens), then back to "true" once it is verified (README "Roll-forward-only releases").
+      tokens), then back to "true" once it is verified (docs/operations/releases.md).
 
 Rules:
   LambdaRuntimeNeedsExternalId:

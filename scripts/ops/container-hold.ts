@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 // Sets or clears the maintenance hold of a container app (SQLite app on ECS), e.g. before restoring its data from a
-// backup (README "Operations"). Talks to the control plane's database directly; there is no admin API for holds.
+// backup (docs/operations/containers.md). Talks to the control plane's database directly; there is no admin API for
+// holds.
 //
 //   bun scripts/ops/container-hold.ts --app <id|slug> --on --operator you@example.com
 //   bun scripts/ops/container-hold.ts --app <id|slug> --status

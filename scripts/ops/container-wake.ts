@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 // Wakes sleeping container apps, every one (--all) or one (--app), e.g. before setting ContainerSleep back to shadow
-// or disabled (README "Operations"). Talks to the control plane's database directly; the control plane starts them.
+// or disabled (docs/operations/containers.md). Talks to the control plane's database directly; the control plane
+// starts them.
 //
 //   bun scripts/ops/container-wake.ts --all --operator you@example.com
 //   bun scripts/ops/container-wake.ts --app <id|slug> --operator you@example.com

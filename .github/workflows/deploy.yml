@@ -4,7 +4,7 @@ name: Deploy
 # control-plane stack through change sets that keep every other parameter's previous value, and runs the smoke test.
 # With reuse_images (rollback/redeploy) nothing is built and the stacks keep their current templates (fetched and
 # re-uploaded to the artifact bucket): only the image parameters change. AWS access: OIDC role easier-hosted-dev-github-deploy, which trusts only this file on main, in the
-# `production` environment (infra/ops/easier-ops.yaml, README "Deploys and alerts").
+# `production` environment (infra/ops/easier-ops.yaml, docs/operations/deploys-and-alerts.md).
 
 on:
   workflow_dispatch:

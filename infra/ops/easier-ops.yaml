@@ -1,8 +1,8 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
   Easier operations for one environment: the alerts topic (ECS deployment failures and rollbacks, stack rollbacks,
-  ALB 5xx and no-healthy-target alarms), the GitHub OIDC provider, the CI deploy role, the CloudFormation service role
-  it passes, and the role the smoke tests publish alerts with. Deployed by an admin (README "Deploys and alerts").
+  ALB 5xx and no-healthy-target alarms, container wake alarms), the GitHub OIDC provider, the CI deploy role, the CloudFormation service role
+  it passes, and the role the smoke tests publish alerts with. Deployed by an admin (docs/operations/deploys-and-alerts.md).
 
 Parameters:
   EnvId:
@@ -762,7 +762,7 @@ Resources:
             Resource: "*"
 
   # Assumed only by deploy.yml on DeployBranch, in a job of the DeployEnvironment environment (the repository's OIDC
-  # subject template includes job_workflow_ref; README "Deploys and alerts"). It pushes images, uploads templates and
+  # subject template includes job_workflow_ref; docs/operations/deploys-and-alerts.md). It pushes images, uploads templates and
   # drives CI-named change sets on exactly the two stacks, always through CfnServiceRole (never CfnAdminRole); it can't
   # read task definitions (they carry secrets in plain environment variables) or secrets.
   GitHubDeployRole:

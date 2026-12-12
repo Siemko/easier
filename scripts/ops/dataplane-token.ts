@@ -1,7 +1,8 @@
 #!/usr/bin/env bun
-// An environment's data-plane tokens, the credentials its IAPs authenticate to the control plane with (README
-// "Data-plane tokens"): list, rotate (issue the next token and write it to the environment's secret), finish a
-// rotation, revoke. Audited; the token itself is never printed (except --print, outside production).
+// An environment's data-plane tokens, the credentials its IAPs authenticate to the control plane with
+// (docs/operations/dataplane-tokens.md): list, rotate (issue the next token and write it to the environment's
+// secret), finish a rotation, revoke. Audited; the token itself is never printed (except --print, outside
+// production).
 //
 //   bun scripts/ops/dataplane-token.ts --env hosted-dev --list
 //   bun scripts/ops/dataplane-token.ts --env hosted-dev --rotate --operator you@example.com --reason "first token"

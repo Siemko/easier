@@ -54,9 +54,9 @@ function describe(m: IapMemberRecord, now: number): string {
 }
 
 /**
- * Retires a ghost IAP member (README "Operations"): one whose task is gone but that ECS can't confirm STOPPED, e.g.
- * because DescribeTasks on a task ECS already forgot is denied by the tag condition (inconclusive, so it keeps
- * blocking every sleep). Refuses a member that reported in the last 2 minutes (a live IAP), and records the
+ * Retires a ghost IAP member (docs/operations/containers.md): one whose task is gone but that ECS can't confirm
+ * STOPPED, e.g. because DescribeTasks on a task ECS already forgot is denied by the tag condition (inconclusive, so
+ * it keeps blocking every sleep). Refuses a member that reported in the last 2 minutes (a live IAP), and records the
  * retirement in the environment's audit log (`app_id` = `env:<env>`).
  */
 export async function iapRetire(

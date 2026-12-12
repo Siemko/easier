@@ -727,7 +727,7 @@ dedicated experiment:
   unhealthy records"; the latter also that tasks are registered UNHEALTHY until their container health checks pass;
 - one observation: the forced wake above, served through the IAP while its only instance was UNHEALTHY.
 
-The runbook check (README, "Cloud Map DNS check") resolves the name from a task in the VPC during a wake; the symptom of
+The runbook check ([operations/containers.md](../operations/containers.md), "Cloud Map DNS check") resolves the name from a task in the VPC during a wake; the symptom of
 it being wrong is the IAP's restarting page right after a wake, with its log line (below).
 
 So completion (both paths, whenever Cloud Map is consulted) needs the task RUNNING and HEALTHY in ECS, and in Cloud
@@ -1145,5 +1145,5 @@ really sleep. The others behave as in shadow, so the smoke account goes first.
      Tests prove a `POST`, with or without `Idempotency-Key`, is delivered at most once;
    - updating/restarting/failed pages;
    - running-but-dial-fails → restarting.
-9. **Clients, CP template, README Operations, `scripts/ops/container-hold.ts`.** Canary 4b.1 (§10), then `*`.
+9. **Clients, CP template, operations runbooks, `scripts/ops/container-hold.ts`.** Canary 4b.1 (§10), then `*`.
 10. **4b.2**: re-review §6, then implement.

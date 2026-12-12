@@ -255,7 +255,7 @@ export function createAppContext(
           warnLegacy(
             legacy.envId,
             `[dataplane] DEPRECATED: environment ${legacy.envId} authenticated with the shared EASIER_DATAPLANE_TOKEN; ` +
-              `give it its own token (README "Data-plane tokens")`,
+              `give it its own token (docs/operations/dataplane-tokens.md)`,
           );
           const { envId } = legacy;
           return {

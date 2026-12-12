@@ -1,0 +1,22 @@
+# Operations
+
+Runbooks for operating Easier's hosted environment (`hosted-dev`, AWS `eu-west-1`). Account IDs, stack names and
+profiles are that deployment's; adapt them for your own.
+
+| Runbook | What it covers |
+| --- | --- |
+| [Deploys and alerts](deploys-and-alerts.md) | The `Deploy` workflow, rollbacks, the ops stack's AWS roles, which CloudFormation service role to use, alerts, and the one-time setup. |
+| [Roll-forward-only releases](releases.md) | Releases whose migration the previous image can't run against: snapshot, deploy, verify. |
+| [Revoking credentials in an incident](incident-credentials.md) | `scripts/ops/revoke-tokens.ts`: sign one user, or everyone, out everywhere. |
+| [Sign-in, tokens and sign-out](sign-in-and-tokens.md) | How sessions and tokens work: cookies, hashing at rest, lifetimes, sign out everywhere, upgrades. |
+| [Data-plane tokens](dataplane-tokens.md) | Per-environment IAP credentials: where they live, rotation, pre-checks, the cutover from the shared token. |
+| [Production smoke test](smoke-test.md) | `scripts/smoke.ts`, its schedule and alerts, and the smoke service account's credential. |
+| [Server apps on AWS Lambda](lambda.md) | `DynamicRuntime=lambda`: builds, ECR repositories, the runtime shim, build isolation, known gaps. |
+| [SQLite apps on ECS Fargate + EFS](containers.md) | `ContainerRuntime=ecs`: the reconciler, sleep and wake, kill switches, maintenance hold, restoring data, DNS check. |
+| [Wake alarms](wake-alarms.md) | The failed-wake and slow-wake alarms and first steps when they fire. |
+| [Releasing the CLI and MCP server](releasing-cli-and-mcp.md) | npm trusted publishing of `easier-sh` and `easier-sh-mcp`, and the CLI's standalone binaries. |
+| [Going public](going-public.md) | Repository, environment, Actions, security and npm settings for the public repository. |
+| [PR previews](pr-previews.md) | Preview apps for pull requests of connected GitHub repositories. |
+
+Operator scripts live in [`scripts/ops`](../../scripts/ops) and [`scripts/deploy`](../../scripts/deploy); the
+`scripts/ops` tools run as one-off tasks of the control plane's task definition.

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Creates or updates the ops stack (infra/ops/easier-ops.yaml) with an admin's credentials (README "Deploys and
-# alerts", step 3). Refuses to run until scripts/deploy/github-setup.sh has customised the repository's OIDC subject
-# and created the `production` environment: the roles trust that subject format. Looks up the alarms' ALB and
+# Creates or updates the ops stack (infra/ops/easier-ops.yaml) with an admin's credentials
+# (docs/operations/deploys-and-alerts.md, Setup step 3). Refuses to run until scripts/deploy/github-setup.sh has
+# customised the repository's OIDC subject and created the `production` environment: the roles trust that subject
+# format. Looks up the alarms' ALB and
 # target-group dimensions and the Cloud Map zone, so re-run it whenever one of those is replaced. Prints the email
 # subscription's state at the end.
 #

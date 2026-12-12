@@ -10,7 +10,7 @@ name: Release
 #
 # Run on a branch (workflow_dispatch): a dry run that builds and tests the tarball and uploads it as an artifact.
 # Run on a tag (push, or workflow_dispatch with --ref <tag> to retry): publishes; a version already on npm is skipped.
-# README "Releasing the CLI and MCP server".
+# Runbook: docs/operations/releasing-cli-and-mcp.md.
 
 on:
   push:
@@ -134,7 +134,7 @@ jobs:
             if [ "$PUBLISH" = true ]; then echo "::error::$1"; exit 1; fi
             echo "::warning::$1 (a tag run would stop here)"
           }
-          howto='create it first: README "Releasing the CLI and MCP server"'
+          howto='create it first: see docs/operations/releasing-cli-and-mcp.md'
           if ! env_json="$(gh api "repos/$GITHUB_REPOSITORY/environments/npm" 2>"$RUNNER_TEMP/env.err")"; then
             if grep -q "HTTP 404" "$RUNNER_TEMP/env.err"; then
               problem "The GitHub environment npm doesn't exist; $howto"

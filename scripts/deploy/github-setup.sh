@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# GitHub side of the deploy setup (README "Deploys and alerts", steps 1 and 2), run once by a repository admin BEFORE
-# scripts/deploy/ops-stack.sh, which refuses to run until both are in place. Safe to re-run.
+# GitHub side of the deploy setup (docs/operations/deploys-and-alerts.md, Setup steps 1 and 2), run once by a
+# repository admin BEFORE scripts/deploy/ops-stack.sh, which refuses to run until both are in place. Safe to re-run.
 #
 #   1. The repository's OIDC subject becomes repo (with the immutable owner and repository IDs) + context
 #      (environment:<name>, or ref:<ref> for jobs without one) + job_workflow_ref, e.g.
