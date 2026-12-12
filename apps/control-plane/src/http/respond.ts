@@ -48,14 +48,28 @@ export function withCors(res: Response, origin: string | null, allowedOrigins: R
   return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
 }
 
-/** Every value the request carries for cookie `name` (a browser sends one per matching domain and path). */
-export function cookieValues(req: Request, name: string): string[] {
+/**
+ * Only the whitespace browsers strip around cookie names and values (RFC 6265: space and tab). `String.trim()` also
+ * strips Unicode spaces, which would make a name the browser treats as different (and unprefixed) equal to ours.
+ */
+const trimCookieWs = (s: string) => s.replace(/^[ \t]+|[ \t]+$/g, "");
+
+/** The raw (undecoded) value of every cookie named exactly `name` in the request. */
+function rawCookieValues(req: Request, name: string): string[] {
   const out: string[] = [];
   for (const part of (req.headers.get("cookie") ?? "").split(";")) {
     const idx = part.indexOf("=");
-    if (idx <= 0 || part.slice(0, idx).trim() !== name) continue;
+    if (idx > 0 && trimCookieWs(part.slice(0, idx)) === name) out.push(trimCookieWs(part.slice(idx + 1)));
+  }
+  return out;
+}
+
+/** Every value the request carries for cookie `name` (a browser sends one per matching domain and path). */
+export function cookieValues(req: Request, name: string): string[] {
+  const out: string[] = [];
+  for (const raw of rawCookieValues(req, name)) {
     try {
-      out.push(decodeURIComponent(part.slice(idx + 1).trim()));
+      out.push(decodeURIComponent(raw));
     } catch {
       // Ignore malformed cookie values instead of failing the whole request.
     }
@@ -101,6 +115,6 @@ export function clearSessionCookie(secure: boolean): string {
  * (a copy tossed for `easier.sh` by an app is out of reach, but is never read either).
  */
 export function clearLegacySessionCookie(req: Request, secure: boolean): string | null {
-  if (!secure || cookieValues(req, DEV_SESSION_COOKIE).length === 0) return null;
+  if (!secure || rawCookieValues(req, DEV_SESSION_COOKIE).length === 0) return null;
   return `${DEV_SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict; Secure`;
 }

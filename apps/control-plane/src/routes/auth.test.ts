@@ -408,7 +408,32 @@ describe("production session cookie (__Host- prefix)", () => {
     const alice = await store.users.upsert("alice@acme.com");
     const other = await store.sessions.createToken(alice.id, "session");
     const { token } = await signIn("bob@acme.com");
-    const res = await call(`__Host-easier_cp_sess=${token}; __Host-easier_cp_sess=${other.token}`, "GET", "/v1/me");
+    // Each one alone is a session...
+    expect((await call(`__Host-easier_cp_sess=${token}`, "GET", "/v1/me")).status).toBe(200);
+    expect((await call(`__Host-easier_cp_sess=${other.token}`, "GET", "/v1/me")).status).toBe(200);
+    // ...together, in either order, they are none.
+    for (const cookie of [
+      `__Host-easier_cp_sess=${token}; __Host-easier_cp_sess=${other.token}`,
+      `__Host-easier_cp_sess=${other.token}; __Host-easier_cp_sess=${token}`,
+    ]) {
+      expect((await call(cookie, "GET", "/v1/me")).status).toBe(401);
+    }
+  });
+
+  test("the cookie name matches exactly: Unicode spaces around it make a different (unprotected) cookie", async () => {
+    // Browsers strip only space and tab around a cookie name before checking the __Host- prefix, so a name with a
+    // no-break space is an ordinary cookie another subdomain can set; String.trim() would have equated the two.
+    const { token } = await signIn("bob@acme.com");
+    for (const name of ["\u00a0__Host-easier_cp_sess", "__Host-easier_cp_sess\u00a0"]) {
+      expect((await call(`${name}=${token}`, "GET", "/v1/me")).status).toBe(401);
+    }
+    // Space and tab are stripped, as browsers do.
+    expect((await call(` \t__Host-easier_cp_sess=${token}`, "GET", "/v1/me")).status).toBe(200);
+  });
+
+  test("a legacy cookie with an undecodable value is still cleared", async () => {
+    const res = await call("easier_cp_sess=%E0%A4%A", "GET", "/v1/me");
     expect(res.status).toBe(401);
+    expect(setCookies(res)).toEqual(["easier_cp_sess=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict; Secure"]);
   });
 });
