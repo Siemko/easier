@@ -231,7 +231,8 @@ func (s *Server) noteEarlyDialFailure(route state.RouteRecord, err error) {
 	if s.earlyDials.logged == nil {
 		s.earlyDials.logged = map[string]time.Time{}
 	}
-	if s.earlyDials.logged[route.AppID].Equal(route.RunningSince) {
+	// Not after the transition already logged, nor an older one (a slow request still holding an earlier route).
+	if !route.RunningSince.After(s.earlyDials.logged[route.AppID]) {
 		s.earlyDials.mu.Unlock()
 		return
 	}

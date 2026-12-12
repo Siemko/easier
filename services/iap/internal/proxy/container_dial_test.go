@@ -2,12 +2,15 @@ package proxy
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/Siemko/easier/services/iap/internal/state"
 )
 
 type logLines struct {
@@ -93,5 +96,26 @@ func TestDialFailureOfRouteRunningSinceStartupNotLogged(t *testing.T) {
 	}
 	if got := logs.matching("after the route became running"); len(got) != 0 {
 		t.Fatalf("logged %q for a route running since before the first snapshot", got)
+	}
+}
+
+// Failures reported out of order (a slow request still holding an earlier route) don't log an older transition again.
+func TestEarlyDialFailureOlderTransitionNotRelogged(t *testing.T) {
+	srv := containerServer(t, "127.0.0.1:1", "asleep")
+	logs := &logLines{}
+	srv.logf = logs.logf
+	base := time.Now()
+	srv.now = func() time.Time { return base.Add(30 * time.Second) }
+	older := state.RouteRecord{AppID: "app_c", ContainerHost: "127.0.0.1:1", RunningSince: base}
+	newer := older
+	newer.RunningSince = base.Add(10 * time.Second)
+	dialErr := errors.New("connection refused")
+
+	srv.noteEarlyDialFailure(older, dialErr)
+	srv.noteEarlyDialFailure(newer, dialErr)
+	srv.noteEarlyDialFailure(older, dialErr)
+	srv.noteEarlyDialFailure(newer, dialErr)
+	if got := logs.matching("after the route became running"); len(got) != 2 {
+		t.Fatalf("early dial lines = %q, want two (one per transition)", got)
 	}
 }
