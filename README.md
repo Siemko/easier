@@ -893,15 +893,18 @@ publishing until the trusted publisher is changed too.
 1. Bump `version` in the package's `package.json` and add a `CHANGELOG.md` entry; merge to main. Optionally rehearse:
    `gh workflow run release-npm.yml --ref main -f package=cli` (a dry run: it builds and tests the tarball and uploads
    it as an artifact; it works while the repository is private).
-2. Tag a commit of main and push the tag: `cli-vX.Y.Z` or `mcp-vX.Y.Z` (it must match the `package.json` version):
+2. Once CI is green on that commit of main, tag it and push the tag: `cli-vX.Y.Z` or `mcp-vX.Y.Z` (it must match the
+   `package.json` version):
 
    ```bash
    git tag -a cli-v0.1.1 -m "easier-sh 0.1.1" <main sha> && git push origin cli-v0.1.1
    git tag -a mcp-v0.1.1 -m "easier-sh-mcp 0.1.1" <main sha> && git push origin mcp-v0.1.1
    ```
 
-3. The workflow checks the tag (version, commit on main) and the `npm` environment, typechecks and tests the package
-   with its workspace dependencies, packs it, installs the tarball into an empty project on Node 20 and 24 and runs it
+3. The workflow checks the tag (version, commit on main), that CI (`ci.yml`, its run for the push to main) passed on
+   that exact commit (a tag pushed while CI still runs stops there: re-run the release on the tag once CI is green, as
+   below; a dry run only warns), and the `npm` environment, typechecks and tests the package with its workspace
+   dependencies, packs it, installs the tarball into an empty project on Node 20 and 24 and runs it
    (`npx easier-sh version`; an MCP handshake for the server), then publishes that exact tarball from the `npm`
    environment (after your approval), with provenance once the repository is public. It then installs the published
    version from the registry and runs it again, and from a public repository checks its registry signature and

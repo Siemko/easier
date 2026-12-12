@@ -48,6 +48,39 @@ fail() {
   exit 1
 }
 
+# The process and its descendants (what timeout reaches through its process group).
+kill_tree() { # <pid>
+  local child
+  for child in $(pgrep -P "$1"); do kill_tree "$child"; done
+  kill -TERM "$1" 2>/dev/null || true
+}
+
+# timeout(1) where there is one (GNU coreutils on Linux, gtimeout from Homebrew coreutils on older macOS), else the
+# same in bash: TERM after <seconds>, status 124.
+with_timeout() { # <seconds> <command...>
+  if command -v timeout >/dev/null; then
+    timeout "$@"
+  elif command -v gtimeout >/dev/null; then
+    gtimeout "$@"
+  else
+    local seconds="$1" pid watchdog status=0
+    shift
+    # A background command's stdin would be /dev/null: hand it ours through fd 3.
+    { "$@" <&3 3<&- & } 3<&0
+    pid=$!
+    (sleep "$seconds" && kill_tree "$pid") >/dev/null 2>&1 &
+    watchdog=$!
+    wait "$pid" || status=$?
+    if kill -0 "$watchdog" 2>/dev/null; then
+      kill_tree "$watchdog"
+    else
+      status=124
+    fi
+    wait "$watchdog" 2>/dev/null || true
+    return "$status"
+  fi
+}
+
 case "$NAME" in
   easier-sh)
     actual="$(npx --offline easier-sh version)"
@@ -64,7 +97,7 @@ case "$NAME" in
         '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"release-smoke","version":"1"}}}' \
         '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
         '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' |
-        EASIER_AGENT_TOKEN=eas_release_smoke timeout 30 npx --offline easier-sh-mcp
+        EASIER_AGENT_TOKEN=eas_release_smoke with_timeout 30 npx --offline easier-sh-mcp
     )"
     server="$(jq -rs 'map(select(.id == 1)) | first | .result.serverInfo | "\(.name) \(.version)"' <<<"$responses")"
     [ "$server" = "easier-mcp $VERSION" ] || fail "initialize answered '$server'"
