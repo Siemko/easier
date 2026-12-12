@@ -7,6 +7,7 @@ describe("@easier/web", () => {
     expect(formatAppUrl({ hostname: "sprint.localhost", url: "http://sprint.localhost:8080" })).toBe(
       "http://sprint.localhost:8080",
     );
+    expect(formatAppUrl({ hostname: "sprint.easierapps.online", url: "" })).toBe("https://sprint.easierapps.online");
   });
 
   test("sample prototype queries IAP whoami endpoint", () => {

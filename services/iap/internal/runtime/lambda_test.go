@@ -29,7 +29,7 @@ func (f *fakeLambda) Invoke(_ context.Context, params *lambda.InvokeInput, _ ...
 
 func TestInvokeLambdaHTTPTranslatesIdentityHeaders(t *testing.T) {
 	fake := &fakeLambda{}
-	req := httptest.NewRequest(http.MethodPost, "https://tool.apps.easier.sh/api/items?a=1", strings.NewReader(`{"x":1}`))
+	req := httptest.NewRequest(http.MethodPost, "https://tool.easierapps.online/api/items?a=1", strings.NewReader(`{"x":1}`))
 	req.Header.Set("X-Easier-User-Email", "alice@acme.com")
 	rec := httptest.NewRecorder()
 
@@ -48,7 +48,7 @@ func TestInvokeLambdaHTTPTranslatesIdentityHeaders(t *testing.T) {
 func TestInvokeLambdaHTTPInvokesTheQualifiedVersionArn(t *testing.T) {
 	fake := &fakeLambda{}
 	arn := "arn:aws:lambda:eu-west-1:378529104742:function:easier-hosted-dev-app-abc:7"
-	req := httptest.NewRequest(http.MethodGet, "https://tool.apps.easier.sh/", nil)
+	req := httptest.NewRequest(http.MethodGet, "https://tool.easierapps.online/", nil)
 	if err := InvokeLambdaHTTP(context.Background(), fake, arn, httptest.NewRecorder(), req); err != nil {
 		t.Fatal(err)
 	}

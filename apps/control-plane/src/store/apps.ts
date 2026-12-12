@@ -2,12 +2,26 @@ import { randomBytes } from "node:crypto";
 import type { AclGrant, AppRole, AppState, EasierManifest, Visibility } from "@easier/schema";
 import type { DbAdapter, DbQueries } from "../db/adapter.ts";
 import { DomainError } from "../errors.ts";
+import { appendResyncMarker } from "../sse.ts";
 import type { AuditLog } from "./audit.ts";
 import { makeId, mapAppRow, parseJsonOr, slugify, type AppRecord, type UserRecord } from "./records.ts";
 
 export type AppWithRole = AppRecord & { readonly role: AppRole; readonly grants: readonly AclGrant[] };
 
 export type AppGrantRow = AclGrant & { readonly app_id: string };
+
+/** An app's hostname: its slug under the environment's app domain. Stored per app (the IAP routes by it). */
+export function appHostname(slug: string, appDomain: string): string {
+  return `${slug}.${appDomain}`;
+}
+
+/** A lowercase DNS name (`easierapps.online`, `apps.acme.com`, `localhost`): no scheme, port, wildcard or edge dot. */
+export function isValidAppDomain(domain: string): boolean {
+  const label = "[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?";
+  return domain.length <= 253 && new RegExp(`^${label}(?:\\.${label})*$`).test(domain);
+}
+
+export type RehostedApp = { readonly id: string; readonly slug: string; readonly from: string; readonly to: string };
 
 /** Creation order with a deterministic tiebreak (copied preview ACLs share one timestamp). */
 export const GRANT_ORDER = "created_at ASC, principal_type ASC, principal_id ASC";
@@ -57,7 +71,7 @@ export class Apps {
 
     const id = makeId("app");
     const shortId = randomBytes(3).toString("hex");
-    const hostname = `${slug}.${this.options.appDomain}`;
+    const hostname = appHostname(slug, this.options.appDomain);
     const now = new Date().toISOString();
 
     await q.run(
@@ -256,7 +270,7 @@ export class Apps {
     if (existing && existing.id !== appId) {
       throw new DomainError("slug_in_use", 409, `Slug '${newSlug}' is already in use`);
     }
-    const hostname = `${newSlug}.${this.options.appDomain}`;
+    const hostname = appHostname(newSlug, this.options.appDomain);
     await this.db.run(
       "UPDATE apps SET slug = ?, hostname = ?, acl_epoch = acl_epoch + 1 WHERE id = ?",
       newSlug,
@@ -265,6 +279,48 @@ export class Apps {
     );
     await this.audit.record(appId, actor.email, "human", "app.renamed", `Renamed app to ${newSlug} (${hostname})`);
     return (await this.getById(appId))!;
+  }
+
+  /**
+   * Moves every app of the default environment (deleted ones too) to `<slug>.<appDomain>`; run when the server starts,
+   * so a changed app domain takes effect (docs/operations/app-domain.md). Idempotent: apps already there are left
+   * alone. In the same transaction, a resync marker has the environment's IAPs reload their routes from a snapshot.
+   */
+  async rehostToAppDomain(): Promise<readonly RehostedApp[]> {
+    const { appDomain, defaultEnvId } = this.options;
+    return this.db.transaction(async (tx) => {
+      const rows = await tx.all<{ id: string; slug: string; hostname: string }>(
+        "SELECT id, slug, hostname FROM apps WHERE env_id = ? ORDER BY created_at ASC, id ASC",
+        defaultEnvId,
+      );
+      const moved: RehostedApp[] = [];
+      for (const row of rows) {
+        const to = appHostname(row.slug, appDomain);
+        if (row.hostname === to) continue;
+        // Conditional on the old value: another task starting at the same time may have moved it already.
+        const { changes } = await tx.run(
+          "UPDATE apps SET hostname = ? WHERE id = ? AND hostname = ?",
+          to,
+          row.id,
+          row.hostname,
+        );
+        if (changes !== 1) continue;
+        await this.audit.record(
+          row.id,
+          "system",
+          "admin",
+          "app.rehosted",
+          `Moved app ${row.slug} to ${to} (was ${row.hostname})`,
+          { from: row.hostname, to },
+          tx,
+        );
+        moved.push({ id: row.id, slug: row.slug, from: row.hostname, to });
+      }
+      if (moved.length > 0) {
+        await appendResyncMarker(tx, defaultEnvId, `${moved.length} app(s) moved to the app domain ${appDomain}`);
+      }
+      return moved;
+    });
   }
 
   async setLambdaArn(q: DbQueries, appId: string, lambdaArn: string): Promise<void> {

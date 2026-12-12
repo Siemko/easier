@@ -38,9 +38,9 @@ Serving multiple user-authored apps under the same origin (e.g., `easier.app/app
 
 Easier enforces **strict per-app origin isolation**:
 1. **Unique Subdomain per App:** Every app is served exclusively on its own origin:
-   - Hosted: `https://<slug>-<shortid>.<env>.easierapps.dev`
+   - Hosted: `https://<slug>.easierapps.online`
    - BYOC: `https://<slug>.apps.acme.com`
-2. **Public Suffix List (PSL) Separation:** The Hosted app domain (`easierapps.dev`) is registered on the Mozilla Public Suffix List (separate from the Control Plane domain `easier.dev`), preventing any app from setting wildcard cookies on sibling apps or on the Auth Broker.
+2. **Public Suffix List (PSL) Separation:** The Hosted app domain (`easierapps.online`) is a registrable domain separate from the Control Plane's `easier.sh`, so no app can set cookies on the Auth Broker or the API. Submitting it to the Mozilla Public Suffix List (issue #6) will also keep apps from setting domain-wide cookies on sibling apps; until then the IAP's `__Host-` session cookie can't be set or overwritten by another app.
 3. **Host-Only App Session Cookies:** The Identity-Aware Proxy issues an `HttpOnly; Secure; SameSite=Lax` session cookie bound strictly to that single app's hostname (no `Domain=` attribute) and signed with a per-app derived HMAC/Ed25519 key.
 4. **No Cross-App Credential Leakage:** Even if an attacker achieves full XSS inside App A, they cannot read the user's SSO session on the Auth Broker or pivot to App B.
 

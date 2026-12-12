@@ -79,8 +79,8 @@ export function cookieValues(req: Request, name: string): string[] {
 
 /**
  * The session cookie's name over plain http (development: the `__Host-` prefix requires `Secure`). In production it
- * is a legacy name: never read (apps on `*.apps.easier.sh`, not a public suffix, can set it for `easier.sh`), and
- * cleared from the API's own host when a request carries it.
+ * is a legacy name: never read (any `*.easier.sh` page can set it for `easier.sh`, as apps could while they were served
+ * on `*.apps.easier.sh`), and cleared from the API's own host when a request carries it.
  */
 export const DEV_SESSION_COOKIE = "easier_cp_sess";
 /** The session cookie in production: browsers only accept it with `Secure`, `Path=/` and no `Domain`, from the API host. */

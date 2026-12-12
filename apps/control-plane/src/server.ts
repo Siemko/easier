@@ -91,7 +91,7 @@ export function createControlPlaneHandler(
       if ("failure" in result) return jsonResponse(result.failure, 401);
       session = result.session;
 
-      // Security (HIGH-1): Cookie-authenticated mutations MUST pass strict Origin check (blocks CSRF from *.apps.easier.sh!)
+      // Security (HIGH-1): Cookie-authenticated mutations MUST pass strict Origin check (blocks CSRF from app origins and any other site)
       const isMutation = req.method !== "GET" && req.method !== "HEAD";
       const usedBearer = (req.headers.get("authorization") ?? "").startsWith("Bearer ");
       if (isMutation && !usedBearer && (!reqOrigin || !ctx.allowedOrigins.has(reqOrigin))) {

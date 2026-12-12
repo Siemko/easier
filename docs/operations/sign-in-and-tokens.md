@@ -39,10 +39,11 @@
   only**: see [Roll-forward-only releases](releases.md).
 - **Session cookie name.** In production the session cookie is `__Host-easier_cp_sess` (`Secure`, `Path=/`, no
   `Domain`, `HttpOnly`, `SameSite=Strict`); development over plain http keeps `easier_cp_sess`, since the prefix
-  requires `Secure`. Why: apps are served at `*.apps.easier.sh`, which is not a public suffix, so any app's page
-  (even a static one, through `document.cookie`) can set a cookie with `Domain=easier.sh` that browsers then send to
-  `api.easier.sh`. Under a plain name, such a tossed cookie would sign a visitor into the attacker's account (login CSRF
-  / session fixation: they would then deploy or set secrets there). Browsers accept a `__Host-` cookie only from the
+  requires `Secure`. Why: any page on a `*.easier.sh` host can set a cookie with `Domain=easier.sh` that browsers then
+  send to `api.easier.sh`, and apps were served at `*.apps.easier.sh` until they moved to their own registrable domain,
+  `easierapps.online` ([App domain](app-domain.md)); since the move an app can no longer set cookies for `easier.sh`,
+  nor is it same-site with the API, but the prefix stays. Under a plain name, such a tossed cookie would sign a visitor
+  into the attacker's account (login CSRF / session fixation: they would then deploy or set secrets there). Browsers accept a `__Host-` cookie only from the
   API host itself, so no app can set or overwrite it. The control plane reads only `__Host-easier_cp_sess` in
   production (never the old name, which anyone can toss), treats several different values under that name as no
   session, and answers any request carrying the old `easier_cp_sess` with a `Set-Cookie` that deletes it from the API
@@ -52,3 +53,9 @@
   the dashboard signs in again once (magic link). CLI, agent and service tokens (bearer) and app sessions at the IAPs
   are unaffected. Rolling back to an older control plane signs dashboard users out once more (it only reads
   `easier_cp_sess`).
+- **Apps and other apps (Public Suffix List, issue #6).** Apps are not same-site with `easier.sh`, but they share the
+  registrable domain `easierapps.online` with each other until it is on the Public Suffix List: one app's page can set
+  a cookie with `Domain=easierapps.online` that browsers send to every other app, and apps count as same-site for each
+  other (`SameSite` doesn't separate them). The IAP's session cookie is `__Host-easier_sess` (host-only, `Secure`,
+  `Path=/`), the only name it reads, so no other app can set or overwrite it; apps that set cookies of their own
+  should use `__Host-` names too. Once `easierapps.online` is on the list, every app hostname is a site of its own.

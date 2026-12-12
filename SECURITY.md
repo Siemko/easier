@@ -16,7 +16,8 @@ advisory unless you'd rather stay anonymous.
 ## Scope
 
 In scope: this repository's code and templates, the published npm packages, and the hosted service at `easier.sh`
-(`www.`, `api.`) and apps' hostnames as far as the platform's isolation, sign-in and sharing are concerned.
+(`www.`, `api.`) and apps' hostnames (`*.easierapps.online`) as far as the platform's isolation, sign-in and sharing
+are concerned.
 
 When testing the hosted service, use only your own accounts and apps; don't access other people's data, degrade the
 service (no load or denial-of-service tests) or use social engineering. Vulnerabilities in an app someone deployed on

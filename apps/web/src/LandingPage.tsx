@@ -160,10 +160,10 @@ export function LandingPage(props: {
                   </div>
                   <div class="lp-dim">  varlock scan ........... 0 secrets leaked</div>
                   <div class="lp-dim">  build (vite + sqlite) .. 1.8s</div>
-                  <div class="lp-dim">  origin ................. sprint-board.apps.easier.sh</div>
+                  <div class="lp-dim">  origin ................. sprint-board.easierapps.online</div>
                   <div class="lp-term-live">
                     <span class="lp-ok">✓ Live</span> <span class="lp-dim">({demoAccess()})</span>{" "}
-                    <span class="lp-link">https://sprint-board.apps.easier.sh</span>
+                    <span class="lp-link">https://sprint-board.easierapps.online</span>
                   </div>
                 </div>
               </div>
@@ -234,8 +234,8 @@ export function LandingPage(props: {
               <div class="lp-num">IDENTITY-AWARE PROXY</div>
               <h3>Zero login code.</h3>
               <p>
-                Every app gets its own <code>*.apps.easier.sh</code> subdomain behind an identity-aware proxy. Your code
-                just reads the <code>X-Easier-User-Email</code> header.
+                Every app gets its own <code>*.easierapps.online</code> subdomain, on a domain apart from easier.sh, behind
+                an identity-aware proxy. Your code just reads the <code>X-Easier-User-Email</code> header.
               </p>
             </div>
             <div class="lp-cell">

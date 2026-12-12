@@ -85,7 +85,7 @@ tool used by 12 people.
 ```mermaid
 flowchart LR
   you["Dashboard · CLI · MCP agent"] -->|API| cp["Control plane<br/>api.easier.sh"]
-  visitors["App users"] -->|"*.apps.easier.sh"| iap
+  visitors["App users"] -->|"*.easierapps.online"| iap
   subgraph dp["Data plane: an AWS account (hosted or yours)"]
     iap["Identity-aware proxy (IAP)"] --> static["Static files (S3)"]
     iap --> lambda["Server apps (Lambda)"]
@@ -105,9 +105,9 @@ flowchart LR
 - The **IAP** (Go) sits in front of every app. It signs users in, enforces sharing, verifies webhooks, and passes the
   user's identity to the app in headers. It gets routes and access lists from the control plane over a stream and
   keeps serving from what it has if that stream drops.
-- Each app gets its own origin under `apps.easier.sh`; server apps also get their own IAM role, and SQLite apps their
-  own EFS access point. Every server app image is wrapped by the **runtime shim** (Go), which redacts secret values
-  from its logs.
+- Each app gets its own origin under `easierapps.online`, a domain separate from `easier.sh`; server apps also get
+  their own IAM role, and SQLite apps their own EFS access point. Every server app image is wrapped by the **runtime
+  shim** (Go), which redacts secret values from its logs.
 
 The design is described in [docs](#documentation); [02 — Architecture & AWS Mapping](docs/02-architecture-and-aws.md)
 is the place to start.

@@ -14,7 +14,7 @@ export const defaultHostedStackConfig: EasierHostedStackConfig = {
   stage: process.env["STAGE"] ?? "dev",
   awsProfile: process.env["AWS_PROFILE"] ?? "private",
   region: process.env["AWS_REGION"] ?? "eu-west-1",
-  appDomain: process.env["EASIER_HOSTED_APP_DOMAIN"] ?? "easierapps.dev",
+  appDomain: process.env["EASIER_HOSTED_APP_DOMAIN"] ?? "easierapps.online",
   egressPreset: "lite-proxy",
   defaultRuntime: "auto",
 };

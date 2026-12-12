@@ -22,8 +22,16 @@ Parameters:
     Description: Unique sts:ExternalId binding this Environment to the Control Plane.
   AppDomain:
     Type: String
-    Default: easierapps.dev
-    Description: Base wildcard domain for isolated app origins (e.g., easierapps.dev or apps.acme.com).
+    Default: easierapps.online
+    Description: Base wildcard domain for isolated app origins (e.g., easierapps.online or apps.acme.com).
+  AppHostedZoneId:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^Z[A-Z0-9]{1,31}$"
+    Description: >-
+      Optional Route 53 hosted zone holding AppDomain. When set (with IapImageUri), the stack creates the
+      *.AppDomain certificate (DNS-validated in the zone; CertificateArn is ignored) and the *.AppDomain alias to the
+      ALB. Empty: CertificateArn and the wildcard DNS record are managed outside the stack.
   DefaultRuntime:
     Type: String
     Default: auto
@@ -67,9 +75,14 @@ Parameters:
 Conditions:
   DeployIapService: !Not [!Equals [!Ref IapImageUri, ""]]
   UseLegacyDataPlaneToken: !Not [!Equals [!Ref DataPlaneToken, ""]]
+  ManagedAppDomain: !And
+    - !Condition DeployIapService
+    - !Not [!Equals [!Ref AppHostedZoneId, ""]]
   HasHttpsCert: !And
     - !Condition DeployIapService
-    - !Not [!Equals [!Ref CertificateArn, ""]]
+    - !Or
+      - !Condition ManagedAppDomain
+      - !Not [!Equals [!Ref CertificateArn, ""]]
 
 Resources:
   EnvKmsKey:
@@ -815,10 +828,42 @@ Resources:
       Port: 443
       Protocol: HTTPS
       Certificates:
-        - CertificateArn: !Ref CertificateArn
+        - CertificateArn: !If [ManagedAppDomain, !Ref AppCertificate, !Ref CertificateArn]
       DefaultActions:
         - Type: forward
           TargetGroupArn: !Ref IapTargetGroup
+
+  # Creation waits for DNS validation: AppHostedZoneId must already be the domain's delegated zone
+  # (docs/operations/app-domain.md). The apex is included so it can be served later without a new certificate.
+  AppCertificate:
+    Type: AWS::CertificateManager::Certificate
+    Condition: ManagedAppDomain
+    Properties:
+      DomainName: !Ref AppDomain
+      SubjectAlternativeNames:
+        - !Sub "*.${AppDomain}"
+      ValidationMethod: DNS
+      DomainValidationOptions:
+        - DomainName: !Ref AppDomain
+          HostedZoneId: !Ref AppHostedZoneId
+      Tags:
+        - Key: easier:managed
+          Value: "true"
+        - Key: easier:env-id
+          Value: !Ref EnvId
+
+  # A only: the ALB is IPv4-only (an AAAA alias would need IpAddressType dualstack).
+  AppWildcardRecord:
+    Type: AWS::Route53::RecordSet
+    Condition: ManagedAppDomain
+    Properties:
+      HostedZoneId: !Ref AppHostedZoneId
+      Name: !Sub "*.${AppDomain}."
+      Type: A
+      AliasTarget:
+        DNSName: !GetAtt IapAlb.DNSName
+        HostedZoneId: !GetAtt IapAlb.CanonicalHostedZoneID
+        EvaluateTargetHealth: false
 
   IapExecutionRole:
     Type: AWS::IAM::Role
@@ -1399,5 +1444,8 @@ Outputs:
   IapAlbDnsName:
     Condition: DeployIapService
     Value: !GetAtt IapAlb.DNSName
+  AppCertificateArn:
+    Condition: ManagedAppDomain
+    Value: !Ref AppCertificate
   DataPlaneTokenSecretArn:
     Value: !Ref DataPlaneTokenSecret

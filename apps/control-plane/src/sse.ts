@@ -19,13 +19,18 @@ export async function appendOutboxEvent(q: DbQueries, event: IapSyncEvent, envId
 
 /**
  * Has every control-plane process close the env's IAP streams (inside a transaction: iff it commits). The IAPs
- * reconnect, authenticating again: used when one of the env's data-plane tokens is revoked.
+ * reconnect, authenticating again, and load a fresh snapshot: used when one of the env's data-plane tokens is revoked,
+ * and when the env's app hostnames move to another app domain.
  */
-export async function appendResyncMarker(q: DbQueries, envId: string): Promise<void> {
+export async function appendResyncMarker(
+  q: DbQueries,
+  envId: string,
+  reason = "a data-plane token was revoked",
+): Promise<void> {
   await q.run(
     "INSERT INTO iap_events (env_id, event_json, created_at) VALUES (?, ?, ?)",
     envId,
-    JSON.stringify({ type: RESYNC_EVENT, reason: "a data-plane token was revoked" }),
+    JSON.stringify({ type: RESYNC_EVENT, reason }),
     Date.now(),
   );
 }

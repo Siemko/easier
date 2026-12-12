@@ -3,10 +3,12 @@
 `scripts/smoke.ts` checks production end to end, as the `smoke@smoke.invalid` service account:
 
 1. `GET https://api.easier.sh/healthz` is ok (it also reports `iap_subscribers`, informational: the count is per task).
-2. Checks the public app `easier-smoke` and deploys an `index.html` containing a fresh nonce.
-3. Polls `https://easier-smoke.apps.easier.sh/` (up to 90s) until it serves the nonce, proving
+2. Checks the public app `easier-smoke`, and that its URL is on the app domain `GET /v1/meta` reports
+   (`easierapps.online`; after an [app domain move](app-domain.md) this proves the app was moved), then deploys an
+   `index.html` containing a fresh nonce.
+3. Polls the app's URL, `https://easier-smoke.easierapps.online/` (up to 90s), until it serves the nonce, proving
    CP → S3 → sync stream → IAP → static serving. This is the authoritative check.
-4. `GET https://easier-smoke.apps.easier.sh/healthz` answers as the IAP.
+4. `GET https://easier-smoke.easierapps.online/healthz` answers as the IAP.
 
 It runs from `.github/workflows/smoke.yml` every 30 minutes and on demand, and as the last job of every `Deploy` run
 (both share the `production-smoke` concurrency group). On main, the scheduled runs alert the alerts topic on the first

@@ -34,6 +34,14 @@ Parameters:
     Type: String
     Default: ""
     Description: Optional ACM Certificate ARN for HTTPS (443) listener on the Control Plane ALB.
+  AppDomain:
+    Type: String
+    Default: apps.easier.sh
+    AllowedPattern: "^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$"
+    ConstraintDescription: must be a lowercase DNS name, without a scheme or wildcard
+    Description: >-
+      The data plane's AppDomain: apps are served at <slug>.<AppDomain>. When it changes, the new tasks move every app
+      to it as they start (docs/operations/app-domain.md): change the data plane's certificate and DNS first.
   DataPlaneToken:
     Type: String
     NoEcho: true
@@ -460,7 +468,7 @@ Resources:
             - Name: EASIER_S3_BUCKET
               Value: !Sub "easier-${EnvId}-${AWS::AccountId}-data"
             - Name: EASIER_APP_DOMAIN
-              Value: "apps.easier.sh"
+              Value: !Ref AppDomain
             - Name: EASIER_DEFAULT_ENV_ID
               Value: !Ref EnvId
             - Name: WEB_ORIGIN

@@ -10,6 +10,7 @@ profiles are that deployment's; adapt them for your own.
 | [Revoking credentials in an incident](incident-credentials.md) | `scripts/ops/revoke-tokens.ts`: sign one user, or everyone, out everywhere. |
 | [Sign-in, tokens and sign-out](sign-in-and-tokens.md) | How sessions and tokens work: cookies, hashing at rest, lifetimes, sign out everywhere, upgrades. |
 | [Data-plane tokens](dataplane-tokens.md) | Per-environment IAP credentials: where they live, rotation, pre-checks, the cutover from the shared token. |
+| [App domain](app-domain.md) | Apps at `<slug>.easierapps.online`: certificate, DNS, how apps move to a new domain, the cutover and its rollback. |
 | [Production smoke test](smoke-test.md) | `scripts/smoke.ts`, its schedule and alerts, and the smoke service account's credential. |
 | [Server apps on AWS Lambda](lambda.md) | `DynamicRuntime=lambda`: builds, ECR repositories, the runtime shim, build isolation, known gaps. |
 | [SQLite apps on ECS Fargate + EFS](containers.md) | `ContainerRuntime=ecs`: the reconciler, sleep and wake, kill switches, maintenance hold, restoring data, DNS check. |

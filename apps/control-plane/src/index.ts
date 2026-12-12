@@ -6,6 +6,7 @@ import { createContainerAws, createRuntimeAws } from "./runtime-aws.ts";
 import { createControlPlaneHandler } from "./server.ts";
 import { parseSmokeCredential, SMOKE_EMAIL, syncSmokeAccount } from "./smoke-account.ts";
 import { IapSseHub } from "./sse.ts";
+import { isValidAppDomain } from "./store/apps.ts";
 import { ControlPlaneStore } from "./store/index.ts";
 
 export { createControlPlaneHandler } from "./server.ts";
@@ -39,6 +40,21 @@ if (import.meta.main) {
     defaultEnvId: process.env["EASIER_DEFAULT_ENV_ID"] ?? "local",
     s3Bucket,
   });
+  // Only with an explicit EASIER_APP_DOMAIN: a server started without one (local development) never moves apps.
+  if (process.env["EASIER_APP_DOMAIN"]) {
+    if (!isValidAppDomain(appDomain)) {
+      console.error(`refusing to start: EASIER_APP_DOMAIN ${JSON.stringify(appDomain)} is not a lowercase DNS name`);
+      process.exit(1);
+    }
+    try {
+      for (const moved of await store.apps.rehostToAppDomain()) {
+        console.log(`[app-domain] ${moved.slug}: ${moved.from} -> ${moved.to}`);
+      }
+    } catch (err) {
+      console.error(`refusing to start: moving apps to the app domain ${appDomain} failed: ${(err as Error).message}`);
+      process.exit(1);
+    }
+  }
   const sse = new IapSseHub(store.db);
   await sse.start();
   try {

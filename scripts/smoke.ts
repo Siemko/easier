@@ -90,6 +90,10 @@ async function run(): Promise<void> {
     if (!app?.id || !app.url) fail(`unexpected response: ${JSON.stringify(res)}`);
     // The control plane provisions the smoke app as public; the agent-typed smoke token can't widen sharing itself.
     if (app.visibility !== "public") fail(`${app.slug} is not public (visibility=${app.visibility})`);
+    // The app is on the control plane's configured app domain (after a domain move: it has been moved).
+    const meta = await readJson(await request(`${API_URL}/v1/meta`), "GET /v1/meta");
+    const host = new URL(app.url).hostname;
+    if (host !== `${app.slug}.${meta["app_domain"]}`) fail(`${app.url} is not on the app domain ${meta["app_domain"]}`);
     return { value: { id: app.id, url: app.url }, detail: `${app.slug} ${res["created"] ? "created" : "exists"}` };
   });
 

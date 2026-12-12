@@ -86,7 +86,7 @@ custom domains, spend caps, Postgres, eject, Terraform for BYOC.
 
 ## 4. Open Questions to Validate Next
 
-1. **Hosted App Domain & PSL Registration:** Confirm domain naming strategy (e.g., `easier.dev` for Control Plane + `easierapps.dev` submitted to the Mozilla Public Suffix List for isolated app origins).
+1. **Hosted App Domain & PSL Registration:** Decided: `easier.sh` for the control plane and dashboard, apps at `<slug>.easierapps.online` ([App domain](operations/app-domain.md)); `easierapps.online` still has to be submitted to the Mozilla Public Suffix List (#6).
 2. **IAP Architecture for Static Sites in BYOC:** Should static sites route through the same ECS-based Identity & Wake Proxy (simpler single-stack architecture, slight extra hop) or directly via CloudFront + Lambda@Edge (faster global edge, slightly more complex BYOC deployment)?
 3. **Warm Wake Latency for Streamlit/Gradio Apps:** Many non-technical and data-team tools are built in Streamlit/Gradio (which require WebSockets → Tier 3 Fargate). Is a 10–15s wake screen acceptable in BYOC, or should we support an optional "keep 1 small shared warm standby task" setting per Environment?
 4. **In-App Data Permissions vs. App-Level Permissions:** Google-Doc sharing solves *who can open the app* (and passes `X-Easier-User-Role`). Should Easier's optional SDK also offer tiny helpers for common patterns (e.g., row-level `created_by == user.email` filters or built-in "Admin only" route guards)?

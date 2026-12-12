@@ -123,7 +123,9 @@ describe("routing and auth", () => {
           body: JSON.stringify({ name: "csrf-check" }),
         }),
       );
-    for (const res of [await post(), await post("https://evil.apps.easier.sh")]) {
+    // An app's page (any app origin, today's or the old domain's) is never an allowed origin.
+    const appOrigins = ["https://evil.easierapps.online", "https://evil.apps.easier.sh"];
+    for (const res of [await post(), ...(await Promise.all(appOrigins.map((o) => post(o))))]) {
       expect(res.status).toBe(403);
       expect(await errorCode(res)).toBe("csrf_origin_mismatch");
     }
