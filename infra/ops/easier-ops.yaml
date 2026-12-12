@@ -413,7 +413,7 @@ Resources:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: !Sub "easier-${EnvId}-wake-failed"
-      AlarmDescription: !Sub "[easier] >= ${WakeFailedThreshold} container app wake(s) failed in 5 minutes (app.wake_failed; the app is back asleep with wakes refused for a cooldown)"
+      AlarmDescription: !Sub "[easier] >= ${WakeFailedThreshold} container app wake(s) failed in 5 minutes (app.wake_failed; the app is back asleep with wakes refused for a cooldown). Runbook: docs/operations/wake-alarms.md"
       Namespace: Easier/ControlPlane
       MetricName: WakeFailed
       Dimensions:
@@ -432,7 +432,7 @@ Resources:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: !Sub "easier-${EnvId}-slow-wake"
-      AlarmDescription: !Sub "[easier] A container app wake took over ${SlowWakeSeconds} s in the last 5 minutes (app.woke wake_duration_ms)"
+      AlarmDescription: !Sub "[easier] A container app wake took over ${SlowWakeSeconds} s in the last 5 minutes (app.woke wake_duration_ms). Runbook: docs/operations/wake-alarms.md"
       Namespace: Easier/ControlPlane
       MetricName: WakeDurationSeconds
       Dimensions:
@@ -453,7 +453,7 @@ Resources:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: !Sub "easier-${EnvId}-stuck-wake"
-      AlarmDescription: !Sub "[easier] >= ${StuckWakeThreshold} container app wake(s) still in progress 15 minutes after starting, in two 5-minute periods in a row (StuckWakes)"
+      AlarmDescription: !Sub "[easier] >= ${StuckWakeThreshold} container app wake(s) still in progress 15 minutes after starting, in two 5-minute periods in a row (StuckWakes). Runbook: docs/operations/wake-alarms.md"
       Namespace: Easier/ControlPlane
       MetricName: StuckWakes
       Dimensions:

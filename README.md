@@ -33,8 +33,8 @@ tool used by 12 people.
 2. Deploy from a terminal with the CLI ([`easier-sh`](https://www.npmjs.com/package/easier-sh), Node.js 20+):
 
    ```bash
-   npx easier-sh --help                            # or: npm install -g easier-sh
-   curl -fsSL https://www.easier.sh/install.sh | sh  # standalone binary, no Node.js needed
+   npm install -g easier-sh                          # or run any command as: npx easier-sh <command>
+   curl -fsSL https://www.easier.sh/install.sh | sh  # or a standalone binary, no Node.js needed
 
    easier login --token eas_…
    easier deploy ./dist --name my-dashboard
@@ -76,7 +76,7 @@ tool used by 12 people.
 | **Agent tokens** | Agents can deploy, read logs, set non-secret config and roll back. Widening sharing needs a human's approval through a link; agents can't write secrets, mint tokens, or delete or rename apps. |
 | **Secrets** | Set by humans only (dashboard or `easier env set`), redacted from logs; `deploy` scans files for secrets before uploading. |
 | **Jobs and webhooks** | `[[crons]]` and `[[webhooks]]` in `easier.toml`. Webhook signatures are verified at the proxy before the app wakes; jobs can be run on demand from the dashboard ("Run now"). |
-| **GitHub** | Deploy on push and a preview app per pull request, with the parent app's sharing. |
+| **GitHub** | Deploy on push and a preview app per pull request, with the parent app's sharing. Needs the control plane's GitHub webhook secret; not yet enabled on the hosted service. |
 | **Operations** | Release history and rollbacks, redacted runtime and audit logs, and a kill switch (`easier quarantine`). |
 | **Your own AWS account** | A CloudFormation template ([`infra/byoc`](infra/byoc/cloudformation)) runs the data plane in your account; the hosted control plane manages it through a role with an ExternalId. Early. |
 
@@ -179,6 +179,13 @@ the approach. Before sending a pull request, run:
 ```bash
 bun run typecheck
 bun run test
+```
+
+If you change the dashboard, also run its end-to-end tests (Playwright with axe; they start their own control plane
+and need Chromium: `bunx playwright install chromium`):
+
+```bash
+cd apps/web && bun run test:e2e
 ```
 
 CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs the same checks, the build and the dashboard's

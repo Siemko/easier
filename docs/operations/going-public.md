@@ -31,8 +31,9 @@ In this order (each step is a setting of the repository, the npm packages or AWS
    ```
 
 5. **Flip** the repository to public (Settings → General → Danger zone).
-6. **Security** (Settings → Code security): private vulnerability reporting (SECURITY.md sends reporters there), secret
-   scanning with push protection, Dependabot alerts.
+6. **Security**, right after the flip and before linking the repository anywhere (Settings → Code security):
+   private vulnerability reporting first (SECURITY.md sends reporters there; its link only works once it is on), then
+   secret scanning with push protection and Dependabot alerts.
 7. **npm**: the trusted publishers and the tags (see [Releasing the CLI and MCP server](releasing-cli-and-mcp.md)), then deprecate the versions
    that predate production defaults:
 
@@ -43,7 +44,10 @@ In this order (each step is a setting of the repository, the npm packages or AWS
    done
    ```
 
+   Do this right after the flip: until 0.1.1 is on npm and the CLI release exists on GitHub, the README's "Try it"
+   steps don't work (0.1.0 points at a local control plane; `install.sh` downloads from the latest GitHub release).
 8. **Check**: `curl -fsSL https://www.easier.sh/install.sh | sh` installs the released CLI; the dashboard's MCP
    snippet works with a fresh agent token; and the next Deploy run still assumes its AWS role (the trust pins the
    repository's immutable owner and repository IDs, which the visibility doesn't change; a failure prints the OIDC
    subject to compare with the ops stack's `DeploySubject`).
+9. **Announce**, only after step 8 passes.

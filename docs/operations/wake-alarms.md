@@ -41,6 +41,14 @@ notify the alerts topic `easier-hosted-dev-alerts` (email, `[easier] …`), and 
     that slow is a problem either way.
 - The slow-wake alarm only sees wakes that completed.
 
+The metrics are best effort: each outcome is written once, after its transaction commits, so a control-plane crash
+between the commit and the log line loses that one data point (never a duplicate). The audit log (`app.woke`,
+`app.wake_failed`) is the exact record.
+
+**The alarms only exist once an admin has deployed the ops stack** with this change (`ALERT_EMAIL=… scripts/deploy/ops-stack.sh`,
+first with `--no-execute-changeset` to check the change set adds exactly the three alarms). Check:
+`aws cloudwatch describe-alarms --profile private --region eu-west-1 --alarm-name-prefix easier-hosted-dev- --query "MetricAlarms[].AlarmName"`.
+
 The alarms and their thresholds (`WakeFailedThreshold` = 1, `SlowWakeSeconds` = 180, `StuckWakeThreshold` = 1) belong
 to the ops stack (`infra/ops/easier-ops.yaml`). An admin deploys or changes them with `scripts/deploy/ops-stack.sh`,
 for example `scripts/deploy/ops-stack.sh SlowWakeSeconds=240`. CI deploys don't touch them. The 15 minutes are a
@@ -70,6 +78,15 @@ control-plane constant (`STUCK_WAKE_AFTER_MS`), not a parameter.
    <email>` the same way as `hold`; the cooldown doesn't apply to operators.
 
 ## First steps: slow wake
+
+Expected causes that aren't a platform fault:
+
+- **A deploy, rollback or resume of a sleeping app** (`trigger` `deploy`, `rollback` or `resume`): it registers a new
+  revision and may pull a new image, so it can take longer than a wake.
+- **An app that boots slowly**: the app's own health check may take up to its 3-minute start period. Read the app's
+  log tail before treating it as a platform problem.
+- **Many wakes at once**, e.g. `scripts/ops/container-wake.ts --all` before leaving enabled mode: concurrent image
+  pulls can trip this alarm, and any failures trip wake-failed.
 
 1. Find the wake:
 
@@ -119,6 +136,9 @@ control-plane constant (`STUCK_WAKE_AFTER_MS`), not a parameter.
 
 ## Testing the alarms
 
+Both tests below send real emails to the alerts topic (ALARM, then OK when the alarm clears), and the end-to-end test
+leaves its data point in the real metric history. Expect them; nothing else is affected.
+
 - **Notification path only:** this sets the state until the next evaluation, within a minute:
 
   ```bash
@@ -135,10 +155,11 @@ control-plane constant (`STUCK_WAKE_AFTER_MS`), not a parameter.
     Dimensions: [["Environment"]], Metrics: [{Name: "WakeFailed", Unit: "Count"}]}]},
     Environment: "hosted-dev", WakeFailed: 1, event: "app.wake_failed", app_id: "alarm-test", failures: 1}')
   aws logs create-log-stream --profile private --region eu-west-1 \
-    --log-group-name /easier/hosted-dev/control-plane --log-stream-name alarm-test
+    --log-group-name /easier/hosted-dev/control-plane --log-stream-name alarm-test || true
   aws logs put-log-events --profile private --region eu-west-1 \
     --log-group-name /easier/hosted-dev/control-plane --log-stream-name alarm-test \
     --log-events "$(jq -nc --argjson t "$now" --arg m "$line" '[{timestamp: $t, message: $m}]')"
+  # CloudWatch extracts the metric when the line is ingested, so the stream can go at once.
   aws logs delete-log-stream --profile private --region eu-west-1 \
     --log-group-name /easier/hosted-dev/control-plane --log-stream-name alarm-test
   ```
