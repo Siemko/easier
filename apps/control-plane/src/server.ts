@@ -6,7 +6,7 @@ import {
   createAppContext,
   type Session,
 } from "./http/context.ts";
-import { jsonResponse, withCors } from "./http/respond.ts";
+import { clearLegacySessionCookie, jsonResponse, withCors } from "./http/respond.ts";
 import { type DataPlaneCaller, Router } from "./http/router.ts";
 import { registerAppDataRoutes } from "./routes/app-data.ts";
 import { registerAppRoutes } from "./routes/apps.ts";
@@ -118,6 +118,12 @@ export function createControlPlaneHandler(
       res = await route(req, reqOrigin);
     } catch (err) {
       res = errorResponse(err);
+    }
+    const clearLegacy = clearLegacySessionCookie(req, ctx.isProduction);
+    if (clearLegacy) {
+      const headers = new Headers(res.headers);
+      headers.append("Set-Cookie", clearLegacy);
+      res = new Response(res.body, { status: res.status, statusText: res.statusText, headers });
     }
     return withCors(res, reqOrigin, ctx.allowedOrigins);
   };

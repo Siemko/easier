@@ -6,7 +6,7 @@ import type { IapSseHub } from "../sse.ts";
 import type { AppRecord, ControlPlaneStore, UserRecord } from "../store/index.ts";
 import type { AuthResult } from "../store/sessions.ts";
 import { secretsEqual, type TokenKind } from "../store/tokens.ts";
-import { clearSessionCookie, jsonResponse, parseCookies, SESSION_COOKIE, sessionCookie } from "./respond.ts";
+import { clearSessionCookie, jsonResponse, readSessionCookie, sessionCookie } from "./respond.ts";
 import type { DataPlaneCaller, Router } from "./router.ts";
 
 const EXPIRED_MESSAGES: Record<TokenKind, string> = {
@@ -88,8 +88,11 @@ export interface AppContext {
   approvalUrl(approvalId: string): string;
   /** Origin used in emailed magic links. */
   publicCpOrigin(): string;
+  /** `__Host-easier_cp_sess` in production (Secure), `easier_cp_sess` over http in development. */
   sessionCookie(token: string): string;
   clearSessionCookie(): string;
+  /** The session cookie's token, if the request carries exactly one (production: only the `__Host-` name counts). */
+  readSessionCookie(req: Request): string | undefined;
   /** 302 to the app's IAP callback with a one-time auth code, optionally also setting the control-plane cookie. */
   issueCallbackRedirect(appHostname: string, code: string, returnTo: string, cpToken?: string): Response;
   /** Resolves an app by id or slug and checks the session's access; returns an error Response otherwise. */
@@ -160,7 +163,7 @@ export function createAppContext(
   const authenticate: AppContext["authenticate"] = async (req) => {
     const authHeader = req.headers.get("authorization");
     const fromCookie = !authHeader?.startsWith("Bearer ");
-    const raw = fromCookie ? parseCookies(req)[SESSION_COOKIE] : authHeader!.slice("Bearer ".length).trim();
+    const raw = fromCookie ? readSessionCookie(req, isProduction) : authHeader!.slice("Bearer ".length).trim();
     if (!raw) return null;
     const result = await store.sessions.authenticate(raw);
     if (!result.ok) return { failure: authFailure(result) };
@@ -191,6 +194,7 @@ export function createAppContext(
     publicCpOrigin,
     sessionCookie: (token) => sessionCookie(token, isProduction),
     clearSessionCookie: () => clearSessionCookie(isProduction),
+    readSessionCookie: (req) => readSessionCookie(req, isProduction),
 
     issueCallbackRedirect(appHostname, code, returnTo, cpToken) {
       const callbackUrl = new URL(`/__easier/callback`, appUrl(appHostname));

@@ -48,13 +48,14 @@ export function withCors(res: Response, origin: string | null, allowedOrigins: R
   return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
 }
 
-export function parseCookies(req: Request): Record<string, string> {
-  const out: Record<string, string> = {};
+/** Every value the request carries for cookie `name` (a browser sends one per matching domain and path). */
+export function cookieValues(req: Request, name: string): string[] {
+  const out: string[] = [];
   for (const part of (req.headers.get("cookie") ?? "").split(";")) {
     const idx = part.indexOf("=");
-    if (idx <= 0) continue;
+    if (idx <= 0 || part.slice(0, idx).trim() !== name) continue;
     try {
-      out[part.slice(0, idx).trim()] = decodeURIComponent(part.slice(idx + 1).trim());
+      out.push(decodeURIComponent(part.slice(idx + 1).trim()));
     } catch {
       // Ignore malformed cookie values instead of failing the whole request.
     }
@@ -62,7 +63,25 @@ export function parseCookies(req: Request): Record<string, string> {
   return out;
 }
 
-export const SESSION_COOKIE = "easier_cp_sess";
+/**
+ * The session cookie's name over plain http (development: the `__Host-` prefix requires `Secure`). In production it
+ * is a legacy name: never read (apps on `*.apps.easier.sh`, not a public suffix, can set it for `easier.sh`), and
+ * cleared from the API's own host when a request carries it.
+ */
+export const DEV_SESSION_COOKIE = "easier_cp_sess";
+/** The session cookie in production: browsers only accept it with `Secure`, `Path=/` and no `Domain`, from the API host. */
+export const SECURE_SESSION_COOKIE = "__Host-easier_cp_sess";
+
+export const sessionCookieName = (secure: boolean) => (secure ? SECURE_SESSION_COOKIE : DEV_SESSION_COOKIE);
+
+/**
+ * The session token from the request's cookie. Several different values under the name (a cookie tossed from another
+ * subdomain next to ours, or a nameless `=__Host-…` cookie on browsers that still allow those) count as none.
+ */
+export function readSessionCookie(req: Request, secure: boolean): string | undefined {
+  const values = new Set(cookieValues(req, sessionCookieName(secure)));
+  return values.size === 1 ? [...values][0] || undefined : undefined;
+}
 
 /**
  * The dashboard's session: HttpOnly on the API origin, so scripts (and URLs) never see it. Lives as long as the
@@ -70,9 +89,18 @@ export const SESSION_COOKIE = "easier_cp_sess";
  */
 export function sessionCookie(token: string, secure: boolean): string {
   const maxAge = Math.floor(SESSION_TTL_MS / 1000);
-  return `${SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/; Max-Age=${maxAge}; HttpOnly; SameSite=${secure ? "Strict; Secure" : "Lax"}`;
+  return `${sessionCookieName(secure)}=${encodeURIComponent(token)}; Path=/; Max-Age=${maxAge}; HttpOnly; SameSite=${secure ? "Strict; Secure" : "Lax"}`;
 }
 
 export function clearSessionCookie(secure: boolean): string {
-  return `${SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=${secure ? "Strict; Secure" : "Lax"}`;
+  return `${sessionCookieName(secure)}=; Path=/; Max-Age=0; HttpOnly; SameSite=${secure ? "Strict; Secure" : "Lax"}`;
+}
+
+/**
+ * In production, a `Set-Cookie` deleting the legacy `easier_cp_sess` from the API host when the request carried one
+ * (a copy tossed for `easier.sh` by an app is out of reach, but is never read either).
+ */
+export function clearLegacySessionCookie(req: Request, secure: boolean): string | null {
+  if (!secure || cookieValues(req, DEV_SESSION_COOKIE).length === 0) return null;
+  return `${DEV_SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict; Secure`;
 }

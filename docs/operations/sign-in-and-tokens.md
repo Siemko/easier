@@ -37,6 +37,18 @@
   once and trades it for a cookie session (`POST /v1/auth/session`, single use: the exposed token is consumed); the
   `localStorage` copy is removed once that exchange succeeded (or was refused). This release is **roll-forward
   only**: see [Roll-forward-only releases](releases.md).
-- **Follow-up.** The session cookie keeps its name `easier_cp_sess`; renaming it to `__Host-easier_cp_sess` (no
-  `Domain`, `Path=/`, `Secure` enforced by the browser) would sign everyone out, so it waits for a release that does
-  that on purpose.
+- **Session cookie name.** In production the session cookie is `__Host-easier_cp_sess` (`Secure`, `Path=/`, no
+  `Domain`, `HttpOnly`, `SameSite=Strict`); development over plain http keeps `easier_cp_sess`, since the prefix
+  requires `Secure`. Why: apps are served at `*.apps.easier.sh`, which is not a public suffix, so any app's page
+  (even a static one, through `document.cookie`) can set a cookie with `Domain=easier.sh` that browsers then send to
+  `api.easier.sh`. Under a plain name, such a tossed cookie would sign a visitor into the attacker's account (login CSRF
+  / session fixation: they would then deploy or set secrets there). Browsers accept a `__Host-` cookie only from the
+  API host itself, so no app can set or overwrite it. The control plane reads only `__Host-easier_cp_sess` in
+  production (never the old name, which anyone can toss), treats several different values under that name as no
+  session, and answers any request carrying the old `easier_cp_sess` with a `Set-Cookie` that deletes it from the API
+  host (a copy tossed for `easier.sh` is out of its reach, but is never read). The control plane sets no other cookie:
+  the auth pages carry their state (magic-link token, app, `return_to`) in the form or URL, not in cookies.
+- **Release note (`__Host-` session cookie).** Existing dashboard sessions are not carried over: everyone signed in to
+  the dashboard signs in again once (magic link). CLI, agent and service tokens (bearer) and app sessions at the IAPs
+  are unaffected. Rolling back to an older control plane signs dashboard users out once more (it only reads
+  `easier_cp_sess`).

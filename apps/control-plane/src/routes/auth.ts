@@ -7,7 +7,7 @@ import {
 } from "../auth-pages.ts";
 import { optionalString, readForm, readJson } from "../http/body.ts";
 import type { AppContext, AppRouter } from "../http/context.ts";
-import { htmlCsp, htmlResponse, jsonResponse, parseCookies, SESSION_COOKIE } from "../http/respond.ts";
+import { htmlCsp, htmlResponse, jsonResponse } from "../http/respond.ts";
 import { sendMagicLinkEmail } from "../mailer.ts";
 import type { AppRecord, UserRecord } from "../store/index.ts";
 import type { IssuedToken } from "../store/sessions.ts";
@@ -128,7 +128,7 @@ export function registerAuthRoutes(router: AppRouter, ctx: AppContext): void {
     const refused = foreignForm(req);
     if (refused) return refused;
     const form = await readForm(req);
-    const cookieToken = parseCookies(req)[SESSION_COOKIE];
+    const cookieToken = ctx.readSessionCookie(req);
     if (cookieToken) await store.sessions.revokeToken(hashSecret(cookieToken));
     const appId = String(form?.get("app") ?? "");
     const redirect = appId ? `/auth/authorize?app=${encodeURIComponent(appId)}` : `${config.webOrigin}/`;

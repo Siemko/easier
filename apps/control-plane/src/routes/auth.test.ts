@@ -68,6 +68,9 @@ describe("magic link handoff", () => {
     const setCookie = verified.headers.get("set-cookie")!;
     expect(setCookie).toContain("HttpOnly");
     expect(setCookie).toMatch(/Max-Age=2592000/);
+    // Development serves plain http: no `Secure`, so no `__Host-` prefix either.
+    expect(setCookie).toStartWith("easier_cp_sess=");
+    expect(setCookie).not.toContain("Secure");
     const raw = decodeURIComponent(cookiePair(verified).split("=")[1]!);
     expect(verified.headers.get("location")).not.toContain(raw);
 
@@ -265,6 +268,7 @@ describe("sign out", () => {
     const out = await browser(cookie, "POST", "/v1/auth/logout");
     expect(out.status).toBe(200);
     expect(out.headers.get("set-cookie")).toContain("Max-Age=0");
+    expect(cookiePair(out)).toBe("easier_cp_sess=");
     expect((await browser(cookie, "GET", "/v1/me")).status).toBe(401);
   });
 
@@ -313,5 +317,98 @@ describe("sign out", () => {
     expect(await revokeAgents.json()).toMatchObject({ ok: true, revoked: 1 });
     expect((await bearer(agent.token, "GET", "/v1/me")).status).toBe(401);
     expect((await browser(fresh, "GET", "/v1/me")).status).toBe(200);
+  });
+});
+
+describe("production session cookie (__Host- prefix)", () => {
+  const API = "https://api.easier.sh";
+  const DASHBOARD = "https://www.easier.sh";
+  let prodHandle: (req: Request) => Promise<Response>;
+  let savedNodeEnv: string | undefined;
+
+  beforeEach(() => {
+    savedNodeEnv = process.env["NODE_ENV"];
+    process.env["NODE_ENV"] = "production";
+    prodHandle = createControlPlaneHandler(store, new IapSseHub(store.db), { iapPort: 8080, webOrigin: DASHBOARD });
+  });
+
+  afterEach(() => {
+    if (savedNodeEnv === undefined) delete process.env["NODE_ENV"];
+    else process.env["NODE_ENV"] = savedNodeEnv;
+  });
+
+  const call = (cookie: string, method: string, path: string) =>
+    prodHandle(new Request(`${API}${path}`, { method, headers: { Cookie: cookie, Origin: DASHBOARD } }));
+  const setCookies = (res: Response) => res.headers.getSetCookie();
+  /** Secure, Path=/ and no Domain: what browsers require of a `__Host-` cookie. */
+  const expectHostCookie = (header: string | undefined) => {
+    expect(header).toStartWith("__Host-easier_cp_sess=");
+    expect(header).toContain("; Secure");
+    expect(header).toContain("; Path=/;");
+    expect(header!.toLowerCase()).not.toContain("domain=");
+  };
+
+  async function signIn(email: string): Promise<{ res: Response; token: string }> {
+    const created = await store.sessions.createMagicLink(email, {});
+    if ("rateLimited" in created) throw new Error("rate limited");
+    const form = new FormData();
+    form.set("token", created.rawToken);
+    const res = await prodHandle(new Request(`${API}/auth/magic/verify`, { method: "POST", body: form, headers: { Origin: API } }));
+    const pair = setCookies(res)[0]!.split(";")[0]!;
+    return { res, token: decodeURIComponent(pair.slice(pair.indexOf("=") + 1)) };
+  }
+
+  test("sign-in, refresh and sign-out use __Host-easier_cp_sess", async () => {
+    const { res, token } = await signIn("alice@acme.com");
+    expect(res.status).toBe(302);
+    expectHostCookie(setCookies(res)[0]);
+    expect(setCookies(res)).toHaveLength(1);
+
+    const cookie = `__Host-easier_cp_sess=${encodeURIComponent(token)}`;
+    const me = await call(cookie, "GET", "/v1/me");
+    expect(me.status).toBe(200);
+    expect(setCookies(me)).toEqual([]);
+
+    await store.db.run("UPDATE tokens SET last_used_at = 0");
+    const renewed = await call(cookie, "GET", "/v1/me");
+    expect(renewed.status).toBe(200);
+    expectHostCookie(setCookies(renewed)[0]);
+    expect(setCookies(renewed)[0]).toContain("Max-Age=2592000");
+
+    const out = await call(cookie, "POST", "/v1/auth/logout");
+    expect(out.status).toBe(200);
+    expectHostCookie(setCookies(out)[0]);
+    expect(setCookies(out)[0]).toStartWith("__Host-easier_cp_sess=;");
+    expect(setCookies(out)[0]).toContain("Max-Age=0");
+  });
+
+  test("a tossed easier_cp_sess is never read, even with a valid token, and is cleared", async () => {
+    const alice = await store.users.upsert("alice@acme.com");
+    const attacker = await store.sessions.createToken(alice.id, "session");
+    const tossed = await call(`easier_cp_sess=${attacker.token}`, "GET", "/v1/me");
+    expect(tossed.status).toBe(401);
+    expect(setCookies(tossed)).toEqual(["easier_cp_sess=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict; Secure"]);
+    // Not a session for mutations either.
+    expect((await call(`easier_cp_sess=${attacker.token}`, "POST", "/v1/apps")).status).toBe(401);
+
+    // Next to the real cookie, only the __Host- one counts (whatever the order).
+    const { token: bob } = await signIn("bob@acme.com");
+    for (const cookie of [
+      `easier_cp_sess=${attacker.token}; __Host-easier_cp_sess=${bob}`,
+      `__Host-easier_cp_sess=${bob}; easier_cp_sess=${attacker.token}`,
+    ]) {
+      const me = await call(cookie, "GET", "/v1/me");
+      expect(me.status).toBe(200);
+      expect(await me.json()).toMatchObject({ user: { email: "bob@acme.com" } });
+      expect(setCookies(me)).toContain("easier_cp_sess=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict; Secure");
+    }
+  });
+
+  test("several different __Host-easier_cp_sess values count as none", async () => {
+    const alice = await store.users.upsert("alice@acme.com");
+    const other = await store.sessions.createToken(alice.id, "session");
+    const { token } = await signIn("bob@acme.com");
+    const res = await call(`__Host-easier_cp_sess=${token}; __Host-easier_cp_sess=${other.token}`, "GET", "/v1/me");
+    expect(res.status).toBe(401);
   });
 });
