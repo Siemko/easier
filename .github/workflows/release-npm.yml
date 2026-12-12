@@ -320,7 +320,8 @@ jobs:
             echo "- $NAME@$VERSION was already published" >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          tgz="$(ls tarball/*.tgz)"
+          # An absolute path: npm reads a bare `dir/file.tgz` as a GitHub `user/repo` shorthand and tries to clone it.
+          tgz="$PWD/$(ls tarball/*.tgz)"
           # npm signs provenance for public repositories only; from a private one --provenance fails the publish.
           if [ "$VISIBILITY" = public ]; then
             set -- --provenance
