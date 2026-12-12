@@ -63,20 +63,22 @@ with_timeout() { # <seconds> <command...>
   elif command -v gtimeout >/dev/null; then
     gtimeout "$@"
   else
-    local seconds="$1" pid watchdog status=0
+    local seconds="$1" pid watchdog status=0 fired
     shift
+    fired="$(mktemp)" && rm -f "$fired"
     # A background command's stdin would be /dev/null: hand it ours through fd 3.
     { "$@" <&3 3<&- & } 3<&0
     pid=$!
-    (sleep "$seconds" && kill_tree "$pid") >/dev/null 2>&1 &
+    # The marker is written before the kill, so a timeout is told apart from the command's own exit status.
+    (sleep "$seconds" && : >"$fired" && kill_tree "$pid") >/dev/null 2>&1 &
     watchdog=$!
     wait "$pid" || status=$?
-    if kill -0 "$watchdog" 2>/dev/null; then
-      kill_tree "$watchdog"
-    else
+    kill_tree "$watchdog" 2>/dev/null || true
+    wait "$watchdog" 2>/dev/null || true
+    if [ -e "$fired" ]; then
+      rm -f "$fired"
       status=124
     fi
-    wait "$watchdog" 2>/dev/null || true
     return "$status"
   fi
 }

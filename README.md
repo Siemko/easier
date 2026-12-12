@@ -894,7 +894,9 @@ publishing until the trusted publisher is changed too.
    `gh workflow run release-npm.yml --ref main -f package=cli` (a dry run: it builds and tests the tarball and uploads
    it as an artifact; it works while the repository is private).
 2. Once CI is green on that commit of main, tag it and push the tag: `cli-vX.Y.Z` or `mcp-vX.Y.Z` (it must match the
-   `package.json` version):
+   `package.json` version). Tag the last commit of a push: CI runs only for a push's head commit, so an earlier commit
+   of the same push has no CI run to check. A newer push to main cancels CI still running for an older commit
+   (`cancel-in-progress`); to release that commit, re-run its CI (`gh run rerun <id>`) and wait for it to pass:
 
    ```bash
    git tag -a cli-v0.1.1 -m "easier-sh 0.1.1" <main sha> && git push origin cli-v0.1.1
