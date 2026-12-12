@@ -1321,7 +1321,7 @@ for (const engine of ["sqlite", "postgres"] as const)
     test("the fast path completes on Cloud Map only (not the old rollout state), within the 10-minute ceiling", async () => {
       const h = await harness();
       await asleep(h);
-      h.ecs.discoveryLag = 10_000;
+      h.ecs.discoveryUnlisted = true;
       await wake(h);
       let row = await h.service();
       for (let i = 0; i < 15 && !row.wake_retried; i++) {
@@ -1335,6 +1335,52 @@ for (const engine of ["sqlite", "postgres"] as const)
       // The retry forces a new deployment, which completes on ECS's COMPLETED.
       expect((await h.settle()).state).toBe("running");
       expect(JSON.parse((await audits(h, "app.woke")).at(-1)!.metadata_json)).toMatchObject({ path: "forced" });
+    });
+
+    // Canary (December 2026, three fast wakes): ECS reported the task HEALTHY to Cloud Map 22–25 s after its own
+    // health check passed, and Cloud Map answered HEALTHY 17–27 s after that: ~50 s of a ~100 s wake. The IAP dials the
+    // service's DNS name, whose only record (the task's) Route 53 answers from its registration on, healthy or not.
+    test("the fast path completes in the pass ECS reports the task HEALTHY when it is Cloud Map's only instance", async () => {
+      const h = await harness();
+      await asleep(h);
+      const name = await h.serviceName();
+      h.ecs.discoveryLag = 10_000;
+      await wake(h);
+      let passesHealthy = 0;
+      for (let i = 0; i < 20; i++) {
+        await h.reconcile();
+        const row = await h.service();
+        if (row.phase === "steady") break;
+        if (h.ecs.running(name).some((t) => t.healthStatus === "HEALTHY")) passesHealthy++;
+        h.ecs.advance();
+        h.clock.now += 5_000;
+      }
+      const row = await h.service();
+      expect([row.state, row.start_fast, passesHealthy]).toEqual(["running", 1, 0]);
+      expect(h.logs.some((l) => l.includes("is healthy (Cloud Map's only instance, UNHEALTHY: its DNS answers it)"))).toBe(
+        true,
+      );
+      expect(h.logs.some((l) => l.includes("is HEALTHY in ECS"))).toBe(false);
+    });
+
+    test("with another instance in Cloud Map, the fast path waits for Cloud Map's HEALTHY and logs the split once", async () => {
+      const h = await harness();
+      await asleep(h);
+      h.ecs.discoveryLag = 3;
+      h.ecs.discoveryInstances.set("stale-task", "UNHEALTHY");
+      await wake(h);
+      const logged = h.logs.length;
+      const row = await h.settle();
+      expect([row.state, row.start_fast]).toEqual(["running", 1]);
+      const logs = h.logs.slice(logged);
+      const waits = logs.filter((l) => l.includes("is HEALTHY in ECS"));
+      expect(waits).toHaveLength(1);
+      expect(waits[0]).toMatch(
+        /is HEALTHY in ECS \d+ s into the start \(path fast\); still waiting: it is UNHEALTHY in Cloud Map, which also lists stale-task UNHEALTHY$/,
+      );
+      expect(logs.some((l) => /is healthy \(healthy in Cloud Map; 15 s after ECS reported it HEALTHY\)$/.test(l))).toBe(
+        true,
+      );
     });
 
     test("when Cloud Map can't be read, the fast path completes on ECS's health check", async () => {

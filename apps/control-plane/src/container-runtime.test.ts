@@ -1405,34 +1405,86 @@ describe("ContainerRuntime", () => {
     );
   });
 
+  /** Passes until the start completes, while it's starting and its task is HEALTHY in ECS, and the log of them. */
+  async function passesHealthyInEcs(h: Harness, name: string) {
+    const healthy = () =>
+      h.ecs.running(name).some((t) => t.healthStatus === "HEALTHY" && t.desiredStatus === "RUNNING");
+    const logged = h.logs.length;
+    let passes = 0;
+    for (let i = 0; i < 20; i++) {
+      await h.reconcile();
+      const phase = (await h.service()).phase;
+      if (phase === "steady") break;
+      if (phase === "starting" && healthy()) passes++;
+      h.ecs.advance();
+      h.clock.now += 5_000;
+    }
+    return { passes, logs: h.logs.slice(logged) };
+  }
+
   // Cold start (item 4b.2, part A): on ECS the deployment was COMPLETED 1.5–3 minutes after the task was HEALTHY.
-  test("a start completes once its task is healthy and Cloud Map answers it, before ECS completes the deployment", async () => {
+  // Canary (December 2026): Cloud Map's HEALTHY came ~45–55 s after ECS's, while its DNS answered the task (the only
+  // record of the name) from its registration on.
+  test("a start completes once its task is healthy and Cloud Map's DNS answers it, before ECS completes the deployment", async () => {
+    const h = await harness();
+    await h.deployLive();
+    const name = await h.serviceName();
+    h.ecs.holdRollout = true;
+    h.ecs.discoveryLag = 100;
+    const release2 = await built(h);
+    const { passes } = await passesHealthyInEcs(h, name);
+    // The pass that sees it HEALTHY in ECS completes: registered as the service's only instance, it's answered.
+    expect(passes).toBe(0);
+    const row = await h.service();
+    expect([row.phase, row.state, row.serving_release_id]).toEqual(["steady", "running", release2]);
+    expect((await h.app()).active_release_id).toBe(release2);
+    expect((await h.ecs.describeService(name))!.deployments[0]!.rolloutState).toBe("IN_PROGRESS");
+    expect(
+      h.logs.some((l) =>
+        l.includes(`of deployment ${row.deployment_id} is healthy (Cloud Map's only instance, UNHEALTHY: its DNS`),
+      ),
+    ).toBe(true);
+  });
+
+  test("with another instance in Cloud Map, a start waits for Cloud Map's HEALTHY, and logs the wait once", async () => {
     const h = await harness();
     await h.deployLive();
     const name = await h.serviceName();
     h.ecs.holdRollout = true;
     h.ecs.discoveryLag = 2;
-    const release2 = await built(h);
-    const healthy = () =>
-      h.ecs.running(name).some((t) => t.healthStatus === "HEALTHY" && t.desiredStatus === "RUNNING");
-    let passesHealthy = 0;
-    for (let i = 0; i < 20; i++) {
-      await h.reconcile();
-      const phase = (await h.service()).phase;
-      if (phase === "steady") break;
-      if (phase === "starting" && healthy()) passesHealthy++;
-      h.ecs.advance();
-      h.clock.now += 5_000;
-    }
-    // Not before Cloud Map answers the task as healthy (the IAP couldn't reach it yet).
-    expect(passesHealthy).toBe(2);
+    // A registration Cloud Map still has (Route 53 would answer only it while ours is unhealthy).
+    h.ecs.discoveryInstances.set("stale-task", "HEALTHY");
+    await built(h);
+    const { passes, logs } = await passesHealthyInEcs(h, name);
+    expect(passes).toBe(2);
     const row = await h.service();
-    expect([row.phase, row.state, row.serving_release_id]).toEqual(["steady", "running", release2]);
-    expect((await h.app()).active_release_id).toBe(release2);
-    expect((await h.ecs.describeService(name))!.deployments[0]!.rolloutState).toBe("IN_PROGRESS");
-    expect(h.logs.some((l) => l.includes(`of deployment ${row.deployment_id} is healthy (healthy in Cloud Map)`))).toBe(
+    expect(row.phase).toBe("steady");
+    const waits = logs.filter((l) => l.includes("is HEALTHY in ECS"));
+    expect(waits).toHaveLength(1);
+    expect(waits[0]).toMatch(
+      /is HEALTHY in ECS \d+ s into the start \(path forced\); still waiting: it is UNHEALTHY in Cloud Map, which also lists stale-task HEALTHY$/,
+    );
+    expect(logs.some((l) => /is healthy \(healthy in Cloud Map; 10 s after ECS reported it HEALTHY\)$/.test(l))).toBe(
       true,
     );
+  });
+
+  test("a start waits while Cloud Map doesn't list its task yet", async () => {
+    const h = await harness();
+    await h.deployLive();
+    const name = await h.serviceName();
+    h.ecs.holdRollout = true;
+    h.ecs.discoveryUnlisted = true;
+    await built(h);
+    const task = await untilHealthyTask(h, name);
+    await h.rounds(2);
+    expect((await h.service()).phase).toBe("starting");
+    const id = task.taskArn.split("/").pop();
+    expect(h.logs.filter((l) => l.includes(`task ${id} is HEALTHY in ECS`))).toHaveLength(1);
+    expect(h.logs.some((l) => l.endsWith("still waiting: Cloud Map doesn't list it yet"))).toBe(true);
+    h.ecs.discoveryUnlisted = false;
+    await h.rounds(1);
+    expect((await h.service()).phase).toBe("steady");
   });
 
   test("without Cloud Map's health (e.g. IAM not updated yet), a start completes when ECS completes the deployment", async () => {
@@ -1491,7 +1543,7 @@ describe("ContainerRuntime", () => {
     expect((await h.service()).phase).toBe("steady");
   });
 
-  /** Runs rounds until our deployment's task is RUNNING and HEALTHY (Cloud Map lagging); returns it. */
+  /** Runs rounds until our deployment's task is RUNNING and HEALTHY (Cloud Map not listing it yet); returns it. */
   async function untilHealthyTask(h: Harness, name: string) {
     for (let i = 0; i < 20; i++) {
       await h.rounds(1);
@@ -1508,12 +1560,12 @@ describe("ContainerRuntime", () => {
     await h.deployLive();
     const name = await h.serviceName();
     h.ecs.holdRollout = true;
-    h.ecs.discoveryLag = 100;
+    h.ecs.discoveryUnlisted = true;
     const release2 = await built(h);
     const task = await untilHealthyTask(h, name);
     task.desiredStatus = "STOPPED";
     task.stopCode = "ServiceSchedulerInitiated";
-    h.ecs.discoveryLag = 0;
+    h.ecs.discoveryUnlisted = false;
     const logged = h.logs.length;
     expect(await h.ecs.discoveryHealth((await h.service()).discovery_service_arn)).toEqual({
       [task.taskArn.split("/").pop()!]: "HEALTHY",
@@ -1533,7 +1585,7 @@ describe("ContainerRuntime", () => {
     await h.deployLive();
     const name = await h.serviceName();
     h.ecs.holdRollout = true;
-    h.ecs.discoveryLag = 100;
+    h.ecs.discoveryUnlisted = true;
     const release2 = await built(h);
     await untilHealthyTask(h, name);
     h.ecs.addTask(name, {
@@ -1543,7 +1595,7 @@ describe("ContainerRuntime", () => {
       desiredStatus: "STOPPED",
       stopCode: "ServiceSchedulerInitiated",
     });
-    h.ecs.discoveryLag = 0;
+    h.ecs.discoveryUnlisted = false;
     h.clock.now += 5_000;
     await h.reconcile();
     const row = await h.service();

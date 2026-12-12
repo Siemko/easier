@@ -328,6 +328,9 @@ function isInfrastructureFailure(reason: string): boolean {
 }
 const IDLE_DRIFT_ERROR = "Amazon ECS ran the app while it was meant to be stopped (a late or stale change); stopped it";
 
+/** Whether Cloud Map's DNS answers a task: why it does (`via`), or what it still waits for (`reason`). */
+type Routability = { readonly via: string; readonly reason?: never } | { readonly via?: never; readonly reason: string };
+
 function backoffMs(attempts: number): number {
   return Math.min(10_000 * 2 ** Math.max(0, attempts - 1), 10 * MINUTE);
 }
@@ -428,8 +431,10 @@ export class ContainerRuntime {
   private readonly random: () => number;
   /** Apps polled at START_POLL_MS, until when (a lapsed entry frees its slot). */
   private readonly fastPollers = new Map<string, number>();
-  /** Failed Cloud Map health reads in a row, by app (see healthyInCloudMap). */
+  /** Failed Cloud Map health reads in a row, by app (see routableInCloudMap). */
   private readonly discoveryFailures = new Map<string, number>();
+  /** By app: the start's task ECS reports HEALTHY while completion waits, since when (logged once per task). */
+  private readonly healthyWaits = new Map<string, { readonly task: string; readonly since: number }>();
 
   constructor(
     private readonly store: ControlPlaneStore,
@@ -1782,8 +1787,8 @@ export class ContainerRuntime {
     }
     // Done when our deployment's task, the only one not down (as for the scale-up gate, STOPPED and DEPROVISIONING
     // tasks are), runs, is meant to keep running, passes its health checks (both containers'), and the IAP can reach
-    // it: Cloud Map answers it as healthy. That comes a minute or two before ECS calls the deployment COMPLETED, which
-    // also does (e.g. when Cloud Map's health can't be read). A later FAILED is the steady phase's (stepSteady).
+    // it: Cloud Map's DNS answers its address (routableInCloudMap). ECS calling the deployment COMPLETED also does
+    // (e.g. when Cloud Map's health can't be read). A later FAILED is the steady phase's (stepSteady).
     const up = tasks.filter((t) => t.lastStatus !== "STOPPED" && t.lastStatus !== "DEPROVISIONING");
     const only = up.length === 1 ? up[0]! : null;
     if (
@@ -1796,40 +1801,70 @@ export class ContainerRuntime {
     ) {
       // The fast path's deployment completed long ago (and a count-only change may not reopen its rollout): only
       // Cloud Map counts there, or ECS's health check when Cloud Map can't be read.
-      const health =
-        row.start_fast || primary.rolloutState !== "COMPLETED" ? await this.healthyInCloudMap(app, row, only) : null;
+      const routable =
+        row.start_fast || primary.rolloutState !== "COMPLETED" ? await this.routableInCloudMap(app, row, only) : null;
       const via =
         !row.start_fast && primary.rolloutState === "COMPLETED"
           ? "deployment completed"
-          : health
-            ? "healthy in Cloud Map"
-            : row.start_fast && health === null
+          : routable?.via
+            ? routable.via
+            : row.start_fast && routable === null
               ? "healthy in ECS; Cloud Map unreadable"
               : "";
+      const id = taskId(only.taskArn);
+      const wait = this.healthyWaits.get(app.id);
+      const waiting = wait?.task === id ? wait : null;
       if (via) {
         this.discoveryFailures.delete(app.id);
-        this.info(app.id, `task ${taskId(only.taskArn)} of deployment ${row.deployment_id} is healthy (${via})`);
+        this.healthyWaits.delete(app.id);
+        const after = waiting
+          ? `; ${Math.round((this.now() - waiting.since) / 1000)} s after ECS reported it HEALTHY`
+          : "";
+        this.info(app.id, `task ${id} of deployment ${row.deployment_id} is healthy (${via}${after})`);
         await this.complete(lease, row, app, td);
         return true;
+      }
+      // Once per start: the split between ECS's health check and what completion still waits for.
+      if (!waiting) {
+        this.healthyWaits.set(app.id, { task: id, since: this.now() });
+        const reason = routable?.reason ?? "Cloud Map's health can't be read; for ECS's COMPLETED";
+        this.info(
+          app.id,
+          `task ${id} is HEALTHY in ECS ${Math.round((this.now() - row.phase_started_at) / 1000)} s into the start ` +
+            `(path ${row.start_fast ? "fast" : "forced"}); still waiting: ${reason}`,
+        );
       }
     }
     return this.scheduleNext(lease, row, this.startPollMs(app.id));
   }
 
   /**
-   * Whether Cloud Map answers the task as healthy; false when its health can't be read (logged on the first failure
-   * in a row, then every DISCOVERY_LOG_EVERY-th).
+   * Whether Cloud Map's DNS answers the task's address, which is what the IAP dials (the route's container_host is
+   * the service's name). The records are MULTIVALUE A records, one per registered instance, each with its custom
+   * health check: Route 53 answers the healthy ones, and when none is healthy, all of them. So the task is answered
+   * once it's HEALTHY in Cloud Map, or once it's registered as the service's only instance, whatever its health: ECS
+   * registers each task UNHEALTHY, reports HEALTHY ~20–25 s after its own health check passes, and Cloud Map applies
+   * that ~20–30 s later (canary, December 2026), while the record is there from the registration on. With another
+   * instance registered, only Cloud Map's HEALTHY counts. null when Cloud Map's health can't be read (logged on the
+   * first failure in a row, then every DISCOVERY_LOG_EVERY-th).
    */
-  private async healthyInCloudMap(
+  private async routableInCloudMap(
     app: AppRecord,
     row: ContainerServiceRecord,
     task: TaskObservation,
-  ): Promise<boolean | null> {
+  ): Promise<Routability | null> {
     if (!row.discovery_service_arn) return null;
     try {
       const health = await this.aws.discoveryHealth(row.discovery_service_arn);
       this.discoveryFailures.delete(app.id);
-      return health[taskId(task.taskArn)] === "HEALTHY";
+      const id = taskId(task.taskArn);
+      const status = health[id];
+      if (status === undefined) return { reason: "Cloud Map doesn't list it yet" };
+      if (status === "HEALTHY") return { via: "healthy in Cloud Map" };
+      const others = Object.entries(health).filter(([other]) => other !== id);
+      if (others.length === 0) return { via: `Cloud Map's only instance, ${status}: its DNS answers it` };
+      const listed = others.map(([other, s]) => `${other} ${s}`).join(", ");
+      return { reason: `it is ${status} in Cloud Map, which also lists ${listed}` };
     } catch (err) {
       // E.g. a data-plane stack without servicediscovery:GetInstancesHealthStatus yet.
       const failures = (this.discoveryFailures.get(app.id) ?? 0) + 1;

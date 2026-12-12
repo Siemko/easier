@@ -145,6 +145,10 @@ export class FakeEcs implements ContainerAws {
   discoveryError: Error | null = null;
   /** Cloud Map health reads. */
   discoveryReads = 0;
+  /** Other instances registered in Cloud Map (e.g. a stale registration), by instance id: their health. */
+  readonly discoveryInstances = new Map<string, string>();
+  /** Cloud Map doesn't list the tasks yet (ECS's registration not done). */
+  discoveryUnlisted = false;
   private seq = 0;
   private lastTime = 0;
 
@@ -373,13 +377,15 @@ export class FakeEcs implements ContainerAws {
   async discoveryHealth(discoveryServiceArn: string): Promise<Readonly<Record<string, string>>> {
     this.discoveryReads++;
     if (this.discoveryError) throw this.discoveryError;
-    const health: Record<string, string> = {};
+    const health: Record<string, string> = { ...Object.fromEntries(this.discoveryInstances) };
     for (const [name, svc] of this.services) {
       if (svc.discoveryServiceArn !== discoveryServiceArn) continue;
       for (const t of this.tasks.get(name)!) {
-        if (t.lastStatus !== "RUNNING") continue;
+        if (t.lastStatus !== "RUNNING" || this.discoveryUnlisted) continue;
+        // As on ECS: registered UNHEALTHY (AWS_INIT_HEALTH_STATUS); HEALTHY once ECS reported it and Cloud Map
+        // applied it (discoveryLag).
         health[t.taskArn.split("/").pop()!] =
-          t.healthStatus === "HEALTHY" && t.healthyRounds > this.discoveryLag ? "HEALTHY" : "UNKNOWN";
+          t.healthStatus === "HEALTHY" && t.healthyRounds > this.discoveryLag ? "HEALTHY" : "UNHEALTHY";
       }
     }
     return health;

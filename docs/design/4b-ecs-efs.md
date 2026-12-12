@@ -355,8 +355,9 @@ start/stop safety rules are unchanged throughout.
   A lost answer goes back through confirmed STOPPED; a 4xx is retried 5 times, then fails the start; the start
   window is 10 minutes. Pending starts are polled every 3 s ± 0.5 s (at most 8 per CP task; others every 5 s).
 - **Completion**: our deployment's task, the only one not down, is RUNNING with desired RUNNING and HEALTHY, **and**
-  Cloud Map answers it as healthy (or ECS calls the deployment COMPLETED). A deployment ECS fails after that is drift:
-  a restore through confirmed STOPPED.
+  Cloud Map's DNS answers it: HEALTHY in Cloud Map, or the service's only registered instance (§6.8, "Fast-wake
+  completion"); or ECS calls the deployment COMPLETED. A deployment ECS fails after that is drift: a restore through
+  confirmed STOPPED.
 - **Stop** = desired 0, then confirmed STOPPED (every listed task STOPPED, counts 0); StopTask after 5 minutes. The
   task stops gracefully: SIGTERM to the app, the sidecar serving until the app exits, `stopTimeout` 30 s.
 - **Drift**: steady re-applies through STOPPED; while starting, read-lag mismatches act after two passes, and a
@@ -685,15 +686,56 @@ predecessor turns ACTIVE, and there is no gate and no stray.
   `startedBy`. The start's own tasks are that deployment's created after `task_baseline_at` (the newest task at the
   confirmed STOPPED the start began from), for every check: the earlier ones are foreign, like another deployment's
   (they must be down before the scale-up, and are drift after it), and never count for fast-fail or completion.
-- **Completion**: RUNNING, HEALTHY and healthy in Cloud Map. The deployment's rollout state is from before the sleep,
-  so COMPLETED doesn't count; when Cloud Map can't be read, ECS's health check does. The 10-minute ceiling applies
-  (a failed fast wake's retry forces a new deployment).
+- **Completion**: RUNNING, HEALTHY, and Cloud Map's DNS answers it (below). The deployment's rollout state is from
+  before the sleep, so COMPLETED doesn't count; when Cloud Map can't be read, ECS's health check does. The 10-minute
+  ceiling applies (a failed fast wake's retry forces a new deployment).
 
 No request waits for the wake (§6.7): API clients retry after `Retry-After`, and browsers watch the Starting page.
 
+**Fast-wake completion** (canary of 11 December 2026, `app_73bf0169a22cac28`; CloudTrail `servicediscovery` and
+`route53` events, ECS service events, the CP log). Fast wakes took 98–104 s from the scale-up to "running", the forced
+wake of 16:58Z 42 s. Fast wake 1, UTC:
+
+| Time | Event | Source |
+| --- | --- | --- |
+| 12:35:43 | `UpdateService desired=1` | CP log |
+| 12:35:52 | "has started 1 tasks" | ECS service events |
+| 12:36:17 | `RegisterInstance`, `AWS_INIT_HEALTH_STATUS: UNHEALTHY`; 12:36:18 Route 53 `UPSERT` of its MULTIVALUE A record (TTL 10, with Cloud Map's health check) | CloudTrail |
+| 12:36:34 | first CP `GetInstancesHealthStatus`: the first pass seeing the task HEALTHY in ECS (it reads Cloud Map only then) | CloudTrail |
+| 12:36:34–37:26 | 16 more reads, every ~3 s: polling isn't the delay | CloudTrail |
+| 12:36:59 | ECS `UpdateInstanceCustomHealthStatus HEALTHY` (25 s after ECS's own HEALTHY) | CloudTrail |
+| 12:37:26 | Cloud Map answers HEALTHY (27 s after the update); CP completes | CP log |
+| 12:37:30 | "has reached a steady state" (ECS too waited for Cloud Map) | ECS service events |
+
+Wakes 2 and 3 and the two later starts of the day: the same split, ECS's update 22–25 s after ECS's HEALTHY and Cloud
+Map's HEALTHY 17–27 s after that: **41–52 s** of each start was Cloud Map's custom health, outside our control. The
+forced wake completed on COMPLETED at 16:58:45, before ECS even sent HEALTHY to Cloud Map (16:59:13), and its first
+200 through the IAP came at ~16:58:58: the IAP reached the task while Cloud Map called it UNHEALTHY.
+
+Why: the IAP dials `container_host`, the service's DNS name. Its records are MULTIVALUE answers with health checks, and
+Route 53 answers only the healthy ones, **but all of them when none is healthy**. After a sleep the name has exactly one
+record (the stopped task's was deleted at its deregistration), so the task's address is answered from its registration
+on. Cloud Map's HEALTHY matters only next to another registered instance (Route 53 would answer just the healthy one).
+
+So completion (both paths, whenever Cloud Map is consulted) needs the task RUNNING and HEALTHY in ECS, and in Cloud
+Map's `GetInstancesHealthStatus` (which lists every registered instance):
+- HEALTHY: done ("healthy in Cloud Map");
+- listed, any other status, and the service's only instance: done ("Cloud Map's only instance, UNHEALTHY: its DNS
+  answers it");
+- not listed yet, or other instances listed: wait for Cloud Map's HEALTHY.
+
+ECS registers the task 13–20 s before its health check passes (canary), so the record exists by then; should the
+IAP's first dial still miss, it retries once and serves the 5-second restarting page. Expected: a fast wake completes
+~40–50 s earlier (~50–60 s from the scale-up), a forced start not yet COMPLETED likewise. While the task is HEALTHY in
+ECS but completion still waits, the CP logs once per start `task X is HEALTHY in ECS N s into the start (path
+fast|forced); still waiting: <reason>`, and the completion line then adds `M s after ECS reported it HEALTHY`.
+The IAP is unchanged. The ~12 s from "running" to the client's first 200 (both paths) is the route reaching the IAP
+plus the client's retry cadence.
+
 **Follow-ups**, only if the canary shows they dominate:
 - SOCI lazy loading and slimmer images (attack the pull);
-- the IAP dialling the task's IP from the route instead of waiting for Cloud Map, only if Cloud Map's lag dominates.
+- the IAP dialling the task's IP from the route instead of Cloud Map's name (now only Route 53's propagation of the
+  registration and the resolver's negative caching, SOA TTL 5 s, stand between registration and the answer).
 
 ### 6.9 Cost recap (eu-west-1, ARM, including the sidecar and the public IPv4 at $0.005/h)
 

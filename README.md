@@ -700,7 +700,8 @@ checks once, or exits twice, while starting fails the deploy.
 - a wake right after a sleep (the same revision; the service's deployment the only one, at 0, every task STOPPED)
   scales that deployment 0 → 1 with one count-only call (the wake fast path; `app.woke` records `path: fast`). Its
   earlier tasks don't count (only those created after the confirmed STOPPED), and it completes once its task is
-  healthy in Cloud Map (in ECS when Cloud Map can't be read). A failed fast wake's retry forces a new deployment;
+  HEALTHY in ECS and Cloud Map's DNS answers it (below; in ECS alone when Cloud Map can't be read). A failed fast
+  wake's retry forces a new deployment;
 - every other start creates exactly one ECS deployment and one task: a forced new deployment of the target revision at
   desired 0, marked in the database before it is sent (if its outcome is lost, the app goes back through confirmed
   STOPPED instead of being started again blind), then a desired-count-only scale of that deployment to 1 once every
@@ -715,9 +716,11 @@ checks once, or exits twice, while starting fails the deploy.
   second crash or any image pull / EFS setup error. The service counts as changed behind the control plane's back only
   when seen on two passes in a row. AWS rejecting the start (a 4xx, throttling included) is reported and retried with
   backoff, and fails the start after 5 attempts; every start attempt is bounded by 10 minutes, round trips through
-  stopping included. A start completes once the deployment's only task is RUNNING and HEALTHY and Cloud Map answers it
-  as healthy (env role: `servicediscovery:GetInstancesHealthStatus`; without it, once ECS calls the deployment
-  COMPLETED, 1.5–3 minutes later); a deployment ECS fails after that restores the app through confirmed STOPPED.
+  stopping included. A start completes once the deployment's only task is RUNNING and HEALTHY and Cloud Map's DNS
+  answers it, which is what the IAP dials: the task is HEALTHY in Cloud Map, or it is the service's only registered
+  instance (Route 53 answers a MULTIVALUE name's records even when none is healthy; Cloud Map's HEALTHY trails ECS's by
+  ~40–55 s). Env role: `servicediscovery:GetInstancesHealthStatus`; without it, once ECS calls the deployment
+  COMPLETED. A deployment ECS fails after that restores the app through confirmed STOPPED.
   Pending starts are polled every 3 s ± 0.5 s (at most 8 at once per control-plane task, others every 5 s); the
   scale-up follows the new deployment in the same pass when nothing else runs and no older deployment is ACTIVE.
   ECS is also checked while an app is stopped, deleted apps included (every 1 to 10 minutes): a late or stale change
