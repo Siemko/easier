@@ -38,6 +38,7 @@ export class DataPlane {
       app_id: app.id,
       slug: app.slug,
       hostname: app.hostname,
+      route_version: app.route_version,
       runtime_tier: app.runtime_tier,
       active_release_id: app.active_release_id,
       db_engine: app.db_engine,

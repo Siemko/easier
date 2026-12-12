@@ -100,14 +100,19 @@ export function readSessionCookie(req: Request, secure: boolean): string | undef
 /**
  * The dashboard's session: HttpOnly on the API origin, so scripts (and URLs) never see it. Lives as long as the
  * session's sliding TTL; requests that renew the session re-set it (see `Session.refreshCookie`).
+ *
+ * `SameSite=Lax`, not Strict: apps (on their own site, easierapps.online) send signed-in users to the API's
+ * `/auth/authorize` with a top-level navigation, which must carry the session so they aren't asked to sign in at every
+ * app. Lax sends it on cross-site top-level GETs only; that GET just redirects a code to the app's stored hostname, and
+ * cookie-authenticated mutations still need an allowed `Origin` (server.ts, `isTrustedFormOrigin`).
  */
 export function sessionCookie(token: string, secure: boolean): string {
   const maxAge = Math.floor(SESSION_TTL_MS / 1000);
-  return `${sessionCookieName(secure)}=${encodeURIComponent(token)}; Path=/; Max-Age=${maxAge}; HttpOnly; SameSite=${secure ? "Strict; Secure" : "Lax"}`;
+  return `${sessionCookieName(secure)}=${encodeURIComponent(token)}; Path=/; Max-Age=${maxAge}; HttpOnly; SameSite=Lax${secure ? "; Secure" : ""}`;
 }
 
 export function clearSessionCookie(secure: boolean): string {
-  return `${sessionCookieName(secure)}=; Path=/; Max-Age=0; HttpOnly; SameSite=${secure ? "Strict; Secure" : "Lax"}`;
+  return `${sessionCookieName(secure)}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax${secure ? "; Secure" : ""}`;
 }
 
 /**

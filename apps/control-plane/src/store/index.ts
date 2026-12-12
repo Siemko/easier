@@ -66,6 +66,11 @@ export interface ControlPlaneStoreOptions {
   readonly dbPath: string;
   readonly databaseUrl?: string;
   readonly storageDir: string;
+  /**
+   * The configured app domain (`EASIER_APP_DOMAIN`): stored as the default environment's when it has none and no apps
+   * to take it from; never changes a stored one (scripts/ops/app-domain.ts does). Unset (ops scripts): nothing is
+   * stored, and "localhost" stands in until something is.
+   */
   readonly appDomain?: string;
   readonly defaultEnvId?: string;
   /** When set, control documents (app secrets/config, connector secrets) live in this bucket instead of `storageDir`. */
@@ -116,13 +121,15 @@ export class ControlPlaneStore {
           options.s3Bucket,
         )
       : new FsControlDocuments(options.storageDir);
-    return new ControlPlaneStore(db, options.storageDir, options.appDomain ?? "localhost", defaultEnvId, documents);
+    const store = new ControlPlaneStore(db, options.storageDir, options.appDomain ?? "localhost", defaultEnvId, documents);
+    await retryWhileSqliteBusy(db, () => store.apps.seedAppDomain(defaultEnvId, options.appDomain));
+    return store;
   }
 
   private constructor(
     readonly db: DbAdapter,
     readonly storageDir: string,
-    readonly appDomain: string,
+    fallbackAppDomain: string,
     readonly defaultEnvId: string,
     documents: ControlDocuments,
   ) {
@@ -130,7 +137,7 @@ export class ControlPlaneStore {
     this.users = new Users(db);
     this.sessions = new Sessions(db, this.users);
     this.audit = new AuditLog(db, storageDir);
-    this.apps = new Apps(db, this.audit, { appDomain, defaultEnvId });
+    this.apps = new Apps(db, this.audit, { fallbackAppDomain, defaultEnvId });
     this.lambdaFunctions = new LambdaFunctions(db);
     this.containerServices = new ContainerServices(db);
     this.appConfig = new AppConfig(db, this.apps, this.audit, documents, this.lambdaFunctions, this.containerServices);

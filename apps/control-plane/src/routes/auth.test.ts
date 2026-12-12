@@ -346,6 +346,8 @@ describe("production session cookie (__Host- prefix)", () => {
     expect(header).toContain("; Secure");
     expect(header).toContain("; Path=/;");
     expect(header!.toLowerCase()).not.toContain("domain=");
+    // Lax: an app (another site) sends signed-in users to /auth/authorize with a top-level navigation.
+    expect(header).toContain("; SameSite=Lax");
   };
 
   async function signIn(email: string): Promise<{ res: Response; token: string }> {
@@ -380,6 +382,36 @@ describe("production session cookie (__Host- prefix)", () => {
     expectHostCookie(setCookies(out)[0]);
     expect(setCookies(out)[0]).toStartWith("__Host-easier_cp_sess=;");
     expect(setCookies(out)[0]).toContain("Max-Age=0");
+  });
+
+  test("an app's cross-site navigation to /auth/authorize carries the session; cross-site mutations stay refused", async () => {
+    const { token } = await signIn("alice@acme.com");
+    const alice = (await store.users.getByEmail("alice@acme.com"))!;
+    const { app } = await store.apps.createOrGet(alice, "board");
+    const cookie = `__Host-easier_cp_sess=${encodeURIComponent(token)}`;
+    // What a browser sends for a SameSite=Lax cookie on a top-level GET from the app's page (no Origin on a GET).
+    const res = await prodHandle(
+      new Request(`${API}/auth/authorize?app=${app.id}&return_to=/x`, {
+        headers: { Cookie: cookie, "Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate" },
+      }),
+    );
+    expect(res.status).toBe(302);
+    const location = new URL(res.headers.get("location")!);
+    // Only a code, redirected to the app's exact stored host.
+    expect(location.hostname).toBe(app.hostname);
+    expect(location.pathname).toBe("/__easier/callback");
+    expect([...location.searchParams.keys()].sort()).toEqual(["code", "return_to"]);
+    expect(setCookies(res)).toEqual([]);
+
+    // A cookie-authenticated mutation from the app's origin is refused.
+    const post = await prodHandle(
+      new Request(`${API}/v1/apps`, {
+        method: "POST",
+        headers: { Cookie: cookie, Origin: `https://board.easierapps.online`, "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "csrf" }),
+      }),
+    );
+    expect(post.status).toBe(403);
   });
 
   test("a tossed easier_cp_sess is never read, even with a valid token, and is cleared", async () => {

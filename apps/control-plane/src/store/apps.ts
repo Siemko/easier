@@ -4,24 +4,52 @@ import type { DbAdapter, DbQueries } from "../db/adapter.ts";
 import { DomainError } from "../errors.ts";
 import { appendResyncMarker } from "../sse.ts";
 import type { AuditLog } from "./audit.ts";
-import { makeId, mapAppRow, parseJsonOr, slugify, type AppRecord, type UserRecord } from "./records.ts";
+import {
+  makeId,
+  mapAppRow,
+  MAX_SLUG_LENGTH,
+  parseJsonOr,
+  slugify,
+  type AppRecord,
+  type UserRecord,
+} from "./records.ts";
 
 export type AppWithRole = AppRecord & { readonly role: AppRole; readonly grants: readonly AclGrant[] };
 
 export type AppGrantRow = AclGrant & { readonly app_id: string };
 
-/** An app's hostname: its slug under the environment's app domain. Stored per app (the IAP routes by it). */
-export function appHostname(slug: string, appDomain: string): string {
-  return `${slug}.${appDomain}`;
+const DNS_NAME = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/;
+
+/** A lowercase DNS name: labels of 1-63 letters, digits and inner hyphens, 253 characters at most. */
+export function isValidHostname(name: string): boolean {
+  return name.length <= 253 && DNS_NAME.test(name);
 }
 
-/** A lowercase DNS name (`easierapps.online`, `apps.acme.com`, `localhost`): no scheme, port, wildcard or edge dot. */
+/** The longest app domain: the longest slug, a dot and the domain still make a valid hostname. */
+export const MAX_APP_DOMAIN_LENGTH = 253 - MAX_SLUG_LENGTH - 1;
+
+/** An app domain (`easierapps.online`, `apps.acme.com`, `localhost`): no scheme, port, wildcard or edge dot. */
 export function isValidAppDomain(domain: string): boolean {
-  const label = "[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?";
-  return domain.length <= 253 && new RegExp(`^${label}(?:\\.${label})*$`).test(domain);
+  return domain.length <= MAX_APP_DOMAIN_LENGTH && isValidHostname(domain);
+}
+
+/** An app's hostname: its slug under its environment's app domain. Stored per app (the IAP routes by it). */
+export function appHostname(slug: string, appDomain: string): string {
+  const hostname = `${slug}.${appDomain}`;
+  if (!isValidHostname(hostname)) throw new DomainError("invalid_hostname", 400, `'${hostname}' is not a valid hostname`);
+  return hostname;
 }
 
 export type RehostedApp = { readonly id: string; readonly slug: string; readonly from: string; readonly to: string };
+
+export interface AppDomainMove {
+  readonly envId: string;
+  readonly from: string;
+  readonly to: string;
+  /** The apps whose hostname changes (deleted ones included: hostnames stay unique). */
+  readonly apps: readonly RehostedApp[];
+  readonly applied: boolean;
+}
 
 /** Creation order with a deterministic tiebreak (copied preview ACLs share one timestamp). */
 export const GRANT_ORDER = "created_at ASC, principal_type ASC, principal_id ASC";
@@ -54,8 +82,150 @@ export class Apps {
   constructor(
     private readonly db: DbAdapter,
     private readonly audit: AuditLog,
-    private readonly options: { readonly appDomain: string; readonly defaultEnvId: string },
+    private readonly options: {
+      /** The default environment's app domain until one is stored (it is stored at the first app created). */
+      readonly fallbackAppDomain: string;
+      readonly defaultEnvId: string;
+    },
   ) {}
+
+  /** The environment's app domain: stored, else a BYOC environment's own, else the fallback. */
+  async appDomainFor(envId: string, q: DbQueries = this.db): Promise<string> {
+    const row = await q.get<{ app_domain: string }>("SELECT app_domain FROM app_domains WHERE env_id = ?", envId);
+    if (row) return row.app_domain;
+    const env = await q.get<{ app_domain: string }>("SELECT app_domain FROM environments WHERE id = ?", envId);
+    return env?.app_domain ?? this.options.fallbackAppDomain;
+  }
+
+  /**
+   * Inside a transaction: the environment's app domain, its row locked (created if missing) until commit. Every
+   * hostname write takes it, so a domain move waits for writes in flight and later writes see the new domain.
+   */
+  private async lockAppDomain(tx: DbQueries, envId: string): Promise<string> {
+    const row = await tx.get<{ app_domain: string }>(
+      `INSERT INTO app_domains (env_id, app_domain, updated_at, updated_by)
+       VALUES (?, COALESCE((SELECT app_domain FROM environments WHERE id = ?), ?), ?, 'default')
+       ON CONFLICT (env_id) DO UPDATE SET app_domain = app_domains.app_domain
+       RETURNING app_domain`,
+      envId,
+      envId,
+      this.options.fallbackAppDomain,
+      new Date().toISOString(),
+    );
+    return row!.app_domain;
+  }
+
+  /**
+   * Stores the environment's app domain if it has none: the domain its apps' hostnames already use (most of them),
+   * else `configured` (`EASIER_APP_DOMAIN`). Never changes a stored one. Returns the stored domain, if any.
+   */
+  async seedAppDomain(envId: string, configured: string | undefined): Promise<string | null> {
+    const stored = await this.db.get<{ app_domain: string }>("SELECT app_domain FROM app_domains WHERE env_id = ?", envId);
+    if (stored) return stored.app_domain;
+    const rows = await this.db.all<{ slug: string; hostname: string }>(
+      "SELECT slug, hostname FROM apps WHERE env_id = ?",
+      envId,
+    );
+    const counts = new Map<string, number>();
+    for (const r of rows) {
+      if (r.hostname.startsWith(`${r.slug}.`)) {
+        const domain = r.hostname.slice(r.slug.length + 1);
+        counts.set(domain, (counts.get(domain) ?? 0) + 1);
+      }
+    }
+    const derived = [...counts].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0]?.[0];
+    const value = derived ?? configured;
+    if (!value) return null;
+    await this.db.run(
+      `INSERT INTO app_domains (env_id, app_domain, updated_at, updated_by) VALUES (?, ?, ?, ?)
+       ON CONFLICT (env_id) DO NOTHING`,
+      envId,
+      value,
+      new Date().toISOString(),
+      derived ? "seed:existing-apps" : "seed:EASIER_APP_DOMAIN",
+    );
+    return this.appDomainFor(envId);
+  }
+
+  /**
+   * Moves the environment to another app domain (scripts/ops/app-domain.ts): with `apply`, stores it and rewrites
+   * every app's hostname to `<slug>.<to>` in one transaction, audited per app and for the environment, with a resync
+   * marker so the environment's IAPs reload their routes. Without `apply`, only reports what would change.
+   * Idempotent: apps already on `to` are left alone.
+   */
+  async moveAppDomain(
+    envId: string,
+    to: string,
+    operator: string,
+    options: { readonly apply: boolean },
+  ): Promise<AppDomainMove> {
+    if (!isValidAppDomain(to)) {
+      throw new DomainError(
+        "invalid_app_domain",
+        400,
+        `'${to}' is not a valid app domain (a lowercase DNS name of at most ${MAX_APP_DOMAIN_LENGTH} characters)`,
+      );
+    }
+    const plan = async (q: DbQueries, from: string): Promise<AppDomainMove> => {
+      const rows = await q.all<{ id: string; slug: string; hostname: string }>(
+        "SELECT id, slug, hostname FROM apps WHERE env_id = ? ORDER BY created_at ASC, id ASC",
+        envId,
+      );
+      const apps: RehostedApp[] = [];
+      for (const row of rows) {
+        const target = appHostname(row.slug, to);
+        if (row.hostname === target) continue;
+        const taken = await q.get<{ id: string }>("SELECT id FROM apps WHERE hostname = ? AND id != ?", target, row.id);
+        if (taken) {
+          throw new DomainError("hostname_taken", 409, `${target} already belongs to app ${taken.id} (another environment)`);
+        }
+        apps.push({ id: row.id, slug: row.slug, from: row.hostname, to: target });
+      }
+      return { envId, from, to, apps, applied: false };
+    };
+    if (!options.apply) return plan(this.db, await this.appDomainFor(envId));
+
+    return this.db.transaction(async (tx) => {
+      const from = await this.lockAppDomain(tx, envId);
+      const move = await plan(tx, from);
+      const now = new Date().toISOString();
+      await tx.run(
+        "UPDATE app_domains SET app_domain = ?, updated_at = ?, updated_by = ? WHERE env_id = ?",
+        to,
+        now,
+        operator,
+        envId,
+      );
+      await tx.run("UPDATE environments SET app_domain = ? WHERE id = ?", to, envId);
+      for (const app of move.apps) {
+        await tx.run(
+          "UPDATE apps SET hostname = ?, route_version = route_version + 1 WHERE id = ?",
+          app.to,
+          app.id,
+        );
+        await this.audit.record(
+          app.id,
+          operator,
+          "admin",
+          "app.rehosted",
+          `Moved app ${app.slug} to ${app.to} (was ${app.from})`,
+          { from: app.from, to: app.to },
+          tx,
+        );
+      }
+      await this.audit.record(
+        `env:${envId}`,
+        operator,
+        "admin",
+        "env.app_domain.moved",
+        `App domain ${from} -> ${to} (${move.apps.length} app(s) moved)`,
+        { from, to, apps: move.apps.length },
+        tx,
+      );
+      await appendResyncMarker(tx, envId, `the app domain moved to ${to}`);
+      return { ...move, applied: true };
+    });
+  }
 
   /** Through `q` when it must commit with other changes (e.g. a PR preview's association). */
   async createOrGet(
@@ -63,6 +233,8 @@ export class Apps {
     slugInput: string,
     q: DbQueries = this.db,
   ): Promise<{ readonly app: AppRecord; readonly created: boolean }> {
+    // In a transaction: the hostname is written under the app domain's lock (see lockAppDomain).
+    if (q === this.db) return this.db.transaction((tx) => this.createOrGet(owner, slugInput, tx));
     const slug = slugify(slugInput);
     const existing = await this.getBySlug(slug, q);
     if (existing) {
@@ -71,7 +243,7 @@ export class Apps {
 
     const id = makeId("app");
     const shortId = randomBytes(3).toString("hex");
-    const hostname = appHostname(slug, this.options.appDomain);
+    const hostname = appHostname(slug, await this.lockAppDomain(q, this.options.defaultEnvId));
     const now = new Date().toISOString();
 
     await q.run(
@@ -264,62 +436,36 @@ export class Apps {
     return this.getById(appId, q);
   }
 
+  /** The new hostname is under the app's own environment's app domain. */
   async rename(appId: string, newSlugRaw: string, actor: UserRecord): Promise<AppRecord> {
     const newSlug = slugify(newSlugRaw);
-    const existing = await this.getBySlug(newSlug);
-    if (existing && existing.id !== appId) {
-      throw new DomainError("slug_in_use", 409, `Slug '${newSlug}' is already in use`);
-    }
-    const hostname = appHostname(newSlug, this.options.appDomain);
-    await this.db.run(
-      "UPDATE apps SET slug = ?, hostname = ?, acl_epoch = acl_epoch + 1 WHERE id = ?",
-      newSlug,
-      hostname,
-      appId,
-    );
-    await this.audit.record(appId, actor.email, "human", "app.renamed", `Renamed app to ${newSlug} (${hostname})`);
-    return (await this.getById(appId))!;
-  }
-
-  /**
-   * Moves every app of the default environment (deleted ones too) to `<slug>.<appDomain>`; run when the server starts,
-   * so a changed app domain takes effect (docs/operations/app-domain.md). Idempotent: apps already there are left
-   * alone. In the same transaction, a resync marker has the environment's IAPs reload their routes from a snapshot.
-   */
-  async rehostToAppDomain(): Promise<readonly RehostedApp[]> {
-    const { appDomain, defaultEnvId } = this.options;
     return this.db.transaction(async (tx) => {
-      const rows = await tx.all<{ id: string; slug: string; hostname: string }>(
-        "SELECT id, slug, hostname FROM apps WHERE env_id = ? ORDER BY created_at ASC, id ASC",
-        defaultEnvId,
+      const app = await this.getById(appId, tx);
+      if (!app) throw new DomainError("app_not_found", 404);
+      const existing = await this.getBySlug(newSlug, tx);
+      if (existing && existing.id !== appId) {
+        throw new DomainError("slug_in_use", 409, `Slug '${newSlug}' is already in use`);
+      }
+      const hostname = appHostname(newSlug, await this.lockAppDomain(tx, app.env_id));
+      await tx.run(
+        `UPDATE apps SET slug = ?, hostname = ?, acl_epoch = acl_epoch + 1,
+           route_version = route_version + CASE WHEN hostname = ? THEN 0 ELSE 1 END
+         WHERE id = ?`,
+        newSlug,
+        hostname,
+        hostname,
+        appId,
       );
-      const moved: RehostedApp[] = [];
-      for (const row of rows) {
-        const to = appHostname(row.slug, appDomain);
-        if (row.hostname === to) continue;
-        // Conditional on the old value: another task starting at the same time may have moved it already.
-        const { changes } = await tx.run(
-          "UPDATE apps SET hostname = ? WHERE id = ? AND hostname = ?",
-          to,
-          row.id,
-          row.hostname,
-        );
-        if (changes !== 1) continue;
-        await this.audit.record(
-          row.id,
-          "system",
-          "admin",
-          "app.rehosted",
-          `Moved app ${row.slug} to ${to} (was ${row.hostname})`,
-          { from: row.hostname, to },
-          tx,
-        );
-        moved.push({ id: row.id, slug: row.slug, from: row.hostname, to });
-      }
-      if (moved.length > 0) {
-        await appendResyncMarker(tx, defaultEnvId, `${moved.length} app(s) moved to the app domain ${appDomain}`);
-      }
-      return moved;
+      await this.audit.record(
+        appId,
+        actor.email,
+        "human",
+        "app.renamed",
+        `Renamed app to ${newSlug} (${hostname})`,
+        {},
+        tx,
+      );
+      return (await this.getById(appId, tx))!;
     });
   }
 

@@ -13,11 +13,11 @@ export function registerHealthRoutes(router: AppRouter, { store, sse, config }: 
     }),
   );
 
-  router.get("/v1/meta", "public", () =>
+  router.get("/v1/meta", "public", async () =>
     jsonResponse({
       service: "easier-control-plane",
       version: pkg.version,
-      app_domain: store.appDomain,
+      app_domain: await store.apps.appDomainFor(store.defaultEnvId),
       iap_port: config.iapPort,
     }),
   );

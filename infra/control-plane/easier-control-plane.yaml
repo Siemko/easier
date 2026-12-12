@@ -40,8 +40,9 @@ Parameters:
     AllowedPattern: "^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$"
     ConstraintDescription: must be a lowercase DNS name, without a scheme or wildcard
     Description: >-
-      The data plane's AppDomain: apps are served at <slug>.<AppDomain>. When it changes, the new tasks move every app
-      to it as they start (docs/operations/app-domain.md): change the data plane's certificate and DNS first.
+      Seeds the environment's app domain (apps are <slug>.<domain>) in a database that has none; a stored domain is
+      never changed by it. To move apps to another domain, run scripts/ops/app-domain.ts
+      (docs/operations/app-domain.md), then set this to match.
   DataPlaneToken:
     Type: String
     NoEcho: true

@@ -13,23 +13,26 @@ The move is a cutover: old `*.apps.easier.sh` links stop working (no redirect).
 | Piece | Where | What it does |
 | --- | --- | --- |
 | Hosted zone | Route 53 `easierapps.online`, `Z06550883TUOK3B9ACXSW` (registered at Vercel, NS pointed at Route 53) | Holds the wildcard record and the certificate's validation record. |
-| Certificate and DNS | Data-plane stack `easier-hosted-dev`, parameters `AppDomain` and `AppHostedZoneId` | With `AppHostedZoneId` set, the stack requests the certificate for `easierapps.online` and `*.easierapps.online` (DNS validation in the zone), puts it on the IAP ALB's HTTPS listener (`CertificateArn` is then ignored) and creates the alias `*.easierapps.online` → ALB (A only: the ALB is IPv4). Output `AppCertificateArn`. |
-| App hostnames | Control-plane stack `easier-hosted-dev-cp`, parameter `AppDomain` → `EASIER_APP_DOMAIN` | Each app's hostname is stored (`apps.hostname`, `<slug>.<AppDomain>`), sent to the IAPs in their routes and used for app URLs, sign-in callbacks, the sign-in page's CSP `form-action`, and crons' "Run now". |
-| Moving apps | Control plane at startup (`Apps.rehostToAppDomain`) | When `EASIER_APP_DOMAIN` is set, every task moves the environment's apps whose hostname isn't `<slug>.<EASIER_APP_DOMAIN>`, in one transaction, with an `app.rehosted` audit event per app. In the same transaction it writes a resync marker: every control-plane task, old ones included, closes the environment's IAP streams, and the IAPs reconnect and load a snapshot with the new hostnames. Idempotent: later starts change nothing. It logs `[app-domain] <slug>: <old> -> <new>`; if it fails the task refuses to start (the deployment then rolls back). |
-| IAP | nothing to change | Routes by the hostnames it is sent; its session cookie is host-only (`__Host-easier_sess`), so it is valid on whatever host the app is on. Sessions don't carry over from the old host: users sign in once more. |
+| Certificate and DNS | Data-plane stack `easier-hosted-dev`, parameters `AppDomain`, `AppHostedZoneId`, `CertificateArn` | With `AppHostedZoneId` set, the stack requests the certificate for `AppDomain` and `*.AppDomain` (DNS validation in the zone), makes it the HTTPS listener's default and creates the alias `*.AppDomain` → ALB (A only: the ALB is IPv4). A `CertificateArn` stays on the listener as an additional certificate (`IapPreviousCertificate`, chosen by SNI), so the old domain keeps working until the apps move. Output `AppCertificateArn`. |
+| The environment's app domain | Database, table `app_domains` (one row per environment) | Authoritative. Every hostname write (app create, rename) reads it under a row lock, so writes in flight finish before a move and later ones see the new domain. Seeded once, when a task starts and the row is missing: from the domain the environment's apps already use, else from `EASIER_APP_DOMAIN` (the control-plane stack's `AppDomain` parameter). Configuration never changes a stored domain; a task whose `EASIER_APP_DOMAIN` differs logs a warning. |
+| App hostnames | `apps.hostname`, `<slug>.<domain>` (each label ≤ 63 characters, ≤ 253 in all; domains ≤ 210 characters) | Sent to the IAPs in their routes, used for app URLs, sign-in callbacks, the sign-in page's CSP `form-action` and crons' "Run now". A BYOC environment's apps use that environment's domain. |
+| Moving | `scripts/ops/app-domain.ts` (an operator command, one-off task) | Dry run by default; with `--apply`, stores the new domain and rewrites every app's hostname in one transaction, audited (`app.rehosted` per app, `env.app_domain.moved` on `env:<id>`), with a resync marker: every control-plane task closes the environment's IAP streams and the IAPs load a snapshot with the new hostnames. Refuses a domain that isn't a valid DNS name and a hostname another environment's app holds. |
+| Stale route events | `apps.route_version`, sent in every route | Bumped whenever an app's hostname changes. An IAP drops a `route.upsert` older than the route it has, so an event built before the move (a deploy's, published late) can't bring an old hostname back. |
+| IAP | — | Routes by the hostnames it is sent; its session cookie is host-only (`__Host-easier_sess`), valid on whatever host the app is on. Sessions don't carry over from the old host: users sign in once more. |
+| Control-plane session cookie | `__Host-easier_cp_sess`, `SameSite=Lax` | Apps are another site now; Lax lets a signed-in user's navigation from an app to `/auth/authorize` carry the session ([details](sign-in-and-tokens.md)). |
 
-Nothing else derives app URLs from the domain: the CLI, MCP server, dashboard and smoke test use the `url` the API
-returns. The control plane's allowed origins never include app origins.
+The CLI, MCP server, dashboard and smoke test use the `url` the API returns. The control plane's allowed origins never
+include app origins.
 
 ## Permissions
 
 `.easier-dev/deploy.ts` deploys with the admin service role (`easier-hosted-dev-cfn-admin`), which can create the
-certificate and records, so the cutover itself needs nothing else. The CI service role `easier-hosted-dev-cfn` has no
-ACM permission and may change records only in the Cloud Map zone: a later CI deploy whose change set touches
-`AppCertificate`, `AppWildcardRecord` or the HTTPS listener's certificate (or a rollback of one) would fail. Unchanged
-resources need nothing, so day-to-day image deploys work. To let CI manage them too, an admin adds to
-`CfnServiceRole` in `infra/ops/easier-ops.yaml` (and a parameter `AppHostedZoneId`, default
-`Z06550883TUOK3B9ACXSW`), then updates the ops stack:
+certificate, the records and the listener certificate, so the cutover itself needs nothing else. The CI service role
+`easier-hosted-dev-cfn` has no ACM permission and may change records only in the Cloud Map zone: a later CI deploy whose
+change set touches `AppCertificate` or `AppWildcardRecord` (or a rollback of one) would fail; unchanged resources need
+nothing, so day-to-day image deploys work. (`IapPreviousCertificate` is covered by its `elasticloadbalancing:*` on the
+listener.) To let CI manage them too, an admin adds to `CfnServiceRole` in `infra/ops/easier-ops.yaml` (and a
+parameter `AppHostedZoneId`, default `Z06550883TUOK3B9ACXSW`), then updates the ops stack:
 
 ```yaml
               # The data plane's app certificate (AppCertificate, tagged easier:env-id).
@@ -61,74 +64,118 @@ resources need nothing, so day-to-day image deploys work. To let CI manage them 
 
 ## Cutover
 
-Only one real app exists, so the old links simply stop working. The outage for app URLs runs from step 3 (the listener
-switches certificates: `*.apps.easier.sh` gets a certificate error) to the end of step 4 (the apps are moved), a few
-minutes.
+The examples use the `ops` helper from [Data-plane tokens](dataplane-tokens.md) (a one-off task of the control
+plane's task definition) and `aws=(aws --profile private --region eu-west-1)`.
 
-1. **Delegation.** The registrar (Vercel) must point at the zone's name servers, and they must answer:
+`.easier-dev/deploy.ts` (gitignored) needs two edits first:
 
-   ```sh
-   aws --profile private route53 get-hosted-zone --id Z06550883TUOK3B9ACXSW --query DelegationSet.NameServers
-   dig +short NS easierapps.online @"$(dig +short NS online. | head -1)"   # the registry's delegation
-   dig +short NS easierapps.online                                         # resolvers (may lag by the TTL)
-   ```
+- data plane: `"AppDomain=apps.easier.sh"` → `"AppDomain=easierapps.online", "AppHostedZoneId=Z06550883TUOK3B9ACXSW"`
+  (keep `` `CertificateArn=${cert}` ``: it keeps the old domain served, and is the rollback);
+- control plane: add `"AppDomain=easierapps.online"` to its `--parameter-overrides` (it only seeds; step 6).
 
-   All must list the four `awsdns` servers (`ns-312.awsdns-39.com`, `ns-643.awsdns-16.net`, `ns-1248.awsdns-28.org`,
-   `ns-1648.awsdns-14.co.uk`), not `ns1.vercel-dns.com`. Don't go on before: the data-plane update waits for the
-   certificate's DNS validation, and fails after a long wait without it.
-2. **Release.** Deploy a control-plane version that includes the app-domain move (the `Deploy` workflow). Its templates
-   add the parameters with no-op defaults (`AppHostedZoneId` empty; the control plane's `AppDomain` defaults to
-   `apps.easier.sh`), so nothing changes yet.
-3. **Data plane.** In `.easier-dev/deploy.ts`, the data-plane overrides become `AppDomain=easierapps.online` and
-   `AppHostedZoneId=Z06550883TUOK3B9ACXSW` (keep `CertificateArn=${cert}`: it is the rollback). With the image tags
-   running now:
+1. **Release, fully rolled out.** Deploy a control-plane and an IAP version that include the stored app domain (the
+   `Deploy` workflow, component `both`). Their templates add the parameters with no-op defaults. Before step 4, no
+   task may still run an older control-plane image (it would write hostnames from its configuration): each service
+   must show exactly one deployment, `PRIMARY` and `COMPLETED`, and every task on its task definition revision.
 
    ```sh
-   DP_ONLY=1 bun .easier-dev/deploy.ts <cpTag> <iapTag>
+   "${aws[@]}" ecs describe-services --cluster easier-hosted-dev --services easier-hosted-dev-cp easier-hosted-dev-iap \
+     --query 'services[].{service:serviceName,deployments:deployments[].[status,rolloutState,taskDefinition,runningCount]}'
+   for s in easier-hosted-dev-cp easier-hosted-dev-iap; do
+     "${aws[@]}" ecs describe-tasks --cluster easier-hosted-dev --tasks $("${aws[@]}" ecs list-tasks \
+       --cluster easier-hosted-dev --service-name "$s" --query 'taskArns' --output text) \
+       --query 'tasks[].taskDefinitionArn' --output text | tr '\t' '\n' | sort -u
+   done   # one revision per service
+   ops bun scripts/ops/app-domain.ts --env hosted-dev   # "apps are on apps.easier.sh" (seeded from the apps)
    ```
 
-   (With the same `LAMBDA`, `CONTAINERS`, `SLEEP`, `SHIM` and `SHARED_DP_TOKEN` settings as the last deploy.) The stack requests the certificate
-   (`AppCertificate`, a few minutes once validation can resolve), switches the HTTPS listener to it and creates
-   `*.easierapps.online`. Check: `curl -s https://anything.easierapps.online/healthz` answers
-   `{"ok":true,"service":"easier-iap"}` with a valid certificate (the IAP answers `/healthz` for any host).
-4. **Control plane.** Add `AppDomain=easierapps.online` to the control-plane overrides in `.easier-dev/deploy.ts` and
-   run it without `DP_ONLY` (the data plane has no changes left). As the new tasks start, the first moves the apps:
+2. **DNS.** The registry must delegate to the zone (its TTL is 900 s), and nothing may forbid Amazon's CA:
 
    ```sh
-   aws --profile private logs filter-log-events --log-group-name /easier/hosted-dev/control-plane \
-     --filter-pattern '"[app-domain]"' --start-time $(( ($(date +%s) - 1800) * 1000 )) --query 'events[].message'
-   curl -s https://api.easier.sh/v1/meta   # "app_domain":"easierapps.online"
+   "${aws[@]}" route53 get-hosted-zone --id Z06550883TUOK3B9ACXSW --query DelegationSet.NameServers
+   dig NS easierapps.online @"$(dig +short NS online. | head -1)" +norecurse +noall +authority
+   dig +short NS easierapps.online @1.1.1.1
+   dig +short CAA easierapps.online @1.1.1.1
    ```
 
-5. **IAPs.** The move's resync marker closes every IAP stream; the IAPs log `[iap-sse] connected to …` again
-   (`/easier/hosted-dev/iap`) and serve the new hostnames. A stream that somehow stayed open still gets the change at
-   its next reconnect; to force one, restart the IAP service
-   (`aws ecs update-service --cluster easier-hosted-dev --service easier-hosted-dev-iap --force-new-deployment`).
-6. **Smoke test.** Run the `Smoke` workflow (or `EASIER_SMOKE_TOKEN=… bun run smoke`): it checks that the smoke app's
-   URL is on the app domain `/v1/meta` reports, then that `https://easier-smoke.easierapps.online/` serves a fresh
-   deploy. Open the real app at its new URL and sign in.
-7. **Tell the app's owner** the new URL. Anything outside Easier that calls the app by its old URL (webhook senders
-   such as GitHub or Slack, bookmarks, links in documents) must be updated by hand.
-8. **Retire the old DNS** once satisfied (this ends the quick rollback): in Vercel DNS for `easier.sh`, delete the
-   wildcard CNAME `*.apps.easier.sh` → `easier-hosted-dev-alb-….elb.amazonaws.com`. **Keep** the validation record
-   `_259cbf45bc828b36891c4ad6cb8ee779.apps.easier.sh`: the old certificate (`dd0cdcae-…`) also covers `api.easier.sh`
-   and is still on the control plane's ALB, and its renewal (before 2027-06-25) needs every SAN's validation record.
-   To retire it fully, request a certificate for `api.easier.sh` only, switch the control-plane stack's
-   `CertificateArn` (and `cert` in `.easier-dev/deploy.ts`) to it, then delete the old certificate and that validation
-   record.
+   The first three must list the four `awsdns` servers (`ns-312.awsdns-39.com`, `ns-643.awsdns-16.net`,
+   `ns-1248.awsdns-28.org`, `ns-1648.awsdns-14.co.uk`), not `ns*.vercel-dns.com`. CAA must be empty or allow
+   `amazon.com` (Vercel's DNS serves CAA for letsencrypt.org, pki.goog and sectigo.com only, until the delegation
+   moves). Don't go on before: the data-plane update waits for the certificate's DNS validation.
+3. **Data plane.** With the image tags running now (and the same `LAMBDA`, `CONTAINERS`, `SLEEP`, `SHIM` and
+   `SHARED_DP_TOKEN` settings as the last deploy): `DP_ONLY=1 bun .easier-dev/deploy.ts <cpTag> <iapTag>`. The stack
+   requests the certificate (minutes once validation resolves), makes it the listener's default with the old one kept
+   for `*.apps.easier.sh`, and creates `*.easierapps.online`. Nothing breaks: old URLs still work; new hostnames reach
+   the IAP, which answers "App not found" until step 4. Check, ignoring cached negative answers (up to 15 minutes):
+
+   ```sh
+   dig +short A anything.easierapps.online @1.1.1.1
+   curl -s https://anything.easierapps.online/healthz                  # {"ok":true,"service":"easier-iap"}, valid certificate
+   alb=$(dig +short easier-hosted-dev-alb-252413412.eu-west-1.elb.amazonaws.com | head -1)
+   curl -s --resolve "anything.easierapps.online:443:$alb" https://anything.easierapps.online/healthz
+   curl -sI https://easier-smoke.apps.easier.sh/healthz | head -1     # the old domain still served
+   ```
+
+   **Stuck in `CREATE_IN_PROGRESS` on `AppCertificate`** (normally a delegation that isn't live): find the record ACM
+   waits for and whether the public DNS sees it; cancel to roll back (the old setup stays), fix, retry.
+
+   ```sh
+   arn=$("${aws[@]}" acm list-certificates --certificate-statuses PENDING_VALIDATION \
+     --query 'CertificateSummaryList[?DomainName==`easierapps.online`].CertificateArn | [0]' --output text)
+   "${aws[@]}" acm describe-certificate --certificate-arn "$arn" \
+     --query 'Certificate.DomainValidationOptions[].[DomainName,ValidationStatus,ResourceRecord.Name,ResourceRecord.Value]'
+   dig +short CNAME <ResourceRecord.Name> @ns-312.awsdns-39.com   # written by CloudFormation
+   dig +short CNAME <ResourceRecord.Name> @1.1.1.1                # empty: the delegation isn't live yet
+   "${aws[@]}" cloudformation cancel-update-stack --stack-name easier-hosted-dev
+   ```
+
+4. **Move the apps.** Dry run, read it, then apply:
+
+   ```sh
+   ops bun scripts/ops/app-domain.ts --env hosted-dev --to easierapps.online --operator you@example.com
+   ops bun scripts/ops/app-domain.ts --env hosted-dev --to easierapps.online --operator you@example.com --apply
+   ```
+
+   This is the cutover: from here old URLs answer "App not found" and new ones serve, once the IAPs reloaded (seconds:
+   they log `[iap-sse] connected to …` again in `/easier/hosted-dev/iap`; the control plane logs
+   `[sse] resyncing … the app domain moved to easierapps.online`). The smoke test follows the app's URL and
+   alarms count 5xx, so neither fires. A stream that somehow stayed open gets the change at its next reconnect; to
+   force one, `"${aws[@]}" ecs update-service --cluster easier-hosted-dev --service easier-hosted-dev-iap --force-new-deployment`.
+5. **Check.** `curl -s https://api.easier.sh/v1/meta` reports `"app_domain":"easierapps.online"`; `GET /v1/apps` (with
+   a token) returns `https://<slug>.easierapps.online` URLs; run the `Smoke` workflow (it checks the smoke app's URL is
+   on that domain, then that a fresh deploy is served there). Then open the real app at its new URL in a browser signed
+   in to the dashboard: it should pass through sign-in without asking for an email (the `SameSite=Lax` session), and
+   serve the app.
+6. **Control-plane parameter.** Run `bun .easier-dev/deploy.ts <cpTag> <iapTag>` without `DP_ONLY` (the data plane
+   has nothing left to change): the control plane's `AppDomain` becomes `easierapps.online`. It only seeds, but keeps
+   the configuration in line with the database: no startup warning, and an image rolled back to one from before the
+   stored domain (which writes hostnames from its configuration) uses the right domain.
+7. **Tell the app's owner** the new URL. Whatever calls the app by its old URL must be updated by hand: webhook
+   senders (GitHub, Slack, Stripe…), OAuth redirect URIs registered with an identity provider, bookmarks and links.
+8. **Retire the old domain** once satisfied (this ends the quick rollback):
+   - In Vercel DNS for `easier.sh`, delete the wildcard CNAME `*.apps.easier.sh` → `easier-hosted-dev-alb-….elb.amazonaws.com`.
+     **Keep** the validation record `_259cbf45bc828b36891c4ad6cb8ee779.apps.easier.sh`: the old certificate
+     (`dd0cdcae-…`) also covers `api.easier.sh` and is on the control plane's ALB, and its renewal (before
+     2027-06-25) needs every name's validation record.
+   - Optionally drop the old certificate from the IAP listener: `CertificateArn=` (empty) in `.easier-dev/deploy.ts`'s
+     data-plane overrides, `DP_ONLY=1` deploy.
+   - To retire the old certificate itself: request one for `api.easier.sh` only, switch the control-plane stack's
+     `CertificateArn` (and `cert` in `.easier-dev/deploy.ts`) to it, then delete the old certificate and that
+     validation record.
 
 ## Rollback
 
-Before step 8 (the old wildcard CNAME still exists), in either order, both with the admin role through
-`.easier-dev/deploy.ts`:
+Before step 8 (old CNAME and old certificate still in place):
 
-- **Control plane:** `AppDomain=apps.easier.sh`. The new tasks move every app back the same way (audit events, resync).
-- **Data plane:** `AppDomain=apps.easier.sh` and `AppHostedZoneId=` (empty), `CertificateArn` the old certificate. The
-  listener goes back to the old certificate first; CloudFormation then deletes `AppCertificate` and the
-  `*.easierapps.online` record.
+- **Apps:** `ops bun scripts/ops/app-domain.ts --env hosted-dev --to apps.easier.sh --operator you@example.com --apply`
+  moves every app back the same way (audited, IAPs resynced); old URLs work at once. If step 6 ran, set the
+  control-plane `AppDomain` back to `apps.easier.sh` too.
+- **Data plane (optional):** `AppDomain=apps.easier.sh`, `AppHostedZoneId=` (empty), `CertificateArn` the old
+  certificate: the listener's default goes back to it, then CloudFormation deletes `AppCertificate`,
+  `IapPreviousCertificate` and the `*.easierapps.online` record.
 
 A control-plane image rollback through the `Deploy` workflow (`reuse_images`) keeps the stack's template and so its
-`AppDomain`: an older image doesn't move apps, but creates new ones on the domain it is given, so hostnames stay
-consistent.
+`AppDomain`; an image from before the stored domain writes hostnames from it, hence step 6. An older IAP image ignores
+`route_version` (it applies every upsert, as before).
 
 After step 8, a rollback also needs the `*.apps.easier.sh` CNAME back in Vercel DNS first.

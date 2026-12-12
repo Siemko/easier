@@ -52,6 +52,9 @@ type RouteRecord struct {
 	ServingToken   string        `json:"serving_token,omitempty"`
 	Webhooks       []WebhookRule `json:"webhooks,omitempty"`
 	Crons          []CronRule    `json:"crons,omitempty"`
+	// RouteVersion is bumped by the control plane whenever the app's hostname changes (from 1; 0: a control plane
+	// that doesn't send it). A route.upsert older than the route held is stale, built before the change: dropped.
+	RouteVersion int64 `json:"route_version,omitempty"`
 	// RunningSince is when this IAP saw ContainerState become "running" (zero: not running, or running since before
 	// the IAP's first snapshot). Not part of the wire format.
 	RunningSince time.Time `json:"-"`
@@ -269,6 +272,9 @@ func decodeEvent(eventType string, raw json.RawMessage) (decodedEvent, error) {
 		}
 		return decodedEvent{mutate: func(next *EnvState) {
 			prev, ok := next.RoutesByID[payload.Route.AppID]
+			if ok && payload.Route.RouteVersion > 0 && payload.Route.RouteVersion < prev.RouteVersion {
+				return
+			}
 			if ok {
 				delete(next.RoutesByHost, strings.ToLower(prev.Hostname))
 			}

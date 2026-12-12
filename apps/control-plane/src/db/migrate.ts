@@ -520,6 +520,19 @@ export async function migrate(db: DbAdapter, options: { readonly defaultEnvId: s
   await ensureColumn(db, "pr_previews", "event_at", "BIGINT NOT NULL DEFAULT 0");
   await ensureColumn(db, "pr_previews", "deleted_by_close", "INTEGER NOT NULL DEFAULT 0");
 
+  // Each environment's app domain (apps are <slug>.<app_domain>): seeded once, then changed only by
+  // scripts/ops/app-domain.ts (docs/operations/app-domain.md). A route's version is bumped whenever the app's hostname
+  // changes, so IAPs can drop a route event built before that (from 1: IAPs treat a missing version as unversioned).
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS app_domains (
+      env_id TEXT PRIMARY KEY,
+      app_domain TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      updated_by TEXT NOT NULL
+    );
+  `);
+  await ensureColumn(db, "apps", "route_version", "BIGINT NOT NULL DEFAULT 1");
+
   // Cost allocation tags on apps' existing AWS resources (cost-tagger.ts): what was last tagged (tags and targets),
   // the retry backoff after a failure, and which control-plane task holds the app until when.
   await db.exec(`

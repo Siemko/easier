@@ -175,3 +175,40 @@ func TestRunningSince(t *testing.T) {
 		t.Fatalf("new route: RunningSince = %v, want %v", r.RunningSince, clock)
 	}
 }
+
+// A route.upsert built before the app's hostname last changed (e.g. a deploy's, published after an app-domain move's
+// resync) must not bring the old hostname back.
+func TestStaleRouteUpsertIsDropped(t *testing.T) {
+	s := NewStore()
+	mustApply(t, s, "snapshot", `{"env_id":"hosted-dev","routes":[
+		{"app_id":"app_1","slug":"board","hostname":"board.easierapps.online","route_version":2,"state":"active","active_release_id":"rel_1"}
+	],"acls":[],"revoked_users":{}}`)
+
+	// Delayed: built from the row before the move (version 1, old hostname, a newer release).
+	mustApply(t, s, "route.upsert", `{"type":"route.upsert","route":{"app_id":"app_1","slug":"board","hostname":"board.apps.easier.sh","route_version":1,"state":"active","active_release_id":"rel_2"}}`)
+	if _, ok := s.RouteForHost("board.apps.easier.sh"); ok {
+		t.Fatal("a stale upsert brought the old hostname back")
+	}
+	if r, ok := s.RouteForHost("board.easierapps.online"); !ok || r.ActiveReleaseID != "rel_1" || r.RouteVersion != 2 {
+		t.Fatalf("expected the moved route untouched, got %+v ok=%v", r, ok)
+	}
+
+	// The same version applies (any other change of the route), as does a newer one.
+	mustApply(t, s, "route.upsert", `{"type":"route.upsert","route":{"app_id":"app_1","slug":"board","hostname":"board.easierapps.online","route_version":2,"state":"active","active_release_id":"rel_2"}}`)
+	if r, _ := s.RouteForHost("board.easierapps.online"); r.ActiveReleaseID != "rel_2" {
+		t.Fatalf("an upsert of the current version must apply, got %+v", r)
+	}
+	mustApply(t, s, "route.upsert", `{"type":"route.upsert","route":{"app_id":"app_1","slug":"board-2","hostname":"board-2.easierapps.online","route_version":3,"state":"active"}}`)
+	if _, ok := s.RouteForHost("board.easierapps.online"); ok {
+		t.Fatal("a newer version (a rename) must replace the route")
+	}
+	if _, ok := s.RouteForHost("board-2.easierapps.online"); !ok {
+		t.Fatal("expected the renamed route")
+	}
+
+	// A control plane that doesn't send versions (an older image) is applied as before.
+	mustApply(t, s, "route.upsert", `{"type":"route.upsert","route":{"app_id":"app_1","slug":"board-3","hostname":"board-3.easierapps.online","state":"active"}}`)
+	if _, ok := s.RouteForHost("board-3.easierapps.online"); !ok {
+		t.Fatal("an unversioned upsert must apply")
+	}
+}

@@ -3,6 +3,7 @@ import { Effect } from "effect";
 import { optionalString, readJson } from "../http/body.ts";
 import type { AppContext, AppRouter } from "../http/context.ts";
 import { jsonResponse } from "../http/respond.ts";
+import { isValidAppDomain } from "../store/apps.ts";
 
 function buildCfnQuickLaunchUrl(env: {
   slug: string;
@@ -55,7 +56,7 @@ export function registerEnvironmentRoutes(router: AppRouter, { store }: AppConte
           slug: "easier-cloud-eu",
           ownership: "hosted",
           aws_region: process.env["AWS_REGION"] ?? "eu-west-1",
-          app_domain: store.appDomain,
+          app_domain: await store.apps.appDomainFor(store.defaultEnvId),
           default_runtime: "auto",
           egress_preset: "lite-proxy",
           status: "healthy",
@@ -78,10 +79,13 @@ export function registerEnvironmentRoutes(router: AppRouter, { store }: AppConte
     const slug = optionalString(body?.slug);
     const appDomain = optionalString(body?.app_domain);
     if (!slug || !appDomain) return jsonResponse({ error: "slug and app_domain required" }, 400);
+    if (!isValidAppDomain(appDomain.trim().toLowerCase())) {
+      return jsonResponse({ error: "invalid_app_domain", message: "app_domain must be a lowercase DNS name" }, 400);
+    }
     const created = await store.environments.createByoc(session.user.id, {
       slug,
       aws_region: optionalString(body?.aws_region) ?? "eu-west-1",
-      app_domain: appDomain,
+      app_domain: appDomain.trim().toLowerCase(),
       default_runtime: optionalString(body?.default_runtime) ?? "auto",
     });
     return jsonResponse({ environment: { ...created, cfn_launch_url: buildCfnQuickLaunchUrl(created) } }, 201);

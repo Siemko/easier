@@ -30,8 +30,9 @@ Parameters:
     AllowedPattern: "^$|^Z[A-Z0-9]{1,31}$"
     Description: >-
       Optional Route 53 hosted zone holding AppDomain. When set (with IapImageUri), the stack creates the
-      *.AppDomain certificate (DNS-validated in the zone; CertificateArn is ignored) and the *.AppDomain alias to the
-      ALB. Empty: CertificateArn and the wildcard DNS record are managed outside the stack.
+      *.AppDomain certificate (DNS-validated in the zone), the listener's default, and the *.AppDomain alias to the
+      ALB; CertificateArn, if set, stays as an additional certificate. Empty: CertificateArn and the wildcard DNS
+      record are managed outside the stack.
   DefaultRuntime:
     Type: String
     Default: auto
@@ -55,7 +56,9 @@ Parameters:
   CertificateArn:
     Type: String
     Default: ""
-    Description: Optional ACM Certificate ARN for HTTPS (443) listener on the IAP ALB.
+    Description: >-
+      Optional ACM Certificate ARN for the IAP ALB's HTTPS (443) listener. With AppHostedZoneId it stays on the
+      listener as an additional certificate (SNI), e.g. the previous app domain's during a move; empty it to remove.
   DataPlaneToken:
     Type: String
     NoEcho: true
@@ -83,6 +86,9 @@ Conditions:
     - !Or
       - !Condition ManagedAppDomain
       - !Not [!Equals [!Ref CertificateArn, ""]]
+  KeepPreviousCertificate: !And
+    - !Condition ManagedAppDomain
+    - !Not [!Equals [!Ref CertificateArn, ""]]
 
 Resources:
   EnvKmsKey:
@@ -865,6 +871,15 @@ Resources:
         HostedZoneId: !GetAtt IapAlb.CanonicalHostedZoneID
         EvaluateTargetHealth: false
 
+  # The previous app domain's certificate, still served (by SNI) next to AppCertificate.
+  IapPreviousCertificate:
+    Type: AWS::ElasticLoadBalancingV2::ListenerCertificate
+    Condition: KeepPreviousCertificate
+    Properties:
+      ListenerArn: !Ref IapHttpsListener
+      Certificates:
+        - CertificateArn: !Ref CertificateArn
+
   IapExecutionRole:
     Type: AWS::IAM::Role
     Condition: DeployIapService
@@ -1278,6 +1293,32 @@ Resources:
                     ecs:CreateAction:
                       - CreateService
                       - RegisterTaskDefinition
+              # Cost allocation tags on an app's existing resources (docs/operations/costs.md). Only these keys: the
+              # authorization tag easier-app-id can't be added or changed this way.
+              - Sid: CostTagAppResources
+                Effect: Allow
+                Action:
+                  - lambda:TagResource
+                  - logs:TagResource
+                  - ecs:TagResource
+                  - iam:TagRole
+                Resource:
+                  - !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:easier-${EnvId}-app-*"
+                  - !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/easier/${EnvId}/apps/*"
+                  - !Sub "arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:service/easier-${EnvId}/easier-${EnvId}-app-*"
+                  - !Sub "arn:aws:iam::${AWS::AccountId}:role/easier-${EnvId}-app-*"
+                Condition:
+                  ForAllValues:StringEquals:
+                    aws:TagKeys: ["easier:app", "easier:account", "easier:env"]
+              - Sid: CostTagAppAccessPoints
+                Effect: Allow
+                Action: elasticfilesystem:TagResource
+                Resource: !Sub "arn:aws:elasticfilesystem:${AWS::Region}:${AWS::AccountId}:access-point/*"
+                Condition:
+                  "Null":
+                    aws:ResourceTag/easier-app-id: "false"
+                  ForAllValues:StringEquals:
+                    aws:TagKeys: ["easier:app", "easier:account", "easier:env"]
               - Sid: DescribeTaskDefinitions
                 Effect: Allow
                 Action:
@@ -1323,32 +1364,6 @@ Resources:
                 Condition:
                   StringEquals:
                     servicediscovery:NamespaceArn: !GetAtt AppServiceNamespace.Arn
-              # Cost allocation tags on an app's existing resources (docs/operations/costs.md). Only these keys: the
-              # authorization tag easier-app-id can't be added or changed this way.
-              - Sid: CostTagAppResources
-                Effect: Allow
-                Action:
-                  - lambda:TagResource
-                  - logs:TagResource
-                  - ecs:TagResource
-                  - iam:TagRole
-                Resource:
-                  - !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:easier-${EnvId}-app-*"
-                  - !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/easier/${EnvId}/apps/*"
-                  - !Sub "arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:service/easier-${EnvId}/easier-${EnvId}-app-*"
-                  - !Sub "arn:aws:iam::${AWS::AccountId}:role/easier-${EnvId}-app-*"
-                Condition:
-                  ForAllValues:StringEquals:
-                    aws:TagKeys: ["easier:app", "easier:account", "easier:env"]
-              - Sid: CostTagAppAccessPoints
-                Effect: Allow
-                Action: elasticfilesystem:TagResource
-                Resource: !Sub "arn:aws:elasticfilesystem:${AWS::Region}:${AWS::AccountId}:access-point/*"
-                Condition:
-                  "Null":
-                    aws:ResourceTag/easier-app-id: "false"
-                  ForAllValues:StringEquals:
-                    aws:TagKeys: ["easier:app", "easier:account", "easier:env"]
               - Sid: TagAppDiscoveryServices
                 Effect: Allow
                 Action: servicediscovery:TagResource

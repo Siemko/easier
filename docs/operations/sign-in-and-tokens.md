@@ -38,7 +38,7 @@
   `localStorage` copy is removed once that exchange succeeded (or was refused). This release is **roll-forward
   only**: see [Roll-forward-only releases](releases.md).
 - **Session cookie name.** In production the session cookie is `__Host-easier_cp_sess` (`Secure`, `Path=/`, no
-  `Domain`, `HttpOnly`, `SameSite=Strict`); development over plain http keeps `easier_cp_sess`, since the prefix
+  `Domain`, `HttpOnly`, `SameSite=Lax`); development over plain http keeps `easier_cp_sess`, since the prefix
   requires `Secure`. Why: any page on a `*.easier.sh` host can set a cookie with `Domain=easier.sh` that browsers then
   send to `api.easier.sh`, and apps were served at `*.apps.easier.sh` until they moved to their own registrable domain,
   `easierapps.online` ([App domain](app-domain.md)); since the move an app can no longer set cookies for `easier.sh`,
@@ -49,6 +49,14 @@
   session, and answers any request carrying the old `easier_cp_sess` with a `Set-Cookie` that deletes it from the API
   host (a copy tossed for `easier.sh` is out of its reach, but is never read). The control plane sets no other cookie:
   the auth pages carry their state (magic-link token, app, `return_to`) in the form or URL, not in cookies.
+- **`SameSite=Lax`, not Strict.** Apps are on another site (`easierapps.online`): a signed-out visitor is sent from
+  the app to `api.easier.sh/auth/authorize` by a top-level navigation, and browsers omit a Strict cookie on it, so
+  every app would ask a signed-in user to sign in again. Lax sends the cookie on cross-site top-level GETs only, and
+  that GET changes nothing but issuing a single-use code redirected to the app's stored hostname
+  (`/__easier/callback?code=…&return_to=…`; the IAP accepts only a relative `return_to`): another site can at most
+  sign a visitor into an app as themselves. Cross-site subrequests and POSTs still carry no cookie, and every
+  cookie-authenticated mutation, auth forms included, still needs an allowed `Origin`. Nobody is signed out by the
+  change: a cookie set as Strict becomes Lax when its session is next renewed (or at the next sign-in).
 - **Release note (`__Host-` session cookie).** Existing dashboard sessions are not carried over: everyone signed in to
   the dashboard signs in again once (magic link). CLI, agent and service tokens (bearer) and app sessions at the IAPs
   are unaffected. Rolling back to an older control plane signs dashboard users out once more (it only reads

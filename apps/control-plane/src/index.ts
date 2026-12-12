@@ -32,6 +32,10 @@ if (import.meta.main) {
     console.error(`refusing to start: ${(err as Error).message}`);
     process.exit(1);
   }
+  if (!isValidAppDomain(appDomain)) {
+    console.error(`refusing to start: EASIER_APP_DOMAIN ${JSON.stringify(appDomain)} is not a valid app domain`);
+    process.exit(1);
+  }
 
   const store = await ControlPlaneStore.open({
     dbPath: join(devDir, "control-plane.db"),
@@ -41,20 +45,13 @@ if (import.meta.main) {
     defaultEnvId: process.env["EASIER_DEFAULT_ENV_ID"] ?? "local",
     s3Bucket,
   });
-  // Only with an explicit EASIER_APP_DOMAIN: a server started without one (local development) never moves apps.
-  if (process.env["EASIER_APP_DOMAIN"]) {
-    if (!isValidAppDomain(appDomain)) {
-      console.error(`refusing to start: EASIER_APP_DOMAIN ${JSON.stringify(appDomain)} is not a lowercase DNS name`);
-      process.exit(1);
-    }
-    try {
-      for (const moved of await store.apps.rehostToAppDomain()) {
-        console.log(`[app-domain] ${moved.slug}: ${moved.from} -> ${moved.to}`);
-      }
-    } catch (err) {
-      console.error(`refusing to start: moving apps to the app domain ${appDomain} failed: ${(err as Error).message}`);
-      process.exit(1);
-    }
+  // EASIER_APP_DOMAIN only seeds the environment's app domain; scripts/ops/app-domain.ts moves it.
+  const storedAppDomain = await store.apps.appDomainFor(store.defaultEnvId);
+  if (storedAppDomain !== appDomain) {
+    console.warn(
+      `[app-domain] apps are on ${storedAppDomain} (stored); EASIER_APP_DOMAIN=${appDomain} is ignored ` +
+        "(docs/operations/app-domain.md)",
+    );
   }
   const sse = new IapSseHub(store.db);
   await sse.start();

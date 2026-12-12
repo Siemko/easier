@@ -24,6 +24,8 @@ export interface AppRecord {
   readonly state: AppState;
   readonly active_release_id: string;
   readonly acl_epoch: number;
+  /** Bumped whenever the hostname changes (rename, app-domain move): IAPs drop route events older than theirs. */
+  readonly route_version: number;
   readonly env_schema_json: string | null;
   readonly env_config_json: string;
   readonly env_keys_set_json: string;
@@ -115,12 +117,16 @@ export function makeId(prefix: string): string {
   return `${prefix}_${randomBytes(8).toString("hex")}`;
 }
 
+/** Slugs are DNS labels of at most this many characters (the first label of the app's hostname). */
+export const MAX_SLUG_LENGTH = 42;
+
 export function slugify(input: string): string {
   const cleaned = input
     .toLowerCase()
     .replace(/[^a-z0-9-]+/g, "-")
     .replace(/^-+|-+$/g, "")
-    .slice(0, 42);
+    .slice(0, MAX_SLUG_LENGTH)
+    .replace(/-+$/, "");
   return cleaned || `app-${randomBytes(3).toString("hex")}`;
 }
 
@@ -159,6 +165,7 @@ export function mapAppRow(row: Record<string, unknown>): AppRecord {
     state: row["state"] as AppState,
     active_release_id: String(row["active_release_id"]),
     acl_epoch: Number(row["acl_epoch"]),
+    route_version: Number(row["route_version"] ?? 1),
     env_schema_json: row["env_schema_json"] ? String(row["env_schema_json"]) : null,
     env_config_json: String(row["env_config_json"] ?? "{}"),
     env_keys_set_json: String(row["env_keys_set_json"] ?? "[]"),
