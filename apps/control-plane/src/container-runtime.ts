@@ -249,17 +249,6 @@ export interface ContainerAws extends ContainerSleepAws {
     },
     fence: Fence,
   ): Promise<{ readonly serviceArn: string }>;
-  /**
-   * Adds the cost allocation tags to the app's existing service, task role, log group and access point
-   * (docs/operations/costs.md). Best effort: resolves with what couldn't be tagged.
-   */
-  tagAppResources(input: {
-    readonly serviceArn: string;
-    readonly roleName: string;
-    readonly logGroupName: string;
-    readonly accessPointId: string;
-    readonly costTags: CostTags;
-  }): Promise<readonly string[]>;
   updateService(
     input: {
       readonly serviceName: string;
@@ -569,29 +558,12 @@ export class ContainerRuntime {
     return `/easier/${this.config.envId}/apps/${appId}`;
   }
 
+  /**
+   * Sent inline when the access point, revision or service is created (the environment role allows any tag on a
+   * create). Existing resources are tagged by the CostTagger, off the op's critical path.
+   */
   private costTags(app: AppRecord): CostTags {
     return { appId: app.id, ownerUserId: app.owner_user_id, envId: this.config.envId };
-  }
-
-  /**
-   * After every prepared op (so apps created before cost tags get them at their next deploy, config change or
-   * restart). Never fails the op: an untagged resource is only missing from cost reports.
-   */
-  private async tagAppResources(
-    app: AppRecord,
-    targets: { readonly serviceArn: string; readonly accessPointId: string },
-  ): Promise<void> {
-    try {
-      const failed = await this.aws.tagAppResources({
-        ...targets,
-        roleName: this.taskRoleName(app),
-        logGroupName: this.logGroupName(app.id),
-        costTags: this.costTags(app),
-      });
-      if (failed.length > 0) console.warn(`[container-runtime] cost tags of ${app.id} incomplete: ${failed.join("; ")}`);
-    } catch (err) {
-      console.warn(`[container-runtime] tagging the resources of ${app.id} failed:`, describeError(err));
-    }
   }
 
   private shimImage(version: string): string {
@@ -1300,7 +1272,6 @@ export class ContainerRuntime {
     const fence = () => this.fence(lease);
     const secrets = await this.store.documents.read(ControlDocs.appSecrets(app.id));
     let serviceArn: string;
-    let accessPointId = row.access_point_id;
     try {
       const resources = await this.aws.ensureAppResources(
         {
@@ -1314,7 +1285,6 @@ export class ContainerRuntime {
         },
         fence,
       );
-      accessPointId = resources.accessPointId;
       if (
         resources.accessPointId !== row.access_point_id ||
         resources.discoveryServiceArn !== row.discovery_service_arn
@@ -1376,7 +1346,6 @@ export class ContainerRuntime {
       return false;
     }
 
-    await this.tagAppResources(app, { serviceArn, accessPointId });
     return this.takeDown(lease, row, app, kind, release.id, td, serviceArn);
   }
 

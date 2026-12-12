@@ -42,12 +42,19 @@ export interface TagAppResourcesInput {
   /** ECS services (task definitions get the tags when registered; tasks inherit their service's). */
   readonly ecsResourceArns?: readonly string[];
   readonly accessPointId?: string;
+  /** Called before every write; throwing stops the remaining ones (e.g. the caller's claim on the app ran out). */
+  readonly beforeMutation?: () => Promise<void> | void;
+  /** Cancels the call in flight (the caller's deadline). */
+  readonly abortSignal?: AbortSignal;
 }
 
 export interface TagAppResourcesResult {
   readonly tagged: readonly string[];
   /** Resource and the AWS error, e.g. AccessDenied while the environment role predates the tagging permissions. */
   readonly failed: readonly { readonly resource: string; readonly error: string }[];
+  /** Targets not attempted because `beforeMutation` stopped the run (with its reason). */
+  readonly skipped: readonly string[];
+  readonly stoppedBy?: string;
 }
 
 export interface TagClients {
@@ -60,7 +67,8 @@ export interface TagClients {
 
 /**
  * Adds the cost allocation tags to each target (TagResource only adds or overwrites these keys; other tags stay).
- * Best effort: each target independently, failures are returned rather than thrown.
+ * Best effort: each target independently, failures are returned rather than thrown. Once `beforeMutation` throws, or
+ * the signal aborts, no further write is sent.
  */
 export async function tagAppResourcesWith(
   clients: TagClients,
@@ -70,15 +78,32 @@ export async function tagAppResourcesWith(
   const list = Object.entries(map).map(([Key, Value]) => ({ Key, Value }));
   const tagged: string[] = [];
   const failed: { resource: string; error: string }[] = [];
+  const skipped: string[] = [];
+  let stoppedBy: string | undefined;
+  const describe = (err: unknown) => {
+    const name = (err as { name?: string } | null)?.name;
+    const message = err instanceof Error ? err.message : String(err);
+    return name && name !== "Error" ? `${name}: ${message}` : message;
+  };
   const attempt = async (resource: string, client: AwsApi | undefined, command: unknown) => {
     if (!client) return;
+    if (stoppedBy === undefined && input.abortSignal?.aborted) stoppedBy = "aborted";
+    if (stoppedBy === undefined) {
+      try {
+        await input.beforeMutation?.();
+      } catch (err) {
+        stoppedBy = describe(err);
+      }
+    }
+    if (stoppedBy !== undefined) {
+      skipped.push(resource);
+      return;
+    }
     try {
-      await client.send(command);
+      await client.send(command, input.abortSignal ? { abortSignal: input.abortSignal } : undefined);
       tagged.push(resource);
     } catch (err) {
-      const name = (err as { name?: string } | null)?.name;
-      const message = err instanceof Error ? err.message : String(err);
-      failed.push({ resource, error: name && name !== "Error" ? `${name}: ${message}` : message });
+      failed.push({ resource, error: describe(err) });
     }
   };
   if (input.lambdaFunctionArn) {
@@ -112,5 +137,5 @@ export async function tagAppResourcesWith(
       new TagEfsResourceCommand({ ResourceId: input.accessPointId, Tags: list }),
     );
   }
-  return { tagged, failed };
+  return { tagged, failed, skipped, ...(stoppedBy !== undefined ? { stoppedBy } : {}) };
 }

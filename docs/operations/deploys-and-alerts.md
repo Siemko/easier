@@ -116,20 +116,46 @@ day and is updated up to three times a day, so it is a guardrail against a runaw
 forecast alert needs some billing history before AWS forecasts at all. The topic policy lets
 `budgets.amazonaws.com` publish only for this account's `easier-hosted-dev-monthly` budget.
 
-- **Default $250.** In December 2026 the account ran at about $6.10–6.30 a day (≈ $190 a month, tax included) once
-  the environment was up: Aurora ≈ $2.60, load balancers ≈ $1.20, public IPv4 ≈ $0.75, Fargate ≈ $0.80, Route 53
-  $0.50 a day. October and November were about $13.40 each (S3 and Route 53 only). Raise the budget when usage grows
-  for a known reason; an alert without one is worth a look at Cost Explorer by service, then by the `easier:account`
-  tag ([Costs](costs.md)).
+- **Default $300.** A steady day in December 2026, once the environment was up, cost about $5.70 before tax:
+  Aurora ≈ $2.50, load balancers ≈ $1.20, ECS (Fargate) ≈ $0.78, VPC (public IPv4) ≈ $0.76, S3 ≈ $0.34, KMS and
+  Secrets Manager ≈ $0.10. That is ≈ $175 a month, ≈ $215 with VAT (23%, which the budget includes). The $0.50 Route 53
+  and AWS Backup days were monthly charges, not daily. So 80% of $300 fires only on real growth; 80% of $250 would
+  have fired every month. October and November were about $13.40 each (S3 and Route 53 only). Raise the budget when
+  usage grows for a known reason.
 - **Changing the threshold:** `scripts/deploy/ops-stack.sh MonthlyBudgetUsd=400` (an update in place; the
   notifications keep their percentages). Parameters not passed keep their values. `MonthlyBudgetUsd=0` removes the
   budget, e.g. for a second environment in the same account (one budget per account is enough).
-- **Test-firing it:** set the budget below this month's spend, e.g. `scripts/deploy/ops-stack.sh MonthlyBudgetUsd=5`;
-  the 80% and 100% actual alerts arrive at Budgets' next evaluation (it updates up to three times a day, so allow up
-  to a day). Then set it back. An
-  `aws sns publish` test checks the subscription, not the budget's permission to publish.
+- **Test-firing it** sends real alerts to everyone subscribed, and takes up to a day: set the budget below this
+  month's spend (`scripts/deploy/ops-stack.sh MonthlyBudgetUsd=5`), wait for the 80% and 100% actual emails (Budgets
+  updates up to three times a day), then set it back. Each threshold alerts once a month, so a test late in a month
+  uses that month's alerts up. An `aws sns publish` test checks the subscription, not the budget's permission to
+  publish.
 - The budget is visible with `aws budgets describe-budget --profile private --account-id 378529104742
   --budget-name easier-hosted-dev-monthly` (Budgets is global; the stack declares it from `eu-west-1`).
+
+**A budget email arrived.** First, what grew, by service and day (Cost Explorer is global, `us-east-1`):
+
+```bash
+aws ce get-cost-and-usage --profile private --region us-east-1 --granularity DAILY --metrics UnblendedCost \
+  --time-period Start=$(date -u -v-7d +%F),End=$(date -u +%F) --group-by Type=DIMENSION,Key=SERVICE \
+  --query 'ResultsByTime[].[TimePeriod.Start, Groups[?to_number(Metrics.UnblendedCost.Amount) > `0.1`].[Keys[0], Metrics.UnblendedCost.Amount]]'
+```
+
+(`date -d '7 days ago'` on Linux.) Then whose: `scripts/ops/usage-estimate.ts --env hosted-dev` and, once the tags
+are active, Cost Explorer by `easier:account` ([Costs](costs.md)). Usual causes:
+
+- **Container apps kept awake**: always-on apps, or apps whose owners aren't in the sleep allowlist. Each costs
+  $0.36–1.07 a day (0.25 vCPU / 512 MB to 1 vCPU / 2 GB, with its public IPv4 address): Amazon Elastic Container
+  Service and Amazon Virtual Private Cloud grow together.
+- **A crash loop**: a container app failing to start is restarted with backoff and bills each attempt; its status
+  shows the failures.
+- **A mass wake** (many apps woken at once, e.g. by a crawler or `container-wake.ts --all`): ECS, briefly.
+- **A Lambda loop** (an app calling itself or being hammered): AWS Lambda and CloudWatch Logs.
+
+Levers: quarantine the app (`easier quarantine <app>`, or `POST /v1/apps/<id>/quarantine` as its owner or an editor),
+which stops its task; make sure idle apps sleep: `ContainerSleep=enabled` with the owner in `ContainerSleepAllowlist`
+(`*` for everyone; [containers](containers.md)); a maintenance hold (`scripts/ops/container-hold.ts`) for a container app you need
+stopped now.
 
 **Setup**, in this order (an admin, with `gh` authenticated and the `private` AWS profile):
 
@@ -149,7 +175,8 @@ forecast alert needs some billing history before AWS forecasts at all. The topic
    Team for a private repository; the trust policy pins `deploy.yml@refs/heads/main` regardless).
 3. Create the ops stack. It refuses to run until steps 1 and 2 are done, looks up the alarms' ALB and target-group
    dimensions and the Cloud Map zone, creates the GitHub OIDC provider unless the account already has one from
-   elsewhere, and prints the subscription state. Re-run it after an ALB, target group or the Cloud Map namespace is
+   elsewhere, uploads the template to the artifact bucket (`templates/ops/`; inline templates are capped at 51,200
+   bytes) and prints the subscription state. Re-run it after an ALB, target group or the Cloud Map namespace is
    replaced, or to change a parameter (`scripts/deploy/ops-stack.sh Cp5xxThreshold=10`). The service roles, the
    OIDC provider and (once created) nothing else are retained if the stack is deleted, so recreating it fails on
    their fixed names until they are deleted (after no stack uses them) or imported into the new stack:

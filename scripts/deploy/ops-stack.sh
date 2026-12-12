@@ -8,7 +8,8 @@
 #
 # Usage: ALERT_EMAIL=you@example.com scripts/deploy/ops-stack.sh [extra Key=Value parameter overrides...]
 # Env: AWS_PROFILE (default private), AWS_REGION (default eu-west-1), ENV_ID (default hosted-dev),
-#      REPO (default Siemko/easier), CREATE_OIDC_PROVIDER (default: true unless the account already has the GitHub
+#      REPO (default Siemko/easier), ARTIFACT_BUCKET (where the template is uploaded, under templates/ops/; default
+#      easier-cfn-artifacts-378529104742-euw1), CREATE_OIDC_PROVIDER (default: true unless the account already has the GitHub
 #      provider from elsewhere).
 set -euo pipefail
 
@@ -16,6 +17,7 @@ export AWS_PROFILE="${AWS_PROFILE:-private}"
 export AWS_REGION="${AWS_REGION:-eu-west-1}"
 ENV_ID="${ENV_ID:-hosted-dev}"
 REPO="${REPO:-Siemko/easier}"
+ARTIFACT_BUCKET="${ARTIFACT_BUCKET:-easier-cfn-artifacts-378529104742-euw1}"
 STACK="easier-${ENV_ID}-ops"
 cd "$(dirname "$0")/../.."
 
@@ -75,9 +77,11 @@ params=(
 if [ -n "${ALERT_EMAIL:-}" ]; then params+=("AlertEmail=${ALERT_EMAIL}"); fi
 printf '  %s\n' "${params[@]}"
 
+# Through the artifact bucket: an inline template is capped at 51,200 bytes, and this one is close to that.
 aws cloudformation deploy \
   --stack-name "$STACK" \
   --template-file infra/ops/easier-ops.yaml \
+  --s3-bucket "$ARTIFACT_BUCKET" --s3-prefix templates/ops \
   --capabilities CAPABILITY_NAMED_IAM \
   --no-fail-on-empty-changeset \
   --parameter-overrides "${params[@]}" "$@"

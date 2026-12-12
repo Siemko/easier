@@ -106,7 +106,7 @@ Parameters:
       seen in two 5-minute periods in a row.
   MonthlyBudgetUsd:
     Type: Number
-    Default: 250
+    Default: 300
     MinValue: 0
     Description: >-
       The account's monthly cost budget (USD, all services, tax included). Alerts at 80% and 100% actual and 100%

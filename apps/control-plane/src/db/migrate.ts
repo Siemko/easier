@@ -520,6 +520,20 @@ export async function migrate(db: DbAdapter, options: { readonly defaultEnvId: s
   await ensureColumn(db, "pr_previews", "event_at", "BIGINT NOT NULL DEFAULT 0");
   await ensureColumn(db, "pr_previews", "deleted_by_close", "INTEGER NOT NULL DEFAULT 0");
 
+  // Cost allocation tags on apps' existing AWS resources (cost-tagger.ts): what was last tagged (tags and targets),
+  // the retry backoff after a failure, and which control-plane task holds the app until when.
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS cost_tags (
+      app_id TEXT PRIMARY KEY REFERENCES apps(id) ON DELETE CASCADE,
+      signature TEXT NOT NULL DEFAULT '',
+      attempts INTEGER NOT NULL DEFAULT 0,
+      retry_at BIGINT NOT NULL DEFAULT 0,
+      claimed_until BIGINT NOT NULL DEFAULT 0,
+      last_error TEXT NOT NULL DEFAULT '',
+      tagged_at BIGINT NOT NULL DEFAULT 0
+    );
+  `);
+
   // Rows created before env scoping defaulted to 'local'; adopt them into this deployment's environment.
   if (options.defaultEnvId !== "local") {
     await db.run("UPDATE apps SET env_id = ? WHERE env_id = 'local'", options.defaultEnvId);

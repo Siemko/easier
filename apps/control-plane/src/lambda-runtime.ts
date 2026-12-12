@@ -1,4 +1,4 @@
-import type { ContainerBuildStatus, CostTags } from "@easier/aws-reconciler";
+import type { ContainerBuildStatus } from "@easier/aws-reconciler";
 import { publishAppChangeInTx } from "./app-events.ts";
 import type { DbQueries } from "./db/adapter.ts";
 import { DomainError } from "./errors.ts";
@@ -111,16 +111,6 @@ export interface RuntimeAws {
    * the version-qualified ARN. What existing versions serve never changes.
    */
   deployFunction(spec: FunctionSpec, fence: Fence): Promise<{ readonly versionArn: string }>;
-  /**
-   * Adds the cost allocation tags to the app's function, execution role and log group (docs/operations/costs.md).
-   * Best effort: resolves with what couldn't be tagged.
-   */
-  tagFunction(input: {
-    readonly functionName: string;
-    readonly roleName: string;
-    readonly logGroupName: string;
-    readonly tags: CostTags;
-  }): Promise<readonly string[]>;
 }
 
 const MEMORY_MB: Record<string, number> = { "128mb": 128, "256mb": 256, "512mb": 512, "1gb": 1024, "2gb": 2048 };
@@ -619,26 +609,11 @@ export class LambdaRuntime {
       if (!versionArn.startsWith("arn:aws:lambda:") || !/:\d+$/.test(versionArn)) {
         throw new Error("AWS Lambda returned no version ARN");
       }
-      await this.tagFunction(app, functionName, logGroupName);
       return { versionArn, envGen };
     } catch (err) {
       if (lease.lost) throw new LeaseLost();
       if (err instanceof ConcurrentChange) throw err;
       throw new Error(redact(describeError(err), Object.values(secrets)));
-    }
-  }
-
-  /**
-   * After every rollout (so functions created before cost tags get them at their next deploy or config change). Never
-   * fails the rollout: an untagged function is only missing from cost reports.
-   */
-  private async tagFunction(app: AppRecord, functionName: string, logGroupName: string): Promise<void> {
-    const tags: CostTags = { appId: app.id, ownerUserId: app.owner_user_id, envId: this.config.envId };
-    try {
-      const failed = await this.aws.tagFunction({ functionName, roleName: functionName, logGroupName, tags });
-      if (failed.length > 0) console.warn(`[lambda-runtime] cost tags of ${app.id} incomplete: ${failed.join("; ")}`);
-    } catch (err) {
-      console.warn(`[lambda-runtime] tagging the resources of ${app.id} failed:`, describeError(err));
     }
   }
 

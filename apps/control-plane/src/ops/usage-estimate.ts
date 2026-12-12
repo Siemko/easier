@@ -27,6 +27,19 @@ export function parseUsageEstimateArgs(argv: readonly string[], now: number): Us
 
 const usd = (n: number) => `$${n.toFixed(2)}`;
 const hours = (seconds: number) => `${(seconds / 3600).toFixed(1)} h`;
+type ContainerUsage = NonNullable<UsageEstimate["accounts"][number]["apps"][number]["container"]>;
+
+/** What makes an app's figure doubtful ('' when nothing). */
+function doubts(c: ContainerUsage): string {
+  return [
+    c.consistent ? "" : "MISMATCH: the replayed state disagrees with the service's desired count now",
+    c.unexplained > 0 ? `${c.unexplained} unexplained event(s)` : "",
+    c.inferred > 0 ? `${c.inferred} inferred event(s), ${hours(c.inferredSeconds)} from inferred starts` : "",
+  ]
+    .filter(Boolean)
+    .join("; ");
+}
+
 const row = (...cells: string[]) =>
   [24, 32, 14, 9, 10, 7, 7]
     .map((width, i) => (i < 2 ? cells[i]!.slice(0, width).padEnd(width) : cells[i]!.padStart(width)))
@@ -58,15 +71,30 @@ export function formatUsageEstimate(estimate: UsageEstimate, withApps: boolean):
         `    ${app.slug} (${app.appId}, ${app.runtimeTier}, ${app.state})` +
           (c
             ? `: ${hours(c.awakeSeconds)} at ${c.vcpu} vCPU / ${c.memoryGb} GB, ${usd(c.usd)} so far, ` +
-              `${usd(c.projectedUsd)} projected${c.consistent ? "" : " (MISMATCH: the audit log disagrees with the service's current state)"}`
+              `${usd(c.projectedUsd)} projected${doubts(c) ? ` [${doubts(c)}]` : ""}`
             : ""),
       );
     }
   }
   const t = estimate.totals;
+  // Shown whatever the flags: an estimate built on doubtful history must say so.
+  const doubtful = estimate.accounts.flatMap((a) =>
+    a.apps.flatMap((app) => (app.container && doubts(app.container) ? [{ a, app, c: app.container }] : [])),
+  );
   lines.push(
     "",
     `Total container apps: ${hours(t.containerAwakeSeconds)}, ${usd(t.containerUsd)} so far, ${usd(t.containerProjectedUsd)} projected for the month.`,
+    `Uncertainty: ${hours(t.inferredSeconds)} of it from inferred starts; ${t.inferredEvents} inferred and ` +
+      `${t.unexplainedEvents} unexplained events; ${t.mismatches} app(s) whose replayed state disagrees with their ` +
+      "service now.",
+  );
+  if (doubtful.length > 0) {
+    lines.push("Needs a look (the app's audit history doesn't fully explain its running time):");
+    for (const { a, app, c } of doubtful) {
+      lines.push(`  - ${app.slug} (${app.appId}, owner ${a.ownerUserId}): ${hours(c.awakeSeconds)}; ${doubts(c)}`);
+    }
+  }
+  lines.push(
     "Not measured:",
     ...estimate.notMeasured.map((n) => `  - ${n}`),
     "For actual costs per account, use Cost Explorer grouped by the easier:account tag (docs/operations/costs.md).",

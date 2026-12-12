@@ -8,6 +8,7 @@ import {
 } from "@easier/aws-reconciler";
 import { Cause, Effect, Exit } from "effect";
 import { AwsRequestError, type ContainerAws, type ContainerRuntimeConfig } from "./container-runtime.ts";
+import type { CostTagAws } from "./cost-tagger.ts";
 import { ConcurrentChange, type LambdaRuntimeConfig, type RuntimeAws } from "./lambda-runtime.ts";
 
 async function run<A>(effect: Effect.Effect<A, ReconcileError | StsAssumeRoleError>): Promise<A> {
@@ -59,23 +60,35 @@ export function createRuntimeAws(config: LambdaRuntimeConfig): RuntimeAws {
         }),
       ),
     deployFunction: (spec, fence) => run(reconciler.deployLambdaImage({ env, ...spec, beforeMutation: fence })),
-    tagFunction: async (input) => {
-      const { failed } = await run(
-        reconciler.tagAppResources({
-          env,
-          tags: input.tags,
-          lambdaFunctionArn: `arn:aws:lambda:${config.region}:${config.accountId}:function:${input.functionName}`,
-          logGroupArn: logGroupArn(config, input.logGroupName),
-          roleNames: [input.roleName],
-        }),
-      );
-      return failed.map((f) => `${f.resource}: ${f.error}`);
-    },
   };
 }
 
-function logGroupArn(config: { readonly region: string; readonly accountId: string }, name: string): string {
-  return `arn:aws:logs:${config.region}:${config.accountId}:log-group:${name}`;
+/** The CostTagger's writes, as the environment's control-plane role (names → ARNs). */
+export function createCostTagAws(config: LambdaRuntimeConfig, cluster: string): CostTagAws {
+  const reconciler = Effect.runSync(AwsReconciler.pipe(Effect.provide(AwsReconcilerLive)));
+  const env: EnvironmentCredentials = {
+    accountId: config.accountId,
+    region: config.region,
+    roleArn: config.envRoleArn,
+    externalId: config.envExternalId,
+  };
+  const arn = (service: string, resource: string) => `arn:aws:${service}:${config.region}:${config.accountId}:${resource}`;
+  return {
+    tag: ({ tags, targets, beforeMutation, abortSignal }) =>
+      run(
+        reconciler.tagAppResources({
+          env,
+          tags,
+          ...(targets.functionName ? { lambdaFunctionArn: arn("lambda", `function:${targets.functionName}`) } : {}),
+          logGroupArn: arn("logs", `log-group:${targets.logGroupName}`),
+          roleNames: targets.roleNames,
+          ecsResourceArns: targets.serviceName ? [arn("ecs", `service/${cluster}/${targets.serviceName}`)] : [],
+          ...(targets.accessPointId ? { accessPointId: targets.accessPointId } : {}),
+          beforeMutation,
+          abortSignal,
+        }),
+      ),
+  };
 }
 
 /**
@@ -167,19 +180,6 @@ export function createContainerAws(config: ContainerRuntimeConfig): ContainerAws
           beforeMutation: fence,
         }),
       ),
-    tagAppResources: async (input) => {
-      const { failed } = await run(
-        reconciler.tagAppResources({
-          env,
-          tags: input.costTags,
-          logGroupArn: logGroupArn(config, input.logGroupName),
-          roleNames: [input.roleName],
-          ecsResourceArns: input.serviceArn ? [input.serviceArn] : [],
-          ...(input.accessPointId ? { accessPointId: input.accessPointId } : {}),
-        }),
-      );
-      return failed.map((f) => `${f.resource}: ${f.error}`);
-    },
     updateService: (input, fence) =>
       run(reconciler.updateAppEcsService({ env, cluster, ...input, beforeMutation: fence })),
     describeService: (serviceName) => run(reconciler.describeAppEcsService({ env, cluster, serviceName })),

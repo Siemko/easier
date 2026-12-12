@@ -127,7 +127,6 @@ describe.skipIf(!databaseUrl)("ControlPlaneStore on Postgres", () => {
           await fence();
           return { versionArn: `arn:aws:lambda:eu-west-1:1:function:${spec.functionName}:${deploys.length}` };
         },
-        tagFunction: async () => [],
       };
       const config = { envId: "pg-env", ecrRepositoryUri: "ecr/apps" };
       const runtimes = [a, b].map((s) => new LambdaRuntime(s, new IapSseHub(s.db), aws, config));

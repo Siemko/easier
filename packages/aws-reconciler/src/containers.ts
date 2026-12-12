@@ -19,7 +19,7 @@ import { costTagMap, type CostTags } from "./tags.ts";
 
 /** The part of an SDK client these operations use (lets tests fake AWS). */
 export interface AwsApi {
-  send(command: any): Promise<any>;
+  send(command: any, options?: { readonly abortSignal?: AbortSignal }): Promise<any>;
 }
 
 type Fence = () => Promise<void>;

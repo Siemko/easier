@@ -160,7 +160,7 @@ function toPgPlaceholders(sql: string): string {
 
 type PgRunner = Pick<SQL, "unsafe">;
 
-function pgQueries(sql: PgRunner): DbQueries {
+export function pgQueries(sql: PgRunner): DbQueries {
   return {
     async exec(statement) {
       // Execute multi-statement DDL cleanly one statement at a time

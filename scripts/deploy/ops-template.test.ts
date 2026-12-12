@@ -10,13 +10,16 @@ function block(name: string): string {
 }
 
 describe("ops stack template", () => {
-  // ops-stack.sh deploys it inline (--template-body), which CloudFormation caps at 51,200 bytes.
-  test("fits CloudFormation's inline template limit", () => {
-    expect(new TextEncoder().encode(template).byteLength).toBeLessThan(51_200);
+  // An inline template (--template-body) is capped at 51,200 bytes; through S3 the limit is 1 MB.
+  test("ops-stack.sh deploys it through the artifact bucket, so its size isn't capped at 51,200 bytes", async () => {
+    const script = await Bun.file(new URL("./ops-stack.sh", import.meta.url)).text();
+    expect(script).toContain('--s3-bucket "$ARTIFACT_BUCKET" --s3-prefix templates/ops');
+    expect(script).toContain('ARTIFACT_BUCKET="${ARTIFACT_BUCKET:-easier-cfn-artifacts-378529104742-euw1}"');
+    expect(new TextEncoder().encode(template).byteLength).toBeLessThan(1_000_000);
   });
 
   test("the monthly budget alerts the alerts topic at 80% and 100% actual and 100% forecast", () => {
-    expect(block("MonthlyBudgetUsd")).toContain("    Type: Number\n    Default: 250\n    MinValue: 0\n");
+    expect(block("MonthlyBudgetUsd")).toContain("    Type: Number\n    Default: 300\n    MinValue: 0\n");
     expect(template).toContain('  HasBudget: !Not [!Equals [!Ref MonthlyBudgetUsd, "0"]]\n');
     const budget = block("MonthlyBudget");
     for (const line of [

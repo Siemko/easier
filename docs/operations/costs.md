@@ -22,21 +22,26 @@ access), which the environment role can't add or change on existing resources.
 
 What gets them, and when:
 
-| Resource | At creation | Existing ones |
-| --- | --- | --- |
-| Lambda function (server app) | right after the first rollout | at every rollout: deploy, config or secrets change |
-| Lambda execution role, its log group | right after the first rollout | same |
-| ECS service (container app) | `CreateService` tags; `propagateTags: SERVICE` copies them to every task it starts | at every prepared op: deploy, rollback, config change, restart (not a wake that reuses the serving revision) |
-| ECS task definition revision | `RegisterTaskDefinition` tags | new revisions only (old ones cost nothing) |
-| EFS access point | `CreateAccessPoint` tags | at every prepared op |
-| ECS task role, the app's log group | at the first prepared op | same |
+- **At creation, inline:** the ECS service (`CreateService`; `propagateTags: SERVICE` copies its tags to every task it
+  starts), each task definition revision (`RegisterTaskDefinition`) and the EFS access point (`CreateAccessPoint`).
+  The environment role already allows any tag on these creates (checked against the live `ControlPlaneRole` with
+  `aws iam simulate-principal-policy`, December 2026), so creates don't depend on the permissions below.
+- **Everything that exists, by the CostTagger** (`apps/control-plane/src/cost-tagger.ts`): a low-priority pass in
+  every control-plane task, a minute after start and then every 5 minutes, separate from the runtimes (it never holds
+  a deploy's lease or delays one). It tags a server app's function, execution role and log group once it has a
+  published version, and a container app's service, task role, log group and access point once its service exists.
+  The table `cost_tags` records what was tagged (the tags and the targets); an app is tagged again only when that
+  changes: an app from before cost tags, a new access point, an owner change. An instant rollback or a restart that
+  reuses a revision changes nothing, so it needs nothing. One app at a time is claimed in the database for 2 minutes,
+  its writes stop after 60 s (the call in flight is aborted), and a failure is retried after 10 minutes, doubling up
+  to 6 hours. Failures are logged as `[cost-tags] <app>: …` and kept in `cost_tags.last_error`.
 
-Tagging is best effort: a failure never fails a rollout or an op. It is logged as
-`[lambda-runtime] cost tags of <app> incomplete: …` or `[container-runtime] cost tags of <app> incomplete: …`.
-Running tasks keep the tags they started with; a task started before its service was tagged gets them at its next
-start (a wake, deploy or restart). Not tagged: Cloud Map services (their tagging permission allows only the
-authorization tags; Cloud Map's per-instance charge is cents a month), images in ECR, and S3 objects (static releases
-share the data bucket).
+`easier:account` is the owner when the resource was last tagged: after an ownership change, the next pass re-tags
+(the costs before stay under the previous owner). Running tasks keep the tags they started with; a task started
+before its service had the tags gets them at its next start (a wake, deploy or restart). Task definition revisions
+registered before cost tags keep none (they cost nothing). Not tagged: Cloud Map services (their tagging permission
+allows only the authorization tags; Cloud Map's per-instance charge is cents a month), images in ECR, and S3 objects
+(static releases share the data bucket).
 
 What the tags can and can't split:
 
@@ -54,22 +59,26 @@ Tags at creation use the environment role's existing create-time permissions. Ta
 statements in `ControlPlaneRole` (`infra/byoc/cloudformation/easier-dataplane.yaml`): `CostTagAppResources`
 (`lambda:TagResource`, `logs:TagResource`, `ecs:TagResource`, `iam:TagRole` on the environment's app functions, app
 log groups, app services and app roles) and `CostTagAppAccessPoints` (`elasticfilesystem:TagResource` on access
-points carrying `easier-app-id`), both limited to the three keys above by `aws:TagKeys`.
+points carrying `easier-app-id`), both limited to the three keys above by `aws:TagKeys`. The access point statement
+can't be narrowed to the environment's file system: EFS has no condition key for an access point's file system, and
+access points created before cost tags carry no environment tag. With one environment per account (the setup the
+CI role already assumes) that is the same set.
 
 It is an IAM change, so CI refuses it: an admin deploys the data-plane template with the admin service role, as in
 [Data-plane tokens](dataplane-tokens.md), step 2 (`aws cloudformation deploy … --s3-bucket
 easier-cfn-artifacts-378529104742-euw1 --s3-prefix templates/admin --no-execute-changeset --role-arn
 arn:aws:iam::378529104742:role/easier-hosted-dev-cfn-admin`, review, execute). This change modifies only
-`ControlPlaneRole` (its inline policy grows by about 860 characters, to about 8,500 of IAM's 10,240 for a role's
-inline policies); anything else in the change set is another pending template change. The control plane can ship before or
-after it: until the role is updated, the tagging calls on existing resources fail with AccessDenied and are logged,
-and nothing else changes.
+`ControlPlaneRole`; anything else in the change set is another pending template change. Its inline policy grows by
+about 860 characters, to about 8,500 of the 10,240 IAM allows for a role's inline policies: about 1.7 KB left, so a
+larger addition there should go into a managed policy. The control plane can ship before or after it: until the role
+is updated, the CostTagger's writes fail with AccessDenied, are logged and retried with backoff, and nothing else
+changes.
 
 ### Activating the tags (account owner, once)
 
 Cost Explorer shows only activated tags. Activation needs billing access in the management (payer) account; this
 account is standalone, so it is its own. A tag key can be activated once AWS has seen it on a resource (about 24 hours
-after the first tagged rollout), takes up to 24 hours to show in Cost Explorer, and is not retroactive: costs before
+after the CostTagger's first pass with the new role), takes up to 24 hours to show in Cost Explorer, and is not retroactive: costs before
 activation stay untagged.
 
 ```bash
@@ -93,9 +102,11 @@ Untagged spend shows as `easier:account$` (empty value): the shared costs above.
 
 ## Usage estimate
 
-`scripts/ops/usage-estimate.ts` estimates a month's usage per account from the control plane's database, read-only.
-Run it as a one-off task of the control plane's task definition like the other `scripts/ops` tools (it needs
-`DATABASE_URL`; see the `ops` helper in [Data-plane tokens](dataplane-tokens.md)):
+`scripts/ops/usage-estimate.ts` estimates a month's usage per account from the control plane's database. It only
+reads: it runs no migrations, and the database refuses writes (on Postgres every query runs in a `READ ONLY`
+transaction; a SQLite file is opened read-only and never created). Run it as a one-off task of the control plane's
+task definition like the other `scripts/ops` tools (it needs `DATABASE_URL`; see the `ops` helper in
+[Data-plane tokens](dataplane-tokens.md)):
 
 ```bash
 ops bun scripts/ops/usage-estimate.ts --env hosted-dev                      # this month so far, and projected
@@ -105,21 +116,37 @@ ops bun scripts/ops/usage-estimate.ts --env hosted-dev --json
 
 One row per account (owner user id and email), with each owner's container apps' running hours and their estimated
 cost so far and projected for the month, plus how many server and static apps the owner has. `--apps` lists every
-app. The code is `apps/control-plane/src/usage-estimate.ts`, so the control plane can serve it later.
+app. Always printed: an **Uncertainty** line (hours from inferred starts, inferred and unexplained events, mismatches)
+and **Needs a look**, every app whose history doesn't fully explain its figure. The code is
+`apps/control-plane/src/usage-estimate.ts`, so the control plane can serve it later.
 
 **How it's estimated** (everything here is an estimate):
 
-- **Container apps, measured.** The task's running time is rebuilt from the app's audit events: `app.deployed`,
-  `app.rolled_back`, `app.woke`, `app.restored`, `app.maintenance_hold.off` and a resume (`app.state.changed` to
-  `active`) start it; `app.slept`, `app.wake_failed`, `app.maintenance_hold.on`, `app.deleted` and a quarantine stop
-  it. The state before the month comes from the last such event before it. Each running hour costs the live
-  release's task size at Fargate ARM prices plus one public IPv4 address (`PRICES`, eu-west-1, as billed in
-  December 2026: $0.03238 per vCPU-hour, $0.00356 per GB-hour, $0.005 per address-hour). Known gaps: the events are
-  recorded when a start completes, so image pull and start-up (about a minute per start) are missing, and a task
-  stopping after a sleep runs a few seconds longer; a task size changed during the month is priced at the current
-  size; a crash-looping app counts as running. "Projected" adds the rest of the month for apps running now. An app
-  whose rebuilt state disagrees with its service's desired count now is flagged `MISMATCH` (e.g. audit rows
-  missing).
+- **Container apps, measured.** The task's running time is replayed from the app's audit events
+  (`replayContainer`), with the app's state (tier, quarantined, deleted) carried along:
+  - `app.deployed` / `app.rolled_back` start the task when the release that went live is a container release (the
+    event's `runtime_tier`) and stop it otherwise: moving an app to a static or Lambda release ends its container
+    time. Events without a tier take their release's, or the app's current tier: counted as inferred.
+  - `app.woke` and `app.restored` (recorded once the task serves) start it; `app.slept`, `app.wake_failed`,
+    `app.maintenance_hold.on`, a quarantine (`app.state.changed` to anything but `active`) and `app.deleted` stop it.
+  - `app.maintenance_hold.off` starts it again, inferred (no event confirms the start).
+  - `app.state.changed` to `active` restarts it only after a quarantine; resuming an app that wasn't quarantined (a
+    sleeping one, say) doesn't wake it.
+  - Events in the same millisecond apply starts first, then stops, then a deletion (then by audit id), whatever order
+    the database returns them in.
+
+  **Unexplained** events contradict the replayed state: a wake while running, a sleep while asleep, a failed wake
+  while running, anything after the deletion, opposite transitions in the same millisecond. **Inferred** events are
+  those whose effect was assumed (above), and "hours from inferred starts" is the running time of intervals that
+  began with one. For the current month, an app whose replayed state disagrees with its service's desired count now is
+  a **MISMATCH**. Only events within the month are counted; earlier ones only set the state the month starts in.
+
+  Each running hour costs the live release's task size at Fargate ARM prices plus one public IPv4 address (`PRICES`,
+  eu-west-1, as billed in December 2026: $0.03238 per vCPU-hour, $0.00356 per GB-hour, $0.005 per address-hour).
+  Known gaps: the events are recorded when a start completes, so image pull and start-up (about a minute per start)
+  are missing, and a task stopping after a sleep runs a few seconds longer; a task size changed during the month is
+  priced at the current size; a crash-looping app counts as running. "Projected" adds the rest of the month for apps
+  running now.
 - **Server apps (Lambda), not measured.** The control plane records no invocations or durations; use Cost Explorer by
   `easier:account` once the tags are active. Next step: read `AWS/Lambda` `Invocations` and `Duration` per function
   from CloudWatch (needs `cloudwatch:GetMetricData` for the control plane and the CloudWatch SDK client).

@@ -3,9 +3,9 @@ import type { DbQueries } from "./db/adapter.ts";
 
 /**
  * A monthly per-account (app owner) usage estimate from what the control plane records (docs/operations/costs.md).
- * Measured: container apps' running time, reconstructed from their audit events, priced as Fargate ARM tasks with a
- * public IPv4 address. Not measured: Lambda invocations, storage and the platform's shared costs; Cost Explorer with
- * the cost allocation tags is the source for those.
+ * Measured: container apps' running time, replayed from their audit events, priced as Fargate ARM tasks with a public
+ * IPv4 address. Not measured: Lambda invocations, storage and the platform's shared costs; Cost Explorer with the
+ * cost allocation tags is the source for those. Everything here reads; nothing writes.
  */
 
 /** eu-west-1 on-demand prices (USD), as billed for the environment's usage types in December 2026. */
@@ -48,47 +48,182 @@ export function currentMonth(now: number): string {
   return new Date(now).toISOString().slice(0, 7);
 }
 
-/** The audit events that start a container app's task (true) or end it (false). */
-export const AWAKE_EVENTS: Readonly<Record<string, boolean | "state">> = {
-  "app.deployed": true,
-  "app.rolled_back": true,
-  "app.woke": true,
-  "app.restored": true,
-  "app.maintenance_hold.off": true,
-  "app.slept": false,
-  "app.wake_failed": false,
-  "app.maintenance_hold.on": false,
-  "app.deleted": false,
-  // Resume (active) starts the app again; quarantine and the other states stop it.
-  "app.state.changed": "state",
-};
+/** The audit events the replay reads. */
+export const LIFECYCLE_EVENTS = [
+  "app.deployed",
+  "app.rolled_back",
+  "app.restored",
+  "app.woke",
+  "app.slept",
+  "app.wake_failed",
+  "app.maintenance_hold.on",
+  "app.maintenance_hold.off",
+  "app.state.changed",
+  "app.deleted",
+] as const;
 
-export function awakeTransition(eventType: string, metadata: Readonly<Record<string, unknown>>): boolean | null {
-  const kind = AWAKE_EVENTS[eventType];
-  if (kind === undefined) return null;
-  return kind === "state" ? metadata["state"] === "active" : kind;
+export interface LifecycleEvent {
+  readonly at: number;
+  readonly type: string;
+  readonly metadata: Readonly<Record<string, unknown>>;
+  /** For app.deployed / app.rolled_back: the tier that went live. */
+  readonly tier?: string | null;
+  /** The tier wasn't in the event: looked up from its release or, failing that, the app's current tier. */
+  readonly tierInferred?: boolean;
+  /** Tie-breaker within a millisecond, after the precedence (the audit row id). */
+  readonly id?: string;
 }
 
 /**
- * Time running within [start, end), from transitions in time order; before the first one the app is down. Repeated
- * transitions (e.g. a deploy while running) change nothing.
+ * Within one millisecond, events apply in this order: starts, then stops, then a deletion. Opposite transitions at the
+ * same instant are counted as unexplained either way.
  */
-export function awakeMs(
-  transitions: readonly { readonly at: number; readonly up: boolean }[],
+function precedence(e: LifecycleEvent): number {
+  if (e.type === "app.deleted") return 2;
+  return startsTask(e) ? 0 : 1;
+}
+
+/** Whether the event, on its own, means a task starts (the replay still checks it against the state). */
+function startsTask(e: LifecycleEvent): boolean {
+  switch (e.type) {
+    case "app.deployed":
+    case "app.rolled_back":
+      return e.tier === "container";
+    case "app.restored":
+    case "app.woke":
+    case "app.maintenance_hold.off":
+      return true;
+    case "app.state.changed":
+      return e.metadata["state"] === "active";
+    default:
+      return false;
+  }
+}
+
+export function orderEvents(events: readonly LifecycleEvent[]): LifecycleEvent[] {
+  return [...events].sort(
+    (a, b) => a.at - b.at || precedence(a) - precedence(b) || (a.id ?? "").localeCompare(b.id ?? ""),
+  );
+}
+
+export interface Replay {
+  /** Running time within the window. */
+  readonly ms: number;
+  /** Of it, intervals that began with an inferred start (a tier looked up, a hold lifted without a start event). */
+  readonly inferredMs: number;
+  readonly upAtEnd: boolean;
+  /** Events within the window that contradict the replayed state (e.g. a wake while running), and same-instant ties. */
+  readonly unexplained: number;
+  /** Events within the window whose effect was inferred. */
+  readonly inferred: number;
+}
+
+/**
+ * Replays a container app's lifecycle (events in any order; see orderEvents) and measures its task's running time in
+ * [start, end). Before the first event nothing runs.
+ *
+ * - A deploy or rollback starts the task when the release that went live is a container release, and stops it
+ *   otherwise (the app moved to static or Lambda).
+ * - app.woke and app.restored (recorded once the task serves) start it; app.slept, app.wake_failed, a maintenance hold
+ *   and app.deleted stop it; lifting the hold starts it again (inferred: no event confirms the start).
+ * - app.state.changed: anything but `active` (a quarantine) stops it; `active` restarts it only after a quarantine
+ *   (resuming an app that wasn't quarantined, e.g. a sleeping one, doesn't wake it).
+ */
+export function replayContainer(
+  events: readonly LifecycleEvent[],
   window: { readonly start: number; readonly end: number },
-): { readonly ms: number; readonly upAtEnd: boolean } {
+  fallbackTier: string,
+): Replay {
   let up = false;
   let since = window.start;
+  let intervalInferred = false;
+  let tier: string | null = null;
+  let quarantined = false;
+  let deleted = false;
   let ms = 0;
-  for (const t of transitions) {
-    if (t.at >= window.end) break;
-    const at = Math.max(t.at, window.start);
-    if (up && !t.up) ms += at - since;
-    if (up !== t.up) since = at;
-    up = t.up;
+  let inferredMs = 0;
+  let unexplained = 0;
+  let inferred = 0;
+  const ordered = orderEvents(events).filter((e) => e.at < window.end);
+
+  for (let i = 0; i < ordered.length; i++) {
+    const e = ordered[i]!;
+    const inWindow = e.at >= window.start;
+    const at = Math.max(e.at, window.start);
+    const count = (what: "unexplained" | "inferred") => {
+      if (!inWindow) return;
+      if (what === "unexplained") unexplained++;
+      else inferred++;
+    };
+    const set = (next: boolean, inferredStart = false) => {
+      if (up && !next) {
+        ms += at - since;
+        if (intervalInferred) inferredMs += at - since;
+      }
+      if (!up && next) {
+        since = at;
+        intervalInferred = inferredStart;
+      }
+      up = next;
+    };
+    // Opposite transitions at the same instant: the order is only the precedence's.
+    if (i > 0 && ordered[i - 1]!.at === e.at && startsTask(ordered[i - 1]!) !== startsTask(e)) count("unexplained");
+    if (deleted) {
+      count("unexplained");
+      continue;
+    }
+    switch (e.type) {
+      case "app.deployed":
+      case "app.rolled_back":
+        tier = e.tier ?? fallbackTier;
+        if (e.tierInferred || !e.tier) count("inferred");
+        if (tier === "container") quarantined = false;
+        set(tier === "container", Boolean(e.tierInferred || !e.tier));
+        break;
+      case "app.restored":
+        set(true);
+        break;
+      case "app.woke":
+        if (up || quarantined) count("unexplained");
+        set(true);
+        break;
+      case "app.slept":
+        if (!up) count("unexplained");
+        set(false);
+        break;
+      case "app.wake_failed":
+        if (up) count("unexplained");
+        set(false);
+        break;
+      case "app.maintenance_hold.on":
+        set(false);
+        break;
+      case "app.maintenance_hold.off":
+        if ((tier ?? fallbackTier) === "container" && !quarantined) {
+          count("inferred");
+          set(true, true);
+        }
+        break;
+      case "app.state.changed":
+        if (e.metadata["state"] === "active") {
+          if (quarantined && (tier ?? fallbackTier) === "container") set(true);
+          quarantined = false;
+        } else {
+          quarantined = true;
+          set(false);
+        }
+        break;
+      case "app.deleted":
+        deleted = true;
+        set(false);
+        break;
+    }
   }
-  if (up) ms += window.end - since;
-  return { ms, upAtEnd: up };
+  if (up) {
+    ms += window.end - since;
+    if (intervalInferred) inferredMs += window.end - since;
+  }
+  return { ms, inferredMs, upAtEnd: up, unexplained, inferred };
 }
 
 export interface AppUsage {
@@ -96,16 +231,20 @@ export interface AppUsage {
   readonly slug: string;
   readonly runtimeTier: string;
   readonly state: string;
-  /** Container apps only. */
+  /** Apps with container history only. */
   readonly container: {
     readonly awakeSeconds: number;
+    /** Of it, reconstructed from inferred events. */
+    readonly inferredSeconds: number;
     readonly vcpu: number;
     readonly memoryGb: number;
     readonly usd: number;
     /** Plus the rest of the month at the current state (running or not). */
     readonly projectedUsd: number;
-    /** Whether the events' final state agrees with the service's desired count now (false: the estimate is off). */
+    /** Whether the replay's final state agrees with the service's desired count now (current month only). */
     readonly consistent: boolean;
+    readonly unexplained: number;
+    readonly inferred: number;
   } | null;
 }
 
@@ -131,6 +270,12 @@ export interface UsageEstimate {
     readonly containerAwakeSeconds: number;
     readonly containerUsd: number;
     readonly containerProjectedUsd: number;
+    /** How much of the estimate is uncertain. */
+    readonly inferredSeconds: number;
+    readonly unexplainedEvents: number;
+    readonly inferredEvents: number;
+    /** Apps whose final state disagrees with their service now. */
+    readonly mismatches: number;
   };
   readonly notMeasured: readonly string[];
 }
@@ -140,10 +285,12 @@ function hourlyUsd(vcpu: number, memoryGb: number): number {
 }
 
 const round = (n: number, digits = 2) => Math.round(n * 10 ** digits) / 10 ** digits;
+const sum = <T>(items: readonly T[], f: (x: T) => number) => items.reduce((s, x) => s + f(x), 0);
 
 /**
  * Every app of the environment that existed in the month (deleted ones included), grouped by owner. Container apps'
  * running time is priced at their live release's task size (an estimate when the size changed during the month).
+ * Read-only: pass a read-only connection (db/read-only.ts).
  */
 export async function estimateMonthlyUsage(
   db: DbQueries,
@@ -152,7 +299,7 @@ export async function estimateMonthlyUsage(
   const window = monthWindow(options.month, options.now);
   const endIso = new Date(window.end).toISOString();
   const apps = await db.all<Record<string, unknown>>(
-    `SELECT a.id, a.slug, a.owner_user_id, a.owner_email, a.runtime_tier, a.state, a.created_at,
+    `SELECT a.id, a.slug, a.owner_user_id, a.owner_email, a.runtime_tier, a.state,
             r.manifest_json AS release_manifest, cs.app_id AS container_app_id, cs.desired_count
      FROM apps a
      LEFT JOIN releases r ON r.id = a.active_release_id
@@ -162,28 +309,58 @@ export async function estimateMonthlyUsage(
     options.envId,
     endIso,
   );
-  const types = Object.keys(AWAKE_EVENTS);
-  const events = await db.all<{ app_id: string; event_type: string; metadata_json: string; created_at: string }>(
-    `SELECT e.app_id, e.event_type, e.metadata_json, e.created_at
+  const events = await db.all<{ id: string; app_id: string; event_type: string; metadata_json: string; created_at: string }>(
+    `SELECT e.id, e.app_id, e.event_type, e.metadata_json, e.created_at
      FROM audit_events e JOIN container_services cs ON cs.app_id = e.app_id
-     WHERE e.event_type IN (${types.map(() => "?").join(", ")}) AND e.created_at < ?
-     ORDER BY e.created_at, e.id`,
-    ...types,
+     WHERE e.event_type IN (${LIFECYCLE_EVENTS.map(() => "?").join(", ")}) AND e.created_at < ?`,
+    ...LIFECYCLE_EVENTS,
     endIso,
   );
-  const transitions = new Map<string, { at: number; up: boolean }[]>();
-  for (const e of events) {
+  const parsed = events.map((e) => {
     let metadata: Record<string, unknown> = {};
     try {
       metadata = JSON.parse(e.metadata_json) as Record<string, unknown>;
     } catch {
-      // An unreadable metadata only matters for app.state.changed: treated as not active.
+      // Unreadable metadata: a deploy's tier is then looked up; a state change counts as not `active`.
     }
-    const up = awakeTransition(e.event_type, metadata);
-    if (up === null) continue;
-    const list = transitions.get(e.app_id) ?? [];
-    list.push({ at: Date.parse(e.created_at), up });
-    transitions.set(e.app_id, list);
+    return { ...e, metadata };
+  });
+  // Activations recorded before their tier was: the tier of the release they name.
+  const missing = [
+    ...new Set(
+      parsed
+        .filter((e) => (e.event_type === "app.deployed" || e.event_type === "app.rolled_back") && !e.metadata["runtime_tier"])
+        .map((e) => String(e.metadata["release_id"] ?? ""))
+        .filter(Boolean),
+    ),
+  ];
+  const releaseTiers = new Map<string, string | null>();
+  for (let i = 0; i < missing.length; i += 500) {
+    const ids = missing.slice(i, i + 500);
+    const rows = await db.all<{ id: string; runtime_tier: string | null }>(
+      `SELECT id, runtime_tier FROM releases WHERE id IN (${ids.map(() => "?").join(", ")})`,
+      ...ids,
+    );
+    for (const r of rows) releaseTiers.set(r.id, r.runtime_tier);
+  }
+  const byApp = new Map<string, LifecycleEvent[]>();
+  for (const e of parsed) {
+    const recorded = e.metadata["runtime_tier"];
+    const activation = e.event_type === "app.deployed" || e.event_type === "app.rolled_back";
+    const tier = !activation
+      ? undefined
+      : typeof recorded === "string"
+        ? recorded
+        : (releaseTiers.get(String(e.metadata["release_id"] ?? "")) ?? null);
+    const list = byApp.get(e.app_id) ?? [];
+    list.push({
+      at: Date.parse(e.created_at),
+      type: e.event_type,
+      metadata: e.metadata,
+      id: e.id,
+      ...(activation ? { tier, tierInferred: typeof recorded !== "string" } : {}),
+    });
+    byApp.set(e.app_id, list);
   }
 
   const isCurrent = window.end < window.monthEnd;
@@ -193,20 +370,24 @@ export async function estimateMonthlyUsage(
     const appId = String(a["id"]);
     let container: AppUsage["container"] = null;
     if (a["container_app_id"]) {
-      const { ms, upAtEnd } = awakeMs(transitions.get(appId) ?? [], window);
+      const replay = replayContainer(byApp.get(appId) ?? [], window, String(a["runtime_tier"]));
       const size = taskSize((a["release_manifest"] as string | null) ?? null);
       const vcpu = size.cpu / 1024;
       const memoryGb = size.memoryMiB / 1024;
       const rate = hourlyUsd(vcpu, memoryGb);
-      const usd = (ms / HOUR) * rate;
-      const runningNow = Number(a["desired_count"] ?? 0) === 1 && a["state"] !== "deleted";
+      const usd = (replay.ms / HOUR) * rate;
+      const runningNow =
+        Number(a["desired_count"] ?? 0) === 1 && a["state"] !== "deleted" && a["runtime_tier"] === "container";
       container = {
-        awakeSeconds: Math.round(ms / 1000),
+        awakeSeconds: Math.round(replay.ms / 1000),
+        inferredSeconds: Math.round(replay.inferredMs / 1000),
         vcpu,
         memoryGb,
         usd: round(usd, 4),
         projectedUsd: round(usd + (isCurrent && runningNow ? remainingHours * rate : 0), 4),
-        consistent: !isCurrent || upAtEnd === runningNow,
+        consistent: !isCurrent || replay.upAtEnd === runningNow,
+        unexplained: replay.unexplained,
+        inferred: replay.inferred,
       };
     }
     const owner = String(a["owner_user_id"]);
@@ -227,14 +408,15 @@ export async function estimateMonthlyUsage(
       ownerUserId,
       ownerEmail: email,
       apps: list,
-      containerAwakeSeconds: containers.reduce((s, c) => s + c.awakeSeconds, 0),
-      containerUsd: round(containers.reduce((s, c) => s + c.usd, 0)),
-      containerProjectedUsd: round(containers.reduce((s, c) => s + c.projectedUsd, 0)),
+      containerAwakeSeconds: sum(containers, (c) => c.awakeSeconds),
+      containerUsd: round(sum(containers, (c) => c.usd)),
+      containerProjectedUsd: round(sum(containers, (c) => c.projectedUsd)),
       serverlessApps: list.filter((x) => x.runtimeTier === "serverless").length,
       staticApps: list.filter((x) => x.runtimeTier === "static").length,
     };
   });
   out.sort((x, y) => y.containerProjectedUsd - x.containerProjectedUsd || x.ownerEmail.localeCompare(y.ownerEmail));
+  const all = out.flatMap((x) => x.apps.flatMap((app) => (app.container ? [app.container] : [])));
   return {
     month: window.month,
     from: new Date(window.start).toISOString(),
@@ -243,9 +425,13 @@ export async function estimateMonthlyUsage(
     prices: PRICES,
     accounts: out,
     totals: {
-      containerAwakeSeconds: out.reduce((s, x) => s + x.containerAwakeSeconds, 0),
-      containerUsd: round(out.reduce((s, x) => s + x.containerUsd, 0)),
-      containerProjectedUsd: round(out.reduce((s, x) => s + x.containerProjectedUsd, 0)),
+      containerAwakeSeconds: sum(out, (x) => x.containerAwakeSeconds),
+      containerUsd: round(sum(out, (x) => x.containerUsd)),
+      containerProjectedUsd: round(sum(out, (x) => x.containerProjectedUsd)),
+      inferredSeconds: sum(all, (c) => c.inferredSeconds),
+      unexplainedEvents: sum(all, (c) => c.unexplained),
+      inferredEvents: sum(all, (c) => c.inferred),
+      mismatches: all.filter((c) => !c.consistent).length,
     },
     notMeasured: NOT_MEASURED,
   };

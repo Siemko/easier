@@ -100,6 +100,39 @@ describe("cost allocation tags", () => {
     ]);
   });
 
+  test("once the caller's fence fails (its claim ran out) or its deadline aborts, no further write is sent", async () => {
+    let allowed = 2;
+    const clients = { lambda: new FakeApi(), logs: new FakeApi(), iam: new FakeApi() };
+    const result = await tagAppResourcesWith(clients, {
+      tags,
+      lambdaFunctionArn: "arn:aws:lambda:eu-west-1:1:function:f",
+      logGroupArn: "arn:aws:logs:eu-west-1:1:log-group:/easier/e/apps/app_1",
+      roleNames: ["f", "g"],
+      beforeMutation: () => {
+        if (allowed-- <= 0) throw new Error("the claim on app_1 ran out");
+      },
+    });
+    expect(result.tagged).toEqual(["arn:aws:lambda:eu-west-1:1:function:f", "arn:aws:logs:eu-west-1:1:log-group:/easier/e/apps/app_1"]);
+    expect(result.skipped).toEqual(["role/f", "role/g"]);
+    expect(result.stoppedBy).toBe("the claim on app_1 ran out");
+    expect(clients.iam.calls).toEqual([]);
+
+    const controller = new AbortController();
+    const seen: unknown[] = [];
+    const lambda = { send: async (_c: unknown, options?: { abortSignal?: AbortSignal }) => seen.push(options) };
+    const iam = new FakeApi();
+    controller.abort();
+    const aborted = await tagAppResourcesWith(
+      { lambda, iam },
+      { tags, lambdaFunctionArn: "arn:f", roleNames: ["f"], abortSignal: controller.signal },
+    );
+    expect(aborted).toMatchObject({ tagged: [], skipped: ["arn:f", "role/f"], stoppedBy: "aborted" });
+    const live = new AbortController();
+    await tagAppResourcesWith({ lambda }, { tags, lambdaFunctionArn: "arn:f", abortSignal: live.signal });
+    // The signal reaches the SDK call, so a hung request is cut at the caller's deadline.
+    expect(seen).toEqual([{ abortSignal: live.signal }]);
+  });
+
   test("values are made safe for every tagging API", () => {
     expect(costTagMap({ appId: "app_1", ownerUserId: "usr#1<x>", envId: "e" })["easier:account"]).toBe("usr_1_x_");
     expect(costTagMap({ ...tags, appId: "a".repeat(300) })["easier:app"]).toHaveLength(256);

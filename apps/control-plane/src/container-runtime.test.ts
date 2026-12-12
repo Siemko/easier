@@ -105,7 +105,7 @@ describe("ContainerRuntime", () => {
     expect(outbox.some((e) => e["type"] === "route.upsert" && e["route"].serving_token === td.token)).toBe(true);
   });
 
-  test("cost tags: new resources are created with them, existing ones get them on every op; tagging never fails one", async () => {
+  test("cost tags go inline with every create (service, revision); existing resources are the CostTagger's", async () => {
     const h = await harness();
     const costTags = { appId: h.appId, ownerUserId: (await h.alice()).id, envId: "test-env" };
     await h.deployLive();
@@ -114,23 +114,6 @@ describe("ContainerRuntime", () => {
     expect(h.ecs.createTags.get(name)).toEqual(costTags);
     const td = (await h.store.containerServices.getTaskDef(row.serving_task_def_id))!;
     expect(h.ecs.taskDefs.get(td.arn!)!.costTags).toEqual(costTags);
-    expect(h.ecs.tagged).toEqual([
-      {
-        serviceArn: `arn:aws:ecs:eu-west-1:123456789012:service/easier-test-env/${name}`,
-        accessPointId: row.access_point_id,
-        roleName: `${name}-ecs`,
-        logGroupName: `/easier/test-env/apps/${h.appId}`,
-        costTags,
-      },
-    ]);
-
-    h.ecs.tagFailures = ["role/x: AccessDenied"];
-    await h.deployLive();
-    h.ecs.tagError = new Error("socket hang up");
-    const releaseId = await h.deployLive();
-    expect(h.ecs.tagged).toHaveLength(3);
-    expect((await h.app()).active_release_id).toBe(releaseId);
-    expect((await h.service()).state).toBe("running");
   });
 
   // Canary on real ECS (December 2026): every op started its task twice or three times.
