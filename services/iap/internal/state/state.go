@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 type ACLGrant struct {
@@ -51,6 +52,27 @@ type RouteRecord struct {
 	ServingToken   string        `json:"serving_token,omitempty"`
 	Webhooks       []WebhookRule `json:"webhooks,omitempty"`
 	Crons          []CronRule    `json:"crons,omitempty"`
+	// RunningSince is when this IAP saw ContainerState become "running" (zero: not running, or running since before
+	// the IAP's first snapshot). Not part of the wire format.
+	RunningSince time.Time `json:"-"`
+}
+
+// now is the clock RunningSince is read from (tests replace it).
+var now = time.Now
+
+// withRunningSince carries RunningSince over from the app's previous record, or stamps it when the container state
+// just became "running". Without a previous record it is stamped only with stampUnknown (an event, not a snapshot:
+// a snapshot's running app may have been running for long).
+func withRunningSince(r RouteRecord, prev RouteRecord, hadPrev bool, stampUnknown bool) RouteRecord {
+	switch {
+	case r.ContainerState != "running":
+		r.RunningSince = time.Time{}
+	case hadPrev && prev.ContainerState == "running":
+		r.RunningSince = prev.RunningSince
+	case hadPrev || stampUnknown:
+		r.RunningSince = now()
+	}
+	return r
 }
 
 type ACLRecord struct {
@@ -174,8 +196,11 @@ func (s *Store) applySnapshot(snap Snapshot) SecretsInvalidator {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	prevState := s.ptr.Load()
 	next := newEmptyEnvState()
 	for _, r := range snap.Routes {
+		prev, hadPrev := prevState.RoutesByID[r.AppID]
+		r = withRunningSince(r, prev, hadPrev, false)
 		host := strings.ToLower(r.Hostname)
 		next.RoutesByHost[host] = r
 		next.RoutesByID[r.AppID] = r
@@ -243,11 +268,13 @@ func decodeEvent(eventType string, raw json.RawMessage) (decodedEvent, error) {
 			return decodedEvent{}, err
 		}
 		return decodedEvent{mutate: func(next *EnvState) {
-			if prev, ok := next.RoutesByID[payload.Route.AppID]; ok {
+			prev, ok := next.RoutesByID[payload.Route.AppID]
+			if ok {
 				delete(next.RoutesByHost, strings.ToLower(prev.Hostname))
 			}
-			next.RoutesByHost[strings.ToLower(payload.Route.Hostname)] = payload.Route
-			next.RoutesByID[payload.Route.AppID] = payload.Route
+			r := withRunningSince(payload.Route, prev, ok, true)
+			next.RoutesByHost[strings.ToLower(r.Hostname)] = r
+			next.RoutesByID[r.AppID] = r
 		}}, nil
 
 	case "route.delete":

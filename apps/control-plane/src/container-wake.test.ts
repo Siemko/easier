@@ -1318,11 +1318,20 @@ for (const engine of ["sqlite", "postgres"] as const)
       expect([row.state, row.start_fast, row.last_error]).toEqual(["running", 1, ""]);
     });
 
+    // Council round 1 (GPT): with no instance registered AWS answers InstanceNotFound, which must not read as
+    // "Cloud Map unreadable" (that would complete on ECS's health check alone).
     test("the fast path completes on Cloud Map only (not the old rollout state), within the 10-minute ceiling", async () => {
       const h = await harness();
       await asleep(h);
       h.ecs.discoveryUnlisted = true;
       await wake(h);
+      await h.rounds(4);
+      await expect(h.ecs.discoveryHealth((await h.service()).discovery_service_arn)).rejects.toMatchObject({
+        code: "InstanceNotFound",
+      });
+      expect((await h.service()).phase).toBe("starting");
+      expect(h.logs.some((l) => l.endsWith("(path fast); still waiting: Cloud Map doesn't list it yet"))).toBe(true);
+      expect(h.logs.some((l) => l.includes("Cloud Map health unavailable"))).toBe(false);
       let row = await h.service();
       for (let i = 0; i < 15 && !row.wake_retried; i++) {
         await h.rounds(1, 60_000);
@@ -1361,6 +1370,33 @@ for (const engine of ["sqlite", "postgres"] as const)
         true,
       );
       expect(h.logs.some((l) => l.includes("is HEALTHY in ECS"))).toBe(false);
+      expect(JSON.parse((await audits(h, "app.woke")).at(-1)!.metadata_json)).toMatchObject({
+        path: "fast",
+        via: "only_instance",
+        after_ecs_healthy_s: 0,
+      });
+    });
+
+    test("CloudMapOnlyInstance=disabled (independent of WakeFastPath): a fast wake waits for Cloud Map's HEALTHY", async () => {
+      const h = await harness({ cloudMapOnlyInstance: false });
+      await asleep(h);
+      h.ecs.discoveryLag = 3;
+      const created = h.ecs.deploymentsCreated;
+      await wake(h);
+      const logged = h.logs.length;
+      const row = await h.settle();
+      expect([row.state, row.start_fast, h.ecs.deploymentsCreated - created]).toEqual(["running", 1, 0]);
+      const logs = h.logs.slice(logged);
+      expect(
+        logs.filter((l) =>
+          l.endsWith("(path fast); still waiting: it is Cloud Map's only instance, UNHEALTHY (CloudMapOnlyInstance disabled: waiting for HEALTHY)"),
+        ),
+      ).toHaveLength(1);
+      expect(JSON.parse((await audits(h, "app.woke")).at(-1)!.metadata_json)).toMatchObject({
+        path: "fast",
+        via: "cloud_map_healthy",
+        after_ecs_healthy_s: 15,
+      });
     });
 
     test("with another instance in Cloud Map, the fast path waits for Cloud Map's HEALTHY and logs the split once", async () => {
@@ -1390,5 +1426,20 @@ for (const engine of ["sqlite", "postgres"] as const)
       await wake(h);
       expect((await h.settle()).state).toBe("running");
       expect(h.logs.some((l) => l.includes("(healthy in ECS; Cloud Map unreadable)"))).toBe(true);
+      expect(JSON.parse((await audits(h, "app.woke")).at(-1)!.metadata_json)).toMatchObject({
+        via: "ecs_health_cloud_map_unreadable",
+      });
+    });
+
+    test("a forced wake records how it completed: deployment_completed", async () => {
+      const h = await harness({ wakeFastPath: false });
+      await asleep(h);
+      await wake(h);
+      expect((await h.settle()).state).toBe("running");
+      expect(JSON.parse((await audits(h, "app.woke")).at(-1)!.metadata_json)).toMatchObject({
+        path: "forced",
+        via: "deployment_completed",
+        after_ecs_healthy_s: 0,
+      });
     });
   });

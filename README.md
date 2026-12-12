@@ -824,6 +824,30 @@ run the same way as `hold` above. Each wake is audited (`app.wake.requested`).
 **Wake fast path kill switch.** `--set WakeFastPath=disabled` (same command, with `--use-previous-template` once the
 live template has the parameter) makes every wake force a new deployment again (`EASIER_WAKE_FAST_PATH=0`).
 
+**Cloud Map only-instance kill switch.** `--set CloudMapOnlyInstance=disabled` (same command and conditions; default
+`enabled`, which a CI deploy introducing the parameter takes) makes every start wait for Cloud Map's HEALTHY again,
+~40–55 s after ECS's (`EASIER_CLOUDMAP_ONLY_INSTANCE=0`), instead of completing once the task is Cloud Map's only
+instance. Independent of `WakeFastPath`. Use it when the symptom below shows. `app.woke` records how each wake
+completed (`via`: `only_instance`, `cloud_map_healthy`, `deployment_completed`, `ecs_health_cloud_map_unreadable`;
+`after_ecs_healthy_s`).
+- **Symptom**: right after a wake the app answers with the IAP's "<app> is restarting" page, and the IAP's log group
+  has `[iap] container dial to <app> (<host>) failed N s after the route became running; served the restarting page`.
+- **Cloud Map DNS check** (from inside the VPC, as a one-off task like `hold` above): resolves the app's name every 2 s
+  for 3 minutes. Start it, wake the app once the task runs, and meanwhile poll `aws servicediscovery
+  get-instances-health-status --service-id <the app's Cloud Map service id>`. While the new task's instance is still
+  UNHEALTHY (or Cloud Map answers `InstanceNotFound` before it registers), the name should already answer the task's
+  IP once it is registered; ENOTFOUND/ENODATA after registration means the rule is wrong for this environment.
+
+```bash
+dnscheck() {  # dnscheck <app short id, e.g. 82da5d>
+  local script="const d=require('node:dns').promises;for(let i=0;i<90;i++){const t=new Date().toISOString();await d.resolve4('app-$1.easier-hosted-dev.internal').then(a=>console.log(t,a.join()),e=>console.log(t,e.code));await Bun.sleep(2000)}"
+  aws ecs run-task --profile private --region eu-west-1 --cluster easier-hosted-dev --launch-type FARGATE \
+    --task-definition easier-hosted-dev-cp \
+    --network-configuration "awsvpcConfiguration={subnets=[subnet-0a6971c6e8d872095],securityGroups=[<CpTaskSecurityGroup id>],assignPublicIp=ENABLED}" \
+    --overrides "$(jq -nc --arg s "$script" '{containerOverrides:[{name:"control-plane",command:["bun","-e",$s]}]}')"
+}  # output: the control plane's log group, stream cp/control-plane/<task id>
+```
+
 **Ghost IAP member** (sleep, shadow mode or later). Apps stay `sleep_blocked_by=stale_report`, and the control plane
 logs `IAP <task id>: silent, and ECS lookup failed (…AccessDenied…); kept` for an IAP task that is gone. ECS forgets
 stopped tasks after about an hour, and `DescribeTasks` on a forgotten task is denied by the tag condition instead of

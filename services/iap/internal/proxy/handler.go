@@ -72,6 +72,11 @@ type Server struct {
 	containers         *containerPools
 	// Asks the control plane to wake sleeping container apps (nil without a control plane).
 	waker *waker
+	// Container dials failing soon after a route became running, logged once per transition.
+	earlyDials earlyDials
+	// The clock and logger of those lines (tests replace them).
+	now  func() time.Time
+	logf func(format string, args ...any)
 }
 
 // NewServer builds the IAP handler. An empty CronSecret or ConnectorSecret
@@ -95,6 +100,8 @@ func NewServer(cfg Config, store *state.Store, keyring *iapcrypto.Keyring) *Serv
 		runtime:            iapruntime.NewManager(cfg.StorageDir, cfg.S3Bucket, cfg.S3Client),
 		connectorTransport: newConnectorTransport(cfg.AllowPrivateProxy),
 		containers:         newContainerPools(),
+		now:                time.Now,
+		logf:               log.Printf,
 	}
 	if cfg.ControlPlaneURL != "" && cfg.ControlPlaneURL != "none" {
 		srv.waker = newWaker(cfg.ControlPlaneURL, cfg.EnvID, cfg.DataPlaneToken)

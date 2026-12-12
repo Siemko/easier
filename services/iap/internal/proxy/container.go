@@ -193,6 +193,7 @@ func (s *Server) dispatchContainer(w http.ResponseWriter, r *http.Request, route
 				http.Error(w, "app is updating, try again", http.StatusServiceUnavailable)
 			case isDialError(err):
 				// Typically ECS replacing a crashed task; the control plane sets the real state on its next pass.
+				s.noteEarlyDialFailure(route, err)
 				restartingPage(w, route)
 			default:
 				// The request may have reached the app: never replayed.
@@ -203,6 +204,41 @@ func (s *Server) dispatchContainer(w http.ResponseWriter, r *http.Request, route
 		},
 	}
 	rp.ServeHTTP(w, r)
+}
+
+// earlyDialWindow: a dial failing this soon after the route became running points at the control plane marking the app
+// running before the IAP could reach its task (e.g. Cloud Map's DNS not answering the new task yet).
+const earlyDialWindow = 120 * time.Second
+
+// earlyDials remembers, by app, the RunningSince of the last early dial failure logged: one line per running
+// transition.
+type earlyDials struct {
+	mu     sync.Mutex
+	logged map[string]time.Time
+}
+
+// noteEarlyDialFailure logs, once per app and route transition to running, a dial that failed (after the retry)
+// within earlyDialWindow of the route becoming running.
+func (s *Server) noteEarlyDialFailure(route state.RouteRecord, err error) {
+	if route.RunningSince.IsZero() {
+		return
+	}
+	after := s.now().Sub(route.RunningSince)
+	if after < 0 || after > earlyDialWindow {
+		return
+	}
+	s.earlyDials.mu.Lock()
+	if s.earlyDials.logged == nil {
+		s.earlyDials.logged = map[string]time.Time{}
+	}
+	if s.earlyDials.logged[route.AppID].Equal(route.RunningSince) {
+		s.earlyDials.mu.Unlock()
+		return
+	}
+	s.earlyDials.logged[route.AppID] = route.RunningSince
+	s.earlyDials.mu.Unlock()
+	s.logf("[iap] container dial to %s (%s) failed %d s after the route became running; served the restarting page: %v",
+		route.AppID, route.ContainerHost, int(after.Round(time.Second)/time.Second), err)
 }
 
 func restartingPage(w http.ResponseWriter, route state.RouteRecord) {

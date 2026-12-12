@@ -3,6 +3,7 @@ package state
 import (
 	"encoding/json"
 	"testing"
+	"time"
 )
 
 func mustApply(t *testing.T, s *Store, eventType, payload string) {
@@ -120,5 +121,57 @@ func TestContainerRouteFields(t *testing.T) {
 	r, ok := s.RouteForHost("c.example.com")
 	if !ok || r.ContainerHost != "app-abc.easier-hosted-dev.internal:8088" || r.ContainerState != "running" || r.ServingToken != "tok" {
 		t.Fatalf("route %+v ok=%v", r, ok)
+	}
+}
+
+func TestRunningSince(t *testing.T) {
+	clock := time.Date(2026, 12, 11, 12, 37, 26, 0, time.UTC)
+	now = func() time.Time { return clock }
+	t.Cleanup(func() { now = time.Now })
+	upsert := func(s *Store, containerState, token string) RouteRecord {
+		t.Helper()
+		mustApply(t, s, "route.upsert", `{"route": {"app_id": "app_c", "hostname": "c.example.com",
+			"runtime_tier": "container", "container_state": "`+containerState+`", "serving_token": "`+token+`"}}`)
+		r, _ := s.RouteForHost("c.example.com")
+		return r
+	}
+	snapshot := func(s *Store, containerState string) RouteRecord {
+		t.Helper()
+		s.ApplySnapshot(Snapshot{Routes: []RouteRecord{{AppID: "app_c", Hostname: "c.example.com",
+			RuntimeTier: "container", ContainerState: containerState}}})
+		r, _ := s.RouteForHost("c.example.com")
+		return r
+	}
+
+	s := NewStore()
+	// Running since before the IAP's first snapshot: unknown.
+	if r := snapshot(s, "running"); !r.RunningSince.IsZero() {
+		t.Fatalf("first snapshot: RunningSince = %v", r.RunningSince)
+	}
+	if r := upsert(s, "asleep", ""); !r.RunningSince.IsZero() {
+		t.Fatalf("asleep: RunningSince = %v", r.RunningSince)
+	}
+	woke := clock
+	if r := upsert(s, "running", "tok1"); !r.RunningSince.Equal(woke) {
+		t.Fatalf("woke: RunningSince = %v, want %v", r.RunningSince, woke)
+	}
+	clock = clock.Add(time.Minute)
+	// Still running (another token, an app.state event, a snapshot after a reconnect): unchanged.
+	if r := upsert(s, "running", "tok2"); !r.RunningSince.Equal(woke) {
+		t.Fatalf("still running: RunningSince = %v, want %v", r.RunningSince, woke)
+	}
+	mustApply(t, s, "app.state", `{"app_id": "app_c", "state": "active"}`)
+	if r := snapshot(s, "running"); !r.RunningSince.Equal(woke) {
+		t.Fatalf("snapshot while running: RunningSince = %v, want %v", r.RunningSince, woke)
+	}
+	// Became running while the stream was down: stamped when the snapshot arrives.
+	snapshot(s, "waking")
+	if r := snapshot(s, "running"); !r.RunningSince.Equal(clock) {
+		t.Fatalf("snapshot after waking: RunningSince = %v, want %v", r.RunningSince, clock)
+	}
+	// A route first seen in an event, running: it just became routable.
+	s2 := NewStore()
+	if r := upsert(s2, "running", "tok1"); !r.RunningSince.Equal(clock) {
+		t.Fatalf("new route: RunningSince = %v, want %v", r.RunningSince, clock)
 	}
 }

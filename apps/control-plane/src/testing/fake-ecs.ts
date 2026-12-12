@@ -147,7 +147,7 @@ export class FakeEcs implements ContainerAws {
   discoveryReads = 0;
   /** Other instances registered in Cloud Map (e.g. a stale registration), by instance id: their health. */
   readonly discoveryInstances = new Map<string, string>();
-  /** Cloud Map doesn't list the tasks yet (ECS's registration not done). */
+  /** Cloud Map doesn't list the tasks yet (ECS's registration not done; with no other instance: InstanceNotFound). */
   discoveryUnlisted = false;
   private seq = 0;
   private lastTime = 0;
@@ -387,6 +387,14 @@ export class FakeEcs implements ContainerAws {
         health[t.taskArn.split("/").pop()!] =
           t.healthStatus === "HEALTHY" && t.healthyRounds > this.discoveryLag ? "HEALTHY" : "UNHEALTHY";
       }
+    }
+    // As AWS answers (seen live, December 2026) when the service has no instance registered.
+    if (Object.keys(health).length === 0) {
+      throw new AwsRequestError(
+        `InstanceNotFound: Instance(s) not found for service '${discoveryServiceArn}' when trying to retreive: All instances`,
+        400,
+        "InstanceNotFound",
+      );
     }
     return health;
   }
@@ -712,6 +720,8 @@ export interface HarnessOptions {
   readonly beforeSleepWrites?: () => Promise<void>;
   /** ContainerRuntimeSettings.wakeFastPath. */
   readonly wakeFastPath?: boolean;
+  /** ContainerRuntimeSettings.cloudMapOnlyInstance. */
+  readonly cloudMapOnlyInstance?: boolean;
   readonly cleanups: Array<() => void>;
 }
 
@@ -747,6 +757,7 @@ export async function containerHarness(options: HarnessOptions) {
     sleepAllowlist: options.sleepAllowlist ?? "*",
     accountId: "123456789012",
     wakeFastPath: options.wakeFastPath,
+    cloudMapOnlyInstance: options.cloudMapOnlyInstance,
   };
   /** The runtime's info log (phase transitions, ECS writes). */
   const logs: string[] = [];

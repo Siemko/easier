@@ -717,20 +717,51 @@ Route 53 answers only the healthy ones, **but all of them when none is healthy**
 record (the stopped task's was deleted at its deregistration), so the task's address is answered from its registration
 on. Cloud Map's HEALTHY matters only next to another registered instance (Route 53 would answer just the healthy one).
 
+**The evidence for that DNS behaviour** is the live configuration, AWS's documentation and one observation, not a
+dedicated experiment:
+- live configuration (verified in the council round): a private DNS namespace; the app's service with a MULTIVALUE A
+  record, TTL 10, and `HealthCheckCustomConfig`; CloudTrail shows ECS's Route 53 `UPSERT` of each task's record, with
+  its health check, at registration;
+- AWS documentation: Route 53's multivalue answer routing and the ECS developer guide's "Service discovery
+  considerations" both say "When all records are unhealthy, Route 53 responds to DNS queries with up to eight
+  unhealthy records"; the latter also that tasks are registered UNHEALTHY until their container health checks pass;
+- one observation: the forced wake above, served through the IAP while its only instance was UNHEALTHY.
+
+The runbook check (README, "Cloud Map DNS check") resolves the name from a task in the VPC during a wake; the symptom of
+it being wrong is the IAP's restarting page right after a wake, with its log line (below).
+
 So completion (both paths, whenever Cloud Map is consulted) needs the task RUNNING and HEALTHY in ECS, and in Cloud
 Map's `GetInstancesHealthStatus` (which lists every registered instance):
-- HEALTHY: done ("healthy in Cloud Map");
+- HEALTHY: done ("healthy in Cloud Map", `via: cloud_map_healthy`);
 - listed, any other status, and the service's only instance: done ("Cloud Map's only instance, UNHEALTHY: its DNS
-  answers it");
-- not listed yet, or other instances listed: wait for Cloud Map's HEALTHY.
+  answers it", `via: only_instance`);
+- not listed yet, or other instances listed: wait for Cloud Map's HEALTHY. With no instance at all, AWS answers
+  `InstanceNotFound` (seen live on the smoke service); that is "not listed yet", not an unreadable health: it neither
+  completes the fast path on ECS's health check nor counts as a failed read.
+
+**Kill switch**: stack parameter `CloudMapOnlyInstance=disabled` (`EASIER_CLOUDMAP_ONLY_INSTANCE=0`; default
+`enabled`, so a CI deploy introducing the parameter takes the default), a parameter-only update independent of
+`WakeFastPath`: only Cloud Map's HEALTHY completes a start again.
 
 ECS registers the task 13–20 s before its health check passes (canary), so the record exists by then; should the
 IAP's first dial still miss, it retries once and serves the 5-second restarting page. Expected: a fast wake completes
-~40–50 s earlier (~50–60 s from the scale-up), a forced start not yet COMPLETED likewise. While the task is HEALTHY in
-ECS but completion still waits, the CP logs once per start `task X is HEALTHY in ECS N s into the start (path
-fast|forced); still waiting: <reason>`, and the completion line then adds `M s after ECS reported it HEALTHY`.
-The IAP is unchanged. The ~12 s from "running" to the client's first 200 (both paths) is the route reaching the IAP
-plus the client's retry cadence.
+~40–50 s earlier (~50–60 s from the scale-up), a forced start not yet COMPLETED likewise.
+
+**Observability** (a canary reads without CloudTrail):
+- the CP logs once per start, while the task is HEALTHY in ECS but completion still waits, `task X is HEALTHY in ECS N
+  s into the start (path fast|forced); still waiting: <reason>`; the completion line then adds `M s after ECS reported
+  it HEALTHY`. A start that ends otherwise (fails, is abandoned, hits the ceiling, goes back through stopping) drops
+  its wait;
+- `app.woke` records `via` (`only_instance`, `cloud_map_healthy`, `deployment_completed`,
+  `ecs_health_cloud_map_unreadable`) and `after_ecs_healthy_s` (from the first pass that saw the task HEALTHY in ECS
+  to completion; 0 when that pass completed);
+- the IAP logs once per app and transition to `running`, when a dial (after its retry) fails within 120 s of the route
+  becoming running: `[iap] container dial to <app> (<host>) failed N s after the route became running; served the
+  restarting page: <error>`. The transition time is when that IAP saw it (an event, or a snapshot after a reconnect);
+  a route already running at the IAP's first snapshot has none.
+
+The ~12 s from "running" to the client's first 200 (both paths) is the route reaching the IAP plus the client's retry
+cadence.
 
 **Follow-ups**, only if the canary shows they dominate:
 - SOCI lazy loading and slimmer images (attack the pull);

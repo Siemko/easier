@@ -121,6 +121,15 @@ Parameters:
       With ContainerRuntime=ecs: "enabled" lets a wake right after a sleep scale the app's existing ECS deployment
       0 -> 1 (one call, no new deployment). "disabled" is the kill switch: every wake forces a new deployment (the
       two-step start). A parameter-only update (cfn-update --use-previous-template --set WakeFastPath=disabled).
+  CloudMapOnlyInstance:
+    Type: String
+    Default: enabled
+    AllowedValues: ["enabled", "disabled"]
+    Description: >-
+      With ContainerRuntime=ecs: "enabled" completes an app's start once its task is HEALTHY in ECS and Cloud Map's
+      only registered instance (Route 53 answers the name's only record even before Cloud Map calls it HEALTHY).
+      "disabled" is the kill switch: a start waits for Cloud Map's HEALTHY (~40-55 s later). Independent of
+      WakeFastPath. A parameter-only update (cfn-update --use-previous-template --set CloudMapOnlyInstance=disabled).
   AppComputeSecurityGroupId:
     Type: String
     Default: ""
@@ -181,6 +190,7 @@ Conditions:
   EnableLambdaRuntime: !Equals [!Ref DynamicRuntime, "lambda"]
   EnableContainerRuntime: !Equals [!Ref ContainerRuntime, "ecs"]
   WakeFastPathDisabled: !Equals [!Ref WakeFastPath, "disabled"]
+  CloudMapOnlyInstanceDisabled: !Equals [!Ref CloudMapOnlyInstance, "disabled"]
   HasRuntimeShimVersion: !Not [!Equals [!Ref RuntimeShimVersion, ""]]
   HasTaskSecrets: !Or [!Condition HasSmokeToken, !Condition EnableLambdaRuntime]
   HasLegacyDataPlaneToken: !Not [!Equals [!Ref DataPlaneToken, ""]]
@@ -545,6 +555,11 @@ Resources:
               - EnableContainerRuntime
               - Name: EASIER_WAKE_FAST_PATH
                 Value: !If [WakeFastPathDisabled, "0", "1"]
+              - !Ref AWS::NoValue
+            - !If
+              - EnableContainerRuntime
+              - Name: EASIER_CLOUDMAP_ONLY_INSTANCE
+                Value: !If [CloudMapOnlyInstanceDisabled, "0", "1"]
               - !Ref AWS::NoValue
           Secrets: !If
             - HasTaskSecrets

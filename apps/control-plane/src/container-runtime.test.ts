@@ -1469,22 +1469,67 @@ describe("ContainerRuntime", () => {
     );
   });
 
-  test("a start waits while Cloud Map doesn't list its task yet", async () => {
+  // Council round 1 (GPT, seen live): with no instance registered, AWS answers GetInstancesHealthStatus with
+  // InstanceNotFound. That is "not listed yet", not an unreadable health.
+  test("a start waits while Cloud Map doesn't list its task yet (InstanceNotFound), not counting failed reads", async () => {
     const h = await harness();
     await h.deployLive();
     const name = await h.serviceName();
     h.ecs.holdRollout = true;
     h.ecs.discoveryUnlisted = true;
     await built(h);
+    const arn = (await h.service()).discovery_service_arn;
+    await expect(h.ecs.discoveryHealth(arn)).rejects.toMatchObject({ code: "InstanceNotFound" });
     const task = await untilHealthyTask(h, name);
     await h.rounds(2);
     expect((await h.service()).phase).toBe("starting");
     const id = task.taskArn.split("/").pop();
     expect(h.logs.filter((l) => l.includes(`task ${id} is HEALTHY in ECS`))).toHaveLength(1);
     expect(h.logs.some((l) => l.endsWith("still waiting: Cloud Map doesn't list it yet"))).toBe(true);
+    expect(h.logs.some((l) => l.includes("Cloud Map health unavailable"))).toBe(false);
+    // A real failure after those reads is the first in a row.
+    h.ecs.discoveryError = new AwsRequestError("ThrottlingException: Rate exceeded", 400, "ThrottlingException");
+    await h.rounds(1);
+    expect(h.logs.filter((l) => l.includes("Cloud Map health unavailable")).at(-1)).toContain("1 failed reads in a row");
+    h.ecs.discoveryError = null;
     h.ecs.discoveryUnlisted = false;
     await h.rounds(1);
     expect((await h.service()).phase).toBe("steady");
+  });
+
+  test("CloudMapOnlyInstance=disabled: a start waits for Cloud Map's HEALTHY even as its only instance", async () => {
+    const h = await harness({ cloudMapOnlyInstance: false });
+    await h.deployLive();
+    const name = await h.serviceName();
+    h.ecs.holdRollout = true;
+    h.ecs.discoveryLag = 2;
+    await built(h);
+    const { passes, logs } = await passesHealthyInEcs(h, name);
+    expect(passes).toBe(2);
+    expect((await h.service()).phase).toBe("steady");
+    expect(logs.some((l) => l.endsWith("(CloudMapOnlyInstance disabled: waiting for HEALTHY)"))).toBe(true);
+    expect(logs.some((l) => /is healthy \(healthy in Cloud Map; 10 s after ECS reported it HEALTHY\)$/.test(l))).toBe(
+      true,
+    );
+  });
+
+  // Council round 1 (Opus): a start that ends without completing leaves no wait behind.
+  test("a start past its ceiling while waiting on Cloud Map clears its wait", async () => {
+    const h = await harness();
+    await h.deployLive();
+    const name = await h.serviceName();
+    h.ecs.holdRollout = true;
+    h.ecs.discoveryUnlisted = true;
+    await built(h);
+    await untilHealthyTask(h, name);
+    const waits = (h.runtime as unknown as { healthyWaits: Map<string, unknown> }).healthyWaits;
+    expect(waits.has(h.appId)).toBe(true);
+    h.clock.now += 11 * 60_000;
+    await h.reconcile();
+    const row = await h.service();
+    expect(row.phase).not.toBe("starting");
+    expect(row.last_error).toContain("didn't become healthy within 10 minutes");
+    expect(waits.has(h.appId)).toBe(false);
   });
 
   test("without Cloud Map's health (e.g. IAM not updated yet), a start completes when ECS completes the deployment", async () => {
@@ -1882,18 +1927,37 @@ describe("ContainerRuntime", () => {
     expect(() => loadContainerRuntimeConfig({ ...withShim, EASIER_WAKE_FAST_PATH: "off" }, lambda)).toThrow(
       "EASIER_WAKE_FAST_PATH must be '1' or '0'",
     );
+    // The only-instance completion's kill switch: on unless EASIER_CLOUDMAP_ONLY_INSTANCE=0, whatever the fast path's.
+    const onlyInstance = (extra: Record<string, string>) =>
+      loadContainerRuntimeConfig({ ...withShim, ...extra }, lambda)!.cloudMapOnlyInstance;
+    expect(onlyInstance({})).toBe(true);
+    expect(onlyInstance({ EASIER_CLOUDMAP_ONLY_INSTANCE: "1" })).toBe(true);
+    expect(onlyInstance({ EASIER_CLOUDMAP_ONLY_INSTANCE: "0" })).toBe(false);
+    expect(onlyInstance({ EASIER_WAKE_FAST_PATH: "0" })).toBe(true);
+    expect(loadContainerRuntimeConfig({ ...withShim, EASIER_CLOUDMAP_ONLY_INSTANCE: "0" }, lambda)!.wakeFastPath).toBe(
+      true,
+    );
+    expect(() => onlyInstance({ EASIER_CLOUDMAP_ONLY_INSTANCE: "no" })).toThrow(
+      "EASIER_CLOUDMAP_ONLY_INSTANCE must be '1' or '0'",
+    );
   });
 
-  test("the control-plane stack's WakeFastPath parameter sets EASIER_WAKE_FAST_PATH (disabled → 0)", async () => {
+  test("the control-plane stack's kill-switch parameters set EASIER_WAKE_FAST_PATH and EASIER_CLOUDMAP_ONLY_INSTANCE", async () => {
     const template = await Bun.file(
       new URL("../../../infra/control-plane/easier-control-plane.yaml", import.meta.url),
     ).text();
-    expect(template).toContain(
-      '  WakeFastPath:\n    Type: String\n    Default: enabled\n    AllowedValues: ["enabled", "disabled"]\n',
-    );
-    expect(template).toContain('  WakeFastPathDisabled: !Equals [!Ref WakeFastPath, "disabled"]\n');
-    expect(template).toContain(
-      '              - Name: EASIER_WAKE_FAST_PATH\n                Value: !If [WakeFastPathDisabled, "0", "1"]\n',
-    );
+    for (const [param, env] of [
+      ["WakeFastPath", "EASIER_WAKE_FAST_PATH"],
+      ["CloudMapOnlyInstance", "EASIER_CLOUDMAP_ONLY_INSTANCE"],
+    ]) {
+      // Default enabled: a CI change set that introduces the parameter leaves it out, so the default applies.
+      expect(template).toContain(
+        `  ${param}:\n    Type: String\n    Default: enabled\n    AllowedValues: ["enabled", "disabled"]\n`,
+      );
+      expect(template).toContain(`  ${param}Disabled: !Equals [!Ref ${param}, "disabled"]\n`);
+      expect(template).toContain(
+        `              - Name: ${env}\n                Value: !If [${param}Disabled, "0", "1"]\n`,
+      );
+    }
   });
 });
