@@ -288,7 +288,8 @@ func decodeEvent(eventType string, raw json.RawMessage) (decodedEvent, error) {
 			if ok && version > 0 && version < prev.RouteVersion {
 				return
 			}
-			if tomb, dead := next.Tombstones[payload.Route.AppID]; !ok && dead && version > 0 && version < tomb {
+			// A restore is strictly newer than its delete: an upsert at the tombstone's version or older is stale.
+			if tomb, dead := next.Tombstones[payload.Route.AppID]; !ok && dead && version > 0 && version <= tomb {
 				return
 			}
 			delete(next.Tombstones, payload.Route.AppID)
@@ -311,14 +312,17 @@ func decodeEvent(eventType string, raw json.RawMessage) (decodedEvent, error) {
 		return decodedEvent{mutate: func(next *EnvState) {
 			version := payload.RouteVersion
 			if prev, ok := next.RoutesByID[payload.AppID]; ok {
-				if prev.RouteVersion > version {
-					version = prev.RouteVersion
+				// A delete older than the live route (it was restored since): stale.
+				if version > 0 && version < prev.RouteVersion {
+					return
 				}
+				version = max(version, prev.RouteVersion)
 				delete(next.RoutesByHost, strings.ToLower(prev.Hostname))
 				delete(next.RoutesByID, payload.AppID)
 				delete(next.ACLsByApp, payload.AppID)
 			}
-			if version > 0 {
+			// Monotonic: a late, older delete never lowers a tombstone.
+			if version = max(version, next.Tombstones[payload.AppID]); version > 0 {
 				next.Tombstones[payload.AppID] = version
 			}
 		}, invalidate: func(inv SecretsInvalidator) {

@@ -2,6 +2,7 @@ package state
 
 import (
 	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 )
@@ -252,4 +253,57 @@ func TestStaleUpsertOfDeletedAppIsDropped(t *testing.T) {
 	if _, ok := s.RouteForHost("new.easierapps.online"); !ok {
 		t.Fatal("a new app's upsert must apply")
 	}
+}
+
+// Deletes and restores arriving out of order: versions decide, never arrival order.
+func TestDeleteAndRestoreOrdering(t *testing.T) {
+	route := func(v int) string {
+		return fmt.Sprintf(`{"type":"route.upsert","route":{"app_id":"app_1","slug":"one","hostname":"one.easierapps.online","route_version":%d,"state":"active"}}`, v)
+	}
+	del := func(v int) string {
+		return fmt.Sprintf(`{"type":"route.delete","app_id":"app_1","route_version":%d}`, v)
+	}
+	live := func(s *Store) bool { _, ok := s.RouteForHost("one.easierapps.online"); return ok }
+
+	t.Run("a delayed delete doesn't remove the newer restored route", func(t *testing.T) {
+		s := NewStore()
+		mustApply(t, s, "snapshot", `{"env_id":"e","routes":[],"acls":[],"revoked_users":{}}`)
+		mustApply(t, s, "route.upsert", route(4))
+		mustApply(t, s, "route.upsert", route(6))
+		mustApply(t, s, "route.delete", del(5))
+		if !live(s) {
+			t.Fatal("a delete older than the live route removed it")
+		}
+	})
+
+	t.Run("a late, older delete never lowers the tombstone", func(t *testing.T) {
+		s := NewStore()
+		mustApply(t, s, "snapshot", `{"env_id":"e","routes":[],"acls":[],"revoked_users":{},"deleted_routes":{"app_1":5}}`)
+		mustApply(t, s, "route.delete", del(3))
+		if got := s.Load().Tombstones["app_1"]; got != 5 {
+			t.Fatalf("tombstone lowered to %d", got)
+		}
+		mustApply(t, s, "route.upsert", route(4))
+		if live(s) {
+			t.Fatal("an upsert older than the tombstone revived the app")
+		}
+	})
+
+	t.Run("an upsert at the tombstone's version is dropped; a newer restore applies", func(t *testing.T) {
+		s := NewStore()
+		mustApply(t, s, "snapshot", `{"env_id":"e","routes":[],"acls":[],"revoked_users":{},"deleted_routes":{"app_1":5}}`)
+		mustApply(t, s, "route.upsert", route(5))
+		if live(s) {
+			t.Fatal("an upsert at the tombstone's version revived the app")
+		}
+		mustApply(t, s, "route.upsert", route(6))
+		if !live(s) {
+			t.Fatal("the restore (newer than the delete) must apply")
+		}
+		// The delete that matches the live route's version applies.
+		mustApply(t, s, "route.delete", del(7))
+		if live(s) {
+			t.Fatal("a delete newer than the route must remove it")
+		}
+	})
 }

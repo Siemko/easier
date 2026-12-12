@@ -99,7 +99,9 @@ export async function appDomainOfApps(q: DbQueries, envIds: readonly string[]): 
  * What moving `envIds`' apps (one environment; plus `local` for a default environment whose database still has to
  * adopt them) to `to` changes. Slugs stay as they are: an existing slug that isn't a valid DNS label (made by an
  * older release, e.g. ending with a hyphen) or too long under `to` is a problem, or, with `renameInvalid`, gets a
- * deterministic new slug. A hostname another app holds is a problem. Reads only.
+ * deterministic new slug: the slug cleaned up, else with the app's short id, else that with `-2` … `-9`, the first
+ * whose slug and hostname no other app has or is planned to get (none free: a problem). A hostname another app holds
+ * is a problem. Reads only.
  */
 export async function planAppDomainMove(
   q: DbQueries,
@@ -119,9 +121,16 @@ export async function planAppDomainMove(
   );
   const apps: RehostedApp[] = [];
   const problems: AppDomainProblem[] = [];
+  // Slugs and hostnames this plan gives apps so far: no two apps may get the same one.
   const chosen = new Set<string>();
-  const slugTaken = async (slug: string, id: string) =>
-    chosen.has(slug) || (await q.get("SELECT 1 AS x FROM apps WHERE slug = ? AND id != ?", slug, id)) !== null;
+  const plannedHosts = new Set<string>();
+  const slugFree = async (slug: string, id: string) =>
+    !chosen.has(slug) &&
+    !plannedHosts.has(`${slug}.${to}`) &&
+    isValidSlugLabel(slug) &&
+    isValidHostname(`${slug}.${to}`) &&
+    (await q.get("SELECT 1 AS x FROM apps WHERE (slug = ? OR hostname = ?) AND id != ?", slug, `${slug}.${to}`, id)) ===
+      null;
   for (const row of rows) {
     let slug = row.slug;
     let newSlug: string | undefined;
@@ -137,15 +146,35 @@ export async function planAppDomainMove(
         .replace(/^-+/, "")
         .slice(0, MAX_SLUG_LENGTH)
         .replace(/-+$/, "");
-      newSlug = base && !(await slugTaken(base, row.id)) ? base : "";
+      const withId = (suffix: string) => {
+        const prefix = base.slice(0, MAX_SLUG_LENGTH - suffix.length - 1).replace(/-+$/, "");
+        return prefix ? `${prefix}-${suffix}` : `app-${suffix}`;
+      };
+      const candidates = [base, withId(row.short_id), ...[2, 3, 4, 5, 6, 7, 8, 9].map((n) => withId(`${row.short_id}-${n}`))];
+      newSlug = undefined;
+      for (const candidate of candidates) {
+        if (candidate && (await slugFree(candidate, row.id))) {
+          newSlug = candidate;
+          break;
+        }
+      }
       if (!newSlug) {
-        const prefix = base.slice(0, MAX_SLUG_LENGTH - row.short_id.length - 1).replace(/-+$/, "");
-        newSlug = prefix ? `${prefix}-${row.short_id}` : `app-${row.short_id}`;
+        problems.push({
+          id: row.id,
+          slug,
+          problem: `${why}, and no new slug is free (tried ${candidates.filter(Boolean).join(", ")}); rename it first`,
+        });
+        continue;
       }
       slug = newSlug;
     }
-    chosen.add(slug);
     const target = `${slug}.${to}`;
+    if (chosen.has(slug) || plannedHosts.has(target)) {
+      problems.push({ id: row.id, slug: row.slug, problem: `${target} is planned for another app of this move` });
+      continue;
+    }
+    chosen.add(slug);
+    plannedHosts.add(target);
     if (row.hostname === target) continue;
     const taken = await q.get<{ id: string; env_id: string }>(
       "SELECT id, env_id FROM apps WHERE hostname = ? AND id != ?",
@@ -554,8 +583,10 @@ export class Apps {
     // A new route version: IAPs keep it as the deleted route's tombstone and drop older upserts of the app.
     await q.run(
       `UPDATE apps SET state = 'deleted', acl_epoch = acl_epoch + 1,
-         route_version = route_version + CASE WHEN state = 'deleted' THEN 0 ELSE 1 END
+         route_version = route_version + CASE WHEN state = 'deleted' THEN 0 ELSE 1 END,
+         deleted_at = CASE WHEN state = 'deleted' THEN deleted_at ELSE ? END
        WHERE id = ?`,
+      Date.now(),
       appId,
     );
     await this.audit.record(appId, actor.email, actorType, "app.deleted", `Deleted app ${app.slug}`, {}, q);

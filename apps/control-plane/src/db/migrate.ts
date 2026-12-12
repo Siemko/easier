@@ -532,6 +532,8 @@ export async function migrate(db: DbAdapter, options: { readonly defaultEnvId: s
     );
   `);
   await ensureColumn(db, "apps", "route_version", "BIGINT NOT NULL DEFAULT 1");
+  // When the app was deleted (ms; 0: before this was recorded): snapshots carry tombstones of recent deletes only.
+  await ensureColumn(db, "apps", "deleted_at", "BIGINT NOT NULL DEFAULT 0");
 
   // Cost allocation tags on apps' existing AWS resources (cost-tagger.ts): what was last tagged (tags and targets),
   // the retry backoff after a failure, and which control-plane task holds the app until when.

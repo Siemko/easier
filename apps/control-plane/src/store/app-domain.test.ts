@@ -9,6 +9,7 @@ import { appDomainReadOnly, applyAppDomain, parseAppDomainArgs, type AppDomainAr
 import { createControlPlaneHandler } from "../server.ts";
 import { IapSseHub } from "../sse.ts";
 import { appHostname, isValidAppDomain, MAX_APP_DOMAIN_LENGTH } from "./apps.ts";
+import { TOMBSTONE_TTL_MS } from "./dataplane.ts";
 import { ControlPlaneStore } from "./index.ts";
 import { slugify } from "./records.ts";
 
@@ -375,6 +376,40 @@ describe("moving an environment to another app domain", () => {
     });
   });
 
+  test("--rename-invalid never gives two apps one slug or hostname; with none free it's a problem, not a failed apply", async () => {
+    const store = await sqliteTasks()(OLD);
+    const alice = await store.users.upsert("alice@acme.com");
+    const legacyApp = async (name: string) => {
+      const { app } = await store.apps.createOrGet(alice, name);
+      await store.db.run("UPDATE apps SET slug = ?, hostname = ? WHERE id = ?", `${name}-`, `${name}-.${OLD}`, app.id);
+      return app;
+    };
+    // `dup-` would become `dup` (taken), then `dup-<short id>`: taken by an app that keeps its (valid) slug.
+    const dup = await legacyApp("dup");
+    await store.apps.createOrGet(alice, "dup");
+    await store.apps.createOrGet(alice, `dup-${dup.short_id}`);
+    const dryRun = await command(store, { to: NEW, renameInvalid: true });
+    expect(dryRun.message).toContain(`(renamed to dup-${dup.short_id}-2)`);
+    expect(dryRun.message).toContain("no problems");
+    const applied = await command(store, { to: NEW, renameInvalid: true, apply: true });
+    expect(applied.ok).toBe(true);
+    const rows = await hostnames(store);
+    expect(new Set(rows.map((r) => r.split(" ")[1])).size).toBe(rows.length);
+    expect(rows).toContain(`dup-${dup.short_id}-2 dup-${dup.short_id}-2.${NEW}`);
+    expect(rows).toContain(`dup-${dup.short_id} dup-${dup.short_id}.${NEW}`);
+
+    // Every candidate taken: listed as a problem in the dry run; --apply refuses, changing nothing.
+    const full = await legacyApp("full");
+    for (const name of ["full", `full-${full.short_id}`, ...[2, 3, 4, 5, 6, 7, 8, 9].map((n) => `full-${full.short_id}-${n}`)]) {
+      await store.apps.createOrGet(alice, name);
+    }
+    const stuck = await command(store, { to: OLD, renameInvalid: true });
+    expect(stuck.message).toContain(`${full.id} (slug 'full-'): 'full-' isn't a valid DNS label, and no new slug is free`);
+    const before = await hostnames(store);
+    expect((await command(store, { to: OLD, renameInvalid: true, apply: true })).ok).toBe(false);
+    expect(await hostnames(store)).toEqual(before);
+  });
+
   test("deleting and restoring an app are new route versions (the IAPs' tombstones)", async () => {
     const store = await sqliteTasks()(NEW);
     const alice = await store.users.upsert("alice@acme.com");
@@ -387,6 +422,20 @@ describe("moving an environment to another app domain", () => {
     expect(restored.route_version).toBe(deleted.route_version + 1);
     expect((await store.apps.setState(app.id, "quarantined")).route_version).toBe(restored.route_version);
     expect((await store.dataplane.snapshot(ENV)).deleted_routes).toEqual({});
+
+    // Tombstones are bounded: apps deleted more than TOMBSTONE_TTL_MS ago (or before deletes were timed) drop out.
+    await store.apps.delete(app.id, alice);
+    expect(Object.keys((await store.dataplane.snapshot(ENV)).deleted_routes ?? {})).toEqual([app.id]);
+    await store.db.run("UPDATE apps SET deleted_at = ? WHERE id = ?", Date.now() - TOMBSTONE_TTL_MS - 1, app.id);
+    expect((await store.dataplane.snapshot(ENV)).deleted_routes).toEqual({});
+    await store.db.run("UPDATE apps SET deleted_at = 0 WHERE id = ?", app.id);
+    expect((await store.dataplane.snapshot(ENV)).deleted_routes).toEqual({});
+    // Deleting it again keeps its first delete's time.
+    const { app: other } = await store.apps.createOrGet(alice, "other");
+    await store.apps.delete(other.id, alice);
+    const at = (await store.db.get<{ deleted_at: number }>("SELECT deleted_at FROM apps WHERE id = ?", other.id))!;
+    await store.apps.delete(other.id, alice);
+    expect(await store.db.get("SELECT deleted_at FROM apps WHERE id = ?", other.id)).toEqual(at);
   });
 });
 

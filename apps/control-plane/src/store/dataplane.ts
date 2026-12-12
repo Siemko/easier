@@ -9,6 +9,9 @@ export function containerHost(app: Pick<AppRecord, "short_id" | "env_id">): stri
   return `app-${app.short_id}.easier-${app.env_id}.internal:8088`;
 }
 
+/** How long a deleted app's route version stays in snapshots (the IAPs' tombstones). */
+export const TOMBSTONE_TTL_MS = 24 * 60 * 60 * 1000;
+
 const ROUTE_CONTAINER_STATES = new Set(["running", "updating", "restarting", "failed", "asleep", "waking"]);
 
 /** A container app not served by a task (e.g. under a maintenance hold) shows the "updating" page. */
@@ -85,9 +88,12 @@ export class DataPlane {
       acls.push(this.toAclRecord(app, grantsByApp.get(app.id) ?? []));
     }
 
+    // Tombstones of apps deleted within TOMBSTONE_TTL_MS: a late event doesn't outlive that (events are delivered
+    // within seconds, and the outbox keeps them an hour), so older deletes needn't grow every snapshot forever.
     const deleted = await this.db.all<{ id: string; route_version: number | string }>(
-      "SELECT id, route_version FROM apps WHERE state = 'deleted' AND env_id = ?",
+      "SELECT id, route_version FROM apps WHERE state = 'deleted' AND env_id = ? AND deleted_at > ?",
       envId,
+      Date.now() - TOMBSTONE_TTL_MS,
     );
     const users = await this.db.all<{ id: string; session_ver: number | string }>(
       "SELECT id, session_ver FROM users WHERE session_ver > 1",
