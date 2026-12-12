@@ -1,4 +1,5 @@
 import { createMemo, createSignal, For, Show } from "solid-js";
+import { writeClipboard } from "./clipboard.ts";
 import { FAQ } from "./faq.ts";
 import { buildHarnesses, isHarnessId, type HarnessId } from "./mcp-install.ts";
 import { closeOnEscape } from "./modal.ts";
@@ -45,7 +46,8 @@ export function LandingPage(props: {
   closeOnEscape(showAuthModal, () => setShowAuthModal(false));
   const [installOs, setInstallOs] = createSignal<keyof typeof INSTALL_COMMANDS>("unix");
   const [demoAccess, setDemoAccess] = createSignal<"restricted" | "org" | "public">("restricted");
-  const [copiedKey, setCopiedKey] = createSignal("");
+  // The last copy button used, and whether the browser let it copy.
+  const [copied, setCopied] = createSignal<{ readonly key: string; readonly ok: boolean } | null>(null);
 
   const harnesses = buildHarnesses();
   const [harnessId, setHarnessId] = createSignal<HarnessId>(initialHarness());
@@ -56,10 +58,14 @@ export function LandingPage(props: {
   };
 
   const copy = (key: string, text: string) => {
-    void navigator.clipboard?.writeText(text);
-    setCopiedKey(key);
-    setTimeout(() => setCopiedKey((k) => (k === key ? "" : k)), 1800);
+    const done = (ok: boolean) => {
+      const result = { key, ok };
+      setCopied(result);
+      setTimeout(() => setCopied((c) => (c === result ? null : c)), ok ? 1800 : 4000);
+    };
+    writeClipboard(text).then(() => done(true), () => done(false));
   };
+  const copyLabel = (key: string) => (copied()?.key === key ? (copied()!.ok ? "Copied" : "Copy failed") : "Copy");
   const openAuth = () => setShowAuthModal(true);
 
   return (
@@ -84,382 +90,384 @@ export function LandingPage(props: {
         </div>
       </header>
 
-      <section class="lp-hero" aria-labelledby="lp-hero-title">
-        <div class="lp-glow" aria-hidden="true" />
-        <div class="lp-container">
-          <div class="lp-badge">
-            <span class="lp-badge-dot" />
-            Internal tools · deployed to AWS
-          </div>
-          <h1 id="lp-hero-title" class="lp-title">
-            Deploy on AWS.
-            <br />
-            <span class="lp-grad">Share like a Google Doc.</span>
-          </h1>
-          <p class="lp-lead">
-            AI agents made building internal tools trivial. Shipping them still means a VPC, three IAM roles and an
-            OAuth callback. Easier deploys your app to AWS in one command, puts sign-in in front of it, and lets you
-            share it by email or company domain.
-          </p>
-          <div class="lp-cta-row">
-            <button class="lp-btn-primary lp-btn-md" onClick={openAuth}>
-              Deploy your first app
-            </button>
-            <a href="#mcp" class="lp-btn-outline lp-btn-md">
-              Connect your agent <span aria-hidden="true">→</span>
-            </a>
-          </div>
-
-          <div class="lp-install-bar">
-            <div class="lp-tabs" role="tablist" aria-label="Operating system">
-              <button
-                role="tab"
-                aria-selected={installOs() === "unix"}
-                class={`lp-tab ${installOs() === "unix" ? "active" : ""}`}
-                onClick={() => setInstallOs("unix")}
-              >
-                macOS / Linux
+      <main>
+        <section class="lp-hero" aria-labelledby="lp-hero-title">
+          <div class="lp-glow" aria-hidden="true" />
+          <div class="lp-container">
+            <div class="lp-badge">
+              <span class="lp-badge-dot" />
+              Internal tools · deployed to AWS
+            </div>
+            <h1 id="lp-hero-title" class="lp-title">
+              Deploy on AWS.
+              <br />
+              <span class="lp-grad">Share like a Google Doc.</span>
+            </h1>
+            <p class="lp-lead">
+              AI agents made building internal tools trivial. Shipping them still means a VPC, three IAM roles and an
+              OAuth callback. Easier deploys your app to AWS in one command, puts sign-in in front of it, and lets you
+              share it by email or company domain.
+            </p>
+            <div class="lp-cta-row">
+              <button class="lp-btn-primary lp-btn-md" onClick={openAuth}>
+                Deploy your first app
               </button>
-              <button
-                role="tab"
-                aria-selected={installOs() === "win"}
-                class={`lp-tab ${installOs() === "win" ? "active" : ""}`}
-                onClick={() => setInstallOs("win")}
-              >
-                Windows
-              </button>
-            </div>
-            <code class="lp-install-cmd">
-              <span class="lp-prompt">{installOs() === "unix" ? "$" : ">"}</span> {INSTALL_COMMANDS[installOs()]}
-            </code>
-            <button class="lp-copy-btn" onClick={() => copy("install", INSTALL_COMMANDS[installOs()])}>
-              {copiedKey() === "install" ? "Copied" : "Copy"}
-            </button>
-          </div>
-
-          <div class="lp-preview">
-            <div class="lp-preview-pane">
-              <div class="lp-pane-bar">
-                <span class="lp-traffic" aria-hidden="true">
-                  <i />
-                  <i />
-                  <i />
-                </span>
-                <span class="lp-mono-dim">TERMINAL · eu-west-1</span>
-              </div>
-              <div class="lp-term">
-                <div>
-                  <span class="lp-prompt">$</span> easier deploy ./sprint-board
-                </div>
-                <div class="lp-dim">  varlock scan ........... 0 secrets leaked</div>
-                <div class="lp-dim">  build (vite + sqlite) .. 1.8s</div>
-                <div class="lp-dim">  origin ................. sprint-board.apps.easier.sh</div>
-                <div class="lp-term-live">
-                  <span class="lp-ok">✓ Live</span> <span class="lp-dim">({demoAccess()})</span>{" "}
-                  <span class="lp-link">https://sprint-board.apps.easier.sh</span>
-                </div>
-              </div>
+              <a href="#mcp" class="lp-btn-outline lp-btn-md">
+                Connect your agent <span aria-hidden="true">→</span>
+              </a>
             </div>
 
-            <div class="lp-preview-pane lp-preview-right">
-              <div class="lp-pane-bar">
-                <span class="lp-mono-dim">SHARE · sprint-board</span>
-                <span class="lp-mono-dim">__Host-easier_sess</span>
-              </div>
-              <div class="lp-share-demo">
-                <div class="lp-share-row">
-                  <span class="lp-avatar">A</span>
-                  <span class="lp-share-email">alice@acme.com</span>
-                  <span class="lp-tag">Owner</span>
-                </div>
-                <div class="lp-share-row">
-                  <span class="lp-avatar lp-avatar-alt">B</span>
-                  <span class="lp-share-email">bob@acme.com</span>
-                  <span class="lp-tag">Editor</span>
-                </div>
-                <div class="lp-share-seg" role="radiogroup" aria-label="General access">
-                  <button
-                    role="radio"
-                    aria-checked={demoAccess() === "restricted"}
-                    class={`lp-seg-btn ${demoAccess() === "restricted" ? "active" : ""}`}
-                    onClick={() => setDemoAccess("restricted")}
-                  >
-                    Restricted
-                  </button>
-                  <button
-                    role="radio"
-                    aria-checked={demoAccess() === "org"}
-                    class={`lp-seg-btn ${demoAccess() === "org" ? "active" : ""}`}
-                    onClick={() => setDemoAccess("org")}
-                  >
-                    Anyone at acme.com
-                  </button>
-                  <button
-                    role="radio"
-                    aria-checked={demoAccess() === "public"}
-                    class={`lp-seg-btn ${demoAccess() === "public" ? "active" : ""}`}
-                    onClick={() => setDemoAccess("public")}
-                  >
-                    Public
-                  </button>
-                </div>
-                <div class="lp-share-note">
-                  {demoAccess() === "restricted"
-                    ? "Only people you invite can open it. Everyone else is stopped at the proxy before your app even wakes up."
-                    : demoAccess() === "org"
-                      ? "Anyone signed in with an @acme.com account gets in automatically. No login code in your app."
-                      : "Anyone with the link can open it. It still runs on its own isolated subdomain, with secrets kept out of logs."}
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <section id="how" class="lp-container lp-block">
-        <div class="lp-section-head">
-          <div class="lp-num">HOW IT WORKS</div>
-          <h2 class="lp-h2">Everything between “it works on my machine” and “here’s the link”.</h2>
-        </div>
-        <div class="lp-bento">
-          <div class="lp-cell">
-            <div class="lp-icon" aria-hidden="true">01</div>
-            <div class="lp-num">IDENTITY-AWARE PROXY</div>
-            <h3>Zero login code.</h3>
-            <p>
-              Every app gets its own <code>*.apps.easier.sh</code> subdomain behind an identity-aware proxy. Your code
-              just reads the <code>X-Easier-User-Email</code> header.
-            </p>
-          </div>
-          <div class="lp-cell">
-            <div class="lp-icon" aria-hidden="true">02</div>
-            <div class="lp-num">UNTRUSTED &amp; AGENT CODE</div>
-            <h3>Safe by structure.</h3>
-            <p>
-              Every deploy is scanned for leaked keys, secrets marked <code>@sensitive</code> are redacted from logs,
-              and an agent can't widen sharing until a human approves it.
-            </p>
-          </div>
-          <div class="lp-cell">
-            <div class="lp-icon" aria-hidden="true">03</div>
-            <div class="lp-num">HOSTED OR BYOC AWS</div>
-            <h3>Your AWS, minus the noise.</h3>
-            <p>
-              Built on S3, KMS, Fargate and Aurora Serverless, with no NAT gateway bill. Start on our hosted cloud in
-              seconds, or run the open-source CloudFormation stack in your own AWS account.
-            </p>
-          </div>
-        </div>
-      </section>
-
-      <section id="mcp" class="lp-container lp-block">
-        <div class="lp-section-head">
-          <div class="lp-num">MCP SERVER</div>
-          <h2 class="lp-h2">
-            Built for <span class="lp-grad">your agents.</span>
-          </h2>
-          <p class="lp-p lp-section-lead">
-            Connect the <code>easier-sh-mcp</code> server once and your agent can deploy, debug and roll back on its
-            own, in Claude Code, Codex, Cursor, VS Code or any MCP client. Widening access always comes back to you as
-            a one-click approval.
-          </p>
-        </div>
-
-        <div class="lp-agents">
-          <div class="lp-harness-list" role="tablist" aria-label="Agent harness">
-            <For each={harnesses}>
-              {(h) => (
+            <div class="lp-install-bar">
+              <div class="lp-tabs" role="tablist" aria-label="Operating system">
                 <button
                   role="tab"
-                  aria-selected={harnessId() === h.id}
-                  class={`lp-harness ${harnessId() === h.id ? "active" : ""}`}
-                  onClick={() => selectHarness(h.id)}
+                  aria-selected={installOs() === "unix"}
+                  class={`lp-tab ${installOs() === "unix" ? "active" : ""}`}
+                  onClick={() => setInstallOs("unix")}
                 >
-                  <span class="lp-harness-mark" aria-hidden="true">
-                    {h.mark}
-                  </span>
-                  <span class="lp-harness-name">{h.name}</span>
-                  <span class="lp-harness-kind">{h.kind === "any" ? "stdio" : h.kind}</span>
+                  macOS / Linux
                 </button>
+                <button
+                  role="tab"
+                  aria-selected={installOs() === "win"}
+                  class={`lp-tab ${installOs() === "win" ? "active" : ""}`}
+                  onClick={() => setInstallOs("win")}
+                >
+                  Windows
+                </button>
+              </div>
+              <code class="lp-install-cmd">
+                <span class="lp-prompt">{installOs() === "unix" ? "$" : ">"}</span> {INSTALL_COMMANDS[installOs()]}
+              </code>
+              <button class="lp-copy-btn" onClick={() => copy("install", INSTALL_COMMANDS[installOs()])}>
+                {copyLabel("install")}
+              </button>
+            </div>
+
+            <div class="lp-preview">
+              <div class="lp-preview-pane">
+                <div class="lp-pane-bar">
+                  <span class="lp-traffic" aria-hidden="true">
+                    <i />
+                    <i />
+                    <i />
+                  </span>
+                  <span class="lp-mono-dim">TERMINAL · eu-west-1</span>
+                </div>
+                <div class="lp-term">
+                  <div>
+                    <span class="lp-prompt">$</span> easier deploy ./sprint-board
+                  </div>
+                  <div class="lp-dim">  varlock scan ........... 0 secrets leaked</div>
+                  <div class="lp-dim">  build (vite + sqlite) .. 1.8s</div>
+                  <div class="lp-dim">  origin ................. sprint-board.apps.easier.sh</div>
+                  <div class="lp-term-live">
+                    <span class="lp-ok">✓ Live</span> <span class="lp-dim">({demoAccess()})</span>{" "}
+                    <span class="lp-link">https://sprint-board.apps.easier.sh</span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="lp-preview-pane lp-preview-right">
+                <div class="lp-pane-bar">
+                  <span class="lp-mono-dim">SHARE · sprint-board</span>
+                  <span class="lp-mono-dim">__Host-easier_sess</span>
+                </div>
+                <div class="lp-share-demo">
+                  <div class="lp-share-row">
+                    <span class="lp-avatar">A</span>
+                    <span class="lp-share-email">alice@acme.com</span>
+                    <span class="lp-tag">Owner</span>
+                  </div>
+                  <div class="lp-share-row">
+                    <span class="lp-avatar lp-avatar-alt">B</span>
+                    <span class="lp-share-email">bob@acme.com</span>
+                    <span class="lp-tag">Editor</span>
+                  </div>
+                  <div class="lp-share-seg" role="radiogroup" aria-label="General access">
+                    <button
+                      role="radio"
+                      aria-checked={demoAccess() === "restricted"}
+                      class={`lp-seg-btn ${demoAccess() === "restricted" ? "active" : ""}`}
+                      onClick={() => setDemoAccess("restricted")}
+                    >
+                      Restricted
+                    </button>
+                    <button
+                      role="radio"
+                      aria-checked={demoAccess() === "org"}
+                      class={`lp-seg-btn ${demoAccess() === "org" ? "active" : ""}`}
+                      onClick={() => setDemoAccess("org")}
+                    >
+                      Anyone at acme.com
+                    </button>
+                    <button
+                      role="radio"
+                      aria-checked={demoAccess() === "public"}
+                      class={`lp-seg-btn ${demoAccess() === "public" ? "active" : ""}`}
+                      onClick={() => setDemoAccess("public")}
+                    >
+                      Public
+                    </button>
+                  </div>
+                  <div class="lp-share-note">
+                    {demoAccess() === "restricted"
+                      ? "Only people you invite can open it. Everyone else is stopped at the proxy before your app even wakes up."
+                      : demoAccess() === "org"
+                        ? "Anyone signed in with an @acme.com account gets in automatically. No login code in your app."
+                        : "Anyone with the link can open it. It still runs on its own isolated subdomain, with secrets kept out of logs."}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section id="how" class="lp-container lp-block">
+          <div class="lp-section-head">
+            <div class="lp-num">HOW IT WORKS</div>
+            <h2 class="lp-h2">Everything between “it works on my machine” and “here’s the link”.</h2>
+          </div>
+          <div class="lp-bento">
+            <div class="lp-cell">
+              <div class="lp-icon" aria-hidden="true">01</div>
+              <div class="lp-num">IDENTITY-AWARE PROXY</div>
+              <h3>Zero login code.</h3>
+              <p>
+                Every app gets its own <code>*.apps.easier.sh</code> subdomain behind an identity-aware proxy. Your code
+                just reads the <code>X-Easier-User-Email</code> header.
+              </p>
+            </div>
+            <div class="lp-cell">
+              <div class="lp-icon" aria-hidden="true">02</div>
+              <div class="lp-num">UNTRUSTED &amp; AGENT CODE</div>
+              <h3>Safe by structure.</h3>
+              <p>
+                Every deploy is scanned for leaked keys, secrets marked <code>@sensitive</code> are redacted from logs,
+                and an agent can't widen sharing until a human approves it.
+              </p>
+            </div>
+            <div class="lp-cell">
+              <div class="lp-icon" aria-hidden="true">03</div>
+              <div class="lp-num">HOSTED OR BYOC AWS</div>
+              <h3>Your AWS, minus the noise.</h3>
+              <p>
+                Built on S3, KMS, Fargate and Aurora Serverless, with no NAT gateway bill. Start on our hosted cloud in
+                seconds, or run the open-source CloudFormation stack in your own AWS account.
+              </p>
+            </div>
+          </div>
+        </section>
+
+        <section id="mcp" class="lp-container lp-block">
+          <div class="lp-section-head">
+            <div class="lp-num">MCP SERVER</div>
+            <h2 class="lp-h2">
+              Built for <span class="lp-grad">your agents.</span>
+            </h2>
+            <p class="lp-p lp-section-lead">
+              Connect the <code>easier-sh-mcp</code> server once and your agent can deploy, debug and roll back on its
+              own, in Claude Code, Codex, Cursor, VS Code or any MCP client. Widening access always comes back to you as
+              a one-click approval.
+            </p>
+          </div>
+
+          <div class="lp-agents">
+            <div class="lp-harness-list" role="tablist" aria-label="Agent harness">
+              <For each={harnesses}>
+                {(h) => (
+                  <button
+                    role="tab"
+                    aria-selected={harnessId() === h.id}
+                    class={`lp-harness ${harnessId() === h.id ? "active" : ""}`}
+                    onClick={() => selectHarness(h.id)}
+                  >
+                    <span class="lp-harness-mark" aria-hidden="true">
+                      {h.mark}
+                    </span>
+                    <span class="lp-harness-name">{h.name}</span>
+                    <span class="lp-harness-kind">{h.kind === "any" ? "stdio" : h.kind}</span>
+                  </button>
+                )}
+              </For>
+            </div>
+
+            <div class="lp-install-panel" role="tabpanel">
+              <div class="lp-install-head">
+                <div>
+                  <div class="lp-num">INSTALL IN</div>
+                  <h3 class="lp-install-title">{harness().name}</h3>
+                </div>
+                <Show when={harness().deepLink}>
+                  {(link) => (
+                    <a class="lp-btn-white lp-btn-sm" href={link().href}>
+                      {link().label}
+                    </a>
+                  )}
+                </Show>
+              </div>
+
+              <ol class="lp-steps">
+                <li class="lp-step">
+                  <span class="lp-step-num">1</span>
+                  <div class="lp-step-body">
+                    <div class="lp-step-title">Create an agent token</div>
+                    <p class="lp-step-note">
+                      Sign in and click <strong>Agent token</strong> in the dashboard. Agent tokens can deploy, but can
+                      never widen sharing without you.
+                    </p>
+                    <button class="lp-btn-outline lp-btn-sm" onClick={openAuth}>
+                      Get a token
+                    </button>
+                  </div>
+                </li>
+                <For each={harness().steps}>
+                  {(step, i) => (
+                    <li class="lp-step">
+                      <span class="lp-step-num">{i() + 2}</span>
+                      <div class="lp-step-body">
+                        <div class="lp-step-title">{step.title}</div>
+                        <div class="lp-code">
+                          <div class="lp-code-bar">
+                            <span class="lp-mono-dim">{step.file ?? "terminal"}</span>
+                            <button
+                              class="lp-copy-btn"
+                              onClick={() => copy(`${harness().id}:${i()}`, step.code)}
+                            >
+                              {copyLabel(`${harness().id}:${i()}`)}
+                            </button>
+                          </div>
+                          <pre class="lp-pre">{step.code}</pre>
+                        </div>
+                      </div>
+                    </li>
+                  )}
+                </For>
+              </ol>
+            </div>
+          </div>
+
+          <div class="lp-agent-foot">
+            <div class="lp-chips">
+              <For each={AGENT_TOOLS}>{(t) => <span class="lp-chip">{t}</span>}</For>
+            </div>
+            <div class="lp-prompt-box">
+              <div class="lp-mono-dim">TRY ASKING</div>
+              “Build a PR turnaround tracker with SQLite, deploy it to Easier, and ask me to approve sharing it with
+              @acme.com.”
+            </div>
+          </div>
+        </section>
+
+        <section id="pricing" class="lp-container lp-block">
+          <div class="lp-section-head">
+            <div class="lp-num">PRICING</div>
+            <h2 class="lp-h2">Viewers are always free.</h2>
+            <p class="lp-p lp-section-lead">
+              The data plane and CLI are open source. You pay per builder, so sharing a link with teammates never costs
+              extra.
+            </p>
+          </div>
+
+          <div class="lp-tiers">
+            <div class="lp-tier">
+              <div>
+                <h3 class="lp-num lp-tier-name">Hobby</h3>
+                <div class="lp-tier-price">
+                  $0 <span>/ month</span>
+                </div>
+                <p class="lp-p">Personal tools and weekend builds.</p>
+                <ul class="lp-ul">
+                  <li>Up to 5 hosted apps</li>
+                  <li>Magic-link sign-in &amp; identity-aware proxy</li>
+                  <li>MCP server &amp; CLI</li>
+                  <li>Secret scanning on every deploy</li>
+                </ul>
+              </div>
+              <button class="lp-btn-outline lp-btn-block" onClick={openAuth}>
+                Start free
+              </button>
+            </div>
+
+            <div class="lp-tier lp-tier-pro">
+              <div>
+                <div class="lp-tier-top">
+                  <h3 class="lp-num lp-tier-name">Pro</h3>
+                  <span class="lp-pill">Best for teams</span>
+                </div>
+                <div class="lp-tier-price">
+                  $15 <span>/ builder / mo</span>
+                </div>
+                <p class="lp-p">For builders sharing tools across a team.</p>
+                <ul class="lp-ul">
+                  <li>Unlimited hosted apps</li>
+                  <li>Unlimited free viewers</li>
+                  <li>Full-stack SQLite + backups</li>
+                  <li>Webhooks, cron jobs &amp; custom domains</li>
+                </ul>
+              </div>
+              <button class="lp-btn-primary lp-btn-block" onClick={openAuth}>
+                Start Pro
+              </button>
+            </div>
+
+            <div class="lp-tier">
+              <div>
+                <h3 class="lp-num lp-tier-name">Team BYOC</h3>
+                <div class="lp-tier-price">
+                  $25 <span>/ builder / mo</span>
+                </div>
+                <p class="lp-p">Runs inside your company's AWS account.</p>
+                <ul class="lp-ul">
+                  <li>CloudFormation setup, no NAT gateway</li>
+                  <li>Managed HTTP &amp; database connectors</li>
+                  <li>Okta / Google / Entra SAML + SCIM</li>
+                  <li>Admin kill switch &amp; audit logs</li>
+                </ul>
+              </div>
+              <button class="lp-btn-outline lp-btn-block" onClick={openAuth}>
+                Connect AWS
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <section id="faq" class="lp-container lp-block" aria-labelledby="lp-faq-title">
+          <div class="lp-section-head">
+            <div class="lp-num">FAQ</div>
+            <h2 id="lp-faq-title" class="lp-h2">
+              Questions, answered.
+            </h2>
+          </div>
+          <div class="lp-faq">
+            <For each={FAQ}>
+              {(entry) => (
+                <details class="lp-faq-item">
+                  <summary>
+                    <h3>{entry.question}</h3>
+                  </summary>
+                  <p>{entry.answer}</p>
+                </details>
               )}
             </For>
           </div>
+        </section>
 
-          <div class="lp-install-panel" role="tabpanel">
-            <div class="lp-install-head">
-              <div>
-                <div class="lp-num">INSTALL IN</div>
-                <h3 class="lp-install-title">{harness().name}</h3>
-              </div>
-              <Show when={harness().deepLink}>
-                {(link) => (
-                  <a class="lp-btn-white lp-btn-sm" href={link().href}>
-                    {link().label}
-                  </a>
-                )}
-              </Show>
+        <section class="lp-container lp-block">
+          <div class="lp-final">
+            <h2 class="lp-h2">Ship the tool. Send the link. Go home.</h2>
+            <p class="lp-p">Free for personal projects. No VPC, no IAM roles, no OAuth callback.</p>
+            <div class="lp-cta-row lp-cta-center">
+              <button class="lp-btn-primary lp-btn-md" onClick={openAuth}>
+                Deploy your first app
+              </button>
+              <a href="#mcp" class="lp-btn-outline lp-btn-md">
+                Connect your agent
+              </a>
             </div>
-
-            <ol class="lp-steps">
-              <li class="lp-step">
-                <span class="lp-step-num">1</span>
-                <div class="lp-step-body">
-                  <div class="lp-step-title">Create an agent token</div>
-                  <p class="lp-step-note">
-                    Sign in and click <strong>Agent token</strong> in the dashboard. Agent tokens can deploy, but can
-                    never widen sharing without you.
-                  </p>
-                  <button class="lp-btn-outline lp-btn-sm" onClick={openAuth}>
-                    Get a token
-                  </button>
-                </div>
-              </li>
-              <For each={harness().steps}>
-                {(step, i) => (
-                  <li class="lp-step">
-                    <span class="lp-step-num">{i() + 2}</span>
-                    <div class="lp-step-body">
-                      <div class="lp-step-title">{step.title}</div>
-                      <div class="lp-code">
-                        <div class="lp-code-bar">
-                          <span class="lp-mono-dim">{step.file ?? "terminal"}</span>
-                          <button
-                            class="lp-copy-btn"
-                            onClick={() => copy(`${harness().id}:${i()}`, step.code)}
-                          >
-                            {copiedKey() === `${harness().id}:${i()}` ? "Copied" : "Copy"}
-                          </button>
-                        </div>
-                        <pre class="lp-pre">{step.code}</pre>
-                      </div>
-                    </div>
-                  </li>
-                )}
-              </For>
-            </ol>
           </div>
-        </div>
-
-        <div class="lp-agent-foot">
-          <div class="lp-chips">
-            <For each={AGENT_TOOLS}>{(t) => <span class="lp-chip">{t}</span>}</For>
-          </div>
-          <div class="lp-prompt-box">
-            <div class="lp-mono-dim">TRY ASKING</div>
-            “Build a PR turnaround tracker with SQLite, deploy it to Easier, and ask me to approve sharing it with
-            @acme.com.”
-          </div>
-        </div>
-      </section>
-
-      <section id="pricing" class="lp-container lp-block">
-        <div class="lp-section-head">
-          <div class="lp-num">PRICING</div>
-          <h2 class="lp-h2">Viewers are always free.</h2>
-          <p class="lp-p lp-section-lead">
-            The data plane and CLI are open source. You pay per builder, so sharing a link with teammates never costs
-            extra.
-          </p>
-        </div>
-
-        <div class="lp-tiers">
-          <div class="lp-tier">
-            <div>
-              <h3 class="lp-num lp-tier-name">Hobby</h3>
-              <div class="lp-tier-price">
-                $0 <span>/ month</span>
-              </div>
-              <p class="lp-p">Personal tools and weekend builds.</p>
-              <ul class="lp-ul">
-                <li>Up to 5 hosted apps</li>
-                <li>Magic-link sign-in &amp; identity-aware proxy</li>
-                <li>MCP server &amp; CLI</li>
-                <li>Secret scanning on every deploy</li>
-              </ul>
-            </div>
-            <button class="lp-btn-outline lp-btn-block" onClick={openAuth}>
-              Start free
-            </button>
-          </div>
-
-          <div class="lp-tier lp-tier-pro">
-            <div>
-              <div class="lp-tier-top">
-                <h3 class="lp-num lp-tier-name">Pro</h3>
-                <span class="lp-pill">Best for teams</span>
-              </div>
-              <div class="lp-tier-price">
-                $15 <span>/ builder / mo</span>
-              </div>
-              <p class="lp-p">For builders sharing tools across a team.</p>
-              <ul class="lp-ul">
-                <li>Unlimited hosted apps</li>
-                <li>Unlimited free viewers</li>
-                <li>Full-stack SQLite + backups</li>
-                <li>Webhooks, cron jobs &amp; custom domains</li>
-              </ul>
-            </div>
-            <button class="lp-btn-primary lp-btn-block" onClick={openAuth}>
-              Start Pro
-            </button>
-          </div>
-
-          <div class="lp-tier">
-            <div>
-              <h3 class="lp-num lp-tier-name">Team BYOC</h3>
-              <div class="lp-tier-price">
-                $25 <span>/ builder / mo</span>
-              </div>
-              <p class="lp-p">Runs inside your company's AWS account.</p>
-              <ul class="lp-ul">
-                <li>CloudFormation setup, no NAT gateway</li>
-                <li>Managed HTTP &amp; database connectors</li>
-                <li>Okta / Google / Entra SAML + SCIM</li>
-                <li>Admin kill switch &amp; audit logs</li>
-              </ul>
-            </div>
-            <button class="lp-btn-outline lp-btn-block" onClick={openAuth}>
-              Connect AWS
-            </button>
-          </div>
-        </div>
-      </section>
-
-      <section id="faq" class="lp-container lp-block" aria-labelledby="lp-faq-title">
-        <div class="lp-section-head">
-          <div class="lp-num">FAQ</div>
-          <h2 id="lp-faq-title" class="lp-h2">
-            Questions, answered.
-          </h2>
-        </div>
-        <div class="lp-faq">
-          <For each={FAQ}>
-            {(entry) => (
-              <details class="lp-faq-item">
-                <summary>
-                  <h3>{entry.question}</h3>
-                </summary>
-                <p>{entry.answer}</p>
-              </details>
-            )}
-          </For>
-        </div>
-      </section>
-
-      <section class="lp-container lp-block">
-        <div class="lp-final">
-          <h2 class="lp-h2">Ship the tool. Send the link. Go home.</h2>
-          <p class="lp-p">Free for personal projects. No VPC, no IAM roles, no OAuth callback.</p>
-          <div class="lp-cta-row lp-cta-center">
-            <button class="lp-btn-primary lp-btn-md" onClick={openAuth}>
-              Deploy your first app
-            </button>
-            <a href="#mcp" class="lp-btn-outline lp-btn-md">
-              Connect your agent
-            </a>
-          </div>
-        </div>
-      </section>
+        </section>
+      </main>
 
       <footer class="lp-container lp-foot">
         <span class="lp-logo lp-logo-sm">

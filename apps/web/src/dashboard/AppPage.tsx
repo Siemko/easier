@@ -8,7 +8,7 @@ import Play from "lucide-solid/icons/play";
 import RotateCcw from "lucide-solid/icons/rotate-ccw";
 import SearchX from "lucide-solid/icons/search-x";
 import UserPlus from "lucide-solid/icons/user-plus";
-import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
+import { batch, createEffect, createMemo, createSignal, For, Index, on, onCleanup, Show } from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
 import { ApiError, apiFetch, apiRequest, describeError } from "../api.ts";
 import { containerBanner, formatAppUrl, type AppSummary, type ContainerRuntimeState } from "../apps.ts";
@@ -78,6 +78,20 @@ interface DbTableInfo {
   readonly rows: readonly Record<string, unknown>[];
 }
 
+/** A table as the Data tab shows it: its columns, and each row's cells as text (rows have no identity of their own). */
+interface DbTableView {
+  readonly name: string;
+  readonly row_count: number;
+  readonly columns: readonly string[];
+  readonly rows: readonly (readonly string[])[];
+}
+
+function tableView(t: DbTableInfo): DbTableView {
+  const columns = [...new Set(t.rows.flatMap((r) => Object.keys(r)))];
+  const cell = (v: unknown) => (v === null || v === undefined ? "NULL" : typeof v === "object" ? JSON.stringify(v) : String(v));
+  return { name: t.name, row_count: t.row_count, columns, rows: t.rows.map((r) => columns.map((c) => cell(r[c]))) };
+}
+
 interface WebhookItem {
   readonly path: string;
   readonly methods: readonly string[];
@@ -103,12 +117,27 @@ interface Workspace {
   readonly runtimeError: string | null;
   readonly container: ContainerRuntimeState | null;
   readonly logs: readonly LogItem[];
-  readonly db: { readonly initialized: boolean; readonly tables: readonly DbTableInfo[] };
+  readonly db: { readonly initialized: boolean; readonly tables: readonly DbTableView[] };
   /** Whether each source loaded at least once (until then its panel shows no data, not empty data). */
   readonly loaded: Readonly<Record<Source, boolean>>;
   /** The last request's error, per source (null once it succeeds again). */
   readonly errors: Readonly<Record<Source, string | null>>;
 }
+
+/** A fresh one per workspace: the store updates its arrays and objects in place. */
+const emptyWorkspace = (): Workspace => ({
+  releases: [],
+  env: [],
+  webhooks: [],
+  crons: [],
+  build: null,
+  runtimeError: null,
+  container: null,
+  logs: [],
+  db: { initialized: false, tables: [] },
+  loaded: { status: false, logs: false, db: false },
+  errors: { status: null, logs: null, db: null },
+});
 
 const TAB_LABELS: Record<AppTab, string> = {
   overview: "Overview",
@@ -166,9 +195,11 @@ function AppWorkspace(props: { readonly app: AppSummary }) {
   const [search, setSearch] = useSearchParams<{ tab?: string }>();
   const manage = () => canManage(props.app);
   const tab = () => (manage() ? parseAppTab(search.tab) : "overview");
-  // Reconciled like the store's apps: a refresh keeps rows (releases, logs, tables) and their focus in place.
-  const [state, setState] = createStore<{ ws: Workspace | null }>({ ws: null });
-  const ws = () => state.ws;
+  // Reconciled like the store's apps: a refresh keeps rows (releases, logs, tables) and their focus in place. `ws()` is
+  // null until the first load.
+  const [state, setState] = createStore<{ -readonly [K in keyof Workspace]: Workspace[K] }>(emptyWorkspace());
+  const [ready, setReady] = createSignal(false);
+  const ws = (): Workspace | null => (ready() ? state : null);
 
   const load = async () => {
     const id = props.app.id;
@@ -199,7 +230,7 @@ function AppWorkspace(props: { readonly app: AppSummary }) {
       logs: logs.status === "fulfilled" ? (logs.value.logs ?? []) : (prev?.logs ?? []),
       db:
         db.status === "fulfilled"
-          ? { initialized: db.value.initialized, tables: db.value.tables ?? [] }
+          ? { initialized: db.value.initialized, tables: (db.value.tables ?? []).map(tableView) }
           : (prev?.db ?? { initialized: false, tables: [] }),
       loaded: {
         status: status.status === "fulfilled" || !!prev?.loaded.status,
@@ -208,7 +239,22 @@ function AppWorkspace(props: { readonly app: AppSummary }) {
       },
       errors: { status: loadError(status), logs: loadError(logs), db: loadError(db) },
     };
-    setState("ws", reconcile(next, { key: "id" }));
+    // Each list is reconciled by what identifies its items, so a row (its DOM node, its focus) stays with the item it
+    // shows when items are added, removed or reordered. A table's rows have no identity: they match by position.
+    batch(() => {
+      setState("releases", reconcile(next.releases, { key: "id" }));
+      setState("logs", reconcile(next.logs, { key: "id" }));
+      setState("env", reconcile(next.env, { key: "key" }));
+      setState("webhooks", reconcile(next.webhooks, { key: "path" }));
+      setState("crons", reconcile(next.crons, { key: "name" }));
+      setState("db", reconcile(next.db, { key: "name" }));
+      setState("build", reconcile(next.build, { key: null }));
+      setState("container", reconcile(next.container, { key: null }));
+      setState("runtimeError", next.runtimeError);
+      setState("loaded", reconcile(next.loaded));
+      setState("errors", reconcile(next.errors));
+      setReady(true);
+    });
   };
 
   // Loads when the workspace opens (it is keyed by app id) and polls; never resets what is on screen.
@@ -442,7 +488,7 @@ function OverviewTab(props: {
             props.ws.container
               ? containerStateHint(props.ws.container.state)
               : props.app.runtime_tier === "static" || !props.app.runtime_tier
-                ? "Served from the CDN"
+                ? "Static files — always ready, nothing to wake up"
                 : undefined
           }
         />
@@ -522,7 +568,7 @@ function ReleasesTab(props: { readonly app: AppSummary; readonly ws: Workspace; 
             body: JSON.stringify({ release_id: release.id }),
           });
           return res.rollback
-            ? `Rolling back to #${release.seq_num}; it goes live once its task is running`
+            ? `Rolling back to #${release.seq_num}; it goes live once it has started`
             : `Release #${release.seq_num} is live again`;
         });
         await props.onChanged();
@@ -713,7 +759,7 @@ function ConfigTab(props: { readonly app: AppSummary; readonly ws: Workspace; re
             {busy() ? "Saving…" : "Save secret"}
           </Button>
         </form>
-        <p class="ui-help">Stored in your data plane, injected at runtime, and redacted from logs. Agents never see values.</p>
+        <p class="ui-help">Given to the app when it runs and hidden in its logs. Once saved, a value is never shown again, to you or to agents.</p>
       </Card>
     </div>
   );
@@ -733,9 +779,6 @@ function DataTab(props: { readonly app: AppSummary; readonly ws: Workspace }) {
       notify.err("Download failed", describeError(err));
     }
   };
-  const columns = (t: DbTableInfo) => [...new Set(t.rows.flatMap((r) => Object.keys(r)))];
-  const cell = (v: unknown) => (v === null || v === undefined ? "NULL" : typeof v === "object" ? JSON.stringify(v) : String(v));
-
   return (
     <Show
       when={props.ws.db.initialized}
@@ -766,14 +809,14 @@ function DataTab(props: { readonly app: AppSummary; readonly ws: Workspace }) {
                     </caption>
                     <thead>
                       <tr>
-                        <For each={columns(t)}>{(c) => <th scope="col">{c}</th>}</For>
+                        <For each={t.columns}>{(c) => <th scope="col">{c}</th>}</For>
                       </tr>
                     </thead>
                     <tbody>
                       <For each={t.rows}>
                         {(row) => (
                           <tr>
-                            <For each={columns(t)}>{(c) => <td>{cell(row[c])}</td>}</For>
+                            <Index each={row}>{(cell) => <td>{cell()}</td>}</Index>
                           </tr>
                         )}
                       </For>

@@ -11,7 +11,8 @@ import { Toast, toaster } from "@kobalte/core/toast";
 import Check from "lucide-solid/icons/check";
 import Copy from "lucide-solid/icons/copy";
 import X from "lucide-solid/icons/x";
-import { createComputed, createSignal, createUniqueId, type JSX, on, Show, splitProps } from "solid-js";
+import { writeClipboard } from "../clipboard.ts";
+import { createComputed, createSignal, createUniqueId, type JSX, on, onCleanup, Show, splitProps } from "solid-js";
 
 export type ButtonVariant = "primary" | "secondary" | "ghost" | "danger";
 
@@ -331,14 +332,16 @@ export function ToastRegion() {
 
 // ── Small display pieces ──
 
+const COPY_FAILED = "Your browser blocked copying. Select the text and copy it yourself.";
+
 export function copyToClipboard(text: string, what: string): void {
-  void navigator.clipboard
-    ?.writeText(text)
-    .then(() => notify.ok(`Copied ${what}`))
-    .catch(() => notify.err(`Could not copy ${what}`, "Your browser blocked clipboard access."));
+  writeClipboard(text).then(
+    () => notify.ok(`Copied ${what}`),
+    () => notify.err(`Could not copy ${what}`, COPY_FAILED),
+  );
 }
 
-/** A copy button that confirms in place (and through the live region) without moving focus. */
+/** A copy button that confirms in place (and through the live region) without moving focus; a failure says so. */
 export function CopyButton(props: {
   readonly text: string;
   readonly what: string;
@@ -346,23 +349,35 @@ export function CopyButton(props: {
   /** Visible label, e.g. "Copy link" (default "Copy"). */
   readonly label?: string;
 }) {
-  const [copied, setCopied] = createSignal(false);
+  const [result, setResult] = createSignal<"copied" | "failed" | null>(null);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  onCleanup(() => clearTimeout(timer));
+  const show = (r: "copied" | "failed") => {
+    setResult(r);
+    clearTimeout(timer);
+    timer = setTimeout(() => setResult(null), r === "copied" ? 1600 : 4000);
+  };
   return (
     <Button
       variant={props.variant ?? "secondary"}
       size="sm"
       onClick={() => {
-        void navigator.clipboard?.writeText(props.text).then(() => {
-          setCopied(true);
-          setTimeout(() => setCopied(false), 1600);
-        });
+        writeClipboard(props.text).then(
+          () => show("copied"),
+          () => {
+            show("failed");
+            notify.err(`Could not copy ${props.what}`, COPY_FAILED);
+          },
+        );
       }}
       aria-label={props.label ? undefined : `Copy ${props.what}`}
     >
-      <Show when={copied()} fallback={<Copy size={14} aria-hidden="true" />}>
+      <Show when={result() === "copied"} fallback={<Copy size={14} aria-hidden="true" />}>
         <Check size={14} aria-hidden="true" />
       </Show>
-      <span aria-live="polite">{copied() ? "Copied" : (props.label ?? "Copy")}</span>
+      <span aria-live="polite">
+        {result() === "copied" ? "Copied" : result() === "failed" ? "Not copied" : (props.label ?? "Copy")}
+      </span>
     </Button>
   );
 }

@@ -165,21 +165,24 @@ export function NewAppDialog(props: {
     >
       <form id="new-app-form" class="newapp" onSubmit={submit} novalidate>
         <Tabs value={method()} onChange={(v) => setMethod(v as Method)} class="ui-tabs">
-          <Tabs.List class="ui-tabs-list" aria-label="How to deploy">
-            <Tabs.Trigger value="upload" class="ui-tab">
-              <Upload size={15} aria-hidden="true" /> Upload
-            </Tabs.Trigger>
-            <Tabs.Trigger value="github" class="ui-tab">
-              <GitBranch size={15} aria-hidden="true" /> GitHub
-            </Tabs.Trigger>
-            <Tabs.Trigger value="starter" class="ui-tab">
-              <FileCode size={15} aria-hidden="true" /> Starter
-            </Tabs.Trigger>
-            <Tabs.Trigger value="cli" class="ui-tab">
-              <Terminal size={15} aria-hidden="true" /> CLI &amp; agents
-            </Tabs.Trigger>
-            <Tabs.Indicator class="ui-tabs-indicator" />
-          </Tabs.List>
+          {/* Scrolls sideways on narrow screens rather than widening the dialog. */}
+          <div class="ui-tabs-scroll">
+            <Tabs.List class="ui-tabs-list" aria-label="How to deploy">
+              <Tabs.Trigger value="upload" class="ui-tab">
+                <Upload size={15} aria-hidden="true" /> Upload
+              </Tabs.Trigger>
+              <Tabs.Trigger value="github" class="ui-tab">
+                <GitBranch size={15} aria-hidden="true" /> GitHub
+              </Tabs.Trigger>
+              <Tabs.Trigger value="starter" class="ui-tab">
+                <FileCode size={15} aria-hidden="true" /> Starter
+              </Tabs.Trigger>
+              <Tabs.Trigger value="cli" class="ui-tab">
+                <Terminal size={15} aria-hidden="true" /> CLI &amp; agents
+              </Tabs.Trigger>
+              <Tabs.Indicator class="ui-tabs-indicator" />
+            </Tabs.List>
+          </div>
 
           <Tabs.Content value="upload" class="ui-tab-panel">
             <div

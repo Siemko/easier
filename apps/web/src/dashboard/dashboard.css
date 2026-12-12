@@ -914,7 +914,10 @@
 
 /* ── Tabs ─────────────────────────────────────────────── */
 
+/* Scrollers are positioned so screen-reader-only text inside them (absolutely positioned) scrolls with them, not
+ * past the page edge. */
 .ui-tabs-scroll {
+  position: relative;
   overflow-x: auto;
   scrollbar-width: none;
   margin: 0 -0.25rem;
@@ -1051,6 +1054,7 @@
 }
 
 .ui-table-scroll {
+  position: relative;
   overflow-x: auto;
   border-radius: var(--ui-radius-sm);
 }
@@ -1413,6 +1417,8 @@
   inset: 0;
   z-index: 51;
   display: grid;
+  /* A dialog is never wider than the screen, whatever its content's minimum width. */
+  grid-template-columns: minmax(0, 1fr);
   place-items: center;
   padding: 1rem;
   pointer-events: none;
@@ -1421,6 +1427,7 @@
 .ui-dialog {
   pointer-events: auto;
   width: 100%;
+  min-width: 0;
   max-height: calc(100vh - 2rem);
   max-height: calc(100dvh - 2rem);
   display: flex;
@@ -1973,6 +1980,7 @@ div.ui-dialog-body.ui-dialog-desc {
 }
 
 .logs-view {
+  position: relative;
   max-height: 520px;
   overflow: auto;
   padding: 0.75rem 0.9rem;
@@ -2094,8 +2102,8 @@ div.ui-dialog-body.ui-dialog-desc {
 .share-person-email {
   flex: 1;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  /* A long address wraps (at 320 px too) rather than being cut off. */
+  overflow-wrap: anywhere;
 }
 
 .share-person-spacer {
@@ -2114,6 +2122,7 @@ div.ui-dialog-body.ui-dialog-desc {
 
 .newapp {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 1.1rem;
 }
 

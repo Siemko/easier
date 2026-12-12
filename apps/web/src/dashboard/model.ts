@@ -4,21 +4,56 @@ import type { AppSummary } from "../apps.ts";
 export type StatusTone = "ok" | "warn" | "err" | "muted" | "pink";
 
 export interface AppStatus {
-  readonly key: "live" | "sleeping" | "creating" | "paused" | "budget" | "archived";
+  readonly key:
+    | "live"
+    | "sleeping"
+    | "waking"
+    | "updating"
+    | "restarting"
+    | "failed"
+    | "stopped"
+    | "creating"
+    | "paused"
+    | "budget"
+    | "archived";
   readonly label: string;
   readonly tone: StatusTone;
 }
 
 /**
- * The plain-language status of an app (no AWS jargon). A sleeping container app is still `state: "active"`; only its
- * `container_state` says it is asleep.
+ * What an active app is doing, from its `container_state` (the Control Plane's container states; "" for apps that
+ * don't run in a container). Worded like the app page's Runtime hint (`containerStateHint`).
+ */
+function activeStatus(containerState: AppSummary["container_state"]): AppStatus {
+  switch (containerState) {
+    case undefined:
+    case "":
+    case "running":
+      return { key: "live", label: "Live", tone: "ok" };
+    case "asleep":
+      return { key: "sleeping", label: "Asleep", tone: "muted" };
+    case "waking":
+      return { key: "waking", label: "Waking up", tone: "warn" };
+    case "restarting":
+      return { key: "restarting", label: "Restarting", tone: "warn" };
+    case "failed":
+      return { key: "failed", label: "Not running", tone: "err" };
+    case "stopped":
+      return { key: "stopped", label: "Stopped", tone: "muted" };
+    default:
+      // "updating", and any state this dashboard doesn't know yet (the IAP serves those as "updating" too).
+      return { key: "updating", label: "Updating", tone: "warn" };
+  }
+}
+
+/**
+ * The plain-language status of an app (no AWS jargon). A container app that is asleep, waking up or restarting is
+ * still `state: "active"`; only its `container_state` says what it is doing.
  */
 export function appStatus(app: Pick<AppSummary, "state" | "container_state">): AppStatus {
   switch (app.state) {
     case "active":
-      return app.container_state === "asleep"
-        ? { key: "sleeping", label: "Asleep", tone: "muted" }
-        : { key: "live", label: "Live", tone: "ok" };
+      return activeStatus(app.container_state);
     case "sleeping":
       return { key: "sleeping", label: "Asleep", tone: "muted" };
     case "creating":
@@ -86,6 +121,7 @@ export function filterApps(
     if (status === "all") return true;
     const key = appStatus(a).key;
     if (status === "paused") return key === "paused" || key === "budget";
+    if (status === "sleeping") return key === "sleeping" || key === "waking";
     return key === status;
   });
 }

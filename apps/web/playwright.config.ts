@@ -42,6 +42,12 @@ export default defineConfig({
       testIgnore: "**/mobile.e2e.ts",
     },
     { name: "mobile", use: { ...devices["Pixel 7"] }, testMatch: "**/mobile.e2e.ts" },
+    // WCAG 1.4.10 (Reflow): content works at 320 CSS px wide without scrolling sideways.
+    {
+      name: "phone-320",
+      use: { ...devices["Pixel 7"], viewport: { width: 320, height: 640 } },
+      testMatch: "**/mobile.e2e.ts",
+    },
   ],
   webServer: [
     {

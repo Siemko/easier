@@ -69,8 +69,11 @@ code {
   --lp-line-strong: rgba(255, 255, 255, 0.16);
   --lp-text: #fafafa;
   --lp-muted: #a1a1aa;
-  --lp-dim: #71717a;
+  /* ≥ 4.5:1 on every landing surface (#050505–#19191b). */
+  --lp-dim: #8f8f99;
   --lp-pink: #ff4f9b;
+  /* Text on pink: white is only ~3:1 on #ff4f9b, near-black ~6.6:1 (as in the dashboard). */
+  --lp-on-pink: #0a0a0a;
   --lp-pink-hover: #ff6aab;
   --lp-pink-soft: #ff9ccb;
   --lp-pink-tint: rgba(255, 79, 155, 0.12);
@@ -224,7 +227,7 @@ code {
 
 .lp-btn-primary {
   background: var(--lp-pink);
-  color: #fff;
+  color: var(--lp-on-pink);
   border: 1px solid var(--lp-pink);
   font-weight: 600;
 }
@@ -518,11 +521,12 @@ code {
   place-items: center;
   font-size: 0.7rem;
   font-weight: 700;
-  color: #fff;
+  color: var(--lp-on-pink);
   background: linear-gradient(135deg, var(--lp-pink-soft), var(--lp-pink));
 }
 
 .lp-avatar-alt {
+  color: #fff;
   background: linear-gradient(135deg, #a1a1aa, #3f3f46);
 }
 
@@ -738,7 +742,7 @@ code {
 }
 
 .lp-harness.active .lp-harness-mark {
-  color: #fff;
+  color: var(--lp-on-pink);
   background: var(--lp-pink);
   border-color: var(--lp-pink);
 }

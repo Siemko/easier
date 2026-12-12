@@ -51,6 +51,29 @@ describe("dashboard model", () => {
     expect(containerStateHint(null)).toBeUndefined();
   });
 
+  test("every container state reads plainly, like the app page's Runtime hint, and never as Live unless running", () => {
+    const status = (container_state: AppSummary["container_state"]) => appStatus({ state: "active", container_state });
+    expect(status("waking")).toEqual({ key: "waking", label: "Waking up", tone: "warn" });
+    expect(containerStateHint("waking")).toStartWith("Waking up");
+    expect(status("updating")).toEqual({ key: "updating", label: "Updating", tone: "warn" });
+    expect(status("restarting")).toEqual({ key: "restarting", label: "Restarting", tone: "warn" });
+    expect(containerStateHint("restarting")).toBe("Restarting");
+    expect(status("failed")).toEqual({ key: "failed", label: "Not running", tone: "err" });
+    expect(containerStateHint("failed")).toBe("Not running");
+    expect(status("stopped")).toEqual({ key: "stopped", label: "Stopped", tone: "muted" });
+    expect(containerStateHint("stopped")).toBe("Stopped");
+    for (const s of ["waking", "updating", "restarting", "failed", "stopped", "asleep"] as const) {
+      expect(status(s).label).not.toBe("Live");
+    }
+    // A state this dashboard doesn't know yet is shown the way the IAP serves it: updating.
+    expect(status("rebooting" as AppSummary["container_state"]).label).toBe("Updating");
+
+    // A waking app was asleep: the Asleep filter still finds it; Live doesn't.
+    const apps = [app({ id: "1" }), app({ id: "2", container_state: "waking" }), app({ id: "3", container_state: "failed" })];
+    expect(filterApps(apps, "", "sleeping").map((a) => a.id)).toEqual(["2"]);
+    expect(filterApps(apps, "", "live").map((a) => a.id)).toEqual(["1"]);
+  });
+
   test("access reads like the share dialog", () => {
     expect(accessLabel(app({}))).toBe("Only you");
     expect(

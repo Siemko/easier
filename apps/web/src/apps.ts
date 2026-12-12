@@ -229,7 +229,7 @@ export function containerBanner(
     case "updating":
       return { tone: "info", text: "Updating: the app is unavailable until its new version is running." };
     case "restarting":
-      return { tone: "info", text: "Restarting: the app's task stopped and is starting again." };
+      return { tone: "info", text: "Restarting: the app stopped and is starting again." };
     case "failed":
       return { tone: "err", text: `The app is unavailable${error ? `: ${error}` : "."}` };
     default:

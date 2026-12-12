@@ -37,12 +37,24 @@ export async function signIn(page: Page, email: string): Promise<void> {
   await api(page, "/v1/auth/login", { method: "POST", body: { email } });
 }
 
-/** Creates and deploys a one-page static app through the API (faster than the UI where the UI isn't under test). */
-export async function createStaticApp(page: Page, slug: string): Promise<AppRef> {
+/**
+ * `name` plus a suffix unique to this test attempt ("alpha-board" → "alpha-board-0k3x9"). Slugs are global, so a
+ * retry (or a rerun against a reused server, or another project) can't reuse one an earlier attempt still owns.
+ */
+export function uniqueSlug(name: string): string {
+  return `${name}-${base.info().retry}${Math.random().toString(36).slice(2, 6)}`;
+}
+
+/**
+ * Creates and deploys a static app through the API (faster than the UI where the UI isn't under test). Its slug is
+ * `uniqueSlug(name)`: use the returned `slug` in assertions. `files` replace the default one-page site.
+ */
+export async function createStaticApp(page: Page, name: string, files?: Record<string, string>): Promise<AppRef> {
+  const slug = uniqueSlug(name);
   const { app } = await api<{ app: AppRef }>(page, "/v1/apps", { method: "POST", body: { name: slug } });
   await api(page, `/v1/apps/${app.id}/deploy`, {
     method: "POST",
-    body: { files: { "index.html": `<!doctype html><title>${slug}</title><h1>${slug}</h1>` } },
+    body: { files: files ?? { "index.html": `<!doctype html><title>${slug}</title><h1>${slug}</h1>` } },
   });
   return app;
 }
@@ -85,7 +97,8 @@ export async function expectAccessible(page: Page, options: { disableRules?: rea
 export const test = base.extend<{ user: TestUser }>({
   user: [
     async ({ page }, use, testInfo) => {
-      const tag = `${testInfo.project.name}-${testInfo.testId}-${testInfo.retry}`.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+      const attempt = `${testInfo.repeatEachIndex}-${testInfo.retry}`;
+      const tag = `${testInfo.project.name}-${testInfo.testId}-${attempt}`.toLowerCase().replace(/[^a-z0-9]+/g, "-");
       const email = `e2e-${tag}@acme.com`;
       // Sign in before any page loads: a signed-out page's own session check could race with the new cookie.
       await signIn(page, email);

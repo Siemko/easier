@@ -1,4 +1,17 @@
-import { api, API_URL, createStaticApp, expect, expectAccessible, test } from "./fixtures.ts";
+import type { APIRequestContext, Page } from "@playwright/test";
+import { api, API_URL, type AppRef, createStaticApp, expect, expectAccessible, test } from "./fixtures.ts";
+
+/** An agent (its own token, no browser cookies) asks to open `app` to the whole organization; returns the request's id. */
+async function agentAsksToOpenToOrg(page: Page, request: APIRequestContext, app: AppRef): Promise<string> {
+  const { token } = await api<{ token: string }>(page, "/v1/auth/agent-tokens", { method: "POST", body: { expires_in_days: 7 } });
+  const res = await request.put(`${API_URL}/v1/apps/${app.id}/shares`, {
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    data: { visibility: "org" },
+  });
+  expect(await res.json()).toMatchObject({ status: "approval_required" });
+  const { approvals } = await api<{ approvals: { id: string; app_id: string }[] }>(page, "/v1/approvals");
+  return approvals.find((a) => a.app_id === app.id)!.id;
+}
 
 test("an agent's share request is approved from the approval email link", async ({ page, request }) => {
   const app = await createStaticApp(page, "agent-widen");
@@ -21,20 +34,68 @@ test("an agent's share request is approved from the approval email link", async 
 
   await page.goto(`/?approve=${approvals[0]!.id}`);
   await expect(page).toHaveURL(new RegExp(`/approvals\\?approve=${approvals[0]!.id}$`));
-  const item = page.getByRole("listitem").filter({ hasText: "agent-widen" });
+  const item = page.getByRole("listitem").filter({ hasText: app.slug });
   await expect(item).toHaveAttribute("aria-current", "true");
   await expect(item).toContainText("everyone in your organization");
   await expectAccessible(page);
 
   // The buttons say what they act on.
-  const approve = item.getByRole("button", { name: "Approve opening agent-widen to everyone in your organization" });
-  await expect(item.getByRole("button", { name: "Deny opening agent-widen to everyone in your organization" })).toBeVisible();
+  const approve = item.getByRole("button", { name: `Approve opening ${app.slug} to everyone in your organization` });
+  await expect(item.getByRole("button", { name: `Deny opening ${app.slug} to everyone in your organization` })).toBeVisible();
   await approve.click();
   await expect(page.getByRole("heading", { name: "You're all caught up" })).toBeVisible();
   // The request left the list: focus goes to the page heading, not <body>.
   await expect(page.getByRole("heading", { level: 1, name: "Approvals" })).toBeFocused();
   await page.goto(`/apps/${app.id}`);
   await expect(page.getByText("Anyone at acme.com").first()).toBeVisible();
+});
+
+test("denying an agent's share request leaves the app as it was", async ({ page, request }) => {
+  const app = await createStaticApp(page, "agent-denied");
+  const id = await agentAsksToOpenToOrg(page, request, app);
+  await page.goto(`/approvals?approve=${id}`);
+  const item = page.getByRole("listitem").filter({ hasText: app.slug });
+  await expect(item).toHaveAttribute("aria-current", "true");
+
+  const decided = page.waitForRequest((r) => r.method() === "POST" && r.url().endsWith(`/v1/approvals/${id}/decide`));
+  await item.getByRole("button", { name: `Deny opening ${app.slug} to everyone in your organization` }).click();
+  expect((await decided).postDataJSON()).toMatchObject({ decision: "denied" });
+  await expect(page.getByRole("status").filter({ hasText: `Denied: widen ${app.slug} to your organization` })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "You're all caught up" })).toBeVisible();
+  await expect(page.getByRole("heading", { level: 1, name: "Approvals" })).toBeFocused();
+  await expect(page.getByRole("link", { name: /Approvals 1 pending/ })).toHaveCount(0);
+
+  // Nothing changed: the app is still restricted, and the request is gone.
+  expect((await api<{ app: { visibility: string } }>(page, `/v1/apps/${app.id}/status`)).app.visibility).toBe("restricted");
+  expect((await api<{ approvals: unknown[] }>(page, "/v1/approvals")).approvals).toEqual([]);
+  await page.goto(`/apps/${app.id}`);
+  await expect(page.getByText("Only you").first()).toBeVisible();
+});
+
+test("copying says so when the browser can't or won't copy", async ({ page }) => {
+  const app = await createStaticApp(page, "copy-refused");
+  // The browser refuses (permission denied).
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: () => Promise.reject(new DOMException("Write permission denied.", "NotAllowedError")) },
+    });
+  });
+  await page.goto(`/apps/${app.id}`);
+  await page.getByRole("button", { name: "Share" }).click();
+  const dialog = page.getByRole("dialog", { name: `Share “${app.slug}”` });
+  await dialog.getByRole("button", { name: "Copy link" }).click();
+  await expect(dialog.getByRole("button", { name: "Not copied" })).toBeVisible();
+  await expect(page.getByRole("status").filter({ hasText: "Could not copy link" })).toContainText("Select the text");
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+
+  // No clipboard at all (as on a plain-http page): the row menu's Copy link says so too.
+  await page.goto("/apps");
+  await page.evaluate(() => Object.defineProperty(navigator, "clipboard", { configurable: true, value: undefined }));
+  await page.getByRole("button", { name: `More actions for ${app.slug}` }).click();
+  await page.getByRole("menuitem", { name: "Copy link" }).click();
+  await expect(page.getByRole("status").filter({ hasText: "Could not copy link" })).toBeVisible();
 });
 
 test("connectors: validated create dialog, then the connector is listed", async ({ page }) => {
@@ -105,11 +166,11 @@ test("shared-with-me lists a teammate's app", async ({ page, browser, user }) =>
   await teammate.close();
 
   await page.goto("/shared");
-  await expect(page.getByRole("link", { name: "teammate-tool", exact: true })).toBeVisible();
+  await expect(page.getByRole("link", { name: app.slug, exact: true })).toBeVisible();
   await expectAccessible(page);
-  await page.getByRole("link", { name: "teammate-tool", exact: true }).click();
+  await page.getByRole("link", { name: app.slug, exact: true }).click();
   // Users (not editors) see the overview only, without management tabs.
-  await expect(page.getByRole("heading", { level: 1, name: "teammate-tool" })).toBeVisible();
+  await expect(page.getByRole("heading", { level: 1, name: app.slug })).toBeVisible();
   await expect(page.getByRole("tablist")).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Share" })).toHaveCount(0);
 });
@@ -151,5 +212,5 @@ test("an approval email link opened signed out opens that request after sign-in"
   await api(page, "/v1/auth/login", { method: "POST", body: { email: user.email } });
   await page.goto("/");
   await expect(page).toHaveURL(new RegExp(`/approvals\\?approve=${id}$`));
-  await expect(page.getByRole("listitem").filter({ hasText: "after-login" })).toHaveAttribute("aria-current", "true");
+  await expect(page.getByRole("listitem").filter({ hasText: app.slug })).toHaveAttribute("aria-current", "true");
 });

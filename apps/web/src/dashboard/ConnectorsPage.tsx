@@ -72,7 +72,7 @@ export function ConnectorsPage() {
     <div class="ui-page">
       <PageHeader
         title="Connectors"
-        description="Let apps and agents call internal or third-party APIs through an allowlisted proxy. Upstream credentials stay in your data plane; apps never see them."
+        description="Let apps and agents call internal or third-party APIs through an allowlisted proxy. Apps call through the connector and never see its credentials."
         actions={
           <Button variant="primary" onClick={() => setCreating(true)}>
             <Plus size={16} aria-hidden="true" /> New connector
@@ -209,7 +209,7 @@ function NewConnectorDialog(props: { readonly open: boolean; readonly onOpenChan
         <Field
           class="ui-span-2"
           label="Upstream bearer token"
-          description="Optional. Stored in your data plane; apps and agents never see it."
+          description="Optional. The connector sends it upstream; apps and agents never see it."
           type="password"
           autocomplete="new-password"
           value={secret()}
