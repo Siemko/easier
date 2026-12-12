@@ -6,6 +6,7 @@ import { ANONYMOUS_WAKE_LIMITS } from "./container-wake.ts";
 import { containerWake, parseContainerWakeArgs } from "./ops/container-wake.ts";
 import type { PostgresAdapter } from "./db/adapter.ts";
 import { containerHarness, type HarnessOptions } from "./testing/fake-ecs.ts";
+import { STUCK_WAKE_AFTER_MS } from "./wake-metrics.ts";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => {
@@ -98,6 +99,29 @@ async function audits(h: Harness, type: string) {
   );
 }
 
+/** The runtime's EMF lines for one event (wake-metrics.ts). */
+function wakeMetrics(h: Harness, event: "app.woke" | "app.wake_failed" | "stuck_wakes") {
+  return h.metrics.map((l) => JSON.parse(l) as Record<string, any>).filter((m) => m["event"] === event);
+}
+
+/** The outcome lines (everything but the StuckWakes gauge). */
+function outcomeMetrics(h: Harness) {
+  return h.metrics.map((l) => JSON.parse(l) as Record<string, any>).filter((m) => m["event"] !== "stuck_wakes");
+}
+
+/** Exactly one metric line per app.woke / app.wake_failed audit event. */
+async function expectOneMetricPerOutcome(h: Harness) {
+  expect(wakeMetrics(h, "app.woke")).toHaveLength((await audits(h, "app.woke")).length);
+  expect(wakeMetrics(h, "app.wake_failed")).toHaveLength((await audits(h, "app.wake_failed")).length);
+  expect(outcomeMetrics(h)).toHaveLength(wakeMetrics(h, "app.woke").length + wakeMetrics(h, "app.wake_failed").length);
+}
+
+/** The latest StuckWakes gauge: [count, listed app ids]. */
+function stuckGauge(h: Harness) {
+  const last = wakeMetrics(h, "stuck_wakes").at(-1)!;
+  return [last["StuckWakes"], last["app_ids"]];
+}
+
 for (const engine of ["sqlite", "postgres"] as const)
   describe.skipIf(engine === "postgres" && !pgUrl)(`sleep and wake (item 4b.2 steps 2–4), ${engine}`, () => {
     const test = (name: string, fn: () => Promise<void>) =>
@@ -163,7 +187,18 @@ for (const engine of ["sqlite", "postgres"] as const)
       expect((await h.route()).serving_token).toBe(token);
       const woke = await audits(h, "app.woke");
       expect(woke).toHaveLength(1);
-      expect(JSON.parse(woke[0]!.metadata_json)).toMatchObject({ trigger: "request" });
+      const wokeMeta = JSON.parse(woke[0]!.metadata_json);
+      expect(wokeMeta).toMatchObject({ trigger: "request" });
+      // One EMF line (the deploy and the sleep before it wrote none), with app.woke's duration.
+      await h.rounds(3);
+      expect(outcomeMetrics(h)).toHaveLength(1);
+      expect(wakeMetrics(h, "app.woke")[0]).toMatchObject({
+        Environment: "test-env",
+        WakeDurationSeconds: wokeMeta.wake_duration_ms / 1000,
+        app_id: h.appId,
+        trigger: "request",
+        _aws: { CloudWatchMetrics: [{ Namespace: "Easier/ControlPlane", Dimensions: [["Environment"]] }] },
+      });
       // The evaluator closes the sleep (the accepted wake counts as the request).
       await h.runtime.sleep.tick();
       const log = await h.store.db.all<{ woke_by: string }>("SELECT woke_by FROM container_sleep_shadow");
@@ -203,6 +238,15 @@ for (const engine of ["sqlite", "postgres"] as const)
       expect(row.wake_failed_until - h.clock.now).toBeGreaterThan(3 * MINUTE);
       expect(row.last_error).toContain("The app failed to wake: CannotPullContainerError");
       expect(await audits(h, "app.wake_failed")).toHaveLength(1);
+      // One WakeFailed for the wake, none for its retry; no duration.
+      expect(outcomeMetrics(h)).toHaveLength(1);
+      expect(wakeMetrics(h, "app.wake_failed")[0]).toMatchObject({
+        Environment: "test-env",
+        WakeFailed: 1,
+        app_id: h.appId,
+        failures: 1,
+        _aws: { CloudWatchMetrics: [{ Metrics: [{ Name: "WakeFailed", Unit: "Count" }] }] },
+      });
       await h.afterGrace();
       expect((await h.service()).capacity_reserved).toBe(0);
 
@@ -223,6 +267,11 @@ for (const engine of ["sqlite", "postgres"] as const)
       await h.deployLive();
       row = await h.service();
       expect([row.state, row.wake_failures, row.wake_failed_until]).toEqual(["running", 0, 0]);
+      // Two failed wakes, then the deploy's wake from asleep (app.woke, trigger deploy).
+      await h.rounds(3);
+      expect(wakeMetrics(h, "app.wake_failed").map((m) => m["failures"])).toEqual([1, 2]);
+      expect(wakeMetrics(h, "app.woke").map((m) => m["trigger"])).toEqual(["deploy"]);
+      await expectOneMetricPerOutcome(h);
     });
 
     test("an app failing its health checks on wake isn't retried", async () => {
@@ -1035,6 +1084,11 @@ for (const engine of ["sqlite", "postgres"] as const)
       expect(woke.gate_s).toBeGreaterThanOrEqual(120);
       expect(woke.stray_wait_s).toBeGreaterThan(0);
       expect(h.logs.some((l) => l.includes(`gate ${woke.gate_s} s, stray wait ${woke.stray_wait_s} s)`))).toBe(true);
+      // The slow-wake alarm's metric is the same duration, gate and stray waits included.
+      const [metric] = wakeMetrics(h, "app.woke");
+      expect(metric!["WakeDurationSeconds"]).toBe(woke.wake_duration_ms / 1000);
+      expect(metric!["WakeDurationSeconds"]).toBeGreaterThanOrEqual(120);
+      await expectOneMetricPerOutcome(h);
     });
 
     // Council round (GPT): a stray ECS keeps, which starts, is a task of another deployment meant to run: drift.
@@ -1094,8 +1148,87 @@ for (const engine of ["sqlite", "postgres"] as const)
         "The app failed to wake (retrying once): Amazon ECS couldn't start the app within 10 minutes: task " +
           `${stray.taskArn.split("/").pop()} of an older deployment didn't stop`,
       );
+      // The retry isn't an outcome: no metric yet.
+      expect(outcomeMetrics(h)).toEqual([]);
       stray.lastStatus = "STOPPED";
       expect((await h.settle()).state).toBe("running");
+      // Completed after the retry: one wake, well over the slow-wake alarm's 180 s.
+      expect(wakeMetrics(h, "app.woke")).toHaveLength(1);
+      expect(wakeMetrics(h, "app.woke")[0]!["WakeDurationSeconds"]).toBeGreaterThan(600);
+      await expectOneMetricPerOutcome(h);
+    });
+
+    test("a wake stuck in stopping (a task ECS never stops) counts in StuckWakes 15 minutes after its op started, not before", async () => {
+      const h = await harness();
+      await asleep(h);
+      const name = await h.serviceName();
+      await wake(h);
+      let row = await h.service();
+      for (let i = 0; i < 10 && !(row.phase === "starting" && row.start_scaled); i++) {
+        await h.rounds(1);
+        row = await h.service();
+      }
+      h.ecs.ignoreStopTask = true;
+      const stray = h.ecs.addTask(name, {
+        taskDefinitionArn: [...h.ecs.taskDefs.keys()][0]!,
+        startedBy: "ecs-svc/older",
+        lastStatus: "STOPPING",
+        desiredStatus: "STOPPED",
+        appRan: false,
+        stuck: true,
+      });
+      for (let i = 0; i < 15 && !row.wake_retried; i++) {
+        await h.rounds(1, 60_000);
+        row = await h.service();
+      }
+      // The retry waits in stopping for the stray, with no ceiling: neither an outcome nor a completion comes.
+      expect([row.phase, row.state, row.wake_retried]).toEqual(["stopping", "waking", 1]);
+      const stuckAt = row.op_started_at + STUCK_WAKE_AFTER_MS;
+      while (h.clock.now < stuckAt + 10 * MINUTE) await h.rounds(1, 60_000);
+      expect([(await h.service()).phase, (await h.service()).state]).toEqual(["stopping", "waking"]);
+      expect(outcomeMetrics(h)).toEqual([]);
+
+      const gauges = wakeMetrics(h, "stuck_wakes");
+      const before = gauges.filter((g) => g["_aws"].Timestamp - row.op_started_at <= STUCK_WAKE_AFTER_MS);
+      const after = gauges.filter((g) => g["_aws"].Timestamp - row.op_started_at > STUCK_WAKE_AFTER_MS);
+      expect(before.length).toBeGreaterThan(5);
+      expect(after.length).toBeGreaterThan(5);
+      expect(before.every((g) => g["StuckWakes"] === 0 && g["app_ids"].length === 0)).toBe(true);
+      expect(after.every((g) => g["StuckWakes"] === 1 && g["app_ids"][0] === h.appId)).toBe(true);
+      // At most one gauge a minute from a control-plane task, however often it ticks.
+      for (let i = 1; i < gauges.length; i++) {
+        expect(gauges[i]!["_aws"].Timestamp - gauges[i - 1]!["_aws"].Timestamp).toBeGreaterThanOrEqual(60_000);
+      }
+
+      // Once it completes, the next count is 0 again.
+      stray.lastStatus = "STOPPED";
+      expect((await h.settle()).state).toBe("running");
+      h.clock.now += 60_000;
+      await h.reconcile();
+      expect(stuckGauge(h)).toEqual([0, []]);
+    });
+
+    test("StuckWakes leaves out completed and failed wakes, however old", async () => {
+      const h = await harness();
+      const release = await asleep(h);
+      // Nothing waking: 0 is reported, not nothing.
+      expect(stuckGauge(h)).toEqual([0, []]);
+      h.ecs.behaviour.set(release, "pull-error");
+      await wake(h);
+      let row = await h.settle();
+      expect([row.state, row.op_kind]).toEqual(["asleep", "sleep"]);
+      h.clock.now += 20 * MINUTE;
+      await h.rounds(1);
+      expect(stuckGauge(h)).toEqual([0, []]);
+
+      h.ecs.behaviour.delete(release);
+      await wake(h);
+      row = await h.settle();
+      expect([row.state, row.op_kind, row.phase]).toEqual(["running", "wake", "steady"]);
+      h.clock.now += 20 * MINUTE;
+      await h.rounds(1);
+      expect(stuckGauge(h)).toEqual([0, []]);
+      await expectOneMetricPerOutcome(h);
     });
 
     test("a DRAINING older deployment (as on ECS) doesn't hold a wake's scale-up", async () => {

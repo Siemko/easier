@@ -761,6 +761,8 @@ export async function containerHarness(options: HarnessOptions) {
   };
   /** The runtime's info log (phase transitions, ECS writes). */
   const logs: string[] = [];
+  /** The runtime's CloudWatch EMF lines (wake-metrics.ts). */
+  const metrics: string[] = [];
   /** Another control-plane task on the same database (e.g. after a configuration change: other sleep settings). */
   const newRuntime = (overrides: Partial<typeof settings> = {}) =>
     new ContainerRuntime(
@@ -772,6 +774,7 @@ export async function containerHarness(options: HarnessOptions) {
         now: () => clock.now,
         stopBuilds: (ids) => lambda.stopBuildsById(ids),
         log: (line) => logs.push(line),
+        metric: (line) => metrics.push(line),
         fastPollLimit: options.fastPollLimit,
         random: options.random,
         beforeSleepWrites: options.beforeSleepWrites,
@@ -878,6 +881,7 @@ export async function containerHarness(options: HarnessOptions) {
     sse,
     clock,
     logs,
+    metrics,
     ecs,
     builder,
     lambda,

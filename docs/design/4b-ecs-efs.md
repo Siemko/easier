@@ -795,6 +795,30 @@ Sleeping costs only EFS storage (≈ $0.33/GB-month, backups ≈ $0.06/GB-month)
 - The editor status shows "sleeps in N min" or "asleep since …".
 - `app.slept` and `app.woke` audit events, with the trigger (request, anonymous, cron, webhook, deploy, operator) and
   the wake duration.
+- **Wake alarms** (as built, before sleep opens to every owner). Both are in the ops stack (`infra/ops/easier-ops.yaml`)
+  and notify the alerts topic:
+  - `easier-<env>-wake-failed`: `WakeFailed` Sum ≥ `WakeFailedThreshold` (1) in 5 minutes.
+  - `easier-<env>-slow-wake`: `WakeDurationSeconds` Maximum > `SlowWakeSeconds` (180) in 5 minutes.
+  - `easier-<env>-stuck-wake`: `StuckWakes` Maximum ≥ `StuckWakeThreshold` (1) in 2 consecutive 5-minute periods.
+
+  Missing data never alarms. The control plane emits the metrics as CloudWatch Embedded Metric Format lines into its
+  log group (`wake-metrics.ts`): namespace `Easier/ControlPlane`, dimension `Environment` only, with app ids as plain
+  fields. EMF needs no metric filter and no IAM change. CI's `easier-<env>-cfn` role can create neither alarms nor
+  IAM, so the alarms live in the admin-deployed ops stack.
+  - **Outcomes:** one line per `app.woke` / `app.wake_failed`, after the transaction that recorded it committed. The
+    infrastructure retry isn't an outcome.
+  - **`StuckWakes`:** a gauge from `ContainerRuntime`'s reconcile loop, which runs on every control-plane task;
+    `ContainerSleep`'s tick doesn't run when sleep is disabled. Each task counts once per `STUCK_WAKE_CHECK_MS` (1
+    minute) and reports 0 too. It counts the environment's apps whose route is `waking`, or whose wake op is stopping
+    or starting, `STUCK_WAKE_AFTER_MS` (15 minutes) after the op started. Tasks report the same value, so the alarm
+    takes the maximum. Missing data means no task counted: the control plane is down
+    (`easier-<env>-cp-no-healthy-targets`) or the count failed (logged).
+
+  A start that never completes ends in `app.wake_failed` at the 10-minute start ceiling (up to ~20 minutes with the
+  one infrastructure retry). A wake with no outcome at all trips `stuck-wake` about 25 minutes after its op started.
+  For example, the retry waits in `stopping` for a task ECS never reports STOPPED; that phase has no ceiling, and
+  `SLOW_STOP_ERROR` isn't set because the retry's `last_error` is. Operator runbook:
+  `docs/operations/wake-alarms.md`.
 
 ### 6.11 Rollout
 

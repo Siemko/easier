@@ -88,6 +88,22 @@ Parameters:
     Type: Number
     Default: 5
     Description: Control-plane 5xx (ALB-generated plus the control plane's own) per 5 minutes.
+  WakeFailedThreshold:
+    Type: Number
+    Default: 1
+    Description: Failed wakes of sleeping container apps (app.wake_failed) per 5 minutes.
+  SlowWakeSeconds:
+    Type: Number
+    Default: 180
+    Description: >-
+      A container app's wake taking longer than this (from the wake op starting to the app serving, app.woke's
+      wake_duration_ms) alarms.
+  StuckWakeThreshold:
+    Type: Number
+    Default: 1
+    Description: >-
+      Container app wakes still in progress 15 minutes after their op started (StuckWakes, counted every minute),
+      seen in two 5-minute periods in a row.
 
 Conditions:
   HasAlertEmail: !Not [!Equals [!Ref AlertEmail, ""]]
@@ -385,6 +401,71 @@ Resources:
       Threshold: 1
       ComparisonOperator: LessThanThreshold
       TreatMissingData: breaching
+      AlarmActions: [!Ref AlertsTopic]
+      OKActions: [!Ref AlertsTopic]
+
+  # Container sleep (4b.2). The control plane writes the metrics as Embedded Metric Format lines into its log group
+  # (apps/control-plane/src/wake-metrics.ts), dimension Environment only: WakeFailed and WakeDurationSeconds once per
+  # app.wake_failed / app.woke, and the StuckWakes gauge every minute from every control-plane task. No wake means no
+  # outcome data, which is fine; no StuckWakes data means no task counted (cp-no-healthy-targets covers a control
+  # plane that is down).
+  WakeFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "easier-${EnvId}-wake-failed"
+      AlarmDescription: !Sub "[easier] >= ${WakeFailedThreshold} container app wake(s) failed in 5 minutes (app.wake_failed; the app is back asleep with wakes refused for a cooldown)"
+      Namespace: Easier/ControlPlane
+      MetricName: WakeFailed
+      Dimensions:
+        - Name: Environment
+          Value: !Ref EnvId
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: !Ref WakeFailedThreshold
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+      OKActions: [!Ref AlertsTopic]
+
+  SlowWakeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "easier-${EnvId}-slow-wake"
+      AlarmDescription: !Sub "[easier] A container app wake took over ${SlowWakeSeconds} s in the last 5 minutes (app.woke wake_duration_ms)"
+      Namespace: Easier/ControlPlane
+      MetricName: WakeDurationSeconds
+      Dimensions:
+        - Name: Environment
+          Value: !Ref EnvId
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: !Ref SlowWakeSeconds
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+      OKActions: [!Ref AlertsTopic]
+
+  # Wakes that neither complete nor fail (e.g. waiting in stopping for a task ECS never reports STOPPED). Several
+  # control-plane tasks report the same count: Maximum. Two periods in a row, so one tick doesn't flap it.
+  StuckWakeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "easier-${EnvId}-stuck-wake"
+      AlarmDescription: !Sub "[easier] >= ${StuckWakeThreshold} container app wake(s) still in progress 15 minutes after starting, in two 5-minute periods in a row (StuckWakes)"
+      Namespace: Easier/ControlPlane
+      MetricName: StuckWakes
+      Dimensions:
+        - Name: Environment
+          Value: !Ref EnvId
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 2
+      DatapointsToAlarm: 2
+      Threshold: !Ref StuckWakeThreshold
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
       AlarmActions: [!Ref AlertsTopic]
       OKActions: [!Ref AlertsTopic]
 

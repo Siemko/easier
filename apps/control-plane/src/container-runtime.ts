@@ -15,6 +15,13 @@ import { containerEnvironment, redact, redactedLogTail } from "./lambda-env.ts";
 import type { LambdaRuntimeConfig } from "./lambda-runtime.ts";
 import type { IapSseHub } from "./sse.ts";
 import {
+  STUCK_WAKE_AFTER_MS,
+  STUCK_WAKE_CHECK_MS,
+  stuckWakesLine,
+  wakeMetricLine,
+  type WakeOutcome,
+} from "./wake-metrics.ts";
+import {
   ControlDocs,
   makeId,
   type AppRecord,
@@ -283,6 +290,8 @@ export interface ContainerRuntimeOptions {
   readonly stopBuilds?: (buildIds: readonly string[]) => Promise<void>;
   /** Info-level log lines: every phase transition and ECS write (default console.info). */
   readonly log?: (line: string) => void;
+  /** CloudWatch EMF lines, one per wake outcome (wake-metrics.ts; default console.info, i.e. stdout). */
+  readonly metric?: (line: string) => void;
   /** How many pending starts this task polls every ~3 s at once (default 8); the others every 5 s. */
   readonly fastPollLimit?: number;
   /** Jitter source (tests pin it). */
@@ -460,6 +469,8 @@ export class ContainerRuntime {
   private readonly discoveryFailures = new Map<string, number>();
   /** By app: the start's task ECS reports HEALTHY while completion waits, since when (logged once per task). */
   private readonly healthyWaits = new Map<string, { readonly task: string; readonly since: number }>();
+  /** When this task last counted stuck wakes (countStuckWakes). */
+  private stuckWakesCheckedAt = -Infinity;
 
   constructor(
     private readonly store: ControlPlaneStore,
@@ -489,6 +500,15 @@ export class ContainerRuntime {
 
   private info(appId: string, message: string): void {
     this.log(`[container-runtime] ${appId}: ${message}`);
+  }
+
+  private emitMetric(line: string): void {
+    (this.options.metric ?? ((l) => console.info(l)))(line);
+  }
+
+  /** After the outcome's transaction committed: once per `app.woke` / `app.wake_failed`. */
+  private wakeMetric(appId: string, outcome: WakeOutcome): void {
+    this.emitMetric(wakeMetricLine(this.config.envId, appId, outcome, this.now()));
   }
 
   /** Every UpdateService goes through here (logged with what it was for and the deployment it produced). */
@@ -836,6 +856,28 @@ export class ContainerRuntime {
         this.launch(appId, () => this.reconcileApp(appId));
       }
     });
+    await this.step("stuck wakes", () => this.countStuckWakes());
+  }
+
+  /**
+   * The StuckWakes gauge, every STUCK_WAKE_CHECK_MS on every control-plane task (the alarm takes the maximum): the
+   * environment's wakes still in progress (route `waking`, or a wake op stopping or starting) STUCK_WAKE_AFTER_MS
+   * after their op started. 0 included; nothing when the count failed, so missing data means no task counted.
+   */
+  private async countStuckWakes(): Promise<void> {
+    const now = this.now();
+    if (now - this.stuckWakesCheckedAt < STUCK_WAKE_CHECK_MS) return;
+    this.stuckWakesCheckedAt = now;
+    const rows = await this.store.db.all<{ app_id: string }>(
+      `SELECT cs.app_id FROM container_services cs JOIN apps a ON a.id = cs.app_id
+       WHERE a.env_id = ? AND a.state <> 'deleted'
+         AND (cs.state = 'waking' OR (cs.op_kind = 'wake' AND cs.phase IN ('stopping', 'starting')))
+         AND (CASE WHEN cs.op_started_at > 0 THEN cs.op_started_at ELSE cs.phase_started_at END) < ?
+       ORDER BY cs.app_id`,
+      this.config.envId,
+      now - STUCK_WAKE_AFTER_MS,
+    );
+    this.emitMetric(stuckWakesLine(this.config.envId, rows.map((r) => r.app_id), now));
   }
 
   private async step(name: string, fn: () => Promise<void>): Promise<void> {
@@ -2363,6 +2405,7 @@ export class ContainerRuntime {
         inTx: (tx) => this.store.audit.record(app.id, "system", "system", "app.wake_failed", message, { failures }, tx),
       },
     );
+    this.wakeMetric(app.id, { kind: "failed", failures });
   }
 
   /**
@@ -2581,6 +2624,9 @@ export class ContainerRuntime {
       await publishAppChangeInTx(this.store, this.sse, tx, app.id, { acl: activated !== null });
       return activated;
     });
+    if (row.wake_trigger) {
+      this.wakeMetric(app.id, { kind: "woke", durationMs: now - (row.op_started_at || now), trigger: row.wake_trigger });
+    }
     this.info(
       app.id,
       `${row.op_kind} op ${row.phase} → steady [${row.state} → running]: serving :${td.arn?.split(":").pop()} ` +
