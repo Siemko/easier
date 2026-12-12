@@ -211,6 +211,11 @@ func (s *Store) applySnapshot(snap Snapshot) SecretsInvalidator {
 	prevState := s.ptr.Load()
 	next := newEmptyEnvState()
 	for _, r := range snap.Routes {
+		// Defence in depth: a tombstone at or above the route's version means the app was deleted after that route
+		// was read (a control plane that read them apart); the route is stale.
+		if tomb, dead := snap.DeletedRoutes[r.AppID]; dead && r.RouteVersion > 0 && tomb >= r.RouteVersion {
+			continue
+		}
 		prev, hadPrev := prevState.RoutesByID[r.AppID]
 		r = withRunningSince(r, prev, hadPrev, false)
 		host := strings.ToLower(r.Hostname)
@@ -218,6 +223,11 @@ func (s *Store) applySnapshot(snap Snapshot) SecretsInvalidator {
 		next.RoutesByID[r.AppID] = r
 	}
 	for _, a := range snap.ACLs {
+		if _, dropped := snap.DeletedRoutes[a.AppID]; dropped {
+			if _, live := next.RoutesByID[a.AppID]; !live {
+				continue
+			}
+		}
 		next.ACLsByApp[a.AppID] = a
 	}
 	for _, con := range snap.Connectors {
@@ -227,7 +237,9 @@ func (s *Store) applySnapshot(snap Snapshot) SecretsInvalidator {
 		next.RevokedUsers[uid] = ver
 	}
 	for appID, ver := range snap.DeletedRoutes {
-		next.Tombstones[appID] = ver
+		if _, live := next.RoutesByID[appID]; !live {
+			next.Tombstones[appID] = ver
+		}
 	}
 	s.ptr.Store(next)
 	return s.invalidator

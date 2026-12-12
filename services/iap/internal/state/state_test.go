@@ -307,3 +307,33 @@ func TestDeleteAndRestoreOrdering(t *testing.T) {
 		}
 	})
 }
+
+// A snapshot whose live route is older than the same app's tombstone (a delete committed between the control plane's
+// reads) installs no route: the tombstone wins. A route newer than its tombstone (restored) stays live.
+func TestSnapshotHonoursNewerTombstone(t *testing.T) {
+	s := NewStore()
+	mustApply(t, s, "snapshot", `{"env_id":"e","routes":[
+		{"app_id":"app_1","slug":"one","hostname":"one.easierapps.online","route_version":1,"state":"active"},
+		{"app_id":"app_2","slug":"two","hostname":"two.easierapps.online","route_version":3,"state":"active"}
+	],"acls":[{"app_id":"app_1","visibility":"public"},{"app_id":"app_2","visibility":"public"}],
+	"revoked_users":{},"deleted_routes":{"app_1":2,"app_2":2}}`)
+	if _, ok := s.RouteForHost("one.easierapps.online"); ok {
+		t.Fatal("a route older than its tombstone was installed")
+	}
+	if _, ok := s.ACLForApp("app_1"); ok {
+		t.Fatal("the dropped route's ACL was installed")
+	}
+	if got := s.Load().Tombstones["app_1"]; got != 2 {
+		t.Fatalf("expected tombstone 2, got %d", got)
+	}
+	mustApply(t, s, "route.upsert", `{"type":"route.upsert","route":{"app_id":"app_1","slug":"one","hostname":"one.easierapps.online","route_version":1,"state":"active"}}`)
+	if _, ok := s.RouteForHost("one.easierapps.online"); ok {
+		t.Fatal("a late upsert revived it")
+	}
+	if _, ok := s.RouteForHost("two.easierapps.online"); !ok {
+		t.Fatal("a route newer than its tombstone (restored) must stay live")
+	}
+	if _, dead := s.Load().Tombstones["app_2"]; dead {
+		t.Fatal("a live route keeps no tombstone")
+	}
+}

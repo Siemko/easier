@@ -534,6 +534,19 @@ export async function migrate(db: DbAdapter, options: { readonly defaultEnvId: s
   await ensureColumn(db, "apps", "route_version", "BIGINT NOT NULL DEFAULT 1");
   // When the app was deleted (ms; 0: before this was recorded): snapshots carry tombstones of recent deletes only.
   await ensureColumn(db, "apps", "deleted_at", "BIGINT NOT NULL DEFAULT 0");
+  // Apps deleted before deleted_at was recorded: the time of their latest `app.deleted` audit event, so one deleted
+  // just before the upgrade keeps its tombstone. Only rows still at 0 (idempotent; ones without the event stay 0).
+  const undated = await db.all<{ id: string; at: string | null }>(
+    `SELECT a.id,
+       (SELECT MAX(e.created_at) FROM audit_events e WHERE e.app_id = a.id AND e.event_type = 'app.deleted') AS at
+     FROM apps a WHERE a.state = 'deleted' AND a.deleted_at = 0`,
+  );
+  for (const row of undated) {
+    const at = row.at ? Date.parse(row.at) : Number.NaN;
+    if (Number.isFinite(at) && at > 0) {
+      await db.run("UPDATE apps SET deleted_at = ? WHERE id = ? AND deleted_at = 0", at, row.id);
+    }
+  }
 
   // Cost allocation tags on apps' existing AWS resources (cost-tagger.ts): what was last tagged (tags and targets),
   // the retry backoff after a failure, and which control-plane task holds the app until when.

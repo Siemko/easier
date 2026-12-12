@@ -67,14 +67,24 @@ export class DataPlane {
   }
 
   async snapshot(envId: string): Promise<IapSnapshot & { readonly connectors: readonly ConnectorRecord[] }> {
-    const appRows = await this.db.all<Record<string, unknown>>(
-      "SELECT * FROM apps WHERE state != 'deleted' AND env_id = ?",
-      envId,
-    );
+    // Live routes and tombstones come from ONE statement, so they are one consistent view: a delete committing
+    // meanwhile can't put an app in both (its live route at one version, its tombstone at a newer one). Tombstones are
+    // of apps deleted within TOMBSTONE_TTL_MS: a late event doesn't outlive that (events are delivered within seconds,
+    // and the outbox keeps them an hour), so older deletes needn't grow every snapshot forever.
+    const rows = (
+      await this.db.all<Record<string, unknown>>(
+        "SELECT * FROM apps WHERE env_id = ? AND (state != 'deleted' OR deleted_at > ?)",
+        envId,
+        Date.now() - TOMBSTONE_TTL_MS,
+      )
+    ).map(mapAppRow);
+    const appRows = rows.filter((app) => app.state !== "deleted");
+    const deleted = rows.filter((app) => app.state === "deleted");
+    // Grants of the apps read above, whatever happened to them since.
     const grantRows = await this.db.all<AppGrantRow>(
       `SELECT g.app_id, g.principal_type, g.principal_id, g.role FROM app_acl_grants g
        JOIN apps a ON a.id = g.app_id
-       WHERE a.env_id = ? AND a.state != 'deleted'
+       WHERE a.env_id = ?
        ORDER BY g.created_at ASC, g.principal_type ASC, g.principal_id ASC`,
       envId,
     );
@@ -82,19 +92,11 @@ export class DataPlane {
 
     const routes: IapRouteRecord[] = [];
     const acls: IapAclRecord[] = [];
-    for (const raw of appRows) {
-      const app = mapAppRow(raw);
+    for (const app of appRows) {
       routes.push(this.routeRecord(app));
       acls.push(this.toAclRecord(app, grantsByApp.get(app.id) ?? []));
     }
 
-    // Tombstones of apps deleted within TOMBSTONE_TTL_MS: a late event doesn't outlive that (events are delivered
-    // within seconds, and the outbox keeps them an hour), so older deletes needn't grow every snapshot forever.
-    const deleted = await this.db.all<{ id: string; route_version: number | string }>(
-      "SELECT id, route_version FROM apps WHERE state = 'deleted' AND env_id = ? AND deleted_at > ?",
-      envId,
-      Date.now() - TOMBSTONE_TTL_MS,
-    );
     const users = await this.db.all<{ id: string; session_ver: number | string }>(
       "SELECT id, session_ver FROM users WHERE session_ver > 1",
     );
@@ -109,7 +111,7 @@ export class DataPlane {
       acls,
       connectors: await this.connectors.listForEnv(envId),
       revoked_users: revoked,
-      deleted_routes: Object.fromEntries(deleted.map((d) => [d.id, Number(d.route_version)])),
+      deleted_routes: Object.fromEntries(deleted.map((d) => [d.id, d.route_version])),
     };
   }
 

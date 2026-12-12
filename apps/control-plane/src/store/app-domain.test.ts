@@ -410,6 +410,64 @@ describe("moving an environment to another app domain", () => {
     expect(await hostnames(store)).toEqual(before);
   });
 
+  test("a snapshot never carries an app both as a live route and as a tombstone, whatever commits meanwhile", async () => {
+    const store = await sqliteTasks()(NEW);
+    const alice = await store.users.upsert("alice@acme.com");
+    const { app } = await store.apps.createOrGet(alice, "board");
+    // The app is deleted right after the snapshot's first read of the apps table (as another task's delete would).
+    const all = store.db.all.bind(store.db);
+    let deletedMidway = false;
+    store.db.all = (async (sql: string, ...params: unknown[]) => {
+      const rows = await all(sql, ...params);
+      if (!deletedMidway && /FROM apps\b/.test(sql)) {
+        deletedMidway = true;
+        await store.apps.delete(app.id, alice);
+      }
+      return rows;
+    }) as typeof store.db.all;
+    try {
+      const snapshot = await store.dataplane.snapshot(ENV);
+      expect(deletedMidway).toBe(true);
+      const live = snapshot.routes.map((r) => r.app_id);
+      const dead = Object.keys(snapshot.deleted_routes ?? {});
+      expect(live.filter((id) => dead.includes(id))).toEqual([]);
+      expect(live).toEqual([app.id]); // as of the one read: live, at its version then
+    } finally {
+      store.db.all = all;
+    }
+    expect(Object.keys((await store.dataplane.snapshot(ENV)).deleted_routes ?? {})).toEqual([app.id]);
+  });
+
+  test("upgrading: apps deleted before deleted_at existed get their delete time from the audit log", async () => {
+    const task = sqliteTasks();
+    const before = await task(NEW);
+    const alice = await before.users.upsert("alice@acme.com");
+    const { app: recent } = await before.apps.createOrGet(alice, "recent");
+    const { app: old } = await before.apps.createOrGet(alice, "old");
+    const { app: untraced } = await before.apps.createOrGet(alice, "untraced");
+    for (const a of [recent, old, untraced]) await before.apps.delete(a.id, alice);
+    // As the previous release left it: no deleted_at column; `old` deleted three days ago; `untraced` without its event.
+    const threeDaysAgo = new Date(Date.now() - 3 * TOMBSTONE_TTL_MS).toISOString();
+    await before.db.run("UPDATE audit_events SET created_at = ? WHERE app_id = ? AND event_type = 'app.deleted'", threeDaysAgo, old.id);
+    await before.db.run("DELETE FROM audit_events WHERE app_id = ?", untraced.id);
+    await before.db.exec("ALTER TABLE apps DROP COLUMN deleted_at");
+
+    const upgraded = await task(NEW);
+    const deletedAt = async (id: string) =>
+      Number((await upgraded.db.get<{ deleted_at: number }>("SELECT deleted_at FROM apps WHERE id = ?", id))!.deleted_at);
+    expect(Date.now() - (await deletedAt(recent.id))).toBeLessThan(60_000);
+    expect(await deletedAt(old.id)).toBe(Date.parse(threeDaysAgo));
+    expect(await deletedAt(untraced.id)).toBe(0);
+    // The app deleted just before the upgrade keeps its tombstone; the old and the untraced ones don't.
+    expect((await upgraded.dataplane.snapshot(ENV)).deleted_routes).toEqual({ [recent.id]: recent.route_version + 1 });
+
+    // Idempotent: a later start changes nothing already dated.
+    const recentAt = await deletedAt(recent.id);
+    await upgraded.db.run("UPDATE audit_events SET created_at = ? WHERE app_id = ?", threeDaysAgo, recent.id);
+    await task(NEW);
+    expect(await deletedAt(recent.id)).toBe(recentAt);
+  });
+
   test("deleting and restoring an app are new route versions (the IAPs' tombstones)", async () => {
     const store = await sqliteTasks()(NEW);
     const alice = await store.users.upsert("alice@acme.com");
