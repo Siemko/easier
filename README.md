@@ -71,7 +71,7 @@ tool used by 12 people.
 | --- | --- |
 | **Static sites** | Upload files; served from S3 through the identity-aware proxy. |
 | **Server apps** | Built in the cloud (CodeBuild) from a `server.ts`, `index.js`, `app.py`, …; run on AWS Lambda, one immutable version per release. Limited preview. |
-| **SQLite apps** | One ECS Fargate task per app with `/data` on its own EFS access point and daily backups. Apps can sleep after an hour without requests and wake on the next one; sleep is being rolled out per account. Limited preview. |
+| **SQLite apps** | One ECS Fargate task per app with `/data` on its own EFS access point and daily backups. Apps sleep after an hour without requests and wake on the next one, in about a minute (an owner can keep an app awake with the API's `PUT /v1/apps/:id/always-on`). Limited preview. |
 | **Sharing** | Private, specific people (user or editor), organization or public; access requests; one-click revoke. |
 | **Agent tokens** | Agents can deploy, read logs, set non-secret config and roll back. Widening sharing needs a human's approval through a link; agents can't write secrets, mint tokens, or delete or rename apps. |
 | **Secrets** | Set by humans only (dashboard or `easier env set`), redacted from logs; `deploy` scans files for secrets before uploading. |

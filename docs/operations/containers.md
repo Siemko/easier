@@ -127,7 +127,8 @@ hold() {  # hold <app id or slug> --on|--off|--status
 ```
 
 **Sleep modes.** Flip `ContainerSleep` on the control-plane stack (`shadow` → `enabled`) together with
-`ContainerSleepAllowlist`: the smoke account's email first, then `*`. The default stays `shadow` in deploys. Every IAP
+`ContainerSleepAllowlist`: the smoke account's email first, then `*`. The default stays `shadow` in deploys. **Production state (2026-12-12): `enabled` with `*`**, after the wake canaries and the wake alarms
+([wake-alarms.md](wake-alarms.md)); to stop new sleeps without leaving enabled, set the allowlist back to an email. Every IAP
 must run a version that wakes apps (reports `wake: 1`); until then sleep stays blocked (`member_cannot_wake`).
 
 As an admin, use a change set that keeps every other parameter. Pass the control-plane template of the live deploy
