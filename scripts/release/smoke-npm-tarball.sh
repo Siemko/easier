@@ -48,32 +48,31 @@ fail() {
   exit 1
 }
 
-# The process and its descendants (what timeout reaches through its process group).
-kill_tree() { # <pid>
-  local child
-  for child in $(pgrep -P "$1"); do kill_tree "$child"; done
-  kill -TERM "$1" 2>/dev/null || true
-}
-
 # timeout(1) where there is one (GNU coreutils on Linux, gtimeout from Homebrew coreutils on older macOS), else the
-# same in bash: TERM after <seconds>, status 124.
+# same in bash. TERM after <seconds>, KILL ${KILL_AFTER}s later if it is still running; status 124 on a timeout.
+KILL_AFTER=5
 with_timeout() { # <seconds> <command...>
   if command -v timeout >/dev/null; then
-    timeout "$@"
+    timeout -k "$KILL_AFTER" "$@"
   elif command -v gtimeout >/dev/null; then
-    gtimeout "$@"
+    gtimeout -k "$KILL_AFTER" "$@"
   else
-    local seconds="$1" pid watchdog status=0 fired
+    local seconds="$1" pid watchdog status=0 fired monitor=0
     shift
     fired="$(mktemp)" && rm -f "$fired"
+    [[ $- == *m* ]] && monitor=1
+    # Job control puts each background job in its own process group, so the whole command (npx, node and anything
+    # they start) can be signalled at once.
+    set -m
     # A background command's stdin would be /dev/null: hand it ours through fd 3.
     { "$@" <&3 3<&- & } 3<&0
     pid=$!
-    # The marker is written before the kill, so a timeout is told apart from the command's own exit status.
-    (sleep "$seconds" && : >"$fired" && kill_tree "$pid") >/dev/null 2>&1 &
+    # The marker is written before the TERM, so a timeout is told apart from the command's own exit status.
+    (sleep "$seconds"; : >"$fired"; kill -TERM -- "-$pid"; sleep "$KILL_AFTER"; kill -KILL -- "-$pid") >/dev/null 2>&1 &
     watchdog=$!
+    ((monitor)) || set +m
     wait "$pid" || status=$?
-    kill_tree "$watchdog" 2>/dev/null || true
+    kill -KILL -- "-$watchdog" "-$pid" 2>/dev/null || true
     wait "$watchdog" 2>/dev/null || true
     if [ -e "$fired" ]; then
       rm -f "$fired"

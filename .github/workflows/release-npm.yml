@@ -108,7 +108,7 @@ jobs:
           }
           sha="${GITHUB_SHA::12}"
           retry="once CI is green, re-run the release on the tag: gh workflow run release-npm.yml --ref $GITHUB_REF_NAME"
-          run_json="$(gh run list -R "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$GITHUB_SHA" --event push \
+          run_json="$(gh run list -R "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$GITHUB_SHA" --branch main --event push \
             --limit 1 --json databaseId,status,conclusion,url --jq 'first // {}')"
           status="$(jq -r '.status // ""' <<<"$run_json")"
           conclusion="$(jq -r '.conclusion // ""' <<<"$run_json")"
