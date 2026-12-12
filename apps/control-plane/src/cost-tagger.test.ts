@@ -256,6 +256,100 @@ describe("CostTagger", () => {
     expect(aws.writes.map(account).every((a) => a === bob.id)).toBe(true);
   });
 
+  test("a change that reverses while the tags are written (Alice → Bob → Alice) is written again, not skipped", async () => {
+    const store = await open();
+    const { alice, bob, server } = await seed(store);
+    await store.db.run("DELETE FROM lambda_functions WHERE app_id != ?", server.id);
+    await store.db.run("DELETE FROM container_services");
+    const clock = { now: 1_800_000_000_000 };
+    const aws = new FakeCostTagAws();
+    const t = tagger(store, aws, clock);
+    expect((await t.pass()).tagged).toEqual([server.id]); // Alice's tags, recorded
+    await store.db.run("UPDATE apps SET owner_user_id = ? WHERE id = ?", bob.id, server.id);
+    let reverted = false;
+    aws.onSend = async () => {
+      if (reverted) return;
+      reverted = true; // Bob's first write is out; the owner goes back to Alice before the rest
+      await store.db.run("UPDATE apps SET owner_user_id = ? WHERE id = ?", alice.id, server.id);
+    };
+    aws.writes.length = 0;
+    await t.pass();
+    expect(aws.writes.map(account)).toContain(bob.id);
+    // AWS may hold Bob's tags now: the next pass rewrites Alice's even though they are what was last recorded.
+    aws.writes.length = 0;
+    expect((await t.pass()).tagged).toEqual([server.id]);
+    expect(aws.writes.length).toBeGreaterThan(0);
+    expect(aws.writes.map(account).every((a) => a === alice.id)).toBe(true);
+  });
+
+  test("a failed run may have written part of the tags: once the change reverses, it is written again", async () => {
+    const store = await open();
+    const { alice, bob, server } = await seed(store);
+    await store.db.run("DELETE FROM lambda_functions WHERE app_id != ?", server.id);
+    await store.db.run("DELETE FROM container_services");
+    const clock = { now: 1_800_000_000_000 };
+    const aws = new FakeCostTagAws();
+    const t = tagger(store, aws, clock);
+    expect((await t.pass()).tagged).toEqual([server.id]); // Alice
+    await store.db.run("UPDATE apps SET owner_user_id = ? WHERE id = ?", bob.id, server.id);
+    aws.onSend = (what) => {
+      if (what.startsWith("TagRole")) throw Object.assign(new Error("throttled"), { name: "ThrottlingException" });
+    };
+    expect((await t.pass()).failed).toEqual([server.id]); // the function and log group carry Bob now
+    aws.onSend = null;
+    await store.db.run("UPDATE apps SET owner_user_id = ? WHERE id = ?", alice.id, server.id);
+    clock.now += 11 * MINUTE; // past the backoff
+    aws.writes.length = 0;
+    expect((await t.pass()).tagged).toEqual([server.id]);
+    expect(aws.writes.map(account).every((a) => a === alice.id)).toBe(true);
+  });
+
+  test("a missing resource is rechecked after a rollout (it may be recreated) and after 24 hours", async () => {
+    const store = await open();
+    const { server, sqlite } = await seed(store);
+    await store.db.run("DELETE FROM lambda_functions WHERE app_id != ?", server.id);
+    await store.db.run("DELETE FROM container_services WHERE app_id != ?", sqlite.id);
+    const clock = { now: 1_800_000_000_000 };
+    const aws = new FakeCostTagAws();
+    const serverLogs = `arn:logs:/easier/hosted-dev/apps/${server.id}`;
+    const sqliteLogs = `arn:logs:/easier/hosted-dev/apps/${sqlite.id}`;
+    let logGroupsExist = false;
+    aws.onSend = (what) => {
+      if (!logGroupsExist && (what.includes(serverLogs) || what.includes(sqliteLogs))) {
+        throw Object.assign(new Error("The specified log group does not exist."), { name: "ResourceNotFoundException" });
+      }
+    };
+    const t = tagger(store, aws, clock);
+    expect(await t.pass()).toEqual({ tagged: [server.id, sqlite.id].sort(), failed: [] });
+    aws.writes.length = 0;
+    expect(await t.pass()).toEqual({ tagged: [], failed: [] });
+    expect(aws.writes).toEqual([]);
+
+    // A Lambda release and a container op recreate the log groups under the same names.
+    logGroupsExist = true;
+    await store.db.run("UPDATE lambda_functions SET deployed_release_id = 'rel_2' WHERE app_id = ?", server.id);
+    await store.db.run("UPDATE container_services SET serving_task_def_id = 'td_2' WHERE app_id = ?", sqlite.id);
+    expect((await t.pass()).tagged).toEqual([server.id, sqlite.id].sort());
+    expect(aws.resources()).toEqual(expect.arrayContaining([`TagResource ${serverLogs}`, `TagResource ${sqliteLogs}`]));
+
+    // Recreated outside a rollout: found at the daily recheck of a record that had missing targets.
+    logGroupsExist = false;
+    await store.db.run("UPDATE lambda_functions SET deployed_release_id = 'rel_3' WHERE app_id = ?", server.id);
+    expect((await t.pass()).tagged).toEqual([server.id]);
+    logGroupsExist = true;
+    aws.writes.length = 0;
+    clock.now += 23 * 60 * MINUTE;
+    expect((await t.pass()).tagged).toEqual([]);
+    clock.now += 2 * 60 * MINUTE;
+    expect((await t.pass()).tagged).toEqual([server.id]);
+    expect(aws.resources()).toContain(`TagResource ${serverLogs}`);
+    // Found and tagged: no more daily rechecks.
+    aws.writes.length = 0;
+    clock.now += 25 * 60 * MINUTE;
+    expect(await t.pass()).toEqual({ tagged: [], failed: [] });
+    expect(aws.writes).toEqual([]);
+  });
+
   test("a failure (AccessDenied before the IAM update) is retried with backoff, not every pass", async () => {
     const store = await open();
     const { server } = await seed(store);

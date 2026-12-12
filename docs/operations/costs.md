@@ -32,24 +32,29 @@ What gets them, and when:
   now: a published Lambda version (`lambda_functions`) means its function, execution role and log group exist; a
   recorded ECS service (`container_services`) means the service, task role, log group and access point do. So an app
   that moved to a static release, switched runtimes or was deleted keeps its retained resources tagged (its log group
-  still costs). A resource deleted since (outside Easier) answers NotFound and counts as done.
-  The table `cost_tags` records what was tagged (the tags and the targets); an app is tagged again only when that
-  changes: an app from before cost tags, a new access point, an owner change. An instant rollback or a restart that
-  reuses a revision changes nothing, so it needs nothing. One app at a time is claimed in the database for 2 minutes;
-  under the claim the app is read again and that read is what is written, and recorded only if it still holds once
-  the writes are done (otherwise the next pass writes the newer one). Writes stop after 60 s (the call in flight is
-  aborted), and a failure is retried after 10 minutes, doubling up to 6 hours. Failures are logged as
-  `[cost-tags] <app>: …` and kept in `cost_tags.last_error`: until the admin deploy below, every app shows
-  AccessDenied there. To see them (a one-off task, or `psql` on the database):
+  still costs). A resource deleted since (outside Easier) answers NotFound and counts as done, but is looked for
+  again at the app's next rollout and 24 hours later (a release can recreate a log group or role under the same
+  name), until it's found and tagged.
+  The table `cost_tags` records what was last tagged completely: the tags, the targets and the app's latest rollout
+  (published release and configuration, serving container revision). An app is tagged again when that changes: an
+  app from before cost tags, a new access point, an owner change, a deploy or config change (a few calls each). One
+  app at a time is claimed in the database for 2 minutes; under the claim the app is read again and that read is
+  what is written. It is recorded only if it still holds once the writes are done. When it doesn't (it changed
+  meanwhile, even back to what was recorded before, Alice → Bob → Alice) or a run fails partway, the record is
+  cleared: AWS may hold a mix, so the next pass rewrites whatever is current. Writes stop after 60 s (the call in
+  flight is aborted), and a failure is retried after 10 minutes, doubling up to 6 hours (a change doesn't skip the
+  backoff). Failures are logged as `[cost-tags] <app>: …` and kept in `cost_tags.last_error`: until the admin deploy
+  below, every app shows AccessDenied there. Targets found missing are noted there too
+  (`not found (rechecked in 24 h): …`, with `attempts` 0). To see them (a one-off task, or `psql` on the database):
 
   ```sql
   SELECT a.slug, c.app_id, c.attempts, to_timestamp(c.retry_at / 1000) AS retry_at, c.last_error
   FROM cost_tags c JOIN apps a ON a.id = c.app_id
-  WHERE c.last_error != '' ORDER BY c.retry_at;
+  WHERE c.last_error != '' ORDER BY c.attempts DESC, c.retry_at;
   ```
 
-  `SELECT COUNT(*) FROM cost_tags WHERE signature != '' AND last_error = ''` counts the apps whose tags are current.
-  To retry everything now (after the admin deploy): `UPDATE cost_tags SET retry_at = 0`.
+  `SELECT COUNT(*) FROM cost_tags WHERE signature != '' AND attempts = 0` counts the apps whose tags are current.
+  To retry the failed ones now (after the admin deploy): `UPDATE cost_tags SET retry_at = 0 WHERE attempts > 0`.
 
 `easier:account` is the owner when the resource was last tagged: after an ownership change, the next pass re-tags
 (the costs before stay under the previous owner). Running tasks keep the tags they started with; a task started

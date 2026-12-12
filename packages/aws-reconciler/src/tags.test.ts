@@ -139,6 +139,8 @@ describe("cost allocation tags", () => {
       lambda: new FakeApi({}, notFound("ResourceNotFoundException")),
       iam: new FakeApi({}, notFound("NoSuchEntity")),
       efs: new FakeApi({}, notFound("AccessPointNotFound")),
+      // ECS documents ResourceNotFoundException for a TagResource target that doesn't exist.
+      ecs: new FakeApi({}, notFound("ResourceNotFoundException")),
       logs: new FakeApi({}, accessDenied),
     };
     const result = await tagAppResourcesWith(clients, {
@@ -146,9 +148,15 @@ describe("cost allocation tags", () => {
       lambdaFunctionArn: "arn:f",
       logGroupArn: "arn:lg",
       roleNames: ["r"],
+      ecsResourceArns: ["arn:aws:ecs:eu-west-1:1:service/easier-e/easier-e-app-gone"],
       accessPointId: "fsap-1",
     });
-    expect(result.missing).toEqual(["arn:f", "role/r", "fsap-1"]);
+    expect(result.missing).toEqual([
+      "arn:f",
+      "role/r",
+      "arn:aws:ecs:eu-west-1:1:service/easier-e/easier-e-app-gone",
+      "fsap-1",
+    ]);
     expect(result.failed.map((f) => f.resource)).toEqual(["arn:lg"]);
     expect(isNotFound(notFound("ServiceNotFoundException"))).toBe(true);
     expect(isNotFound(accessDenied)).toBe(false);

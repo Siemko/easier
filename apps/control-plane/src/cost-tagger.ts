@@ -49,15 +49,27 @@ export interface CostTaggerOptions {
 interface Desired {
   readonly appId: string;
   readonly want: { readonly tags: CostTags; readonly targets: CostTagTargets } | null;
-  /** Of `want`; '' when there's nothing to tag. */
+  /** Of `want` and the app's latest rollout (which may have recreated a resource); '' when there's nothing to tag. */
   readonly signature: string;
-  /** What was last tagged. */
+  /** What was last tagged completely; '' when AWS may disagree (a failed or overtaken run, or never). */
   readonly recorded: string;
+  /** After a failure (attempts > 0): the backoff's end. After a run that found targets missing: their recheck. */
   readonly retryAt: number;
   readonly attempts: number;
 }
 
 const MINUTE = 60_000;
+/** Targets reported missing are looked for again this long after (besides at the app's next rollout). */
+const MISSING_RECHECK_MS = 24 * 60 * MINUTE;
+
+/** Whether the app needs a run now. */
+function due(d: Desired, now: number): boolean {
+  if (!d.want) return false;
+  // Tagged as it should be; rechecked only when the run found something missing.
+  if (d.signature === d.recorded) return d.retryAt > 0 && d.retryAt <= now;
+  // Out of date or unknown: now, unless failures put it in backoff (a change doesn't skip the backoff).
+  return d.attempts === 0 || d.retryAt <= now;
+}
 
 function backoffMs(attempts: number): number {
   return Math.min(10 * MINUTE * 2 ** Math.max(0, attempts - 1), 6 * 60 * MINUTE);
@@ -154,8 +166,8 @@ export class CostTagger {
   /** Every app of the environment (or one), deleted ones included: what it should be tagged with, what was. */
   private async desired(appId?: string): Promise<Desired[]> {
     const rows = await this.store.db.all<Record<string, unknown>>(
-      `SELECT a.id, a.short_id, a.owner_user_id, lf.deployed_release_id, cs.service_arn, cs.access_point_id,
-              ct.signature, ct.retry_at, ct.attempts
+      `SELECT a.id, a.short_id, a.owner_user_id, lf.deployed_release_id, lf.synced_env_gen, cs.service_arn,
+              cs.access_point_id, cs.serving_task_def_id, ct.signature, ct.retry_at, ct.attempts
        FROM apps a
        LEFT JOIN lambda_functions lf ON lf.app_id = a.id
        LEFT JOIN container_services cs ON cs.app_id = a.id
@@ -174,10 +186,17 @@ export class CostTagger {
         service_arn: (row["service_arn"] as string | null) ?? null,
         access_point_id: (row["access_point_id"] as string | null) ?? null,
       });
+      // A rollout re-creates the app's log group, role and (container) access point if they were deleted: a new
+      // release, published configuration or serving revision rechecks every target.
+      const rollout = {
+        release: String(row["deployed_release_id"] ?? ""),
+        envGen: Number(row["synced_env_gen"] ?? 0),
+        revision: String(row["serving_task_def_id"] ?? ""),
+      };
       return {
         appId: String(row["id"]),
         want,
-        signature: want ? JSON.stringify(want) : "",
+        signature: want ? JSON.stringify({ ...want, rollout }) : "",
         recorded: String(row["signature"] ?? ""),
         retryAt: Number(row["retry_at"] ?? 0),
         attempts: Number(row["attempts"] ?? 0),
@@ -198,39 +217,53 @@ export class CostTagger {
     let attempted = 0;
     for (const candidate of await this.desired()) {
       if (attempted >= this.batch || this.abort.signal.aborted) break;
-      if (!candidate.want || candidate.signature === candidate.recorded || candidate.retryAt > now) continue;
+      if (!due(candidate, now)) continue;
       const appId = candidate.appId;
       await this.beforeClaim?.(appId);
       const claimedUntil = await this.claim(appId, this.now());
       if (claimedUntil === null) continue;
       const fresh = (await this.desired(appId))[0];
-      if (!fresh?.want || fresh.signature === fresh.recorded) {
+      if (!fresh || !due(fresh, this.now())) {
         await this.release(appId, claimedUntil); // another task tagged it since this pass read it
         continue;
       }
       attempted++;
-      const result = await this.tagOne(fresh.want, claimedUntil);
+      const result = await this.tagOne(fresh.want!, claimedUntil);
       if (result.ok) {
-        // Recorded only if what was written is still what the app should carry; otherwise the next pass writes it.
+        // Recorded only if what was written is still what the app should carry. Otherwise AWS may now hold tags
+        // that are neither (a change that reversed meanwhile): the record is cleared so the next pass writes what
+        // is current, whatever was recorded before.
         const after = (await this.desired(appId))[0];
         if (after?.signature !== fresh.signature) {
-          await this.release(appId, claimedUntil);
+          await db.run(
+            `UPDATE cost_tags SET signature = '', attempts = 0, retry_at = 0, claimed_until = 0
+             WHERE app_id = ? AND claimed_until = ?`,
+            appId,
+            claimedUntil,
+          );
           this.log(`[cost-tags] ${appId}: changed while being tagged; tagging again at the next pass`);
           continue;
         }
+        // Targets that don't exist (deleted outside Easier) are done, but looked for again in a day, and at the
+        // next rollout (the signature changes), in case they come back under the same name.
+        const missing = result.missing.length > 0;
+        const note = missing ? `not found (rechecked in 24 h): ${result.missing.join(", ")}`.slice(0, 1_000) : "";
         await db.run(
-          `UPDATE cost_tags SET signature = ?, attempts = 0, retry_at = 0, last_error = '', tagged_at = ?,
+          `UPDATE cost_tags SET signature = ?, attempts = 0, retry_at = ?, last_error = ?, tagged_at = ?,
              claimed_until = 0
            WHERE app_id = ? AND claimed_until = ?`,
           fresh.signature,
+          missing ? this.now() + MISSING_RECHECK_MS : 0,
+          note,
           this.now(),
           appId,
           claimedUntil,
         );
         tagged.push(appId);
       } else {
+        // Some writes may have gone out: the record is cleared (see above) and the run retried after the backoff.
         await db.run(
-          `UPDATE cost_tags SET attempts = attempts + 1, retry_at = ?, last_error = ?, claimed_until = 0
+          `UPDATE cost_tags SET signature = '', attempts = attempts + 1, retry_at = ?, last_error = ?, claimed_until = 0
            WHERE app_id = ? AND claimed_until = ?`,
           this.now() + backoffMs(fresh.attempts + 1),
           result.error.slice(0, 1_000),
@@ -244,16 +277,15 @@ export class CostTagger {
     return { tagged, failed };
   }
 
-  /** The claim's expiry, or null when another task holds the app or it waits for a retry. */
+  /** The claim's expiry, or null when another task holds the app (whether it is due is checked under the claim). */
   private async claim(appId: string, now: number): Promise<number | null> {
     const db = this.store.db;
     await db.run("INSERT INTO cost_tags (app_id) VALUES (?) ON CONFLICT (app_id) DO NOTHING", appId);
     const until = now + this.claimMs;
     const { changes } = await db.run(
-      "UPDATE cost_tags SET claimed_until = ? WHERE app_id = ? AND claimed_until <= ? AND retry_at <= ?",
+      "UPDATE cost_tags SET claimed_until = ? WHERE app_id = ? AND claimed_until <= ?",
       until,
       appId,
-      now,
       now,
     );
     return changes === 1 ? until : null;
@@ -270,7 +302,9 @@ export class CostTagger {
   private async tagOne(
     want: { readonly tags: CostTags; readonly targets: CostTagTargets },
     claimedUntil: number,
-  ): Promise<{ readonly ok: true } | { readonly ok: false; readonly error: string }> {
+  ): Promise<
+    { readonly ok: true; readonly missing: readonly string[] } | { readonly ok: false; readonly error: string }
+  > {
     const deadline = Math.min(this.now() + this.deadlineMs, claimedUntil);
     const controller = new AbortController();
     const onStop = () => controller.abort();
@@ -288,7 +322,7 @@ export class CostTagger {
         ...result.failed.map((f) => `${f.resource}: ${f.error}`),
         ...(result.stoppedBy ? [`stopped before ${result.skipped.join(", ")} (${result.stoppedBy})`] : []),
       ];
-      return problems.length === 0 ? { ok: true } : { ok: false, error: problems.join("; ") };
+      return problems.length === 0 ? { ok: true, missing: result.missing } : { ok: false, error: problems.join("; ") };
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
     } finally {
