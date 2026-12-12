@@ -282,6 +282,42 @@ describe("CostTagger", () => {
     expect(aws.writes.map(account).every((a) => a === alice.id)).toBe(true);
   });
 
+  test("a worker that loses the database after its AWS writes leaves the app to be rewritten once its claim expires", async () => {
+    const store = await open();
+    const { alice, bob, server } = await seed(store);
+    await store.db.run("DELETE FROM lambda_functions WHERE app_id != ?", server.id);
+    await store.db.run("DELETE FROM container_services");
+    const clock = { now: 1_800_000_000_000 };
+    const aws = new FakeCostTagAws();
+    expect((await tagger(store, aws, clock).pass()).tagged).toEqual([server.id]); // Alice's tags, recorded
+    await store.db.run("UPDATE apps SET owner_user_id = ? WHERE id = ?", bob.id, server.id);
+
+    // AWS accepts Bob's tags; then the owner goes back to Alice and the worker's database connection drops before it
+    // can record anything about its run.
+    const run = store.db.run.bind(store.db);
+    let disconnected = false;
+    aws.onSend = async () => {
+      if (disconnected) return;
+      await store.db.run("UPDATE apps SET owner_user_id = ? WHERE id = ?", alice.id, server.id);
+      disconnected = true;
+    };
+    store.db.run = async (sql: string, ...params: unknown[]) => {
+      if (disconnected && sql.includes("cost_tags")) throw new Error("Connection terminated unexpectedly");
+      return run(sql, ...params);
+    };
+    await expect(tagger(store, aws, clock).pass()).rejects.toThrow("Connection terminated");
+    expect(aws.writes.map(account)).toContain(bob.id);
+    store.db.run = run;
+
+    // Another worker, once the dead one's claim expired: AWS may hold Bob's tags, so Alice's are written again.
+    clock.now += 3 * MINUTE;
+    aws.onSend = null;
+    aws.writes.length = 0;
+    expect((await tagger(store, aws, clock).pass()).tagged).toEqual([server.id]);
+    expect(aws.writes.length).toBeGreaterThan(0);
+    expect(aws.writes.map(account).every((a) => a === alice.id)).toBe(true);
+  });
+
   test("a failed run may have written part of the tags: once the change reverses, it is written again", async () => {
     const store = await open();
     const { alice, bob, server } = await seed(store);

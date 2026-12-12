@@ -39,9 +39,11 @@ What gets them, and when:
   (published release and configuration, serving container revision). An app is tagged again when that changes: an
   app from before cost tags, a new access point, an owner change, a deploy or config change (a few calls each). One
   app at a time is claimed in the database for 2 minutes; under the claim the app is read again and that read is
-  what is written. It is recorded only if it still holds once the writes are done. When it doesn't (it changed
-  meanwhile, even back to what was recorded before, Alice → Bob → Alice) or a run fails partway, the record is
-  cleared: AWS may hold a mix, so the next pass rewrites whatever is current. Writes stop after 60 s (the call in
+  what is written. The previous record is cleared under the claim before the first write, and the run is recorded
+  only if what it wrote still holds once the writes are done. When it doesn't (it changed meanwhile, even back to what
+  was recorded before, Alice → Bob → Alice), a run fails partway, or the worker dies or loses the database after its
+  writes, the record stays cleared: AWS may hold a mix, so the next pass (for a dead worker, once its claim expired)
+  rewrites whatever is current. Writes stop after 60 s (the call in
   flight is aborted), and a failure is retried after 10 minutes, doubling up to 6 hours (a change doesn't skip the
   backoff). Failures are logged as `[cost-tags] <app>: …` and kept in `cost_tags.last_error`: until the admin deploy
   below, every app shows AccessDenied there. Targets found missing are noted there too

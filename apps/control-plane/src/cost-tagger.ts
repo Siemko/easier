@@ -206,8 +206,8 @@ export class CostTagger {
 
   /**
    * One pass: tags up to `batch` apps whose recorded tagging doesn't match their current tags and resources. The
-   * selection is only a hint: under its claim the app is read again, and that read is what gets written and, if it
-   * still holds once the writes are done, recorded.
+   * selection is only a hint: under its claim the app is read again, its record is cleared, and that read is what
+   * gets written and, if it still holds once the writes are done, recorded.
    */
   async pass(): Promise<{ readonly tagged: readonly string[]; readonly failed: readonly string[] }> {
     const db = this.store.db;
@@ -227,6 +227,15 @@ export class CostTagger {
         await this.release(appId, claimedUntil); // another task tagged it since this pass read it
         continue;
       }
+      // Before the first write, and only while still holding the claim: the record no longer vouches for AWS. If this
+      // worker dies after its writes (or loses the database), the next one finds the app out of date once the claim
+      // expires and rewrites it; a successful run records it again below.
+      const { changes } = await db.run(
+        "UPDATE cost_tags SET signature = '' WHERE app_id = ? AND claimed_until = ?",
+        appId,
+        claimedUntil,
+      );
+      if (changes !== 1) continue; // the claim is gone (another task took over after it expired)
       attempted++;
       const result = await this.tagOne(fresh.want!, claimedUntil);
       if (result.ok) {
