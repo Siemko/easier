@@ -28,13 +28,28 @@ What gets them, and when:
   `aws iam simulate-principal-policy`, December 2026), so creates don't depend on the permissions below.
 - **Everything that exists, by the CostTagger** (`apps/control-plane/src/cost-tagger.ts`): a low-priority pass in
   every control-plane task, a minute after start and then every 5 minutes, separate from the runtimes (it never holds
-  a deploy's lease or delays one). It tags a server app's function, execution role and log group once it has a
-  published version, and a container app's service, task role, log group and access point once its service exists.
+  a deploy's lease or delays one). It goes by what the runtimes recorded for each app, not by the app's tier or state
+  now: a published Lambda version (`lambda_functions`) means its function, execution role and log group exist; a
+  recorded ECS service (`container_services`) means the service, task role, log group and access point do. So an app
+  that moved to a static release, switched runtimes or was deleted keeps its retained resources tagged (its log group
+  still costs). A resource deleted since (outside Easier) answers NotFound and counts as done.
   The table `cost_tags` records what was tagged (the tags and the targets); an app is tagged again only when that
   changes: an app from before cost tags, a new access point, an owner change. An instant rollback or a restart that
-  reuses a revision changes nothing, so it needs nothing. One app at a time is claimed in the database for 2 minutes,
-  its writes stop after 60 s (the call in flight is aborted), and a failure is retried after 10 minutes, doubling up
-  to 6 hours. Failures are logged as `[cost-tags] <app>: …` and kept in `cost_tags.last_error`.
+  reuses a revision changes nothing, so it needs nothing. One app at a time is claimed in the database for 2 minutes;
+  under the claim the app is read again and that read is what is written, and recorded only if it still holds once
+  the writes are done (otherwise the next pass writes the newer one). Writes stop after 60 s (the call in flight is
+  aborted), and a failure is retried after 10 minutes, doubling up to 6 hours. Failures are logged as
+  `[cost-tags] <app>: …` and kept in `cost_tags.last_error`: until the admin deploy below, every app shows
+  AccessDenied there. To see them (a one-off task, or `psql` on the database):
+
+  ```sql
+  SELECT a.slug, c.app_id, c.attempts, to_timestamp(c.retry_at / 1000) AS retry_at, c.last_error
+  FROM cost_tags c JOIN apps a ON a.id = c.app_id
+  WHERE c.last_error != '' ORDER BY c.retry_at;
+  ```
+
+  `SELECT COUNT(*) FROM cost_tags WHERE signature != '' AND last_error = ''` counts the apps whose tags are current.
+  To retry everything now (after the admin deploy): `UPDATE cost_tags SET retry_at = 0`.
 
 `easier:account` is the owner when the resource was last tagged: after an ownership change, the next pass re-tags
 (the costs before stay under the previous owner). Running tasks keep the tags they started with; a task started
@@ -131,12 +146,14 @@ and **Needs a look**, every app whose history doesn't fully explain its figure. 
     `app.maintenance_hold.on`, a quarantine (`app.state.changed` to anything but `active`) and `app.deleted` stop it.
   - `app.maintenance_hold.off` starts it again, inferred (no event confirms the start).
   - `app.state.changed` to `active` restarts it only after a quarantine; resuming an app that wasn't quarantined (a
-    sleeping one, say) doesn't wake it.
+    sleeping one, say) doesn't wake it. After `app.deleted` it reactivates the app (a PR's reopening restores its
+    deleted preview, `pr-previews.ts` `claim`) without starting anything: the next deploy or start begins a new
+    interval.
   - Events in the same millisecond apply starts first, then stops, then a deletion (then by audit id), whatever order
     the database returns them in.
 
   **Unexplained** events contradict the replayed state: a wake while running, a sleep while asleep, a failed wake
-  while running, anything after the deletion, opposite transitions in the same millisecond. **Inferred** events are
+  while running, anything after a deletion other than a reactivation, opposite transitions in the same millisecond. **Inferred** events are
   those whose effect was assumed (above), and "hours from inferred starts" is the running time of intervals that
   began with one. For the current month, an app whose replayed state disagrees with its service's desired count now is
   a **MISMATCH**. Only events within the month are counted; earlier ones only set the state the month starts in.

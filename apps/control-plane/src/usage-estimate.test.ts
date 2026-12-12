@@ -54,6 +54,31 @@ describe("replaying a container app's lifecycle", () => {
     expect(replay).toEqual({ ms: 72 * H, inferredMs: 24 * H, upAtEnd: false, unexplained: 0, inferred: 1 });
   });
 
+  test("a deleted preview restored by its PR's reopening runs again from its next deploy (pr-previews claim)", () => {
+    // The reopen's restore writes app.state.changed `active` (apps.setState) for the deleted app: it reactivates the
+    // app without starting a task; the deploy that follows starts one.
+    const replay = replayContainer(
+      [
+        deploy(at(1), "container"),
+        ev(at(2), "app.deleted"),
+        state(at(3), "active"),
+        deploy(at(3, 1), "container"),
+        ev(at(4, 1), "app.slept"),
+      ],
+      NOV,
+      "container",
+    );
+    expect(replay).toEqual({ ms: 48 * H, inferredMs: 0, upAtEnd: false, unexplained: 0, inferred: 0 });
+    // Reactivated but never deployed again: nothing runs.
+    expect(
+      replayContainer([deploy(at(1), "container"), ev(at(2), "app.deleted"), state(at(3), "active")], NOV, "container"),
+    ).toMatchObject({ ms: 24 * H, upAtEnd: false, unexplained: 0 });
+    // Without a reactivation, events after the deletion stay unexplained and start nothing.
+    expect(
+      replayContainer([deploy(at(1), "container"), ev(at(2), "app.deleted"), deploy(at(3), "container")], NOV, "container"),
+    ).toMatchObject({ ms: 24 * H, unexplained: 1 });
+  });
+
   test("resuming an app that wasn't quarantined (e.g. a sleeping one) doesn't wake it", () => {
     const replay = replayContainer(
       [deploy(at(1), "container"), ev(at(1, 12), "app.slept"), state(at(2), "active")],
@@ -336,6 +361,44 @@ describe("monthly usage estimate", () => {
 
     expect(files()).toEqual(before.files);
     expect(Buffer.compare(readFileSync(join(dir, "control-plane.db")), before.bytes)).toBe(0);
+  });
+
+  test("a PR's close and reopen write the deletion and the reactivation the replay reads", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "easier-usage-test-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const store = await ControlPlaneStore.open({ dbPath: ":memory:", storageDir: dir, defaultEnvId: "hosted-dev" });
+    const alice = await store.users.upsert("alice@acme.com");
+    const { app: parent } = await store.apps.createOrGet(alice, "tool");
+    const key = { parentAppId: parent.id, repo: "github:1", prNumber: 7 };
+    let at = 1_000;
+    const open = await store.prPreviews.record(key, alice, { action: "opened", at: (at += 1000) });
+    const created = await store.prPreviews.claim(key, alice, "pr-7-tool", open.generation);
+    if (created.kind !== "ready") throw new Error(created.kind);
+    await store.prPreviews.record(key, alice, { action: "closed", at: (at += 1000) });
+    await Bun.sleep(5); // separate webhook deliveries: never the same millisecond
+    const reopened = await store.prPreviews.record(key, alice, { action: "reopened", at: (at += 1000) });
+    expect((await store.prPreviews.claim(key, alice, "pr-7-tool", reopened.generation)).kind).toBe("ready");
+
+    const rows = await store.db.all<{ event_type: string; metadata_json: string; created_at: string; id: string }>(
+      "SELECT event_type, metadata_json, created_at, id FROM audit_events WHERE app_id = ? ORDER BY created_at",
+      created.app.id,
+    );
+    const lifecycle = rows.filter((r) => r.event_type === "app.deleted" || r.event_type === "app.state.changed");
+    expect(lifecycle.map((r) => [r.event_type, JSON.parse(r.metadata_json)["state"]])).toEqual([
+      ["app.deleted", undefined],
+      ["app.state.changed", "active"],
+    ]);
+    // Replayed with a container deploy before the close and after the reopen: both intervals count.
+    const t0 = Date.parse(rows[0]!.created_at);
+    const events: LifecycleEvent[] = [
+      deploy(t0 - H, "container"),
+      ...lifecycle.map((r) => ev(Date.parse(r.created_at), r.event_type, { metadata: JSON.parse(r.metadata_json), id: r.id })),
+      deploy(Date.parse(lifecycle[1]!.created_at) + H, "container"),
+    ];
+    const window = { start: t0 - 2 * H, end: Date.parse(lifecycle[1]!.created_at) + 3 * H };
+    const replay = replayContainer(events, window, "container");
+    expect(replay).toMatchObject({ upAtEnd: true, unexplained: 0 });
+    expect(replay.ms).toBeGreaterThanOrEqual(3 * H);
   });
 
   test("a missing SQLite database is an error, not a new empty one", () => {

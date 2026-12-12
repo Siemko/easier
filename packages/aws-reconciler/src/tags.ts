@@ -54,6 +54,8 @@ export interface TagAppResourcesResult {
   readonly failed: readonly { readonly resource: string; readonly error: string }[];
   /** Targets not attempted because `beforeMutation` stopped the run (with its reason). */
   readonly skipped: readonly string[];
+  /** Targets that no longer exist (deleted outside Easier): nothing to tag, so done. */
+  readonly missing: readonly string[];
   readonly stoppedBy?: string;
 }
 
@@ -63,6 +65,15 @@ export interface TagClients {
   readonly iam?: AwsApi;
   readonly ecs?: AwsApi;
   readonly efs?: AwsApi;
+}
+
+/**
+ * The resource doesn't exist: Lambda's and Logs' ResourceNotFoundException, IAM's NoSuchEntity, EFS's
+ * AccessPointNotFound, ECS's ServiceNotFoundException (and other *NotFound* names). Access errors never match.
+ */
+export function isNotFound(err: unknown): boolean {
+  const name = (err as { name?: string } | null)?.name ?? "";
+  return /NotFound|NoSuchEntity/.test(name);
 }
 
 /**
@@ -79,6 +90,7 @@ export async function tagAppResourcesWith(
   const tagged: string[] = [];
   const failed: { resource: string; error: string }[] = [];
   const skipped: string[] = [];
+  const missing: string[] = [];
   let stoppedBy: string | undefined;
   const describe = (err: unknown) => {
     const name = (err as { name?: string } | null)?.name;
@@ -103,7 +115,8 @@ export async function tagAppResourcesWith(
       await client.send(command, input.abortSignal ? { abortSignal: input.abortSignal } : undefined);
       tagged.push(resource);
     } catch (err) {
-      failed.push({ resource, error: describe(err) });
+      if (isNotFound(err)) missing.push(resource);
+      else failed.push({ resource, error: describe(err) });
     }
   };
   if (input.lambdaFunctionArn) {
@@ -137,5 +150,5 @@ export async function tagAppResourcesWith(
       new TagEfsResourceCommand({ ResourceId: input.accessPointId, Tags: list }),
     );
   }
-  return { tagged, failed, skipped, ...(stoppedBy !== undefined ? { stoppedBy } : {}) };
+  return { tagged, failed, skipped, missing, ...(stoppedBy !== undefined ? { stoppedBy } : {}) };
 }

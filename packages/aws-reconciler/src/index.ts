@@ -1002,5 +1002,5 @@ export const AwsReconcilerStubLive = Layer.succeed(AwsReconciler, {
   describeEcsTasks: (input) => Effect.succeed({ tasks: [], missing: [...input.taskArns] }),
   stopAppEcsTask: () => Effect.void,
   putEnvironmentSecretValue: () => Effect.succeed({ versionId: "stub-version" }),
-  tagAppResources: () => Effect.succeed({ tagged: [], failed: [], skipped: [] }),
+  tagAppResources: () => Effect.succeed({ tagged: [], failed: [], skipped: [], missing: [] }),
 });

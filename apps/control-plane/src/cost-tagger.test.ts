@@ -53,6 +53,13 @@ class FakeCostTagAws implements CostTagAws {
   }
 }
 
+/** The easier:account value a write carried (as a tag map, or a Key/Value list). */
+function account(write: string): string {
+  const m = /"easier:account"(?::"([^"]+)"|,"Value":"([^"]+)")/.exec(write);
+  if (!m) throw new Error(`no easier:account in ${write}`);
+  return (m[1] ?? m[2])!;
+}
+
 async function open(databaseUrl?: string) {
   const dir = mkdtempSync(join(tmpdir(), "easier-cost-tags-"));
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
@@ -66,7 +73,10 @@ async function open(databaseUrl?: string) {
   return store;
 }
 
-/** A server app with a published version, a container app with its service, and apps with nothing to tag yet. */
+/**
+ * A server app with a published version, a container app with its service, a deleted app whose function remains, and
+ * apps with nothing to tag yet. What exists is what the runtimes recorded (lambda_functions, container_services).
+ */
 async function seed(store: ControlPlaneStore) {
   const alice = await store.users.upsert("alice@acme.com");
   const bob = await store.users.upsert("bob@acme.com");
@@ -74,17 +84,20 @@ async function seed(store: ControlPlaneStore) {
     owner: UserRecord,
     slug: string,
     tier: string,
-    extra: { lambdaArn?: string; service?: string; ap?: string; state?: string; env?: string } = {},
+    extra: { fn?: boolean; service?: string; ap?: string; state?: string; env?: string } = {},
   ) => {
     const { app } = await store.apps.createOrGet(owner, slug);
     await store.db.run(
       "UPDATE apps SET runtime_tier = ?, lambda_arn = ?, state = ?, env_id = ? WHERE id = ?",
       tier,
-      extra.lambdaArn ?? "",
+      extra.fn ? "arn:aws:lambda:eu-west-1:1:function:x:1" : "",
       extra.state ?? "active",
       extra.env ?? "hosted-dev",
       app.id,
     );
+    if (extra.fn) {
+      await store.db.run("INSERT INTO lambda_functions (app_id, deployed_release_id) VALUES (?, 'rel_1')", app.id);
+    }
     if (extra.service !== undefined) {
       await store.db.run(
         "INSERT INTO container_services (app_id, service_arn, access_point_id) VALUES (?, ?, ?)",
@@ -95,14 +108,15 @@ async function seed(store: ControlPlaneStore) {
     }
     return app;
   };
-  const server = await app(alice, "alice-api", "serverless", { lambdaArn: "arn:aws:lambda:eu-west-1:1:function:x:1" });
+  const server = await app(alice, "alice-api", "serverless", { fn: true });
   const sqlite = await app(bob, "bob-db", "container", { service: "arn:svc", ap: "fsap-1" });
   await app(alice, "alice-new", "serverless"); // not deployed yet: no function
   await app(bob, "bob-starting", "container", { service: "" }); // service not created yet
   await app(alice, "alice-site", "static");
-  await app(alice, "alice-gone", "serverless", { lambdaArn: "arn:f:1", state: "deleted" });
-  await app(alice, "alice-elsewhere", "serverless", { lambdaArn: "arn:f:1", env: "other" });
-  return { alice, bob, server, sqlite };
+  // Deleted, but its function, role and log group remain (and the log group still costs): still attributed.
+  const gone = await app(alice, "alice-gone", "serverless", { fn: true, state: "deleted" });
+  await app(alice, "alice-elsewhere", "serverless", { fn: true, env: "other" });
+  return { alice, bob, server, sqlite, gone };
 }
 
 function tagger(store: ControlPlaneStore, aws: CostTagAws, clock: { now: number }, extra = {}) {
@@ -110,19 +124,23 @@ function tagger(store: ControlPlaneStore, aws: CostTagAws, clock: { now: number 
 }
 
 async function checkBasics(store: ControlPlaneStore) {
-  const { alice, bob, server, sqlite } = await seed(store);
+  const { alice, bob, server, sqlite, gone } = await seed(store);
   const clock = { now: 1_800_000_000_000 };
   const aws = new FakeCostTagAws();
   const t = tagger(store, aws, clock);
 
-  expect(await t.pass()).toEqual({ tagged: [server.id, sqlite.id].sort(), failed: [] });
+  expect(await t.pass()).toEqual({ tagged: [server.id, sqlite.id, gone.id].sort(), failed: [] });
   const fn = `easier-hosted-dev-app-${server.short_id}`;
+  const goneFn = `easier-hosted-dev-app-${gone.short_id}`;
   const svc = `easier-hosted-dev-app-${sqlite.short_id}`;
   expect(aws.resources().sort()).toEqual(
     [
       `TagResource arn:lambda:${fn}`,
       `TagResource arn:logs:/easier/hosted-dev/apps/${server.id}`,
       `TagRole ${fn}`,
+      `TagResource arn:lambda:${goneFn}`,
+      `TagResource arn:logs:/easier/hosted-dev/apps/${gone.id}`,
+      `TagRole ${goneFn}`,
       `TagResource arn:logs:/easier/hosted-dev/apps/${sqlite.id}`,
       `TagRole ${svc}-ecs`,
       `TagResource arn:ecs:service/${svc}`,
@@ -151,10 +169,99 @@ describe("CostTagger", () => {
     await checkBasics(await open());
   });
 
+  test("resources stay tagged after a tier switch or a deletion; ones already gone (NotFound) count as done", async () => {
+    const store = await open();
+    const { server, sqlite, gone } = await seed(store);
+    // The server app moved to a static release and the container app to Lambda: their function, role, log group,
+    // service and access point remain (retained), so they still need their tags.
+    await store.db.run("UPDATE apps SET runtime_tier = 'static' WHERE id = ?", server.id);
+    await store.db.run("UPDATE apps SET runtime_tier = 'serverless', state = 'deleted' WHERE id = ?", sqlite.id);
+    const clock = { now: 1_800_000_000_000 };
+    const aws = new FakeCostTagAws();
+    const goneFn = `easier-hosted-dev-app-${gone.short_id}`;
+    // The deleted app's function and role were removed by hand; its log group is still there.
+    aws.onSend = (what) => {
+      if (what.includes(`arn:lambda:${goneFn}`)) {
+        throw Object.assign(new Error("Function not found"), { name: "ResourceNotFoundException" });
+      }
+      if (what.startsWith(`TagRole ${goneFn}`)) throw Object.assign(new Error("no role"), { name: "NoSuchEntity" });
+    };
+    const t = tagger(store, aws, clock);
+    expect(await t.pass()).toEqual({ tagged: [server.id, sqlite.id, gone.id].sort(), failed: [] });
+    expect(aws.resources()).toEqual(
+      expect.arrayContaining([
+        `TagResource arn:lambda:easier-hosted-dev-app-${server.short_id}`,
+        `TagResource arn:ecs:service/easier-hosted-dev-app-${sqlite.short_id}`,
+        "TagResource fsap-1",
+        `TagResource arn:logs:/easier/hosted-dev/apps/${gone.id}`,
+      ]),
+    );
+    // Done: not retried, nothing written on the next pass.
+    aws.writes.length = 0;
+    expect(await t.pass()).toEqual({ tagged: [], failed: [] });
+    expect(aws.writes).toEqual([]);
+  });
+
+  test("a worker that read an app before another tagged it re-reads under its claim: no stale owner tag", async () => {
+    const store = await open();
+    const { alice, bob, server } = await seed(store);
+    await store.db.run("DELETE FROM lambda_functions WHERE app_id != ?", server.id);
+    await store.db.run("DELETE FROM container_services");
+    const clock = { now: 1_800_000_000_000 };
+    const aws = new FakeCostTagAws();
+    const fresh = tagger(store, aws, clock);
+    let paused = false;
+    // The older worker read the app (owner alice), then stalls before claiming it; meanwhile the owner changes and
+    // another worker tags the app for bob.
+    const older = tagger(store, aws, clock, {
+      beforeClaim: async () => {
+        if (paused) return;
+        paused = true;
+        await store.db.run("UPDATE apps SET owner_user_id = ? WHERE id = ?", bob.id, server.id);
+        expect((await fresh.pass()).tagged).toEqual([server.id]);
+      },
+    });
+    await older.pass();
+    const accounts = aws.writes.map(account);
+    expect(accounts.length).toBeGreaterThan(0);
+    expect(new Set(accounts)).toEqual(new Set([bob.id]));
+    expect(accounts).not.toContain(alice.id);
+    const row = await store.db.get<{ signature: string }>("SELECT signature FROM cost_tags WHERE app_id = ?", server.id);
+    expect(row!.signature).toContain(bob.id);
+  });
+
+  test("an owner change while the tags are written isn't recorded as done: the next pass writes the new owner", async () => {
+    const store = await open();
+    const { bob, server } = await seed(store);
+    await store.db.run("DELETE FROM lambda_functions WHERE app_id != ?", server.id);
+    await store.db.run("DELETE FROM container_services");
+    const clock = { now: 1_800_000_000_000 };
+    const aws = new FakeCostTagAws();
+    let changed = false;
+    aws.onSend = async () => {
+      if (changed) return;
+      changed = true;
+      await store.db.run("UPDATE apps SET owner_user_id = ? WHERE id = ?", bob.id, server.id);
+    };
+    const t = tagger(store, aws, clock);
+    await t.pass();
+    const row = await store.db.get<{ signature: string; retry_at: number }>(
+      "SELECT signature, retry_at FROM cost_tags WHERE app_id = ?",
+      server.id,
+    );
+    expect(row!.signature).toBe("");
+    aws.writes.length = 0;
+    expect((await t.pass()).tagged).toEqual([server.id]);
+    expect(aws.writes.length).toBeGreaterThan(0);
+    expect(aws.writes.map(account).every((a) => a === bob.id)).toBe(true);
+  });
+
   test("a failure (AccessDenied before the IAM update) is retried with backoff, not every pass", async () => {
     const store = await open();
     const { server } = await seed(store);
-    await store.db.run("UPDATE apps SET runtime_tier = 'static' WHERE id != ?", server.id);
+    // Only the server app has resources.
+    await store.db.run("DELETE FROM lambda_functions WHERE app_id != ?", server.id);
+    await store.db.run("DELETE FROM container_services");
     const clock = { now: 1_800_000_000_000 };
     const aws = new FakeCostTagAws();
     const lines: string[] = [];
@@ -179,7 +286,7 @@ describe("CostTagger", () => {
 
   test("writes stop once the claim's deadline passed; a hung call is aborted at it; no write after stop()", async () => {
     const store = await open();
-    const { server, sqlite } = await seed(store);
+    const { server, sqlite, gone } = await seed(store);
     const clock = { now: 1_800_000_000_000 };
     const aws = new FakeCostTagAws();
     // Every write takes 40 s of the 60-s deadline: the second one is the last.
@@ -188,8 +295,8 @@ describe("CostTagger", () => {
     };
     const t = tagger(store, aws, clock);
     const first = await t.pass();
-    expect(first.failed).toEqual([server.id, sqlite.id].sort());
-    expect(aws.writes).toHaveLength(4);
+    expect(first.failed).toEqual([server.id, sqlite.id, gone.id].sort());
+    expect(aws.writes).toHaveLength(6);
     const errors = await store.db.all<{ last_error: string }>("SELECT last_error FROM cost_tags ORDER BY app_id");
     for (const { last_error } of errors) expect(last_error).toContain("the claim's deadline passed");
 
@@ -234,9 +341,9 @@ describe("CostTagger", () => {
     aws.onSend = () => Bun.sleep(5);
     const [a, b] = [tagger(store, aws, clock), tagger(store, aws, clock)];
     const [ra, rb] = await Promise.all([a.pass(), b.pass()]);
-    expect([...ra.tagged, ...rb.tagged].sort()).toHaveLength(2);
-    expect(new Set([...ra.tagged, ...rb.tagged]).size).toBe(2);
-    expect(aws.writes).toHaveLength(7);
+    expect([...ra.tagged, ...rb.tagged].sort()).toHaveLength(3);
+    expect(new Set([...ra.tagged, ...rb.tagged]).size).toBe(3);
+    expect(aws.writes).toHaveLength(10);
   });
 
   const databaseUrl = process.env["EASIER_TEST_DATABASE_URL"];

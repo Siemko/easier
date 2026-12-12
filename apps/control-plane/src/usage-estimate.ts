@@ -128,6 +128,8 @@ export interface Replay {
  *   and app.deleted stop it; lifting the hold starts it again (inferred: no event confirms the start).
  * - app.state.changed: anything but `active` (a quarantine) stops it; `active` restarts it only after a quarantine
  *   (resuming an app that wasn't quarantined, e.g. a sleeping one, doesn't wake it).
+ * - After app.deleted, only `active` (a deleted PR preview restored by the PR's reopening) brings the app back,
+ *   stopped: its next deploy or start begins a new interval. Anything else after a deletion is unexplained.
  */
 export function replayContainer(
   events: readonly LifecycleEvent[],
@@ -169,7 +171,14 @@ export function replayContainer(
     // Opposite transitions at the same instant: the order is only the precedence's.
     if (i > 0 && ordered[i - 1]!.at === e.at && startsTask(ordered[i - 1]!) !== startsTask(e)) count("unexplained");
     if (deleted) {
-      count("unexplained");
+      // Only a reactivation revives a deleted app (a PR's reopening restores its preview: pr-previews.ts `claim`
+      // writes app.state.changed `active`). It starts nothing; the deploy that follows does.
+      if (e.type === "app.state.changed" && e.metadata["state"] === "active") {
+        deleted = false;
+        quarantined = false;
+      } else {
+        count("unexplained");
+      }
       continue;
     }
     switch (e.type) {

@@ -4,18 +4,19 @@ import type { ControlPlaneStore } from "./store/index.ts";
 /**
  * Cost allocation tags on apps' existing AWS resources (docs/operations/costs.md), off the runtimes' critical paths:
  * creates carry the tags inline; this low-priority pass tags what exists and whose tags are missing or stale (an app
- * from before cost tags, a new resource, an owner change, a failed earlier attempt). It never holds a runtime's
+ * from before cost tags, a new resource, an owner change, a failed earlier attempt), whatever the app's tier or state
+ * now (retained resources of a tier switch or a deleted app still cost). It never holds a runtime's
  * lease: each app is claimed in `cost_tags` for a bounded time, writes stop when the local deadline (inside the
  * claim) passes, and the call in flight is aborted then.
  */
 
 /** What to tag, by name; the AWS side turns names into ARNs. */
 export interface CostTagTargets {
-  /** A server app's function (Lambda). */
+  /** The app's function (Lambda), once a version was published. */
   readonly functionName?: string;
   readonly roleNames: readonly string[];
   readonly logGroupName: string;
-  /** A container app's ECS service (its tasks inherit the service's tags at their next start). */
+  /** The app's ECS service, once created (its tasks inherit the service's tags at their next start). */
   readonly serviceName?: string;
   readonly accessPointId?: string;
 }
@@ -41,6 +42,19 @@ export interface CostTaggerOptions {
   /** Apps tagged per pass at most (default 20). */
   readonly batch?: number;
   readonly log?: (line: string) => void;
+  /** Tests: runs after the pass selected an app, before it claims it. */
+  readonly beforeClaim?: (appId: string) => Promise<void>;
+}
+
+interface Desired {
+  readonly appId: string;
+  readonly want: { readonly tags: CostTags; readonly targets: CostTagTargets } | null;
+  /** Of `want`; '' when there's nothing to tag. */
+  readonly signature: string;
+  /** What was last tagged. */
+  readonly recorded: string;
+  readonly retryAt: number;
+  readonly attempts: number;
 }
 
 const MINUTE = 60_000;
@@ -56,6 +70,7 @@ export class CostTagger {
   private readonly deadlineMs: number;
   private readonly batch: number;
   private readonly log: (line: string) => void;
+  private readonly beforeClaim: ((appId: string) => Promise<void>) | undefined;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private running = false;
   private passing: Promise<unknown> | null = null;
@@ -73,6 +88,7 @@ export class CostTagger {
     this.deadlineMs = Math.min(options.deadlineMs ?? MINUTE, this.claimMs / 2);
     this.batch = options.batch ?? 20;
     this.log = options.log ?? ((line) => console.warn(line));
+    this.beforeClaim = options.beforeClaim;
   }
 
   start(): void {
@@ -101,81 +117,112 @@ export class CostTagger {
     }, delayMs);
   }
 
-  /** The targets of an app's existing resources and their tags; null when it has none yet. */
+  /**
+   * The targets of the resources an app has, whatever its tier or state now, and their tags; null when it has none.
+   * What exists is what the runtimes recorded: a published Lambda version (`lambda_functions.deployed_release_id`)
+   * means the function, its role and the log group exist; a recorded ECS service means the task role, the log group
+   * and the access point do. An app that switched tiers or was deleted keeps them (they're retained, and log groups
+   * still cost), so they stay tagged. Resources removed since are reported NotFound and count as done.
+   */
   static targets(
     envId: string,
     app: {
       readonly id: string;
       readonly short_id: string;
       readonly owner_user_id: string;
-      readonly runtime_tier: string;
-      readonly lambda_arn: string;
+      readonly function_published: boolean;
       readonly service_arn: string | null;
       readonly access_point_id: string | null;
     },
   ): { readonly tags: CostTags; readonly targets: CostTagTargets } | null {
     const name = `easier-${envId}-app-${app.short_id}`;
     const tags: CostTags = { appId: app.id, ownerUserId: app.owner_user_id, envId };
-    const logGroupName = `/easier/${envId}/apps/${app.id}`;
-    // Only once the runtime created them: a published version means function, role and log group exist; a recorded
-    // service means the task role, log group and access point do.
-    if (app.runtime_tier === "serverless" && app.lambda_arn) {
-      return { tags, targets: { functionName: name, roleNames: [name], logGroupName } };
-    }
-    if (app.runtime_tier === "container" && app.service_arn) {
-      return {
-        tags,
-        targets: {
-          serviceName: name,
-          roleNames: [`${name}-ecs`],
-          logGroupName,
-          ...(app.access_point_id ? { accessPointId: app.access_point_id } : {}),
-        },
-      };
-    }
-    return null;
+    const service = Boolean(app.service_arn);
+    if (!app.function_published && !service) return null;
+    return {
+      tags,
+      targets: {
+        ...(app.function_published ? { functionName: name } : {}),
+        roleNames: [...(app.function_published ? [name] : []), ...(service ? [`${name}-ecs`] : [])],
+        logGroupName: `/easier/${envId}/apps/${app.id}`,
+        ...(service ? { serviceName: name } : {}),
+        ...(service && app.access_point_id ? { accessPointId: app.access_point_id } : {}),
+      },
+    };
   }
 
-  /** One pass: tags up to `batch` apps whose recorded tagging doesn't match their current tags and resources. */
-  async pass(): Promise<{ readonly tagged: readonly string[]; readonly failed: readonly string[] }> {
-    const db = this.store.db;
-    const now = this.now();
-    const rows = await db.all<Record<string, unknown>>(
-      `SELECT a.id, a.short_id, a.owner_user_id, a.runtime_tier, a.lambda_arn, cs.service_arn, cs.access_point_id,
+  /** Every app of the environment (or one), deleted ones included: what it should be tagged with, what was. */
+  private async desired(appId?: string): Promise<Desired[]> {
+    const rows = await this.store.db.all<Record<string, unknown>>(
+      `SELECT a.id, a.short_id, a.owner_user_id, lf.deployed_release_id, cs.service_arn, cs.access_point_id,
               ct.signature, ct.retry_at, ct.attempts
        FROM apps a
+       LEFT JOIN lambda_functions lf ON lf.app_id = a.id
        LEFT JOIN container_services cs ON cs.app_id = a.id
        LEFT JOIN cost_tags ct ON ct.app_id = a.id
-       WHERE a.env_id = ? AND a.state != 'deleted' AND a.runtime_tier IN ('serverless', 'container')
+       WHERE a.env_id = ?${appId ? " AND a.id = ?" : ""}
        ORDER BY a.id`,
       this.config.envId,
+      ...(appId ? [appId] : []),
     );
-    const tagged: string[] = [];
-    const failed: string[] = [];
-    for (const row of rows) {
-      if (tagged.length + failed.length >= this.batch || this.abort.signal.aborted) break;
+    return rows.map((row) => {
       const want = CostTagger.targets(this.config.envId, {
         id: String(row["id"]),
         short_id: String(row["short_id"]),
         owner_user_id: String(row["owner_user_id"]),
-        runtime_tier: String(row["runtime_tier"]),
-        lambda_arn: String(row["lambda_arn"] ?? ""),
+        function_published: Boolean(row["deployed_release_id"]),
         service_arn: (row["service_arn"] as string | null) ?? null,
         access_point_id: (row["access_point_id"] as string | null) ?? null,
       });
-      if (!want) continue;
-      const signature = JSON.stringify(want);
-      if (row["signature"] === signature || Number(row["retry_at"] ?? 0) > now) continue;
-      const appId = want.tags.appId;
-      const claimedUntil = await this.claim(appId, signature, this.now());
+      return {
+        appId: String(row["id"]),
+        want,
+        signature: want ? JSON.stringify(want) : "",
+        recorded: String(row["signature"] ?? ""),
+        retryAt: Number(row["retry_at"] ?? 0),
+        attempts: Number(row["attempts"] ?? 0),
+      };
+    });
+  }
+
+  /**
+   * One pass: tags up to `batch` apps whose recorded tagging doesn't match their current tags and resources. The
+   * selection is only a hint: under its claim the app is read again, and that read is what gets written and, if it
+   * still holds once the writes are done, recorded.
+   */
+  async pass(): Promise<{ readonly tagged: readonly string[]; readonly failed: readonly string[] }> {
+    const db = this.store.db;
+    const now = this.now();
+    const tagged: string[] = [];
+    const failed: string[] = [];
+    let attempted = 0;
+    for (const candidate of await this.desired()) {
+      if (attempted >= this.batch || this.abort.signal.aborted) break;
+      if (!candidate.want || candidate.signature === candidate.recorded || candidate.retryAt > now) continue;
+      const appId = candidate.appId;
+      await this.beforeClaim?.(appId);
+      const claimedUntil = await this.claim(appId, this.now());
       if (claimedUntil === null) continue;
-      const result = await this.tagOne(want, claimedUntil);
+      const fresh = (await this.desired(appId))[0];
+      if (!fresh?.want || fresh.signature === fresh.recorded) {
+        await this.release(appId, claimedUntil); // another task tagged it since this pass read it
+        continue;
+      }
+      attempted++;
+      const result = await this.tagOne(fresh.want, claimedUntil);
       if (result.ok) {
+        // Recorded only if what was written is still what the app should carry; otherwise the next pass writes it.
+        const after = (await this.desired(appId))[0];
+        if (after?.signature !== fresh.signature) {
+          await this.release(appId, claimedUntil);
+          this.log(`[cost-tags] ${appId}: changed while being tagged; tagging again at the next pass`);
+          continue;
+        }
         await db.run(
           `UPDATE cost_tags SET signature = ?, attempts = 0, retry_at = 0, last_error = '', tagged_at = ?,
              claimed_until = 0
            WHERE app_id = ? AND claimed_until = ?`,
-          signature,
+          fresh.signature,
           this.now(),
           appId,
           claimedUntil,
@@ -185,7 +232,7 @@ export class CostTagger {
         await db.run(
           `UPDATE cost_tags SET attempts = attempts + 1, retry_at = ?, last_error = ?, claimed_until = 0
            WHERE app_id = ? AND claimed_until = ?`,
-          this.now() + backoffMs(Number(row["attempts"] ?? 0) + 1),
+          this.now() + backoffMs(fresh.attempts + 1),
           result.error.slice(0, 1_000),
           appId,
           claimedUntil,
@@ -197,24 +244,27 @@ export class CostTagger {
     return { tagged, failed };
   }
 
-  /**
-   * The claim's expiry, or null when another task holds the app, it waits for a retry, or another task tagged it to
-   * `signature` since this pass read it.
-   */
-  private async claim(appId: string, signature: string, now: number): Promise<number | null> {
+  /** The claim's expiry, or null when another task holds the app or it waits for a retry. */
+  private async claim(appId: string, now: number): Promise<number | null> {
     const db = this.store.db;
     await db.run("INSERT INTO cost_tags (app_id) VALUES (?) ON CONFLICT (app_id) DO NOTHING", appId);
     const until = now + this.claimMs;
     const { changes } = await db.run(
-      `UPDATE cost_tags SET claimed_until = ?
-       WHERE app_id = ? AND claimed_until <= ? AND retry_at <= ? AND signature != ?`,
+      "UPDATE cost_tags SET claimed_until = ? WHERE app_id = ? AND claimed_until <= ? AND retry_at <= ?",
       until,
       appId,
       now,
       now,
-      signature,
     );
     return changes === 1 ? until : null;
+  }
+
+  private async release(appId: string, claimedUntil: number): Promise<void> {
+    await this.store.db.run(
+      "UPDATE cost_tags SET claimed_until = 0 WHERE app_id = ? AND claimed_until = ?",
+      appId,
+      claimedUntil,
+    );
   }
 
   private async tagOne(

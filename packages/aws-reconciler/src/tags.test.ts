@@ -6,7 +6,7 @@ import {
   type AppTaskDefinitionSpec,
   type AwsApi,
 } from "./containers.ts";
-import { COST_TAG_KEYS, costTagMap, tagAppResourcesWith, type CostTags } from "./tags.ts";
+import { COST_TAG_KEYS, costTagMap, isNotFound, tagAppResourcesWith, type CostTags } from "./tags.ts";
 
 /** Records every command; `fail` names the commands that answer with an AWS error. */
 class FakeApi implements AwsApi {
@@ -131,6 +131,27 @@ describe("cost allocation tags", () => {
     await tagAppResourcesWith({ lambda }, { tags, lambdaFunctionArn: "arn:f", abortSignal: live.signal });
     // The signal reaches the SDK call, so a hung request is cut at the caller's deadline.
     expect(seen).toEqual([{ abortSignal: live.signal }]);
+  });
+
+  test("a resource that no longer exists is reported missing (done), not failed; access errors still fail", async () => {
+    const notFound = (name: string) => Object.assign(new Error("gone"), { name });
+    const clients = {
+      lambda: new FakeApi({}, notFound("ResourceNotFoundException")),
+      iam: new FakeApi({}, notFound("NoSuchEntity")),
+      efs: new FakeApi({}, notFound("AccessPointNotFound")),
+      logs: new FakeApi({}, accessDenied),
+    };
+    const result = await tagAppResourcesWith(clients, {
+      tags,
+      lambdaFunctionArn: "arn:f",
+      logGroupArn: "arn:lg",
+      roleNames: ["r"],
+      accessPointId: "fsap-1",
+    });
+    expect(result.missing).toEqual(["arn:f", "role/r", "fsap-1"]);
+    expect(result.failed.map((f) => f.resource)).toEqual(["arn:lg"]);
+    expect(isNotFound(notFound("ServiceNotFoundException"))).toBe(true);
+    expect(isNotFound(accessDenied)).toBe(false);
   });
 
   test("values are made safe for every tagging API", () => {
