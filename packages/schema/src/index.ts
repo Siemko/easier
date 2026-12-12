@@ -156,6 +156,8 @@ export const IapSnapshot = Schema.Struct({
   acls: Schema.Array(IapAclRecord),
   connectors: Schema.optional(Schema.Array(IapConnectorRecord)),
   revoked_users: Schema.Record({ key: Schema.String, value: Schema.Number }),
+  /** Deleted apps' route versions (app id → version): IAPs drop older upserts of them (a late event can't revive one). */
+  deleted_routes: Schema.optional(Schema.Record({ key: Schema.String, value: Schema.Number })),
 });
 export type IapSnapshot = typeof IapSnapshot.Type;
 
@@ -167,6 +169,8 @@ export const IapSyncEvent = Schema.Union(
   Schema.Struct({
     type: Schema.Literal("route.delete"),
     app_id: Schema.String,
+    /** The deleted app's route version (its tombstone in the IAP). */
+    route_version: Schema.optional(Schema.Number),
   }),
   Schema.Struct({
     type: Schema.Literal("acl.upsert"),

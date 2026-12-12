@@ -4,7 +4,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PostgresAdapter } from "../db/adapter.ts";
-import { appDomain, parseAppDomainArgs } from "../ops/app-domain.ts";
+import { openReadOnly } from "../db/read-only.ts";
+import { appDomainReadOnly, applyAppDomain, parseAppDomainArgs, type AppDomainArgs } from "../ops/app-domain.ts";
 import { createControlPlaneHandler } from "../server.ts";
 import { IapSseHub } from "../sse.ts";
 import { appHostname, isValidAppDomain, MAX_APP_DOMAIN_LENGTH } from "./apps.ts";
@@ -55,6 +56,12 @@ async function readUntilClosed(res: Response, timeoutMs = 3_000): Promise<string
     text += decoder.decode(chunk.value, { stream: true });
   }
 }
+
+/** The ops command in-process: status and dry run as on the read-only connection, --apply through the store. */
+const command = (store: ControlPlaneStore, args: Partial<AppDomainArgs>) => {
+  const full: AppDomainArgs = { envId: ENV, operator: OPERATOR, apply: false, renameInvalid: false, ...args };
+  return full.apply ? applyAppDomain(store, full) : appDomainReadOnly(store.db, store.db.kind, full, ENV);
+};
 
 const hostnames = async (store: ControlPlaneStore) =>
   (await store.db.all<{ slug: string; hostname: string }>("SELECT slug, hostname FROM apps ORDER BY slug")).map(
@@ -146,9 +153,18 @@ describe("moving an environment to another app domain", () => {
     const seq = async () => Number((await store.db.get<{ s: number | null }>("SELECT MAX(seq) AS s FROM iap_events"))?.s ?? 0);
     const seqBefore = await seq();
 
-    const dry = await appDomain(store, { envId: ENV, to: NEW, operator: OPERATOR, apply: false });
+    const dry = await command(store, { to: NEW });
     expect(dry.ok).toBe(true);
-    expect(dry.message).toStartWith(`DRY RUN (add --apply): environment ${ENV}: app domain ${OLD} -> ${NEW} would move 2`);
+    // (Apps created in the same millisecond may be listed in either order.)
+    expect(dry.message.split("\n").sort()).toEqual(
+      [
+        `DRY RUN (add --apply): environment ${ENV}: app domain ${OLD} -> ${NEW}`,
+        "2 app(s) would move:",
+        `  tool: tool.${OLD} -> tool.${NEW}`,
+        `  gone: gone.${OLD} -> gone.${NEW}`,
+        "no problems: --apply would move them all",
+      ].sort(),
+    );
     expect(await hostnames(store)).toEqual(before);
     expect(await store.apps.appDomainFor(ENV)).toBe(OLD);
     expect(await seq()).toBe(seqBefore);
@@ -156,7 +172,8 @@ describe("moving an environment to another app domain", () => {
     // A route event built before the move (e.g. a deploy's, published late) is older than the moved route.
     const stale = store.dataplane.routeRecord((await store.apps.getById(tool.id))!);
 
-    const applied = await appDomain(store, { envId: ENV, to: NEW, operator: OPERATOR, apply: true });
+    const goneBefore = (await store.apps.getById(gone.id))!.route_version;
+    const applied = await command(store, { to: NEW, apply: true });
     expect(applied.message).toContain(`moved 2 app(s)`);
     expect(applied.message).toContain(`tool: tool.${OLD} -> tool.${NEW}`);
     expect(await store.apps.appDomainFor(ENV)).toBe(NEW);
@@ -168,6 +185,8 @@ describe("moving an environment to another app domain", () => {
     const moved = (await store.dataplane.snapshot(ENV)).routes.find((r) => r.app_id === tool.id)!;
     expect(moved.hostname).toBe(`tool.${NEW}`);
     expect(moved.route_version!).toBeGreaterThan(stale.route_version!);
+    // The deleted app moved too, and its version is in the snapshot's tombstones.
+    expect((await store.dataplane.snapshot(ENV)).deleted_routes).toEqual({ [gone.id]: goneBefore + 1 });
 
     const events = await store.db.all<{ env_id: string; event_json: string }>(
       "SELECT env_id, event_json FROM iap_events WHERE seq > ? ORDER BY seq",
@@ -189,11 +208,14 @@ describe("moving an environment to another app domain", () => {
     // Again: nothing left to move.
     expect((await store.apps.moveAppDomain(ENV, NEW, OPERATOR, { apply: true })).apps).toEqual([]);
     // Refused: an invalid domain, or a hostname another environment's app holds.
-    expect((await appDomain(store, { envId: ENV, to: "*.x.com", operator: OPERATOR, apply: true })).ok).toBe(false);
+    expect((await command(store, { to: "*.x.com", apply: true })).ok).toBe(false);
+    expect((await command(store, { to: "*.x.com" })).ok).toBe(false);
     await store.db.run("UPDATE apps SET hostname = 'tool.apps.easier.sh' WHERE id = ?", byoc.id);
-    const taken = await appDomain(store, { envId: ENV, to: OLD, operator: OPERATOR, apply: true });
+    const taken = await command(store, { to: OLD, apply: true });
     expect(taken.ok).toBe(false);
-    expect(taken.message).toContain("tool.apps.easier.sh already belongs to app");
+    expect(taken.message).toContain(
+      `(slug 'tool'): tool.apps.easier.sh already belongs to app ${byoc.id} (environment ${byocEnv.id})`,
+    );
     // The refused move changed nothing.
     expect(await store.apps.appDomainFor(ENV)).toBe(NEW);
     expect((await store.apps.getById(gone.id))!.hostname).toBe(`gone.${NEW}`);
@@ -242,19 +264,129 @@ describe("moving an environment to another app domain", () => {
   });
 
   test("the ops command's arguments", () => {
-    expect(parseAppDomainArgs(["--env", ENV])).toEqual({ envId: ENV, operator: "", apply: false });
+    expect(parseAppDomainArgs(["--env", ENV])).toEqual({ envId: ENV, operator: "", apply: false, renameInvalid: false });
     expect(parseAppDomainArgs(["--env", ENV, "--to", "EasierApps.Online", "--operator", OPERATOR])).toEqual({
       envId: ENV,
       to: NEW,
       operator: OPERATOR,
       apply: false,
+      renameInvalid: false,
     });
     expect(parseAppDomainArgs(["--env", ENV, "--to", NEW, "--operator", OPERATOR, "--apply"])).toMatchObject({
       apply: true,
     });
     expect(parseAppDomainArgs(["--to", NEW])).toContain("--env <id> is required");
     expect(parseAppDomainArgs(["--env", ENV, "--to", NEW])).toContain("--operator <email> is required");
-    expect(parseAppDomainArgs(["--env", ENV, "--apply"])).toContain("--apply needs --to");
+    expect(parseAppDomainArgs(["--env", ENV, "--apply"])).toContain("--apply and --rename-invalid need --to");
+    expect(parseAppDomainArgs(["--env", ENV, "--rename-invalid"])).toContain("need --to");
+  });
+
+  test("status and dry run never write: the database file is byte-identical", async () => {
+    const dir = tempDir();
+    const store = await ControlPlaneStore.open({
+      dbPath: join(dir, "control-plane.db"),
+      storageDir: join(dir, "storage"),
+      appDomain: OLD,
+      defaultEnvId: ENV,
+    });
+    const alice = await store.users.upsert("alice@acme.com");
+    const { app } = await store.apps.createOrGet(alice, "tool");
+    // As a database an older release wrote: an app still in `local` (the store would adopt it) and no stored domain
+    // (the store would seed it).
+    await store.db.run("UPDATE apps SET env_id = 'local' WHERE id = ?", app.id);
+    await store.db.run("DELETE FROM app_domains");
+    const file = join(dir, "control-plane.db");
+    const digest = async () => new Bun.CryptoHasher("sha256").update(await Bun.file(file).arrayBuffer()).digest("hex");
+    const before = await digest();
+    const run = (...argv: string[]) => {
+      const p = Bun.spawnSync(["bun", "scripts/ops/app-domain.ts", "--env", ENV, ...argv], {
+        cwd: new URL("../../../../", import.meta.url).pathname,
+        env: { ...process.env, EASIER_DEV_DIR: dir, EASIER_DEFAULT_ENV_ID: ENV, DATABASE_URL: "" },
+      });
+      return { code: p.exitCode, out: `${p.stdout.toString()}${p.stderr.toString()}` };
+    };
+    expect(run()).toEqual({ code: 0, out: `environment ${ENV}: apps are on ${OLD} (from its apps' hostnames, not stored yet)\n` });
+    const dry = run("--to", NEW, "--operator", OPERATOR);
+    expect(dry.code).toBe(0);
+    expect(dry.out).toContain(`  tool: tool.${OLD} -> tool.${NEW}`);
+    expect(await digest()).toBe(before);
+    expect(await store.db.get("SELECT env_id FROM apps WHERE id = ?", app.id)).toEqual({ env_id: "local" });
+    expect(await store.db.all("SELECT * FROM app_domains")).toEqual([]);
+  });
+
+  test("legacy slugs: found by slug, kept as they are, and reported per app instead of aborting the move", async () => {
+    const store = await sqliteTasks()(OLD);
+    const alice = await store.users.upsert("alice@acme.com");
+    const { app: tool } = await store.apps.createOrGet(alice, "tool");
+    const { app: legacy } = await store.apps.createOrGet(alice, "legacy-tool");
+    const { app: long } = await store.apps.createOrGet(alice, "long");
+    // Written by an older release: a slug cut at the length limit, ending with a hyphen (not a DNS label), and a
+    // slug longer than today's limit (still a valid label).
+    await store.db.run("UPDATE apps SET slug = 'legacy-tool-', hostname = 'legacy-tool-.apps.easier.sh' WHERE id = ?", legacy.id);
+    const longSlug = "l".repeat(60);
+    await store.db.run("UPDATE apps SET slug = ?, hostname = ? WHERE id = ?", longSlug, `${longSlug}.${OLD}`, long.id);
+    const { app: plain } = await store.apps.createOrGet(alice, "legacy-tool"); // takes the slug a rename would want
+    expect((await store.apps.getBySlug("legacy-tool-"))!.id).toBe(legacy.id);
+    expect((await store.apps.getByKey(longSlug))!.id).toBe(long.id);
+    expect((await store.apps.getBySlug("legacy-tool"))!.id).toBe(plain.id);
+
+    const dry = await command(store, { to: NEW });
+    expect(dry.ok).toBe(true);
+    expect(dry.message).toContain(`  ${longSlug}: ${longSlug}.${OLD} -> ${longSlug}.${NEW}`); // kept as it is
+    expect(dry.message).toContain(
+      `1 problem(s): --apply refuses (nothing moves) until they are resolved:\n` +
+        `  ${legacy.id} (slug 'legacy-tool-'): 'legacy-tool-' isn't a valid DNS label; --rename-invalid renames it`,
+    );
+    const before = await hostnames(store);
+    const refused = await command(store, { to: NEW, apply: true });
+    expect(refused.ok).toBe(false);
+    expect(refused.message).toContain(`nothing moved: 1 app(s) need attention first:\n  ${legacy.id} (slug 'legacy-tool-')`);
+    expect(await hostnames(store)).toEqual(before);
+    expect(await store.apps.appDomainFor(ENV)).toBe(OLD);
+
+    // Under a domain too long for a 60-character slug, that one is a problem too (both listed, nothing thrown).
+    const longDomain = `${"d".repeat(63)}.${"e".repeat(63)}.${"f".repeat(63)}.com`;
+    const tooLong = await command(store, { to: longDomain });
+    expect(tooLong.message).toContain(`(slug '${longSlug}'): '${longSlug}.${longDomain}' is too long`);
+    expect(tooLong.message).toContain("2 problem(s)");
+
+    // With --rename-invalid: a deterministic new slug (its short id when the plain one is taken), audited.
+    const renamedTo = `legacy-tool-${legacy.short_id}`;
+    const planned = await command(store, { to: NEW, renameInvalid: true });
+    expect(planned.message).toContain(`  legacy-tool-: legacy-tool-.${OLD} -> ${renamedTo}.${NEW} (renamed to ${renamedTo})`);
+    const applied = await command(store, { to: NEW, apply: true, renameInvalid: true });
+    expect(applied.ok).toBe(true);
+    expect(await hostnames(store)).toEqual(
+      [
+        `legacy-tool legacy-tool.${NEW}`,
+        `${renamedTo} ${renamedTo}.${NEW}`,
+        `${longSlug} ${longSlug}.${NEW}`,
+        `tool tool.${NEW}`,
+      ].sort(),
+    );
+    expect(tool.id).toBeTruthy();
+    const audit = await store.db.get<{ message: string; actor_email: string }>(
+      "SELECT message, actor_email FROM audit_events WHERE app_id = ? AND event_type = 'app.renamed'",
+      legacy.id,
+    );
+    expect(audit).toEqual({
+      message: `Renamed app legacy-tool- to ${renamedTo}: 'legacy-tool-' isn't a valid DNS label (app domain move)`,
+      actor_email: OPERATOR,
+    });
+  });
+
+  test("deleting and restoring an app are new route versions (the IAPs' tombstones)", async () => {
+    const store = await sqliteTasks()(NEW);
+    const alice = await store.users.upsert("alice@acme.com");
+    const { app } = await store.apps.createOrGet(alice, "preview");
+    const deleted = (await store.apps.delete(app.id, alice))!;
+    expect(deleted.route_version).toBe(app.route_version + 1);
+    expect((await store.dataplane.snapshot(ENV)).deleted_routes).toEqual({ [app.id]: deleted.route_version });
+    expect((await store.apps.delete(app.id, alice))!.route_version).toBe(deleted.route_version); // already deleted
+    const restored = await store.apps.setState(app.id, "active");
+    expect(restored.route_version).toBe(deleted.route_version + 1);
+    expect((await store.apps.setState(app.id, "quarantined")).route_version).toBe(restored.route_version);
+    expect((await store.dataplane.snapshot(ENV)).deleted_routes).toEqual({});
   });
 });
 
@@ -329,19 +461,27 @@ describe("app domain in the stack templates", () => {
     expect(template).toContain("            - Name: EASIER_APP_DOMAIN\n              Value: !Ref AppDomain\n");
   });
 
-  test("the data plane manages the certificate and wildcard record only with AppHostedZoneId, keeping the old one", async () => {
+  test("the data plane manages the certificate and record only with AppHostedZoneId; the old default stays while set", async () => {
     const template = await read("infra/byoc/cloudformation/easier-dataplane.yaml");
     expect(template).toContain('  AppHostedZoneId:\n    Type: String\n    Default: ""\n');
     expect(template).toContain(
       '  ManagedAppDomain: !And\n    - !Condition DeployIapService\n    - !Not [!Equals [!Ref AppHostedZoneId, ""]]\n',
     );
     expect(template).toContain(
-      "        - CertificateArn: !If [ManagedAppDomain, !Ref AppCertificate, !Ref CertificateArn]\n",
+      "        - CertificateArn: !If [AppCertificateIsDefault, !Ref AppCertificate, !Ref CertificateArn]\n",
+    );
+    // Adding the new domain never changes the listener's default while CertificateArn is set: the new certificate is
+    // attached beside it (SNI), so there is no update order in which the old domain lacks its certificate.
+    expect(template).toContain(
+      '  AppCertificateIsDefault: !And\n    - !Condition ManagedAppDomain\n    - !Equals [!Ref CertificateArn, ""]\n',
+    );
+    expect(template).toContain(
+      "      ListenerArn: !Ref IapHttpsListener\n      Certificates:\n        - CertificateArn: !Ref AppCertificate\n",
     );
     for (const [resource, condition] of [
       ["AppCertificate", "ManagedAppDomain"],
       ["AppWildcardRecord", "ManagedAppDomain"],
-      ["IapPreviousCertificate", "KeepPreviousCertificate"],
+      ["AppCertificateOnListener", "AppCertificateBesideDefault"],
     ]) {
       expect(template).toMatch(new RegExp(`\\n  ${resource}:\\n    Type: [^\\n]+\\n    Condition: ${condition}\\n`));
     }
@@ -385,7 +525,22 @@ describe.skipIf(!databaseUrl)("app domain on Postgres", () => {
     const rows = await hostnames(writer);
     expect(rows).toHaveLength(13);
     for (const row of rows) expect(row).toEndWith(`.${NEW}`);
-    // The seeded domain is never overwritten by a configured one.
+    // The seeded domain is never overwritten by a configured one. (Each store holds a pool: close the done ones.)
+    for (const s of stores.splice(0)) await (s.db as PostgresAdapter).close();
     expect(await (await open(OLD)).apps.appDomainFor(ENV)).toBe(NEW);
+    for (const s of stores.splice(0)) await (s.db as PostgresAdapter).close();
+
+    // Status and dry run on the read-only connection (a READ ONLY transaction).
+    const ro = openReadOnly({ databaseUrl, dbPath: "" });
+    try {
+      const args = { envId: ENV, operator: OPERATOR, apply: false, renameInvalid: false };
+      expect((await ro.read((q) => appDomainReadOnly(q, ro.kind, args, ENV))).message).toBe(
+        `environment ${ENV}: apps are on ${NEW} (stored)`,
+      );
+      const dry = await ro.read((q) => appDomainReadOnly(q, ro.kind, { ...args, to: OLD }, ENV));
+      expect(dry.message).toContain("13 app(s) would move:");
+    } finally {
+      await ro.close();
+    }
   });
 });

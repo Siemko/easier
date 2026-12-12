@@ -103,6 +103,8 @@ type Snapshot struct {
 	ACLs         []ACLRecord       `json:"acls"`
 	Connectors   []ConnectorRecord `json:"connectors,omitempty"`
 	RevokedUsers map[string]int64  `json:"revoked_users"`
+	// DeletedRoutes holds deleted apps' route versions (app id → version), the snapshot's tombstones.
+	DeletedRoutes map[string]int64 `json:"deleted_routes,omitempty"`
 }
 
 type EnvState struct {
@@ -111,6 +113,9 @@ type EnvState struct {
 	ACLsByApp    map[string]ACLRecord
 	Connectors   map[string]ConnectorRecord
 	RevokedUsers map[string]int64
+	// Tombstones are deleted apps' route versions: a route.upsert older than its tombstone is dropped, so a late
+	// event can't revive a deleted app (or its old hostname). Replaced by each snapshot, added by route.delete.
+	Tombstones map[string]int64
 }
 
 func newEmptyEnvState() *EnvState {
@@ -120,6 +125,7 @@ func newEmptyEnvState() *EnvState {
 		ACLsByApp:    make(map[string]ACLRecord),
 		Connectors:   make(map[string]ConnectorRecord),
 		RevokedUsers: make(map[string]int64),
+		Tombstones:   make(map[string]int64),
 	}
 }
 
@@ -142,6 +148,9 @@ func (s *EnvState) clone() *EnvState {
 	}
 	for k, v := range s.RevokedUsers {
 		c.RevokedUsers[k] = v
+	}
+	for k, v := range s.Tombstones {
+		c.Tombstones[k] = v
 	}
 	return c
 }
@@ -217,6 +226,9 @@ func (s *Store) applySnapshot(snap Snapshot) SecretsInvalidator {
 	for uid, ver := range snap.RevokedUsers {
 		next.RevokedUsers[uid] = ver
 	}
+	for appID, ver := range snap.DeletedRoutes {
+		next.Tombstones[appID] = ver
+	}
 	s.ptr.Store(next)
 	return s.invalidator
 }
@@ -272,9 +284,14 @@ func decodeEvent(eventType string, raw json.RawMessage) (decodedEvent, error) {
 		}
 		return decodedEvent{mutate: func(next *EnvState) {
 			prev, ok := next.RoutesByID[payload.Route.AppID]
-			if ok && payload.Route.RouteVersion > 0 && payload.Route.RouteVersion < prev.RouteVersion {
+			version := payload.Route.RouteVersion
+			if ok && version > 0 && version < prev.RouteVersion {
 				return
 			}
+			if tomb, dead := next.Tombstones[payload.Route.AppID]; !ok && dead && version > 0 && version < tomb {
+				return
+			}
+			delete(next.Tombstones, payload.Route.AppID)
 			if ok {
 				delete(next.RoutesByHost, strings.ToLower(prev.Hostname))
 			}
@@ -285,16 +302,24 @@ func decodeEvent(eventType string, raw json.RawMessage) (decodedEvent, error) {
 
 	case "route.delete":
 		var payload struct {
-			AppID string `json:"app_id"`
+			AppID        string `json:"app_id"`
+			RouteVersion int64  `json:"route_version,omitempty"`
 		}
 		if err := json.Unmarshal(raw, &payload); err != nil {
 			return decodedEvent{}, err
 		}
 		return decodedEvent{mutate: func(next *EnvState) {
+			version := payload.RouteVersion
 			if prev, ok := next.RoutesByID[payload.AppID]; ok {
+				if prev.RouteVersion > version {
+					version = prev.RouteVersion
+				}
 				delete(next.RoutesByHost, strings.ToLower(prev.Hostname))
 				delete(next.RoutesByID, payload.AppID)
 				delete(next.ACLsByApp, payload.AppID)
+			}
+			if version > 0 {
+				next.Tombstones[payload.AppID] = version
 			}
 		}, invalidate: func(inv SecretsInvalidator) {
 			inv.InvalidateApp(payload.AppID)

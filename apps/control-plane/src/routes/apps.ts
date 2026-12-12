@@ -151,12 +151,16 @@ export function registerAppRoutes(router: AppRouter, ctx: AppContext): void {
     if (app.owner_user_id !== session.user.id) return jsonResponse({ error: "only_owner_can_delete" }, 403);
     const containers = ctx.containerRuntime;
     // The app's state and its task's stop commit together.
-    await store.db.transaction(async (tx) => {
-      await store.apps.delete(app.id, session.user, tx);
+    const deleted = await store.db.transaction(async (tx) => {
+      const record = await store.apps.delete(app.id, session.user, tx);
       await containers?.stopAppInTx(tx, app.id, session.user);
+      return record;
     });
     containers?.kick();
-    sse.broadcast({ type: "route.delete", app_id: app.id }, app.env_id);
+    sse.broadcast(
+      { type: "route.delete", app_id: app.id, route_version: (deleted ?? app).route_version },
+      app.env_id,
+    );
     return jsonResponse({ ok: true, deleted_app_id: app.id });
   });
 

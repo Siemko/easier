@@ -8,9 +8,10 @@ Apps are served at `<slug>.<AppDomain>` through the IAP's ALB (with `IapImageUri
 
 - **Managed (`AppHostedZoneId`):** the Route 53 hosted zone holding `AppDomain`. The stack requests the certificate
   for `AppDomain` and `*.AppDomain`, validated by DNS in that zone (creation waits until the zone is the domain's
-  delegated one), makes it the HTTPS listener's default, and creates the `*.AppDomain` alias (A) to the ALB. A
-  `CertificateArn` stays on the listener as an additional certificate (e.g. the previous domain's while apps move).
-  The stack's service role needs ACM and Route 53 permissions for this.
+  delegated one) and the `*.AppDomain` alias (A) to the ALB. The certificate is the HTTPS listener's default when
+  `CertificateArn` is empty; while `CertificateArn` is set (e.g. the previous domain's while apps move), that stays the
+  default and the stack's certificate is served next to it by SNI. The stack's service role needs ACM and Route 53
+  permissions for this.
 - **External (default, `AppHostedZoneId` empty):** pass an ACM certificate covering `*.AppDomain` as `CertificateArn`,
   and point a wildcard record `*.AppDomain` at the `IapAlbDnsName` output in your own DNS.
 

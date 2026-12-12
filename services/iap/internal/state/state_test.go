@@ -212,3 +212,44 @@ func TestStaleRouteUpsertIsDropped(t *testing.T) {
 		t.Fatal("an unversioned upsert must apply")
 	}
 }
+
+// A deleted app isn't in the snapshot's routes, so its version comes from the snapshot's tombstones (or the
+// route.delete event): a late pre-move or pre-delete upsert must not revive it under its old hostname.
+func TestStaleUpsertOfDeletedAppIsDropped(t *testing.T) {
+	s := NewStore()
+	// After the move: app_gone was deleted (version 3 after its move and its delete).
+	mustApply(t, s, "snapshot", `{"env_id":"hosted-dev","routes":[],"acls":[],"revoked_users":{},"deleted_routes":{"app_gone":3}}`)
+	mustApply(t, s, "route.upsert", `{"type":"route.upsert","route":{"app_id":"app_gone","slug":"gone","hostname":"gone.apps.easier.sh","route_version":1,"state":"active"}}`)
+	if _, ok := s.RouteForHost("gone.apps.easier.sh"); ok {
+		t.Fatal("a stale upsert revived a deleted app under its old hostname")
+	}
+
+	// Deleted by an event: the tombstone takes the event's version.
+	mustApply(t, s, "route.upsert", `{"type":"route.upsert","route":{"app_id":"app_2","slug":"two","hostname":"two.easierapps.online","route_version":4,"state":"active"}}`)
+	mustApply(t, s, "route.delete", `{"type":"route.delete","app_id":"app_2","route_version":5}`)
+	mustApply(t, s, "route.upsert", `{"type":"route.upsert","route":{"app_id":"app_2","slug":"two","hostname":"two.easierapps.online","route_version":4,"state":"active"}}`)
+	if _, ok := s.RouteForHost("two.easierapps.online"); ok {
+		t.Fatal("an upsert from before the delete revived the app")
+	}
+	// Restored (a reopened PR's preview): a newer version applies and clears the tombstone.
+	mustApply(t, s, "route.upsert", `{"type":"route.upsert","route":{"app_id":"app_2","slug":"two","hostname":"two.easierapps.online","route_version":6,"state":"active"}}`)
+	if _, ok := s.RouteForHost("two.easierapps.online"); !ok {
+		t.Fatal("a newer upsert must restore the app")
+	}
+	if _, dead := s.Load().Tombstones["app_2"]; dead {
+		t.Fatal("the restore must clear the tombstone")
+	}
+
+	// An unversioned delete (an older control plane) keeps the route's own version as the tombstone.
+	mustApply(t, s, "route.delete", `{"type":"route.delete","app_id":"app_2"}`)
+	mustApply(t, s, "route.upsert", `{"type":"route.upsert","route":{"app_id":"app_2","slug":"two","hostname":"two.apps.easier.sh","route_version":5,"state":"active"}}`)
+	if _, ok := s.RouteForHost("two.apps.easier.sh"); ok {
+		t.Fatal("an upsert older than the deleted route revived it")
+	}
+	// The next snapshot replaces the tombstones; an unknown app's upsert applies.
+	mustApply(t, s, "snapshot", `{"env_id":"hosted-dev","routes":[],"acls":[],"revoked_users":{}}`)
+	mustApply(t, s, "route.upsert", `{"type":"route.upsert","route":{"app_id":"app_new","slug":"new","hostname":"new.easierapps.online","route_version":1,"state":"active"}}`)
+	if _, ok := s.RouteForHost("new.easierapps.online"); !ok {
+		t.Fatal("a new app's upsert must apply")
+	}
+}

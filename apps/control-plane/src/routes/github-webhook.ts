@@ -44,7 +44,7 @@ function stopTask(deps: PreviewDeps, owner: UserRecord): OnPreviewDeleted {
 
 function announceDeleted(deps: PreviewDeps, app: AppRecord): void {
   deps.containerRuntime?.kick();
-  deps.sse.broadcast({ type: "route.delete", app_id: app.id }, app.env_id);
+  deps.sse.broadcast({ type: "route.delete", app_id: app.id, route_version: app.route_version }, app.env_id);
 }
 
 /**

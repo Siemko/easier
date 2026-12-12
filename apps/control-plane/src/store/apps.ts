@@ -40,7 +40,22 @@ export function appHostname(slug: string, appDomain: string): string {
   return hostname;
 }
 
-export type RehostedApp = { readonly id: string; readonly slug: string; readonly from: string; readonly to: string };
+/** A slug that can be a hostname's first label: 1-63 lowercase letters, digits and inner hyphens. */
+export function isValidSlugLabel(slug: string): boolean {
+  return /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(slug);
+}
+
+export type RehostedApp = {
+  readonly id: string;
+  readonly slug: string;
+  readonly from: string;
+  readonly to: string;
+  /** With `renameInvalid`: the slug that replaces a legacy one that isn't a valid DNS label. */
+  readonly newSlug?: string;
+};
+
+/** An app the move can't take as it is: refused (named in the dry run) until the operator resolves it. */
+export type AppDomainProblem = { readonly id: string; readonly slug: string; readonly problem: string };
 
 export interface AppDomainMove {
   readonly envId: string;
@@ -48,7 +63,106 @@ export interface AppDomainMove {
   readonly to: string;
   /** The apps whose hostname changes (deleted ones included: hostnames stay unique). */
   readonly apps: readonly RehostedApp[];
+  readonly problems: readonly AppDomainProblem[];
   readonly applied: boolean;
+}
+
+/** Whether the database has `table` (a read-only connection may face one that predates a migration). */
+export async function hasTable(q: DbQueries, kind: "sqlite" | "postgres", table: string): Promise<boolean> {
+  const row =
+    kind === "sqlite"
+      ? await q.get("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = ?", table)
+      : await q.get(
+          "SELECT 1 AS x FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = ?",
+          table,
+        );
+  return row !== null;
+}
+
+/** The domain most of the apps' hostnames use (`<slug>.<domain>`), if any. */
+export async function appDomainOfApps(q: DbQueries, envIds: readonly string[]): Promise<string | undefined> {
+  const rows = await q.all<{ slug: string; hostname: string }>(
+    `SELECT slug, hostname FROM apps WHERE env_id IN (${envIds.map(() => "?").join(", ")})`,
+    ...envIds,
+  );
+  const counts = new Map<string, number>();
+  for (const r of rows) {
+    if (r.hostname.startsWith(`${r.slug}.`)) {
+      const domain = r.hostname.slice(r.slug.length + 1);
+      counts.set(domain, (counts.get(domain) ?? 0) + 1);
+    }
+  }
+  return [...counts].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0]?.[0];
+}
+
+/**
+ * What moving `envIds`' apps (one environment; plus `local` for a default environment whose database still has to
+ * adopt them) to `to` changes. Slugs stay as they are: an existing slug that isn't a valid DNS label (made by an
+ * older release, e.g. ending with a hyphen) or too long under `to` is a problem, or, with `renameInvalid`, gets a
+ * deterministic new slug. A hostname another app holds is a problem. Reads only.
+ */
+export async function planAppDomainMove(
+  q: DbQueries,
+  input: {
+    readonly envId: string;
+    readonly envIds: readonly string[];
+    readonly from: string;
+    readonly to: string;
+    readonly renameInvalid: boolean;
+  },
+): Promise<AppDomainMove> {
+  const { envId, envIds, from, to, renameInvalid } = input;
+  const rows = await q.all<{ id: string; short_id: string; slug: string; hostname: string }>(
+    `SELECT id, short_id, slug, hostname FROM apps WHERE env_id IN (${envIds.map(() => "?").join(", ")})
+     ORDER BY created_at ASC, id ASC`,
+    ...envIds,
+  );
+  const apps: RehostedApp[] = [];
+  const problems: AppDomainProblem[] = [];
+  const chosen = new Set<string>();
+  const slugTaken = async (slug: string, id: string) =>
+    chosen.has(slug) || (await q.get("SELECT 1 AS x FROM apps WHERE slug = ? AND id != ?", slug, id)) !== null;
+  for (const row of rows) {
+    let slug = row.slug;
+    let newSlug: string | undefined;
+    if (!isValidSlugLabel(slug) || !isValidHostname(`${slug}.${to}`)) {
+      const why = isValidSlugLabel(slug) ? `'${slug}.${to}' is too long` : `'${slug}' isn't a valid DNS label`;
+      if (!renameInvalid) {
+        problems.push({ id: row.id, slug, problem: `${why}; --rename-invalid renames it` });
+        continue;
+      }
+      const base = slug
+        .toLowerCase()
+        .replace(/[^a-z0-9-]+/g, "-")
+        .replace(/^-+/, "")
+        .slice(0, MAX_SLUG_LENGTH)
+        .replace(/-+$/, "");
+      newSlug = base && !(await slugTaken(base, row.id)) ? base : "";
+      if (!newSlug) {
+        const prefix = base.slice(0, MAX_SLUG_LENGTH - row.short_id.length - 1).replace(/-+$/, "");
+        newSlug = prefix ? `${prefix}-${row.short_id}` : `app-${row.short_id}`;
+      }
+      slug = newSlug;
+    }
+    chosen.add(slug);
+    const target = `${slug}.${to}`;
+    if (row.hostname === target) continue;
+    const taken = await q.get<{ id: string; env_id: string }>(
+      "SELECT id, env_id FROM apps WHERE hostname = ? AND id != ?",
+      target,
+      row.id,
+    );
+    if (taken) {
+      problems.push({
+        id: row.id,
+        slug: row.slug,
+        problem: `${target} already belongs to app ${taken.id} (environment ${taken.env_id})`,
+      });
+      continue;
+    }
+    apps.push({ id: row.id, slug: row.slug, from: row.hostname, to: target, ...(newSlug ? { newSlug } : {}) });
+  }
+  return { envId, from, to, apps, problems, applied: false };
 }
 
 /** Creation order with a deterministic tiebreak (copied preview ACLs share one timestamp). */
@@ -122,18 +236,7 @@ export class Apps {
   async seedAppDomain(envId: string, configured: string | undefined): Promise<string | null> {
     const stored = await this.db.get<{ app_domain: string }>("SELECT app_domain FROM app_domains WHERE env_id = ?", envId);
     if (stored) return stored.app_domain;
-    const rows = await this.db.all<{ slug: string; hostname: string }>(
-      "SELECT slug, hostname FROM apps WHERE env_id = ?",
-      envId,
-    );
-    const counts = new Map<string, number>();
-    for (const r of rows) {
-      if (r.hostname.startsWith(`${r.slug}.`)) {
-        const domain = r.hostname.slice(r.slug.length + 1);
-        counts.set(domain, (counts.get(domain) ?? 0) + 1);
-      }
-    }
-    const derived = [...counts].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0]?.[0];
+    const derived = await appDomainOfApps(this.db, [envId]);
     const value = derived ?? configured;
     if (!value) return null;
     await this.db.run(
@@ -150,14 +253,14 @@ export class Apps {
   /**
    * Moves the environment to another app domain (scripts/ops/app-domain.ts): with `apply`, stores it and rewrites
    * every app's hostname to `<slug>.<to>` in one transaction, audited per app and for the environment, with a resync
-   * marker so the environment's IAPs reload their routes. Without `apply`, only reports what would change.
-   * Idempotent: apps already on `to` are left alone.
+   * marker so the environment's IAPs reload their routes. Refused, changing nothing, while the plan has problems
+   * (`planAppDomainMove`). Without `apply`, only reports the plan. Idempotent: apps already on `to` are left alone.
    */
   async moveAppDomain(
     envId: string,
     to: string,
     operator: string,
-    options: { readonly apply: boolean },
+    options: { readonly apply: boolean; readonly renameInvalid?: boolean },
   ): Promise<AppDomainMove> {
     if (!isValidAppDomain(to)) {
       throw new DomainError(
@@ -166,28 +269,20 @@ export class Apps {
         `'${to}' is not a valid app domain (a lowercase DNS name of at most ${MAX_APP_DOMAIN_LENGTH} characters)`,
       );
     }
-    const plan = async (q: DbQueries, from: string): Promise<AppDomainMove> => {
-      const rows = await q.all<{ id: string; slug: string; hostname: string }>(
-        "SELECT id, slug, hostname FROM apps WHERE env_id = ? ORDER BY created_at ASC, id ASC",
-        envId,
-      );
-      const apps: RehostedApp[] = [];
-      for (const row of rows) {
-        const target = appHostname(row.slug, to);
-        if (row.hostname === target) continue;
-        const taken = await q.get<{ id: string }>("SELECT id FROM apps WHERE hostname = ? AND id != ?", target, row.id);
-        if (taken) {
-          throw new DomainError("hostname_taken", 409, `${target} already belongs to app ${taken.id} (another environment)`);
-        }
-        apps.push({ id: row.id, slug: row.slug, from: row.hostname, to: target });
-      }
-      return { envId, from, to, apps, applied: false };
-    };
-    if (!options.apply) return plan(this.db, await this.appDomainFor(envId));
+    const input = { envId, envIds: [envId], to, renameInvalid: options.renameInvalid ?? false };
+    if (!options.apply) return planAppDomainMove(this.db, { ...input, from: await this.appDomainFor(envId) });
 
     return this.db.transaction(async (tx) => {
       const from = await this.lockAppDomain(tx, envId);
-      const move = await plan(tx, from);
+      const move = await planAppDomainMove(tx, { ...input, from });
+      if (move.problems.length > 0) {
+        throw new DomainError(
+          "app_domain_move_refused",
+          409,
+          `nothing moved: ${move.problems.length} app(s) need attention first:\n` +
+            move.problems.map((p) => `  ${p.id} (slug '${p.slug}'): ${p.problem}`).join("\n"),
+        );
+      }
       const now = new Date().toISOString();
       await tx.run(
         "UPDATE app_domains SET app_domain = ?, updated_at = ?, updated_by = ? WHERE env_id = ?",
@@ -199,16 +294,28 @@ export class Apps {
       await tx.run("UPDATE environments SET app_domain = ? WHERE id = ?", to, envId);
       for (const app of move.apps) {
         await tx.run(
-          "UPDATE apps SET hostname = ?, route_version = route_version + 1 WHERE id = ?",
+          "UPDATE apps SET slug = ?, hostname = ?, route_version = route_version + 1 WHERE id = ?",
+          app.newSlug ?? app.slug,
           app.to,
           app.id,
         );
+        if (app.newSlug) {
+          await this.audit.record(
+            app.id,
+            operator,
+            "admin",
+            "app.renamed",
+            `Renamed app ${app.slug} to ${app.newSlug}: '${app.slug}' isn't a valid DNS label (app domain move)`,
+            { from: app.slug, to: app.newSlug },
+            tx,
+          );
+        }
         await this.audit.record(
           app.id,
           operator,
           "admin",
           "app.rehosted",
-          `Moved app ${app.slug} to ${app.to} (was ${app.from})`,
+          `Moved app ${app.newSlug ?? app.slug} to ${app.to} (was ${app.from})`,
           { from: app.from, to: app.to },
           tx,
         );
@@ -286,8 +393,13 @@ export class Apps {
     return row ? mapAppRow(row) : null;
   }
 
+  /** The exact slug first (older releases made slugs today's rules no longer produce), then its slugified form. */
   async getBySlug(slug: string, q: DbQueries = this.db): Promise<AppRecord | null> {
-    const row = await q.get<Record<string, unknown>>("SELECT * FROM apps WHERE slug = ?", slugify(slug));
+    const exact = slug.trim().toLowerCase();
+    const slugified = slugify(slug);
+    const row =
+      (exact ? await q.get<Record<string, unknown>>("SELECT * FROM apps WHERE slug = ?", exact) : null) ??
+      (slugified !== exact ? await q.get<Record<string, unknown>>("SELECT * FROM apps WHERE slug = ?", slugified) : null);
     return row ? mapAppRow(row) : null;
   }
 
@@ -409,7 +521,15 @@ export class Apps {
     actorType = "admin",
     q: DbQueries = this.db,
   ): Promise<AppRecord> {
-    await q.run("UPDATE apps SET state = ?, acl_epoch = acl_epoch + 1 WHERE id = ?", state, appId);
+    // Leaving `deleted` (a reopened PR's preview) is a new route version, like deleting.
+    await q.run(
+      `UPDATE apps SET state = ?, acl_epoch = acl_epoch + 1,
+         route_version = route_version + CASE WHEN state = 'deleted' AND CAST(? AS TEXT) != 'deleted' THEN 1 ELSE 0 END
+       WHERE id = ?`,
+      state,
+      state,
+      appId,
+    );
     await this.audit.record(
       appId,
       actorEmail,
@@ -431,7 +551,13 @@ export class Apps {
   ): Promise<AppRecord | null> {
     const app = await this.getById(appId, q);
     if (!app) return null;
-    await q.run("UPDATE apps SET state = 'deleted', acl_epoch = acl_epoch + 1 WHERE id = ?", appId);
+    // A new route version: IAPs keep it as the deleted route's tombstone and drop older upserts of the app.
+    await q.run(
+      `UPDATE apps SET state = 'deleted', acl_epoch = acl_epoch + 1,
+         route_version = route_version + CASE WHEN state = 'deleted' THEN 0 ELSE 1 END
+       WHERE id = ?`,
+      appId,
+    );
     await this.audit.record(appId, actor.email, actorType, "app.deleted", `Deleted app ${app.slug}`, {}, q);
     return this.getById(appId, q);
   }

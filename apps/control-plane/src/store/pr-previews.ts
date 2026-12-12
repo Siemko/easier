@@ -129,10 +129,10 @@ export class PrPreviews {
       );
       const app = row.preview_app_id ? await this.apps.getById(row.preview_app_id, tx) : null;
       if (!app || app.state === "deleted") return { applied: true, generation, deleted: null };
-      await this.apps.delete(app.id, owner, tx, "git");
+      const deleted = (await this.apps.delete(app.id, owner, tx, "git")) ?? app;
       await onDeleted?.(tx, app.id);
       await tx.run(`UPDATE pr_previews SET deleted_by_close = 1 ${this.where}`, ...this.keyArgs(key));
-      return { applied: true, generation, deleted: app };
+      return { applied: true, generation, deleted };
     });
   }
 
@@ -186,10 +186,10 @@ export class PrPreviews {
     return this.db.transaction(async (tx) => {
       const row = await this.lock(tx, key);
       if (row.closed_at === 0 || !row.preview_app_id) return null;
-      const app = await this.apps.getById(row.preview_app_id, tx);
+      let app = await this.apps.getById(row.preview_app_id, tx);
       if (!app) return null;
       if (app.state !== "deleted") {
-        await this.apps.delete(app.id, owner, tx, "git");
+        app = (await this.apps.delete(app.id, owner, tx, "git")) ?? app;
         await tx.run(`UPDATE pr_previews SET deleted_by_close = 1 ${this.where}`, ...this.keyArgs(key));
       }
       await onDeleted?.(tx, app.id);

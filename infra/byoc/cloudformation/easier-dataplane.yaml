@@ -30,9 +30,9 @@ Parameters:
     AllowedPattern: "^$|^Z[A-Z0-9]{1,31}$"
     Description: >-
       Optional Route 53 hosted zone holding AppDomain. When set (with IapImageUri), the stack creates the
-      *.AppDomain certificate (DNS-validated in the zone), the listener's default, and the *.AppDomain alias to the
-      ALB; CertificateArn, if set, stays as an additional certificate. Empty: CertificateArn and the wildcard DNS
-      record are managed outside the stack.
+      *.AppDomain certificate (DNS-validated in the zone) and the *.AppDomain alias to the ALB. The certificate is the
+      listener's default, or, while CertificateArn is set, an additional one served by SNI next to that default.
+      Empty: CertificateArn and the wildcard DNS record are managed outside the stack.
   DefaultRuntime:
     Type: String
     Default: auto
@@ -57,8 +57,9 @@ Parameters:
     Type: String
     Default: ""
     Description: >-
-      Optional ACM Certificate ARN for the IAP ALB's HTTPS (443) listener. With AppHostedZoneId it stays on the
-      listener as an additional certificate (SNI), e.g. the previous app domain's during a move; empty it to remove.
+      Optional ACM Certificate ARN: the IAP ALB's HTTPS (443) listener's default certificate. With AppHostedZoneId it
+      stays the default (e.g. the previous app domain's during a move) and the stack's certificate is added next to
+      it; empty it to make the stack's certificate the default.
   DataPlaneToken:
     Type: String
     NoEcho: true
@@ -86,9 +87,14 @@ Conditions:
     - !Or
       - !Condition ManagedAppDomain
       - !Not [!Equals [!Ref CertificateArn, ""]]
-  KeepPreviousCertificate: !And
+  # Both: the listener keeps CertificateArn as its default and serves AppCertificate by SNI, so adding the new
+  # domain never changes the default (no moment without the old domain's certificate).
+  AppCertificateBesideDefault: !And
     - !Condition ManagedAppDomain
     - !Not [!Equals [!Ref CertificateArn, ""]]
+  AppCertificateIsDefault: !And
+    - !Condition ManagedAppDomain
+    - !Equals [!Ref CertificateArn, ""]
 
 Resources:
   EnvKmsKey:
@@ -834,7 +840,7 @@ Resources:
       Port: 443
       Protocol: HTTPS
       Certificates:
-        - CertificateArn: !If [ManagedAppDomain, !Ref AppCertificate, !Ref CertificateArn]
+        - CertificateArn: !If [AppCertificateIsDefault, !Ref AppCertificate, !Ref CertificateArn]
       DefaultActions:
         - Type: forward
           TargetGroupArn: !Ref IapTargetGroup
@@ -871,14 +877,14 @@ Resources:
         HostedZoneId: !GetAtt IapAlb.CanonicalHostedZoneID
         EvaluateTargetHealth: false
 
-  # The previous app domain's certificate, still served (by SNI) next to AppCertificate.
-  IapPreviousCertificate:
+  # AppCertificate served by SNI next to the listener's default (CertificateArn).
+  AppCertificateOnListener:
     Type: AWS::ElasticLoadBalancingV2::ListenerCertificate
-    Condition: KeepPreviousCertificate
+    Condition: AppCertificateBesideDefault
     Properties:
       ListenerArn: !Ref IapHttpsListener
       Certificates:
-        - CertificateArn: !Ref CertificateArn
+        - CertificateArn: !Ref AppCertificate
 
   IapExecutionRole:
     Type: AWS::IAM::Role

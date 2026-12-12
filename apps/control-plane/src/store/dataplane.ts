@@ -85,6 +85,10 @@ export class DataPlane {
       acls.push(this.toAclRecord(app, grantsByApp.get(app.id) ?? []));
     }
 
+    const deleted = await this.db.all<{ id: string; route_version: number | string }>(
+      "SELECT id, route_version FROM apps WHERE state = 'deleted' AND env_id = ?",
+      envId,
+    );
     const users = await this.db.all<{ id: string; session_ver: number | string }>(
       "SELECT id, session_ver FROM users WHERE session_ver > 1",
     );
@@ -99,6 +103,7 @@ export class DataPlane {
       acls,
       connectors: await this.connectors.listForEnv(envId),
       revoked_users: revoked,
+      deleted_routes: Object.fromEntries(deleted.map((d) => [d.id, Number(d.route_version)])),
     };
   }
 
