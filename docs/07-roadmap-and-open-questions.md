@@ -1,6 +1,27 @@
 # 07 — Roadmap, Trade-offs & Open Questions
 
-## 1. Phased Delivery Plan
+## 0. Current Plan (December 2026)
+
+Tracked as GitHub [milestones](https://github.com/Siemko/easier/milestones) and issues. Audience for the next two
+months: agent-using builders and non-technical makers on the hosted service. Sign-up stays open, with guardrails;
+payments come before the announcement.
+
+1. **[Pre-announce: safe, measured, paid](https://github.com/Siemko/easier/milestone/1):** per-account quotas as plan
+   limits (#3), public-sharing guardrails and abuse reporting (#4), AWS cost guardrails (#5), Public Suffix List
+   submission (#6), billing with Polar (#7), activation funnel metrics (#8), small fixes (#9).
+2. **[Core journey: builders and makers](https://github.com/Siemko/easier/milestone/2):** Google sign-in (#10), a
+   nightly agent evaluation through MCP (#11), scheduled crons (#12), GitHub deploys and PR previews in production
+   (#13), templates and first-run (#14), a maker-friendly dashboard (#15).
+3. **[Later: companies](https://github.com/Siemko/easier/milestone/3):** own AWS account, SSO, custom domains and
+   spend caps (#16); Postgres tier, connectors and eject (#17).
+
+**Done so far (vs. the original phases below):** static, serverless (Lambda) and container (ECS Fargate + EFS,
+SQLite, sleep and wake) runtimes; the IAP with Google-Doc sharing and proxy-verified webhooks; the CLI and MCP server
+on npm; agent tokens with human approval; secrets by humans only; per-environment data-plane tokens; the audit log
+and kill switch; CI deploys and alarms. Not yet: Google/SSO sign-in, scheduled crons, GitHub deploys in production,
+custom domains, spend caps, Postgres, eject, Terraform for BYOC.
+
+## 1. Phased Delivery Plan (original specification)
 
 ### Phase 0 — Core Engine & Hosted MVP (`v0.1`, Weeks 1–6)
 *Goal: Prove the "30-second deploy & Google-Doc share" magic on Hosted AWS.*
