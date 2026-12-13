@@ -60,6 +60,11 @@ export interface IapSseHubOptions {
   readonly listenRetryMs?: number;
   /** How long a missing seq below the highest one seen is re-queried before it is given up (forcing a resync). */
   readonly gapGraceMs?: number;
+  /**
+   * Postgres: how long the holes found below the starting position are re-queried before they may be dropped (only
+   * once no transaction older than the start is still open).
+   */
+  readonly startupGapGraceMs?: number;
   readonly retentionMs?: number;
   readonly pruneIntervalMs?: number;
   readonly batchSize?: number;
@@ -72,6 +77,8 @@ export interface IapSseHubOptions {
 
 const KEEPALIVE_MS = 15_000;
 const MAX_TRACKED_GAPS = 1_000;
+/** How many seqs up to the starting position are checked for holes (`trackStartupHoles`). */
+const STARTUP_WINDOW = 1_000;
 /** Internal outbox marker (never forwarded to IAPs): subscribers of `env_id` must resync from a snapshot. */
 const RESYNC_EVENT = "control.resync";
 
@@ -106,8 +113,9 @@ export interface CursorBatch {
  */
 export class OutboxCursor {
   private readonly gaps = new Map<number, number>();
-  /** Holes below the starting position (`trackStartupHoles`). */
-  private readonly startupGaps = new Map<number, number>();
+  /** Holes below the starting position (`trackStartupHoles`), due for `dropStartupGaps` from `startupDueAt` on. */
+  private readonly startupGaps = new Set<number>();
+  private startupDueAt = 0;
 
   constructor(
     private high: number,
@@ -125,12 +133,21 @@ export class OutboxCursor {
 
   /**
    * Tracks seqs at or below the starting position that were missing when it was taken: a transaction may have
-   * reserved one before and commit it after. Like a gap, one that shows up is reported as `late`. One that doesn't
-   * expires silently: it is a rollback or a pruned row (a resync fixes nothing there, while resyncing would close
-   * every stream opened in a task's first seconds on each start). They don't count toward `maxGaps`.
+   * reserved one before and commit it after. Like a gap, one that shows up is reported as `late`. They never expire on
+   * their own (nor count toward `maxGaps`): the owner calls `dropStartupGaps` once they are due (`dueAt`) and no
+   * transaction that could hold one is still open. What is left then are rollbacks and pruned rows, dropped silently.
    */
-  trackStartupHoles(seqs: readonly number[], now: number): void {
-    for (const seq of seqs) if (seq <= this.high) this.startupGaps.set(seq, now);
+  trackStartupHoles(seqs: readonly number[], dueAt: number): void {
+    for (const seq of seqs) if (seq <= this.high) this.startupGaps.add(seq);
+    this.startupDueAt = dueAt;
+  }
+
+  startupGapsDue(now: number): boolean {
+    return this.startupGaps.size > 0 && now >= this.startupDueAt;
+  }
+
+  dropStartupGaps(): void {
+    this.startupGaps.clear();
   }
 
   /**
@@ -163,9 +180,6 @@ export class OutboxCursor {
         expired += 1;
       }
     }
-    for (const [seq, since] of this.startupGaps) {
-      if (now - since >= this.graceMs) this.startupGaps.delete(seq);
-    }
     return { inOrder, late, overflow, expired };
   }
 }
@@ -187,6 +201,9 @@ export class IapSseHub {
   private readonly listenTimeoutMs: number;
   private readonly listenRetryMs: number;
   private readonly gapGraceMs: number;
+  private readonly startupGapGraceMs: number;
+  /** Postgres: the database's clock right after the starting position was read (`olderTransactionOpen`). */
+  private startedAtDb: string | null = null;
   private readonly retentionMs: number;
   private readonly pruneIntervalMs: number;
   private readonly batchSize: number;
@@ -237,6 +254,7 @@ export class IapSseHub {
   ) {
     this.pollIntervalMs = options.pollIntervalMs ?? 300;
     this.gapGraceMs = options.gapGraceMs ?? 10_000;
+    this.startupGapGraceMs = options.startupGapGraceMs ?? 60_000;
     this.retentionMs = options.retentionMs ?? 60 * 60_000;
     this.pruneIntervalMs = options.pruneIntervalMs ?? 60_000;
     this.batchSize = options.batchSize ?? 500;
@@ -688,13 +706,21 @@ export class IapSseHub {
     const now = Date.now();
     if (!this.cursor) {
       const cursor = new OutboxCursor(await this.currentSequence(), this.gapGraceMs);
-      if (this.db.kind === "postgres") cursor.trackStartupHoles(await this.missingBelow(cursor.position), now);
+      if (this.db.kind === "postgres") {
+        this.startedAtDb =
+          (await this.db.get<{ at: string }>("SELECT clock_timestamp()::text AS at"))?.at ?? null;
+        const holes = await this.missingBelow(cursor.position);
+        // The grace counts from here, not from `now`: a slow initialization mustn't use it up.
+        cursor.trackStartupHoles(holes, Date.now() + this.startupGapGraceMs);
+      }
       this.cursor = cursor;
       this.lastPollOkAt = Date.now();
       this.maybePrune(now);
       return { more: false, found: false };
     }
 
+    // Checked before the reads: a transaction older than the start that ends after this check has its row read below.
+    const dropStartupGaps = this.cursor.startupGapsDue(now) && !(await this.olderTransactionOpen());
     const rows = await this.db.all<OutboxRow>(
       "SELECT seq, env_id, event_json FROM iap_events WHERE seq > ? ORDER BY seq LIMIT ?",
       this.cursor.position,
@@ -716,6 +742,7 @@ export class IapSseHub {
 
     const normalized = [...gapRows, ...rows].map((r) => ({ ...r, seq: Number(r.seq) }));
     const batch = this.cursor.accept(normalized, now);
+    if (dropStartupGaps) this.cursor.dropStartupGaps();
     for (const row of batch.inOrder) this.deliver(row);
     for (const envId of new Set(batch.late.map((r) => r.env_id))) {
       this.resyncLocal((sub) => sub.envId === envId, "an older event committed late");
@@ -760,17 +787,34 @@ export class IapSseHub {
   }
 
   /**
-   * Postgres: the seqs among the last `MAX_TRACKED_GAPS` up to `high` with no visible row. A transaction may hold one
+   * Postgres: the seqs among the last `STARTUP_WINDOW` up to `high` with no visible row. A transaction may hold one
    * (reserved, not yet committed); the rest are rollbacks and pruned rows. SQLite needs none: a seq is only counted in
    * `sqlite_sequence` once its transaction commits.
    */
   private async missingBelow(high: number): Promise<number[]> {
-    const low = Math.max(0, high - MAX_TRACKED_GAPS);
+    const low = Math.max(0, high - STARTUP_WINDOW);
     const rows = await this.db.all<{ seq: unknown }>("SELECT seq FROM iap_events WHERE seq > ? AND seq <= ?", low, high);
     const present = new Set(rows.map((r) => Number(r.seq)));
     const missing: number[] = [];
     for (let seq = low + 1; seq <= high; seq++) if (!present.has(seq)) missing.push(seq);
     return missing;
+  }
+
+  /**
+   * Postgres: another session's transaction began before the starting position was read, so it may hold a seq below
+   * it. Sessions whose `xact_start` this role can't see (other roles, without `pg_read_all_stats`) don't count.
+   */
+  private async olderTransactionOpen(): Promise<boolean> {
+    if (!this.startedAtDb) return false;
+    const row = await this.db.get<{ open: boolean }>(
+      `SELECT EXISTS (
+         SELECT 1 FROM pg_stat_activity
+         WHERE datname = current_database() AND backend_type = 'client backend' AND pid <> pg_backend_pid()
+           AND xact_start < ?::timestamptz
+       ) AS open`,
+      this.startedAtDb,
+    );
+    return row?.open === true;
   }
 
   /** Starts a prune when one is due and none is running; reads never wait for it. */

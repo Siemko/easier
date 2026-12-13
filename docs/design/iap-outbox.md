@@ -21,13 +21,22 @@ Ordering is handled by `OutboxCursor` and is the same whatever wakes the reader:
 
 On Postgres, a transaction can reserve a `seq` before a task positions its cursor and commit it after a stream's
 snapshot, below the cursor (issue 25). So at start the cursor also tracks the holes among the last 1,000 seqs up to
-its position (the seqs with no visible row) as startup gaps. They are re-read like gaps, and one that commits resyncs
-its environment's streams. A startup gap that stays missing for 10 s expires without a resync: it was a rollback or
-a pruned row, and on a quiet outbox, where pruning leaves the whole window empty, a resync would close every stream
-opened in the task's first seconds. Startup gaps don't count toward the 1,000-gap limit, and until they expire
-pruning keeps every row from the oldest one on (like any pending gap). A reservation more than 1,000 seqs below the
-start, or one that commits after the grace, is still missed (the grace limits gaps above the cursor the same way). SQLite needs none of this: its reads wait for open
-transactions, and its sequence only counts committed rows.
+its position (`STARTUP_WINDOW`: the seqs with no visible row) as startup gaps. They are re-read like gaps, and one
+that commits resyncs its environment's streams. They don't count toward the 1,000-gap limit, and while they are
+tracked pruning keeps every row from the oldest one on (like any pending gap). They are dropped without a resync once
+60 s have passed since the hole scan (`startupGapGraceMs`) and, checked just before a read, no other session of the
+database has a transaction that began before the position was read (`pg_stat_activity.xact_start`); whatever is still
+missing then is a rollback or a pruned row. A resync would fix nothing there, and on a quiet outbox, where pruning
+leaves the whole window empty, it would close every stream opened in the task's first minute on each start. An older
+transaction keeps them tracked until it ends: re-checked at each read, in practice at most about a minute, since the
+control plane's connections end transactions idle for 60 s and statements running 60 s
+(`idle_in_transaction_session_timeout`, `statement_timeout`), but a `psql` session left in a transaction holds them
+(and the pruning of newer rows) until it ends. Sessions of another role are only seen with `pg_read_all_stats`.
+
+A reservation more than 1,000 seqs below the start is still missed, as is a row in a gap above the cursor that
+commits after that gap expired (10 s; that expiry does resync every stream, but its snapshots predate the commit):
+"missed" meaning that environment's IAPs lack the event until their next resync or reconnect. SQLite needs none of
+this: its reads wait for open transactions, and its sequence only counts committed rows.
 
 ## Waking the reader
 

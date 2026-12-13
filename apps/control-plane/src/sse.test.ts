@@ -139,18 +139,24 @@ describe("OutboxCursor", () => {
     expect(cursor.accept([row(1_000_000)], 2).overflow).toBe(true);
   });
 
-  test("startup holes: one that shows up is late; the rest expire silently, outside the gap limit", () => {
+  test("startup holes: one that shows up is late; the rest stay until dropped, outside the gap limit", () => {
     const cursor = new OutboxCursor(10, 2_000, 3);
-    cursor.trackStartupHoles([5, 7, 8, 9, 11], 0);
+    cursor.trackStartupHoles([5, 7, 8, 9, 11], 60_000);
     expect(cursor.pendingGaps().sort((a, b) => a - b)).toEqual([5, 7, 8, 9]);
     const first = cursor.accept([row(7), row(14)], 1_000);
     expect(seqs(first.late)).toEqual([7]);
     expect(seqs(first.inOrder)).toEqual([14]);
     expect(first.overflow).toBe(false); // 3 new gaps fit, whatever the startup holes
-    const later = cursor.accept([], 2_000);
-    expect(later.expired).toBe(0);
-    expect(cursor.pendingGaps().sort((a, b) => a - b)).toEqual([11, 12, 13]);
-    expect(cursor.accept([row(5)], 2_100).late).toEqual([]);
+    // Past the regular grace they neither expire nor count as expired; they are due at 60 s.
+    const later = cursor.accept([], 3_000);
+    expect(later.expired).toBe(3);
+    expect(cursor.pendingGaps().sort((a, b) => a - b)).toEqual([5, 8, 9]);
+    expect(cursor.startupGapsDue(59_999)).toBe(false);
+    expect(cursor.startupGapsDue(60_000)).toBe(true);
+    cursor.dropStartupGaps();
+    expect(cursor.pendingGaps()).toEqual([]);
+    expect(cursor.startupGapsDue(60_000)).toBe(false);
+    expect(cursor.accept([row(5)], 60_100).late).toEqual([]);
   });
 });
 
@@ -1029,6 +1035,76 @@ describe.skipIf(!databaseUrl)("IapSseHub outbox on Postgres", () => {
     await other.cancel();
   });
 
+  /** `db`, with its first `get` (the cursor's position read) delayed, counting the reads that re-query gaps. */
+  function instrumented(db: DbAdapter, firstGetDelayMs = 0) {
+    let delay = firstGetDelayMs;
+    const counts = { gapReads: 0 };
+    const wrapped: DbAdapter = {
+      kind: db.kind,
+      exec: (sql) => db.exec(sql),
+      get: async (sql, ...params) => {
+        const ms = delay;
+        delay = 0;
+        await Bun.sleep(ms);
+        return db.get(sql, ...params);
+      },
+      all: (sql, ...params) => {
+        if (/WHERE seq IN \(/.test(sql)) counts.gapReads += 1;
+        return db.all(sql, ...params);
+      },
+      run: (sql, ...params) => db.run(sql, ...params),
+      transaction: (fn) => db.transaction(fn),
+    };
+    return { db: wrapped, counts };
+  }
+
+  /** Reads until a read no longer re-queries any gap (all expired), at most `timeoutMs`. */
+  async function untilNoGaps(h: IapSseHub, counts: { gapReads: number }, timeoutMs = 5_000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const before = counts.gapReads;
+      await h.poll();
+      if (counts.gapReads === before) return;
+      if (Date.now() > deadline) throw new Error("gaps still pending");
+      await Bun.sleep(20);
+    }
+  }
+
+  test("a slow initialization doesn't eat the startup holes' grace: a row committing right after it still resyncs", async () => {
+    const store = await openStore(tempDir(), databaseUrl);
+    const sql = new SQL(databaseUrl!, { max: 2 });
+    cleanups.push(() => sql.close());
+    const tx = await openOutboxTx(sql, "pg-env-d", "reserved-before-slow-start");
+    const { db } = instrumented(store.db, 500);
+    const h = hub(db, { pollIntervalMs: 20, gapGraceMs: 200, startupGapGraceMs: 200 });
+    await h.poll(); // positions the cursor, 500 ms late
+    const sub = sseReader(h.subscribe("pg-env-d", emptySnapshot("pg-env-d")));
+    await sub.until((f) => f.length === 1);
+    await h.poll();
+    await tx.commit();
+    await h.poll();
+    await sub.end(1_000);
+    expect(sub.events()).toEqual([]);
+  });
+
+  test("a transaction open across the start that commits after the startup grace still resyncs its env", async () => {
+    const store = await openStore(tempDir(), databaseUrl);
+    const sql = new SQL(databaseUrl!, { max: 2 });
+    cleanups.push(() => sql.close());
+    const tx = await openOutboxTx(sql, "pg-env-o", "reserved-long-before");
+    const h = hub(store.db, { gapGraceMs: 100, startupGapGraceMs: 100 });
+    await h.poll();
+    const sub = sseReader(h.subscribe("pg-env-o", emptySnapshot("pg-env-o")));
+    await sub.until((f) => f.length === 1);
+    await Bun.sleep(150); // past the grace: the holes are due, but a transaction older than the start is still open
+    await h.poll();
+    await h.poll();
+    await tx.commit();
+    await h.poll();
+    await sub.end(1_000);
+    expect(sub.events()).toEqual([]);
+  });
+
   test("startup holes that never commit (rollbacks, pruned rows) expire without resyncing anyone", async () => {
     const store = await openStore(tempDir(), databaseUrl);
     const sql = new SQL(databaseUrl!, { max: 2 });
@@ -1036,18 +1112,21 @@ describe.skipIf(!databaseUrl)("IapSseHub outbox on Postgres", () => {
     // Earlier rows pruned and a reservation that will roll back: every seq below the start is a hole.
     await store.db.run("DELETE FROM iap_events");
     const tx = await openOutboxTx(sql, "pg-env-u", "rolled-back");
-    const h = hub(store.db, { pollIntervalMs: 20, gapGraceMs: 100 });
-    await h.start();
+    const { db, counts } = instrumented(store.db);
+    const h = hub(db, { gapGraceMs: 100, startupGapGraceMs: 100 });
+    await h.poll();
     const sub = sseReader(h.subscribe("pg-env-u", emptySnapshot("pg-env-u")));
     await sub.until((f) => f.length === 1);
     const original = console.warn;
     const warnings: unknown[] = [];
     console.warn = (...args: unknown[]) => void warnings.push(args);
     try {
-      await tx.rollback();
-      await Bun.sleep(300); // past the grace: the holes expired
       await h.poll();
+      expect(counts.gapReads).toBe(1); // the holes are tracked
+      await tx.rollback();
+      await untilNoGaps(h, counts);
       await h.broadcast(del("after"), "pg-env-u");
+      await h.poll();
       await sub.until((f) => f.length === 2, 1_000);
     } finally {
       console.warn = original;
