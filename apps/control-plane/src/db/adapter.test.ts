@@ -110,6 +110,15 @@ describe.skipIf(!databaseUrl)("PostgresAdapter.transaction", () => {
   });
 });
 
+/** Polls `condition` until it holds; fails after `timeoutMs`. */
+async function until(condition: () => boolean | Promise<boolean>, timeoutMs = 10_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!(await condition())) {
+    if (Date.now() > deadline) throw new Error(`condition not met within ${timeoutMs} ms`);
+    await Bun.sleep(20);
+  }
+}
+
 describe.skipIf(!databaseUrl)("PostgresAdapter timeouts", () => {
   function adapter(options?: ConstructorParameters<typeof PostgresAdapter>[1]): PostgresAdapter {
     const db = new PostgresAdapter(databaseUrl!, options);
@@ -123,30 +132,37 @@ describe.skipIf(!databaseUrl)("PostgresAdapter timeouts", () => {
       `SELECT current_setting('statement_timeout') AS statement,
               current_setting('idle_in_transaction_session_timeout') AS idle`,
     );
-    expect(PG_TIMEOUTS).toEqual({ statementTimeoutMs: 60_000, idleInTransactionTimeoutMs: 60_000 });
+    expect(PG_TIMEOUTS).toEqual({
+      statementTimeoutMs: 60_000,
+      idleInTransactionTimeoutMs: 60_000,
+      exclusiveLockTimeoutMs: 60_000,
+    });
     expect(row).toEqual({ statement: "1min", idle: "1min" });
   });
 
   test("a hung query is cancelled after the statement timeout, and the pool keeps working", async () => {
     const db = adapter({ statementTimeoutMs: 200 });
     const started = Date.now();
-    await expect(db.get("SELECT pg_sleep(5)")).rejects.toMatchObject({ errno: "57014" });
-    await expect(db.transaction((tx) => tx.get("SELECT pg_sleep(5)"))).rejects.toMatchObject({ errno: "57014" });
-    expect(Date.now() - started).toBeLessThan(3_000);
+    await expect(db.get("SELECT pg_sleep(30)")).rejects.toMatchObject({ errno: "57014" });
+    await expect(db.transaction((tx) => tx.get("SELECT pg_sleep(30)"))).rejects.toMatchObject({ errno: "57014" });
+    expect(Date.now() - started).toBeLessThan(20_000);
     expect(await db.get<{ one: number }>("SELECT 1 AS one")).toEqual({ one: 1 });
-  });
+  }, 30_000);
 
   test("a transaction left idle is ended after the idle-in-transaction timeout", async () => {
     const db = adapter({ idleInTransactionTimeoutMs: 200 });
+    const observer = adapter();
     await expect(
       db.transaction(async (tx) => {
-        await tx.get("SELECT 1 AS one");
-        await Bun.sleep(1_000);
+        const own = await tx.get<{ pid: number }>("SELECT pg_backend_pid() AS pid");
+        // Idle in the transaction until the server ends the session.
+        const live = () => observer.get("SELECT 1 AS live FROM pg_stat_activity WHERE pid = ?", own!.pid);
+        await until(async () => (await live()) === null);
         await tx.get("SELECT 1 AS one");
       }),
     ).rejects.toMatchObject({ errno: "25P03" });
     expect(await db.get<{ one: number }>("SELECT 1 AS one")).toEqual({ one: 1 });
-  });
+  }, 30_000);
 
   test("the outbox listener's idle connection outlives both timeouts", async () => {
     const db = adapter({ statementTimeoutMs: 100, idleInTransactionTimeoutMs: 100 });
@@ -155,9 +171,49 @@ describe.skipIf(!databaseUrl)("PostgresAdapter timeouts", () => {
     const subscription = await db.listen("timeouts_test", () => (notified += 1), () => listening.resolve());
     cleanups.push(() => subscription.unlisten());
     await listening.promise;
-    await Bun.sleep(1_000);
+    await Bun.sleep(1_000); // idle for 10 times both limits
     await db.get("SELECT pg_notify('timeouts_test', '')");
-    for (let i = 0; i < 40 && notified === 0; i++) await Bun.sleep(25);
+    await until(() => notified > 0);
     expect(notified).toBe(1);
-  });
+  }, 30_000);
+});
+
+describe.skipIf(!databaseUrl)("PostgresAdapter.probe", () => {
+  test("answers on a fresh connection while every pooled connection is busy", async () => {
+    const db = new PostgresAdapter(databaseUrl!, { statementTimeoutMs: 0 });
+    cleanups.push(() => db.close());
+    const busy = Array.from({ length: 10 }, () => db.get("SELECT pg_sleep(3)"));
+    cleanups.push(() => Promise.allSettled(busy));
+    await expect(db.probe("SELECT 1 AS one", 2_000)).resolves.toBeUndefined();
+  }, 30_000);
+
+  test("fails within its limit when the query waits for a lock, or the server isn't there", async () => {
+    const db = new PostgresAdapter(databaseUrl!);
+    cleanups.push(() => db.close());
+    await db.exec("DROP TABLE IF EXISTS probe_test");
+    await db.exec("CREATE TABLE probe_test (v INTEGER)");
+    const locked = deferred();
+    const release = deferred();
+    const holder = db.transaction(async (tx) => {
+      await tx.exec("LOCK TABLE probe_test IN ACCESS EXCLUSIVE MODE");
+      locked.resolve();
+      await release.promise;
+    });
+    cleanups.push(async () => {
+      release.resolve();
+      await holder;
+    });
+    await locked.promise;
+    const started = Date.now();
+    await expect(db.probe("SELECT v FROM probe_test LIMIT 1", 300)).rejects.toThrow();
+    expect(Date.now() - started).toBeLessThan(10_000);
+
+    const nowhere = new URL(databaseUrl!);
+    nowhere.hostname = "10.255.255.1"; // unroutable: the connect hangs
+    const offline = new PostgresAdapter(nowhere.toString());
+    cleanups.push(() => offline.close());
+    const connecting = Date.now();
+    await expect(offline.probe("SELECT 1", 300)).rejects.toThrow();
+    expect(Date.now() - connecting).toBeLessThan(10_000);
+  }, 30_000);
 });

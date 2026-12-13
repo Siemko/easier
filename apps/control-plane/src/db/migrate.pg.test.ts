@@ -17,8 +17,8 @@ async function emptySchema(): Promise<void> {
   await admin.close();
 }
 
-function adapter(): PostgresAdapter {
-  const db = new PostgresAdapter(databaseUrl!);
+function adapter(options?: ConstructorParameters<typeof PostgresAdapter>[1]): PostgresAdapter {
+  const db = new PostgresAdapter(databaseUrl!, options);
   cleanups.push(() => db.close());
   return db;
 }
@@ -37,6 +37,54 @@ describe.skipIf(!databaseUrl)("migrate on Postgres", () => {
     }
   }, 60_000);
 
+  test("a lock held elsewhere fails the migration after its lock timeout, and frees the migration lock", async () => {
+    await emptySchema();
+    const first = adapter();
+    await migrate(first, { defaultEnvId: "pg-env" });
+    const admin = new SQL(databaseUrl!);
+    cleanups.push(() => admin.close());
+
+    async function whileHeld(lockSql: string, run: () => Promise<unknown>): Promise<unknown> {
+      let release!: () => void;
+      const released = new Promise<void>((r) => (release = r));
+      let locked!: () => void;
+      const lockTaken = new Promise<void>((r) => (locked = r));
+      const holder = admin.begin(async (tx) => {
+        await tx.unsafe(lockSql);
+        locked();
+        await released;
+      });
+      await lockTaken;
+      try {
+        return await Promise.race([
+          run().then(
+            () => "migrated",
+            (err: unknown) => err,
+          ),
+          Bun.sleep(15_000).then(() => "still waiting"),
+        ]);
+      } finally {
+        release();
+        await holder;
+      }
+    }
+
+    // An admin's open transaction holding a table the migration alters.
+    const blocked = adapter({ exclusiveLockTimeoutMs: 300 });
+    const tableLock = await whileHeld("LOCK TABLE users IN ACCESS EXCLUSIVE MODE", () =>
+      migrate(blocked, { defaultEnvId: "pg-env" }),
+    );
+    expect(tableLock).toMatchObject({ errno: "55P03" });
+    // Its migration lock went with it: the next run goes through.
+    await migrate(blocked, { defaultEnvId: "pg-env" });
+
+    // The migration lock itself, held by a task stuck elsewhere.
+    const waiting = await whileHeld("SELECT pg_advisory_xact_lock(hashtext('easier.migrate'))", () =>
+      migrate(blocked, { defaultEnvId: "pg-env" }),
+    );
+    expect(waiting).toMatchObject({ errno: "55P03" });
+  }, 60_000);
+
   test("the migration's connection (no statement timeout) is closed, not pooled, and its lock released", async () => {
     await emptySchema();
     const db = new PostgresAdapter(databaseUrl!, { statementTimeoutMs: 1_234 });
@@ -45,7 +93,9 @@ describe.skipIf(!databaseUrl)("migrate on Postgres", () => {
     expect(await db.get("SELECT 1 AS held FROM pg_locks WHERE locktype = 'advisory' AND granted")).toBeNull();
     // An idle session shows its last statement: the migration's unlock, while its connection is still open.
     const migrationSessions = () =>
-      db.all("SELECT pid FROM pg_stat_activity WHERE query LIKE 'SELECT pg_advisory_unlock%' AND pid <> pg_backend_pid()");
+      db.all(
+        "SELECT pid FROM pg_stat_activity WHERE query LIKE 'SELECT pg_advisory_unlock%' AND pid <> pg_backend_pid()",
+      );
     for (let i = 0; i < 40 && (await migrationSessions()).length > 0; i++) await Bun.sleep(50);
     expect(await migrationSessions()).toEqual([]);
     const setting = await db.get<{ t: string }>("SELECT current_setting('statement_timeout') AS t");

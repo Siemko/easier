@@ -34,8 +34,8 @@ Checked for the hosted environment (December 2026):
   (the control plane's `idleTimeout` is 255 s; the IAP's Go server sets none), so the longer timeout adds no 502s.
   The IAP's sync stream to `api.easier.sh` sends a keepalive every 15 s, well inside either.
 - **Health check.** The new target group copies the old one: `GET /healthz` (no database query) every 15 s, healthy
-  after 2, deregistration delay 30 s. The control plane's `/healthz` queries the database only when its outbox reader
-  has been stalled for 3 minutes, and then fails if the database answers
+  after 2, deregistration delay 30 s. The control plane's `/healthz` queries the database only while its outbox reader
+  is stalled (a fresh connection, 2 s), and fails once the database has answered for 3 minutes of stall
   ([IAP sync](iap-sync.md#the-outbox-reader-is-stalled)).
 - **Alarms.** `easier-hosted-dev-cp-5xx` and `cp-no-healthy-targets` take their dimensions from the ops stack's
   `CpLoadBalancerFullName` / `CpTargetGroupFullName`, which `scripts/deploy/ops-stack.sh` looks up: the control

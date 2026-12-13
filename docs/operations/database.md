@@ -136,20 +136,41 @@ Deleting either database needs the stateful guard off, and the Aurora removal's 
 
 Every connection of the control plane's pool (`PostgresAdapter`, `apps/control-plane/src/db/adapter.ts`, also used
 by the `scripts/ops` tools) is opened with two startup parameters
-([#27](https://github.com/Siemko/easier/issues/27)):
+([#27](https://github.com/Siemko/easier/issues/27)). In the log, Bun's error has `code: "ERR_POSTGRES_SERVER_ERROR"`
+for both; the Postgres code is its `errno`:
 
-| Setting | Value | Effect |
+| Setting | Value | Effect, and how it shows in the log |
 | --- | --- | --- |
-| `statement_timeout` | 60 s | A query running longer is cancelled (`canceling statement due to statement timeout`, code `57014`); the caller gets the error and retries as it would any database error. |
-| `idle_in_transaction_session_timeout` | 60 s | A session idle inside an open transaction is terminated (its transaction rolled back, code `25P03`); the pool opens a new connection. |
+| `statement_timeout` | 60 s | A query running longer is cancelled: `PostgresError: canceling statement due to statement timeout`, `errno: "57014"`. The caller gets the error and retries as it would any database error (the outbox reader: `[sse] outbox poll failed: …`). |
+| `idle_in_transaction_session_timeout` | 60 s | A session idle inside an open transaction is terminated, its transaction rolled back: `PostgresError: terminating connection due to idle-in-transaction timeout`, `errno: "25P03"`. The pool opens a new connection. |
 
 The slowest legitimate queries (IAP snapshots, outbox pruning, the funnel report, release and quota scans) take well
 under a second on a database of this size, and no transaction waits on anything but its own statements, so a minute
 is a wide margin; lock waits count towards `statement_timeout`. The outbox listener's connection gets the same
 parameters but only sits idle outside a transaction, which neither limits (`idle_session_timeout` is not set).
-Schema migrations run without the statement timeout (below). For a one-off longer query in an `ops` session,
-`SET statement_timeout = 0` first. If the timeouts start firing (`57014` / `25P03` in the control plane's log), find
-the query before raising them: `PG_TIMEOUTS` in the adapter.
+Schema migrations run without the statement timeout but with a 60 s `lock_timeout` (below). For a one-off longer
+query in an `ops` session, `SET statement_timeout = 0` first (the `ops bun -e` one-liners don't use the adapter and
+have no limit).
+
+**If the timeouts fire**, find the query before touching the limits:
+
+- While it runs (or hangs): the control plane's sessions, longest first, with what they wait on:
+
+  ```bash
+  ops bun -e 'const sql = new Bun.SQL(process.env.DATABASE_URL); console.log(await sql`SELECT pid, application_name, state, now() - query_start AS running, wait_event_type, wait_event, left(query, 200) AS query FROM pg_stat_activity WHERE application_name LIKE ${"easier-control-plane%"} AND state <> ${"idle"} ORDER BY query_start`); process.exit(0)'
+  ```
+
+  A session blocking it: `pg_blocking_pids(<pid>)`.
+- After the fact: the default parameter group (`default.postgres16`) logs no statement durations
+  (`log_min_duration_statement` is `-1`) and Performance Insights is off. To catch slow statements, give the instance
+  a custom parameter group with `log_min_duration_statement` set (say `1000`, in ms; dynamic, no reboot); they appear
+  in the RDS log `error/postgresql.log.*` (RDS console, Logs & events, or `aws rds download-db-log-file-portion`).
+
+Raising a limit is a code change and a deploy (`PG_TIMEOUTS` in the adapter); there is no setting to change at run
+time.
+
+A stuck outbox reader with a working database doesn't wait for these: the task fails `/healthz` and is replaced
+([IAP sync](iap-sync.md#the-outbox-reader-is-stalled)).
 
 ### Schema migrations at startup
 
@@ -161,6 +182,11 @@ for the lock, then finds every step done ([#26](https://github.com/Siemko/easier
 IF NOT EXISTS` isn't atomic in Postgres). A waiting task's session shows `SELECT pg_advisory_lock(…)` in
 `pg_stat_activity`; the holder is the `pid` of the granted row in `pg_locks` with `locktype = 'advisory'`. The holder
 dying releases the lock with its connection.
+
+That connection has a 60 s `lock_timeout` (`PG_TIMEOUTS.exclusiveLockTimeoutMs`): a migration waiting longer for a
+table lock (an admin's open transaction in `psql`, say) or for the migration lock itself fails with `PostgresError:
+canceling statement due to lock timeout`, `errno: "55P03"`, instead of hanging. The task then exits and ECS starts
+another, which tries again; close the blocking session (`pg_blocking_pids`, above) to let it through.
 
 ## Migration
 

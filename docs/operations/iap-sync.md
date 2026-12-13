@@ -80,7 +80,9 @@ revoked person still getting in, a new share not working yet, a quarantined app 
    reason says why), `[sse] failed to publish …`, `[sse] outbox poll failed` and `[sse] refusing new IAP streams …`
    (database trouble), `[sse] … without a notification` and `[sse] can't listen …` (notifications don't arrive: events
    come every 300 ms by polling meanwhile, still in order), `[dataplane] refused the stream of …` (an IAP task the
-   control plane doesn't accept).
+   control plane doesn't accept). `an older event committed late` within seconds of a task's start is normal: a
+   transaction writing events while the task started committed after its streams' snapshots, so those streams
+   resynced (see [the outbox design](../design/iap-outbox.md#the-outbox)).
 
    ```sh
    aws logs filter-log-events --profile private --region eu-west-1 --log-group-name /easier/hosted-dev/control-plane \
@@ -126,7 +128,9 @@ revoked person still getting in, a new share not working yet, a quarantined app 
    SELECT seq, env_id, created_at, left(event_json, 120) FROM iap_events ORDER BY seq DESC LIMIT 20;
    ```
 
-   Rows are deleted an hour after they were written; a change with no row here was not committed (or published
+   If rows older than an hour pile up, look for a session in `pg_stat_activity` that has been `idle in transaction`
+   (or in one transaction) since before the last control-plane start: until it ends, the start's outbox gaps stay
+   tracked and pruning waits ([design](../design/iap-outbox.md)). Rows are deleted an hour after they were written; a change with no row here was not committed (or published
    nothing: see the table above). To push an app's route and ACL again, deploy it (or roll back to its live release).
 
 There is no operator command that makes the control plane resync the IAPs: a resync happens only on a reconnect, a
@@ -141,14 +145,26 @@ successful read. A read can't hang for long: every query of the pool is cancelle
 see [the database's timeouts](database.md#timeouts)), which the log shows as `[sse] outbox poll failed: … canceling
 statement due to statement timeout`, and the next read follows.
 
-**The task replaces itself** if the stall lasts while the database is fine: once `/healthz` has seen the reader stalled
-for 3 minutes in a row (so about 3.5 minutes after its last good read), each health check runs a `SELECT 1` on the
-task's pool. If that answers within 2 s, the task is broken, not the database: `/healthz` answers `503
-{"error":"outbox_reader_stalled", …}`, the log says `[health] outbox reader stalled for N s while the database answers:
-unhealthy`, and after two failed checks (15 s apart) the load balancer marks the task unhealthy and ECS replaces it
-(on `hosted-dev`'s single task the API is down until the new task is healthy, a minute or two). If the `SELECT 1`
-fails or is slow, the database is the problem: `/healthz` stays 200 (`[health] … but the database doesn't answer:
-healthy`), since replacing tasks wouldn't help and would only loop. Normal health checks never query the database.
+**The task replaces itself** if the stall lasts while the database is fine. While the reader is stalled, each health
+check reads the outbox's newest row on a fresh connection outside the task's pool (2 s to connect and answer, then
+closed), so a stuck pool can't hide a working database, and a lock on the outbox that blocks every reader counts
+against the database:
+
+- The probe answers and the reader is still stalled when it returns, on every check for 3 minutes (about 3.5 minutes
+  after the reader's last good read): the task is broken. `/healthz` answers `503 {"error":"outbox_reader_stalled",
+  …}` and the log says `[health] outbox reader stalled while the database answers a fresh connection (for N s):
+  unhealthy`. After two failed checks 15 s apart (the target group's default `UnhealthyThresholdCount`) the load
+  balancer marks the task unhealthy and ECS replaces it: the service's events say `(service easier-hosted-dev-cp)
+  (task <id>) (port 4000) is unhealthy in (target-group …) due to (reason Health checks failed with these codes:
+  [503])`, then `has stopped 1 running tasks: (task <id>)`, and `aws elbv2 describe-target-health` shows
+  `Target.ResponseCodeMismatch` meanwhile. The API keeps answering: ECS starts the replacement before stopping the old
+  task (maximum 200%), and the load balancer keeps routing to a sole unhealthy target; the IAP streams reconnect.
+- The probe can't connect, fails or doesn't answer in time: the database is the problem (an outage, a lock on
+  `iap_events`). `/healthz` stays 200 and the log says `[health] outbox reader stalled, but the database doesn't
+  answer a fresh connection (<why>): healthy`, since replacing tasks wouldn't help and would only loop. The 3 minutes
+  start over at the probe's next answer, so a task isn't replaced the moment a long outage ends.
+
+Health checks while the reader isn't stalled never query the database.
 
 If it doesn't clear within a minute or two:
 
@@ -156,8 +172,8 @@ If it doesn't clear within a minute or two:
    database's health: connections, CPU (on a burstable instance, its CPU credit balance) and storage in the RDS
    console or CloudWatch.
 2. **One task or all.** With several control-plane tasks, a stall on only one points at that task, which replaces
-   itself after the 3 minutes above if the database answers it. To replace it sooner, or if it doesn't (its
-   `SELECT 1` fails too while other tasks work: its connections, say), do it by hand as in
+   itself after the 3 minutes above if the database answers its probe. To replace it sooner, or if it doesn't (its
+   probe fails too while other tasks read fine), do it by hand as in
    [A task polls every 300 ms instead of listening](#a-task-polls-every-300-ms-instead-of-listening), step 3. With one
    task (`hosted-dev`), roll the service the same way.
 3. **What users see meanwhile.** Apps keep serving from the IAPs' last state, but changes (sharing, deletes, new
