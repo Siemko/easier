@@ -2,13 +2,16 @@
 
 ## 0.1.2
 
-- **`easier usage`** and **`easier whoami`**: your plan's limits and how much of each you use. A deploy or share
-  refused by a plan limit prints the reason (which limit, your usage, how to raise it).
+- **`easier usage`**: your plan's limits and how much of each you use. **`easier whoami`**: who you're signed in as,
+  with which kind of token, plus the same usage. A deploy or share refused by a plan limit prints the reason (which
+  limit, your usage) and the link where you can ask for a higher limit.
 - **`easier always-on <app> on|off`**: keep an app with a database awake (it never sleeps, and counts toward your
-  plan's database apps awake at once), or let it sleep when idle again. `easier always-on <app>` shows which. Owner
-  only; agent tokens are refused.
+  plan's database apps awake at once, so it can be refused at that limit), or let it sleep when idle again.
+  `easier always-on <app>` shows which. Only the owner can change it; agent tokens are refused.
 - A deploy whose upload took too long prints the server's explanation (what can cause it, what to do) instead of the
   raw response.
+- **Changed (server side):** apps now live at `https://<app>.easierapps.online`. Links to the old
+  `https://<app>.apps.easier.sh` addresses no longer work; the CLI prints the new address after each deploy.
 
 ## 0.1.1
 
