@@ -26,6 +26,8 @@ export interface DbAdapter extends DbQueries {
    * runs each time (initially too); notifications sent meanwhile are lost.
    */
   listen?(channel: string, onNotify: () => void, onListen: () => void): Promise<DbSubscription>;
+  /** Postgres pool only: `fn` on one connection, serialized across processes by an advisory lock (`PostgresAdapter`). */
+  exclusive?<T>(lockName: string, fn: (db: DbAdapter) => Promise<T>): Promise<T>;
 }
 
 export interface DbSubscription {
@@ -205,20 +207,34 @@ export function pgQueries(sql: PgRunner): DbQueries {
  */
 const PG_POOL = { max: 10, idleTimeout: 60 } as const;
 
-export class PostgresAdapter implements DbAdapter {
+/**
+ * Server-side limits on every connection of the pool (and the outbox listener's), sent as startup parameters so they
+ * hold from the first statement. A query running longer than `statementTimeoutMs` is cancelled (it fails with
+ * `57014 query_canceled`); a session idle inside an open transaction for `idleInTransactionTimeoutMs` is terminated
+ * (its transaction rolled back, the pool reconnects), so neither can hang a caller, such as the outbox reader, or hold
+ * row locks indefinitely. The slowest legitimate queries take well under a second at this database's size (IAP
+ * snapshots, outbox pruning, the funnel report, quota and release scans, the ops scripts using this adapter), and no
+ * transaction waits on anything but its own statements; a minute leaves a wide margin. Migrations run without the
+ * statement timeout (`exclusive`). The listener's connection only sits idle outside a transaction, so neither limit
+ * applies to it (Postgres has a separate `idle_session_timeout`, not set).
+ */
+export const PG_TIMEOUTS = { statementTimeoutMs: 60_000, idleInTransactionTimeoutMs: 60_000 } as const;
+
+export interface PostgresAdapterOptions {
+  /** Default `PG_TIMEOUTS.statementTimeoutMs`; 0 disables it. */
+  readonly statementTimeoutMs?: number;
+  /** Default `PG_TIMEOUTS.idleInTransactionTimeoutMs`; 0 disables it. */
+  readonly idleInTransactionTimeoutMs?: number;
+}
+
+/** A Postgres client (the pool, or one connection reserved from it) as a `DbAdapter`. */
+class PostgresClient implements DbAdapter {
   readonly kind = "postgres" as const;
-  private readonly sql: SQL;
   private readonly queries: DbQueries;
-  private readonly scope = new TransactionScope();
+  protected readonly scope = new TransactionScope();
 
-  constructor(databaseUrl: string) {
-    this.sql = new SQL(databaseUrl, { ...PG_POOL, connection: { application_name: "easier-control-plane" } });
-    this.queries = pgQueries(this.sql);
-  }
-
-  /** Closes the pool (tests opening several stores). */
-  close(): Promise<void> {
-    return this.sql.close();
+  constructor(protected readonly sql: SQL) {
+    this.queries = pgQueries(sql);
   }
 
   exec(statement: string): Promise<void> {
@@ -245,6 +261,49 @@ export class PostgresAdapter implements DbAdapter {
   transaction<T>(fn: (tx: DbQueries) => Promise<T>): Promise<T> {
     this.scope.assertOutside();
     return this.sql.begin((tx) => this.scope.run(() => fn(pgQueries(tx)))) as Promise<T>;
+  }
+}
+
+export class PostgresAdapter extends PostgresClient {
+  constructor(databaseUrl: string, options: PostgresAdapterOptions = {}) {
+    super(
+      new SQL(databaseUrl, {
+        ...PG_POOL,
+        connection: {
+          application_name: "easier-control-plane",
+          statement_timeout: options.statementTimeoutMs ?? PG_TIMEOUTS.statementTimeoutMs,
+          idle_in_transaction_session_timeout:
+            options.idleInTransactionTimeoutMs ?? PG_TIMEOUTS.idleInTransactionTimeoutMs,
+        },
+      }),
+    );
+  }
+
+  /** Closes the pool (tests opening several stores). */
+  close(): Promise<void> {
+    return this.sql.close();
+  }
+
+  /**
+   * Runs `fn` on one connection reserved from the pool while holding the session advisory lock `lockName`, so the
+   * same work on other tasks (or ops scripts) waits for it (with no time limit) and then finds it done. The connection
+   * has no statement timeout (one-off startup work such as migrations may be slow), and is closed afterwards rather
+   * than returned to the pool, which also ends the lock and the setting. Keep `fn` to database work: a waiting task
+   * waits for all of it.
+   */
+  async exclusive<T>(lockName: string, fn: (db: DbAdapter) => Promise<T>): Promise<T> {
+    this.scope.assertOutside();
+    const conn = await this.sql.reserve();
+    try {
+      await conn.unsafe("SET statement_timeout = 0");
+      await conn.unsafe("SELECT pg_advisory_lock(hashtext($1))", [lockName]);
+      const result = await fn(new PostgresClient(conn));
+      // Let a waiting task go at once (closing the connection would release it too).
+      await conn.unsafe("SELECT pg_advisory_unlock(hashtext($1))", [lockName]);
+      return result;
+    } finally {
+      await conn.close().catch(() => undefined);
+    }
   }
 
   /** Bun.SQL's `listen`: one dedicated connection per pool, reconnected with backoff. */

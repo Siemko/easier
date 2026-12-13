@@ -24,7 +24,8 @@ export const OUTBOX_CHANNEL = "iap_events";
  * Postgres: every statement inserting into `iap_events` sends a `NOTIFY iap_events` in its own transaction, so it is
  * delivered when (and only if) the insert commits, whichever code path or process wrote it. The payload is empty (the
  * listeners read new rows from the table) and Postgres folds a transaction's identical notifications into one.
- * Serialized by an advisory lock, as control-plane tasks may start together.
+ * The whole migration run is serialized (`migrate`); this step's own lock also serializes it against tasks of versions
+ * from before that (during a rolling deploy). Both locks are taken on the same connection, so they can't deadlock.
  */
 async function ensureOutboxNotify(db: DbAdapter): Promise<void> {
   await db.transaction(async (tx) => {
@@ -45,7 +46,23 @@ async function ensureOutboxNotify(db: DbAdapter): Promise<void> {
   });
 }
 
+/** The session advisory lock serializing migration runs across control-plane tasks and ops scripts (Postgres). */
+const MIGRATION_LOCK = "easier.migrate";
+
+/**
+ * Brings the schema up to date. Every step is idempotent, but on Postgres concurrent DDL isn't atomic even with IF NOT
+ * EXISTS (two tasks creating a table at once: one fails on `pg_type_typname_nsp_index`), so the whole run holds a
+ * session advisory lock on one connection: a task starting meanwhile waits, then finds every step done.
+ */
 export async function migrate(db: DbAdapter, options: { readonly defaultEnvId: string }): Promise<void> {
+  if (db.exclusive) {
+    await db.exclusive(MIGRATION_LOCK, (conn) => migrateSchema(conn, options));
+    return;
+  }
+  await migrateSchema(db, options);
+}
+
+async function migrateSchema(db: DbAdapter, options: { readonly defaultEnvId: string }): Promise<void> {
   await db.exec(`
     CREATE TABLE IF NOT EXISTS users (
       id TEXT PRIMARY KEY,

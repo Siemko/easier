@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PostgresAdapter, SqliteAdapter, type DbAdapter } from "./adapter.ts";
+import { PG_TIMEOUTS, PostgresAdapter, SqliteAdapter, type DbAdapter } from "./adapter.ts";
 
 const cleanups: Array<() => unknown> = [];
 afterEach(async () => {
@@ -107,5 +107,57 @@ describe.skipIf(!databaseUrl)("PostgresAdapter.transaction", () => {
     const db = new PostgresAdapter(databaseUrl!);
     cleanups.push(() => db.close());
     await transactionContract(db);
+  });
+});
+
+describe.skipIf(!databaseUrl)("PostgresAdapter timeouts", () => {
+  function adapter(options?: ConstructorParameters<typeof PostgresAdapter>[1]): PostgresAdapter {
+    const db = new PostgresAdapter(databaseUrl!, options);
+    cleanups.push(() => db.close());
+    return db;
+  }
+
+  test("every pooled connection gets the documented limits", async () => {
+    const db = adapter();
+    const row = await db.get<{ statement: string; idle: string }>(
+      `SELECT current_setting('statement_timeout') AS statement,
+              current_setting('idle_in_transaction_session_timeout') AS idle`,
+    );
+    expect(PG_TIMEOUTS).toEqual({ statementTimeoutMs: 60_000, idleInTransactionTimeoutMs: 60_000 });
+    expect(row).toEqual({ statement: "1min", idle: "1min" });
+  });
+
+  test("a hung query is cancelled after the statement timeout, and the pool keeps working", async () => {
+    const db = adapter({ statementTimeoutMs: 200 });
+    const started = Date.now();
+    await expect(db.get("SELECT pg_sleep(5)")).rejects.toMatchObject({ errno: "57014" });
+    await expect(db.transaction((tx) => tx.get("SELECT pg_sleep(5)"))).rejects.toMatchObject({ errno: "57014" });
+    expect(Date.now() - started).toBeLessThan(3_000);
+    expect(await db.get<{ one: number }>("SELECT 1 AS one")).toEqual({ one: 1 });
+  });
+
+  test("a transaction left idle is ended after the idle-in-transaction timeout", async () => {
+    const db = adapter({ idleInTransactionTimeoutMs: 200 });
+    await expect(
+      db.transaction(async (tx) => {
+        await tx.get("SELECT 1 AS one");
+        await Bun.sleep(1_000);
+        await tx.get("SELECT 1 AS one");
+      }),
+    ).rejects.toMatchObject({ errno: "25P03" });
+    expect(await db.get<{ one: number }>("SELECT 1 AS one")).toEqual({ one: 1 });
+  });
+
+  test("the outbox listener's idle connection outlives both timeouts", async () => {
+    const db = adapter({ statementTimeoutMs: 100, idleInTransactionTimeoutMs: 100 });
+    let notified = 0;
+    const listening = deferred();
+    const subscription = await db.listen("timeouts_test", () => (notified += 1), () => listening.resolve());
+    cleanups.push(() => subscription.unlisten());
+    await listening.promise;
+    await Bun.sleep(1_000);
+    await db.get("SELECT pg_notify('timeouts_test', '')");
+    for (let i = 0; i < 40 && notified === 0; i++) await Bun.sleep(25);
+    expect(notified).toBe(1);
   });
 });

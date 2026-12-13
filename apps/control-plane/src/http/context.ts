@@ -49,6 +49,8 @@ export interface ControlPlaneConfig {
   readonly webOrigin: string;
   /** How long a manual cron run may take, waking the app included (default 120 s; tests shorten it). */
   readonly runNowTimeoutMs?: number;
+  /** How long the outbox reader may stay stalled, the database answering, before `/healthz` fails (default 3 min). */
+  readonly stalledReaderUnhealthyMs?: number;
 }
 
 export type Session = {

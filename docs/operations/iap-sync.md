@@ -137,12 +137,27 @@ to force one.
 
 The control plane logs `[sse] outbox poller stalled` (every open stream is resynced once) and `[sse] refusing new IAP
 streams …`; IAPs log `unexpected status 503` and keep serving what they hold. It clears by itself on the task's next
-successful read. If it doesn't within a minute or two:
+successful read. A read can't hang for long: every query of the pool is cancelled after 60 s (`statement_timeout`,
+see [the database's timeouts](database.md#timeouts)), which the log shows as `[sse] outbox poll failed: … canceling
+statement due to statement timeout`, and the next read follows.
+
+**The task replaces itself** if the stall lasts while the database is fine: once `/healthz` has seen the reader stalled
+for 3 minutes in a row (so about 3.5 minutes after its last good read), each health check runs a `SELECT 1` on the
+task's pool. If that answers within 2 s, the task is broken, not the database: `/healthz` answers `503
+{"error":"outbox_reader_stalled", …}`, the log says `[health] outbox reader stalled for N s while the database answers:
+unhealthy`, and after two failed checks (15 s apart) the load balancer marks the task unhealthy and ECS replaces it
+(on `hosted-dev`'s single task the API is down until the new task is healthy, a minute or two). If the `SELECT 1`
+fails or is slow, the database is the problem: `/healthz` stays 200 (`[health] … but the database doesn't answer:
+healthy`), since replacing tasks wouldn't help and would only loop. Normal health checks never query the database.
+
+If it doesn't clear within a minute or two:
 
 1. **The database.** Look for `[sse] outbox poll failed` in the control plane's log (its error says why) and at the
    database's health: connections, CPU (on a burstable instance, its CPU credit balance) and storage in the RDS
    console or CloudWatch.
-2. **One task or all.** With several control-plane tasks, a stall on only one points at that task: replace it as in
+2. **One task or all.** With several control-plane tasks, a stall on only one points at that task, which replaces
+   itself after the 3 minutes above if the database answers it. To replace it sooner, or if it doesn't (its
+   `SELECT 1` fails too while other tasks work: its connections, say), do it by hand as in
    [A task polls every 300 ms instead of listening](#a-task-polls-every-300-ms-instead-of-listening), step 3. With one
    task (`hosted-dev`), roll the service the same way.
 3. **What users see meanwhile.** Apps keep serving from the IAPs' last state, but changes (sharing, deletes, new
