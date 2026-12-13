@@ -43,9 +43,18 @@ completes in the background. The reader then reads:
   next notification or re-subscription goes back to the 5 s safety read. A notification racing a safety read can
   trigger this for one round, harmlessly.
 
-Pruning runs beside the reads (one at a time, never awaited by a read), so a slow `DELETE` doesn't delay delivery. A
-timer checks the time of the last successful read every second (a quarter of `stallResyncMs` at most): after 30 s
-without one every stream resyncs, even while a read hangs.
+Pruning runs beside the reads (one at a time, never awaited by a read, none once the hub is stopping), so a slow
+`DELETE` doesn't delay delivery. It deletes rows older than the retention (1 h) but never one the hub hasn't read yet:
+`DELETE … WHERE created_at < cutoff AND seq < min(cursor + 1, oldest pending gap)`, computed when it runs, so a row
+committing after a read (from a transaction older than the retention) and a pending gap's row both survive until
+read. Other tasks' readers aren't coordinated with: they lag by seconds, so pruning one of their unread rows would need
+a transaction that stayed open longer than the retention (true before this change too).
+
+A timer checks the time of the last successful read (the end of the cursor's initialization, then of each read) every
+second (a quarter of `stallResyncMs` at most): after 30 s without one every stream resyncs, even while a read hangs.
+While stalled, new streams are refused with a 503 (`{"error":"outbox_stalled"}`, logged once per stall as `[sse]
+refusing new IAP streams …`): the IAP keeps the state it has and retries with backoff (0.5 s up to 5 s), and is
+accepted once a read succeeds again. Snapshot-only requests (`?oneshot=1`) are still served.
 
 So an event reaches a stream a few milliseconds after its commit (p50 5.5 ms, max 12.5 ms, measured locally; with the
 300 ms poll it was 150 ms on average by arithmetic, not measured). With a listener that died unnoticed, which nothing

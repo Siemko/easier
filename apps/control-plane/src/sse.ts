@@ -198,6 +198,8 @@ export class IapSseHub {
   private stallTimer: ReturnType<typeof setInterval> | null = null;
   /** The `lastPollOkAt` of the stall the watch already resynced for. */
   private stallReportedFor = -1;
+  /** The `lastPollOkAt` of the stall whose refused streams were logged. */
+  private stallRefusalLoggedFor = -1;
   /** The prune in progress (one at a time, never awaited by a read). */
   private pruning: Promise<void> | null = null;
   private running = false;
@@ -234,9 +236,11 @@ export class IapSseHub {
   /**
    * Opens an SSE stream for `envId`. The subscriber is registered BEFORE the snapshot is loaded, and events delivered
    * meanwhile are buffered and replayed after it, so none are lost. Events already reflected in the snapshot may be
-   * replayed too; the IAP applies them idempotently.
+   * replayed too; the IAP applies them idempotently. While the reader is stalled (`isStalled`) a stream that would stay
+   * open is refused with a 503 instead (snapshot-only requests are served).
    */
   subscribe(envId: string, loadSnapshot: () => Promise<IapSnapshot>, keepOpen = true): Response {
+    if (keepOpen && this.isStalled()) return this.refuseWhileStalled(envId);
     const encoder = new TextEncoder();
     let sub: Subscriber | null = null;
     let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
@@ -431,10 +435,9 @@ export class IapSseHub {
     this.stallTimer = null;
     for (const sub of [...this.subscribers]) sub.close();
     const unlisten = this.unlisten();
-    await Promise.race([
-      Promise.all([this.publishChain, this.pollChain, this.pruning, unlisten]),
-      Bun.sleep(timeoutMs),
-    ]);
+    // The read in flight may have started a prune (none starts once stopped): wait for the reads, then for it.
+    const drained = Promise.all([this.publishChain, this.pollChain, unlisten]).then(() => this.pruning);
+    await Promise.race([drained, Bun.sleep(timeoutMs)]);
   }
 
   /**
@@ -460,6 +463,29 @@ export class IapSseHub {
   /** Whether the outbox is read on notifications (else it is polled every `pollIntervalMs`). */
   isListening(): boolean {
     return this.listening;
+  }
+
+  /**
+   * The running reader has had no successful read for `stallResyncMs`: a stream opened now would get a snapshot and
+   * then maybe nothing (the stall watch resyncs only the streams open when it fires).
+   */
+  isStalled(): boolean {
+    return this.running && this.lastPollOkAt > 0 && Date.now() - this.lastPollOkAt > this.stallResyncMs;
+  }
+
+  /** 503: the IAP keeps the state it has and retries with backoff; logged once per stall. */
+  private refuseWhileStalled(envId: string): Response {
+    if (this.stallRefusalLoggedFor !== this.lastPollOkAt) {
+      this.stallRefusalLoggedFor = this.lastPollOkAt;
+      const seconds = Math.round((Date.now() - this.lastPollOkAt) / 1000);
+      console.warn(
+        `[sse] refusing new IAP streams (first: env ${envId}): no successful outbox read for ${seconds} s`,
+      );
+    }
+    return new Response(JSON.stringify({ error: "outbox_stalled" }), {
+      status: 503,
+      headers: { "Content-Type": "application/json", "Retry-After": "5" },
+    });
   }
 
   /**
@@ -597,10 +623,18 @@ export class IapSseHub {
     return run;
   }
 
-  /** Deletes outbox rows older than the retention period. */
+  /**
+   * Deletes outbox rows older than the retention period, except those this hub may still have to read: past its
+   * cursor (a row whose transaction outlived the retention can commit after a read) and from its oldest pending gap
+   * on. Other tasks' readers are assumed to lag by seconds, far less than the retention (see docs/design/iap-outbox.md).
+   */
   async prune(now = Date.now()): Promise<number> {
-    const { changes } = await this.db.run("DELETE FROM iap_events WHERE created_at < ?", now - this.retentionMs);
-    return changes;
+    const cutoff = now - this.retentionMs;
+    if (!this.cursor) {
+      return (await this.db.run("DELETE FROM iap_events WHERE created_at < ?", cutoff)).changes;
+    }
+    const safeSeq = Math.min(this.cursor.position + 1, ...this.cursor.pendingGaps());
+    return (await this.db.run("DELETE FROM iap_events WHERE created_at < ? AND seq < ?", cutoff, safeSeq)).changes;
   }
 
   private schedulePoll(delayMs: number): void {
@@ -639,7 +673,7 @@ export class IapSseHub {
     const now = Date.now();
     if (!this.cursor) {
       this.cursor = new OutboxCursor(await this.currentSequence(), this.gapGraceMs);
-      this.lastPollOkAt = now;
+      this.lastPollOkAt = Date.now();
       this.maybePrune(now);
       return { more: false, found: false };
     }
@@ -710,7 +744,7 @@ export class IapSseHub {
 
   /** Starts a prune when one is due and none is running; reads never wait for it. */
   private maybePrune(now: number): void {
-    if (this.pruning || now - this.lastPruneAt < this.pruneIntervalMs) return;
+    if (this.stopped || this.pruning || now - this.lastPruneAt < this.pruneIntervalMs) return;
     this.lastPruneAt = now;
     this.pruning = this.prune(now)
       .then(

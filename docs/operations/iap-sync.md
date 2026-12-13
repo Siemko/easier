@@ -40,7 +40,10 @@ revoked person still getting in, a new share not working yet, a quarantined app 
   an outbox row that committed after a newer one was delivered (`an older event committed late`), a missing row that
   never showed up (`outbox gap(s) expired`), too many missing rows (`too many outbox gaps`), a poller that couldn't
   read for 30 s (`outbox poller stalled`), a publish that failed (`lost …`), a data-plane token revoked, the app domain
-  moved, or the control-plane task stopping (a deploy).
+  moved, or the control-plane task stopping (a deploy). While a task's reader stays stalled it refuses new streams with
+  a 503 (`[sse] refusing new IAP streams (first: env …): no successful outbox read for N s`, once per stall; the IAP
+  logs `unexpected status 503`), so an IAP keeps the state it has and retries with backoff (behind the load balancer it may reach another task)
+  until that task reads again. An IAP that never had a snapshot stays unhealthy meanwhile.
 - **No periodic full resync.** Nothing reloads a snapshot on a timer: a healthy stream stays open indefinitely (a
   keepalive every 15 s) and the IAP's view is only rebuilt when it (re)connects. That happens on the cases above, on
   network drops, on IAP or control-plane restarts and deploys, and when an IAP's activity report is refused as not
@@ -72,9 +75,10 @@ revoked person still getting in, a new share not working yet, a quarantined app 
 ## What to check
 
 1. **The control plane's log** (`/easier/hosted-dev/control-plane`): `[sse] resyncing N IAP stream(s): <reason>` (the
-   reason says why), `[sse] failed to publish …` and `[sse] outbox poll failed` (database trouble), `[sse] … without a
-   notification` and `[sse] can't listen …` (notifications don't arrive: events come every 300 ms by polling meanwhile,
-   still in order), `[dataplane] refused the stream of …` (an IAP task the control plane doesn't accept).
+   reason says why), `[sse] failed to publish …`, `[sse] outbox poll failed` and `[sse] refusing new IAP streams …`
+   (database trouble), `[sse] … without a notification` and `[sse] can't listen …` (notifications don't arrive: events
+   come every 300 ms by polling meanwhile, still in order), `[dataplane] refused the stream of …` (an IAP task the
+   control plane doesn't accept).
 
    ```sh
    aws logs filter-log-events --profile private --region eu-west-1 --log-group-name /easier/hosted-dev/control-plane \

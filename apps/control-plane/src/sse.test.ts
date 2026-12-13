@@ -425,20 +425,44 @@ describe("IapSseHub outbox", () => {
   /** `store.db` with delays, and a listener that subscribes but never delivers a notification (silently dead). */
   function silentListener(
     db: DbAdapter,
-    delays: { readonly read?: number; readonly prune?: number; readonly hang?: () => boolean },
+    delays: {
+      readonly read?: number;
+      readonly prune?: number;
+      readonly hang?: () => boolean | Promise<void>;
+      /** Delay of `get` (the cursor's initialization). */
+      readonly init?: () => number;
+      /** Runs right before each prune's DELETE (e.g. a row committing at that moment). */
+      readonly beforePrune?: () => Promise<void>;
+      readonly prunes?: { started: number; active: number };
+    },
   ): DbAdapter {
     return {
       kind: db.kind,
       exec: (sql) => db.exec(sql),
-      get: (sql, ...params) => db.get(sql, ...params),
+      get: async (sql, ...params) => {
+        await Bun.sleep(delays.init?.() ?? 0);
+        return db.get(sql, ...params);
+      },
       all: async (sql, ...params) => {
-        if (delays.hang?.()) return new Promise(() => {});
+        const hang = delays.hang?.();
+        if (hang === true) return new Promise(() => {});
+        if (hang) await hang;
         await Bun.sleep(delays.read ?? 0);
         return db.all(sql, ...params);
       },
       run: async (sql, ...params) => {
-        if (/^DELETE FROM iap_events/.test(sql)) await Bun.sleep(delays.prune ?? 0);
-        return db.run(sql, ...params);
+        if (!/^DELETE FROM iap_events/.test(sql)) return db.run(sql, ...params);
+        if (delays.prunes) {
+          delays.prunes.started += 1;
+          delays.prunes.active += 1;
+        }
+        try {
+          await delays.beforePrune?.();
+          await Bun.sleep(delays.prune ?? 0);
+          return await db.run(sql, ...params);
+        } finally {
+          if (delays.prunes) delays.prunes.active -= 1;
+        }
       },
       transaction: (fn) => db.transaction(fn),
       listen: async (_channel, _onNotify, onListen) => {
@@ -508,6 +532,148 @@ describe("IapSseHub outbox", () => {
     }
     expect(warnings.map(String).join("\n")).toContain("outbox poller stalled");
     await h.stop(50);
+  });
+
+  test("while the reader is stalled new streams are refused (503); once it reads again they are accepted", async () => {
+    const store = await openStore(tempDir());
+    let release!: () => void;
+    let hang: Promise<void> | false = false;
+    const h = hub(silentListener(store.db, { hang: () => hang }), {
+      pollIntervalMs: 20,
+      safetyPollIntervalMs: 20,
+      stallResyncMs: 100,
+    });
+    await h.start();
+    const original = console.warn;
+    const warnings: unknown[] = [];
+    console.warn = (...args: unknown[]) => void warnings.push(args);
+    try {
+      hang = new Promise<void>((r) => (release = r));
+      await Bun.sleep(250);
+      for (const res of [
+        h.subscribe("env-a", emptySnapshot("env-a")),
+        (await h.subscribeAuthorized("env-a", async () => true, emptySnapshot("env-a")))!,
+      ]) {
+        expect(res.status).toBe(503);
+        expect(await res.json()).toEqual({ error: "outbox_stalled" });
+      }
+      expect(h.subscriberCount()).toBe(0);
+      // A snapshot-only request still works (it gets no events to miss).
+      const oneshot = sseReader(h.subscribe("env-a", emptySnapshot("env-a"), false));
+      await oneshot.end();
+      expect(warnings.map(String).join("\n")).toContain("refusing new IAP streams");
+
+      hang = false;
+      release();
+      const deadline = Date.now() + 1_000;
+      let res = h.subscribe("env-a", emptySnapshot("env-a"));
+      while (res.status === 503 && Date.now() < deadline) {
+        await Bun.sleep(20);
+        res = h.subscribe("env-a", emptySnapshot("env-a"));
+      }
+      expect(res.status).toBe(200);
+      const sub = sseReader(res);
+      await sub.until((f) => f.length === 1);
+      await h.broadcast(del("after"), "env-a");
+      await sub.until((f) => f.length === 2);
+      await sub.cancel();
+    } finally {
+      console.warn = original;
+    }
+  });
+
+  test("a slow initialization counts from its completion: a stream opened right after it stays open", async () => {
+    const store = await openStore(tempDir());
+    let initDelay = 300;
+    const h = hub(silentListener(store.db, { init: () => initDelay }), {
+      pollIntervalMs: 20,
+      safetyPollIntervalMs: 20,
+      stallResyncMs: 200,
+    });
+    await h.start();
+    initDelay = 0;
+    const res = h.subscribe("env-a", emptySnapshot("env-a"));
+    expect(res.status).toBe(200);
+    const sub = sseReader(res);
+    await sub.until((f) => f.length === 1);
+    await Bun.sleep(100);
+    await h.broadcast(del("x"), "env-a");
+    await sub.until((f) => f.length === 2);
+    await sub.cancel();
+  });
+
+  test("stop() returns only after the read loop ended and its last prune finished; no prune starts after it", async () => {
+    const store = await openStore(tempDir());
+    const prunes = { started: 0, active: 0 };
+    const h = new IapSseHub(silentListener(store.db, { read: 100, prune: 50, prunes }), {
+      pollIntervalMs: 20,
+      safetyPollIntervalMs: 20,
+      pruneIntervalMs: 0,
+    });
+    await h.start();
+    await Bun.sleep(30); // a read is in flight
+    await h.stop();
+    expect(prunes.active).toBe(0);
+    const started = prunes.started;
+    await Bun.sleep(150);
+    expect(prunes.started).toBe(started);
+  });
+
+  test("pruning never deletes a row this hub hasn't read yet: one committing late, or a pending gap's", async () => {
+    const store = await openStore(tempDir());
+    const old = () => Date.now() - 60_000;
+    let beforePrune: (() => Promise<void>) | null = null;
+    const h = hub(
+      silentListener(store.db, {
+        beforePrune: async () => {
+          const fn = beforePrune;
+          beforePrune = null;
+          await fn?.();
+        },
+      }),
+      { retentionMs: 1_000, pruneIntervalMs: 0, gapGraceMs: 50 },
+    );
+    await h.poll();
+    const subA = sseReader(h.subscribe("env-a", emptySnapshot("env-a")));
+    const subB = sseReader(h.subscribe("env-b", emptySnapshot("env-b")));
+    await subA.until((f) => f.length === 1);
+    await subB.until((f) => f.length === 1);
+    const insert = (seq: number | null, envId: string, appId: string, createdAt: number) =>
+      seq === null
+        ? store.db.run(
+            "INSERT INTO iap_events (env_id, event_json, created_at) VALUES (?, ?, ?)",
+            envId,
+            JSON.stringify(del(appId)),
+            createdAt,
+          )
+        : store.db.run(
+            "INSERT INTO iap_events (seq, env_id, event_json, created_at) VALUES (?, ?, ?, ?)",
+            seq,
+            envId,
+            JSON.stringify(del(appId)),
+            createdAt,
+          );
+
+    // A row (from a transaction older than the retention) becomes visible after a read, before that read's prune.
+    beforePrune = () => insert(null, "env-a", "late-visible", old()).then(() => undefined);
+    await h.poll();
+    await Bun.sleep(20); // the prune ran
+    await h.poll();
+    await subA.until((f) => f.length === 2);
+    expect(subA.events().map((f) => f.data.app_id)).toEqual(["late-visible"]);
+
+    // Seq 2 and 4 delivered, 3 pending as a gap; 3 commits (old) just before the next prune.
+    await insert(2, "env-b", "two", Date.now());
+    await insert(4, "env-b", "four", Date.now());
+    beforePrune = () => insert(3, "env-a", "three", old()).then(() => undefined);
+    await h.poll();
+    await subB.until((f) => f.length === 3);
+    await Bun.sleep(60); // past the gap's grace
+    await h.poll();
+    // Found late: only env-a resyncs; an expired gap would have resynced env-b too.
+    await subA.end();
+    expect(h.subscriberCount()).toBe(1);
+    await subB.cancel();
   });
 
   test("a failed payload is never retried (a late copy could overtake newer state); a resync marker is written instead", async () => {
