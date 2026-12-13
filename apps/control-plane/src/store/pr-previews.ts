@@ -166,19 +166,21 @@ export class PrPreviews {
         await this.quotas?.lock(tx, owner.id);
         await this.quotas?.assertCanAddApp(tx, owner.id, { preview: true });
         await admit?.(tx);
-        // It comes back with its parent's sharing as it is now (under the owner's lock, like any visibility change),
-        // never with what it had when it was deleted: a public preview of a parent made private since would be a
-        // public app nobody counted.
-        await this.apps.copyAclToPreview(key.parentAppId, app.id, tx);
+        // It comes back with its parent's sharing as it is now (under the owner's lock, like any sharing change), never
+        // with what it had when it was deleted: a public preview of a parent made private since would be a public app
+        // nobody counted, and a person removed from the parent would still have it. Copied once it's live again (in
+        // this transaction), so a change of its ACL is published with it.
         await this.apps.setState(app.id, "active", owner.email, "git", tx, ["deleted"]);
+        await this.apps.copyAclToPreview(key.parentAppId, app.id, tx);
         const restored = (await this.apps.getById(app.id, tx))!;
-        await tx.run(`UPDATE pr_previews SET deleted_by_close = 0 ${this.where}`, ...this.keyArgs(key));
+        await tx.run(`UPDATE pr_previews SET deleted_by_close = 0, grants_synced = 1 ${this.where}`, ...this.keyArgs(key));
         return { kind: "ready", app: restored, created: false, restored: true };
       }
 
       const { app, created } = await this.apps.createOrGet(owner, slug, tx, { preview: true, admit });
       if (!created) return { kind: "slug_taken" };
-      await tx.run(`UPDATE pr_previews SET preview_app_id = ? ${this.where}`, app.id, ...this.keyArgs(key));
+      // Made by this release: its deploy's copy is a full sync, so the one-time reconcile can skip it.
+      await tx.run(`UPDATE pr_previews SET preview_app_id = ?, grants_synced = 1 ${this.where}`, app.id, ...this.keyArgs(key));
       return { kind: "ready", app, created: true };
     });
   }
@@ -215,6 +217,35 @@ export class PrPreviews {
       ...this.keyArgs(key),
     );
     return Number(row?.["closed_at"] ?? 0) === 0 && Number(row?.["generation"] ?? -1) === generation;
+  }
+
+  /**
+   * The one-time reconcile after previews' grants became a full sync of their parent's (issue #22): each live preview
+   * not synced since (`grants_synced`) gets its parent's grants, each in its own transaction under the owner's lock,
+   * and is marked so no later pass (another task starting at the same time included) does it again. Idempotent.
+   * Returns how many previews it marked.
+   */
+  async reconcileGrants(): Promise<number> {
+    const rows = await this.db.all<{ parent_app_id: string; repo: string; pr_number: number | string; preview_app_id: string }>(
+      `SELECT p.parent_app_id, p.repo, p.pr_number, p.preview_app_id FROM pr_previews p
+       JOIN apps a ON a.id = p.preview_app_id
+       WHERE p.grants_synced = 0 AND a.state != 'deleted'`,
+    );
+    let marked = 0;
+    for (const row of rows) {
+      const key: PrKey = { parentAppId: row.parent_app_id, repo: row.repo, prNumber: Number(row.pr_number) };
+      marked += await this.db.transaction(async (tx) => {
+        const claimed = await tx.run(
+          `UPDATE pr_previews SET grants_synced = 1 ${this.where} AND preview_app_id = ? AND grants_synced = 0`,
+          ...this.keyArgs(key),
+          row.preview_app_id,
+        );
+        if (claimed.changes !== 1) return 0;
+        await this.apps.reconcilePreviewGrants(tx, key.parentAppId, row.preview_app_id);
+        return 1;
+      });
+    }
+    return marked;
   }
 
   /** True when the PR is closed. */

@@ -524,6 +524,9 @@ export async function migrate(db: DbAdapter, options: { readonly defaultEnvId: s
   await ensureColumn(db, "pr_previews", "generation", "BIGINT NOT NULL DEFAULT 0");
   await ensureColumn(db, "pr_previews", "event_at", "BIGINT NOT NULL DEFAULT 0");
   await ensureColumn(db, "pr_previews", "deleted_by_close", "INTEGER NOT NULL DEFAULT 0");
+  // Whether the preview's grants were synced with its parent's at least once (a full sync, issue #22): previews made
+  // before that are reconciled once (PrPreviews.reconcileGrants).
+  await ensureColumn(db, "pr_previews", "grants_synced", "INTEGER NOT NULL DEFAULT 0");
 
   // Each environment's app domain (apps are <slug>.<app_domain>): seeded once, then changed only by
   // scripts/ops/app-domain.ts (docs/operations/app-domain.md). A route's version is bumped whenever the app's hostname

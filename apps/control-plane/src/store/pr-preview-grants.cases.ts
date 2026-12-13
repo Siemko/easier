@@ -46,6 +46,13 @@ export function previewGrantCases(label: string, backend: () => PreviewGrantsBac
     return null;
   };
 
+  /** How many ACL events of `appId` the IAPs' outbox holds. */
+  const aclEventCount = async (store: ControlPlaneStore, appId: string) =>
+    (await store.db.all<{ event_json: string }>("SELECT event_json FROM iap_events")).filter((row) => {
+      const event = JSON.parse(row.event_json) as { type: string; acl?: { app_id: string } };
+      return event.type === "acl.upsert" && event.acl?.app_id === appId;
+    }).length;
+
   test("a grant revoked on the parent is revoked on its live previews in the same commit, audited, with ACL events", async () => {
     const [store] = backend().stores;
     const user = await owner(store);
@@ -201,5 +208,160 @@ export function previewGrantCases(label: string, backend: () => PreviewGrantsBac
     expect(await grantsOf(stores[0], parent.id)).toEqual([`${user.email}:owner`]);
     expect(await grantsOf(stores[0], claim.app.id)).toEqual([`${user.email}:owner`]);
     expect(await lastAclEvent(stores[0], claim.app.id)).toEqual([`${user.email}:owner`]);
+  });
+
+  test("the deploy-time copy queues exactly one ACL event for a real change, and none (no epoch bump) otherwise", async () => {
+    const [store] = backend().stores;
+    const user = await owner(store);
+    const bob = email("bob");
+    const parent = (await store.apps.createOrGet(user, unique("once"))).app;
+    await store.apps.updateSharing(parent.id, user, { upsertGrant: { email: bob, role: "user" } });
+    const preview = await openPreview(store, user, parent);
+
+    // Unchanged: nothing to tell the IAPs, and the epoch stays.
+    let before = await aclEventCount(store, preview.app.id);
+    const epoch = (await store.apps.getById(preview.app.id))!.acl_epoch;
+    await store.apps.copyAclToPreview(parent.id, preview.app.id);
+    expect(await aclEventCount(store, preview.app.id)).toBe(before);
+    expect((await store.apps.getById(preview.app.id))!.acl_epoch).toBe(epoch);
+
+    // A real change (a grant gone stale on the preview): one event, one epoch bump.
+    await store.db.run("DELETE FROM app_acl_grants WHERE app_id = ? AND principal_id = ?", preview.app.id, bob);
+    before = await aclEventCount(store, preview.app.id);
+    await store.apps.copyAclToPreview(parent.id, preview.app.id);
+    expect(await aclEventCount(store, preview.app.id)).toBe(before + 1);
+    expect((await store.apps.getById(preview.app.id))!.acl_epoch).toBe(epoch + 1);
+    expect(await lastAclEvent(store, preview.app.id)).toEqual([`${bob}:user`, `${user.email}:owner`].sort());
+  });
+
+  test("a reopen that changes the preview's grants queues one ACL event with them", async () => {
+    const [store] = backend().stores;
+    const user = await owner(store);
+    const bob = email("bob");
+    const carol = email("carol");
+    const parent = (await store.apps.createOrGet(user, unique("reopen-event"))).app;
+    await store.apps.updateSharing(parent.id, user, { upsertGrant: { email: bob, role: "user" } });
+    let at = 1_000;
+    const preview = await openPreview(store, user, parent, (at += 1000));
+    await store.prPreviews.record(preview.key, user, { action: "closed", at: (at += 1000) });
+    await store.apps.updateSharing(parent.id, user, { removeEmail: bob });
+    await store.apps.updateSharing(parent.id, user, { upsertGrant: { email: carol, role: "editor" } });
+
+    const before = await aclEventCount(store, preview.app.id);
+    const reopened = await store.prPreviews.record(preview.key, user, { action: "reopened", at: (at += 1000) });
+    expect(await store.prPreviews.claim(preview.key, user, "unused", reopened.generation)).toMatchObject({ restored: true });
+    expect(await aclEventCount(store, preview.app.id)).toBe(before + 1);
+    expect(await lastAclEvent(store, preview.app.id)).toEqual([`${carol}:editor`, `${user.email}:owner`].sort());
+  });
+
+  test("an approver whose edit access is revoked before the decision commits can't approve", async () => {
+    const { stores } = backend();
+    const user = await owner(stores[0]);
+    const eve = await stores[0].users.upsert(email("eve"));
+    const frank = email("frank");
+    const parent = (await stores[0].apps.createOrGet(user, unique("approve"))).app;
+    await stores[0].apps.updateSharing(parent.id, user, { upsertGrant: { email: eve.email, role: "editor" } });
+    const preview = await openPreview(stores[0], user, parent);
+    const approval = await stores[0].approvals.createShareWiden(parent, user, "restricted", { email: frank, role: "user" });
+    // Forced order: eve's decision passed its permission check and stops at its transaction's first statement;
+    // meanwhile eve is removed from the app; then the decision goes ahead.
+    const pause = pauseBefore(stores[0], (sql) =>
+      /^\s*UPDATE (users SET quota_seq|approval_requests SET status)/.test(sql),
+    );
+    let revokedFirst = false;
+    let decided: unknown;
+    try {
+      const decide = stores[0].approvals.decide(approval.id, eve, "approved").then(
+        (r) => r,
+        (e: unknown) => e,
+      );
+      await pause.reached;
+      const revoke = stores[1].apps.updateSharing(parent.id, user, { removeEmail: eve.email });
+      // On Postgres the revoke commits now; SQLite serializes it after the decision (a legitimate order).
+      revokedFirst = (await within(revoke)) === "done";
+      if (label === "pg") expect(revokedFirst).toBe(true);
+      pause.release();
+      [decided] = await Promise.all([decide, revoke]);
+    } finally {
+      pause.restore();
+    }
+    if (revokedFirst) {
+      expect(decided).toMatchObject({ code: "forbidden", status: 403 });
+      expect(await grantsOf(stores[0], parent.id)).not.toContain(`${frank}:user`);
+      expect(await grantsOf(stores[0], preview.app.id)).not.toContain(`${frank}:user`);
+      const status = await stores[0].db.get<{ status: string }>("SELECT status FROM approval_requests WHERE id = ?", approval.id);
+      expect(status?.status).toBe("pending");
+    } else {
+      expect(decided).toMatchObject({ approval: { status: "approved" } });
+    }
+  });
+
+  test("an agent's sharing change that widens the app as it is under the lock is refused", async () => {
+    const [store] = backend().stores;
+    const user = await owner(store);
+    const app = (await store.apps.createOrGet(user, unique("agent"))).app;
+    // The route saw "org" (no widening) and let the agent's change through; the owner narrowed it since.
+    await expect(store.apps.updateSharing(app.id, user, { visibility: "org" }, "agent")).rejects.toMatchObject({
+      code: "approval_required",
+      status: 409,
+    });
+    expect((await store.apps.getById(app.id))!.visibility).toBe("restricted");
+    await store.apps.updateSharing(app.id, user, { visibility: "org" });
+    await store.apps.updateSharing(app.id, user, { visibility: "org" }, "agent");
+    await store.apps.updateSharing(app.id, user, { visibility: "restricted" }, "agent");
+    await expect(
+      store.apps.updateSharing(app.id, user, { upsertGrant: { email: email("x"), role: "user" } }, "agent"),
+    ).rejects.toMatchObject({ code: "approval_required" });
+  });
+
+  test("a non-editor's sharing change is refused under the lock", async () => {
+    const [store] = backend().stores;
+    const user = await owner(store);
+    const viewer = await store.users.upsert(email("viewer"));
+    const app = (await store.apps.createOrGet(user, unique("viewer"))).app;
+    await store.apps.updateSharing(app.id, user, { upsertGrant: { email: viewer.email, role: "user" } });
+    await expect(store.apps.updateSharing(app.id, viewer, { visibility: "org" })).rejects.toMatchObject({
+      code: "forbidden",
+      status: 403,
+    });
+  });
+
+  test("the one-time reconcile syncs each live preview's grants once, with an ACL event only for a real change", async () => {
+    const [store] = backend().stores;
+    const user = await owner(store);
+    const bob = email("bob");
+    const parent = (await store.apps.createOrGet(user, unique("reconcile"))).app;
+    const stale = await openPreview(store, user, parent);
+    const clean = await openPreview(store, user, parent);
+    // As before this release: a grant revoked on the parent left on a preview, and previews never reconciled.
+    await store.db.run(
+      `INSERT INTO app_acl_grants (app_id, principal_type, principal_id, role, granted_by, created_at)
+       VALUES (?, 'invite_email', ?, 'user', ?, ?)`,
+      stale.app.id,
+      bob,
+      user.id,
+      new Date().toISOString(),
+    );
+    await store.db.run("UPDATE pr_previews SET grants_synced = 0 WHERE preview_app_id IN (?, ?)", stale.app.id, clean.app.id);
+    const events = { stale: await aclEventCount(store, stale.app.id), clean: await aclEventCount(store, clean.app.id) };
+
+    expect(await store.prPreviews.reconcileGrants()).toBeGreaterThanOrEqual(2);
+    expect(await grantsOf(store, stale.app.id)).toEqual([`${user.email}:owner`]);
+    expect(await aclEventCount(store, stale.app.id)).toBe(events.stale + 1);
+    expect(await aclEventCount(store, clean.app.id)).toBe(events.clean);
+    const audit = (await store.audit.listAppLogs(stale.app.id)).find((e) => e.actor_type === "admin");
+    expect(audit?.event_type).toBe("app.share.updated");
+
+    // Once per preview: a grant left behind now (by hand) isn't touched by another pass.
+    await store.db.run(
+      `INSERT INTO app_acl_grants (app_id, principal_type, principal_id, role, granted_by, created_at)
+       VALUES (?, 'invite_email', ?, 'user', ?, ?)`,
+      stale.app.id,
+      bob,
+      user.id,
+      new Date().toISOString(),
+    );
+    expect(await store.prPreviews.reconcileGrants()).toBe(0);
+    expect(await grantsOf(store, stale.app.id)).toContain(`${bob}:user`);
   });
 }

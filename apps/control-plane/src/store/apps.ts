@@ -490,14 +490,30 @@ export class Apps {
     );
   }
 
-  async roleOf(app: AppRecord, user: UserRecord): Promise<AppRole | null> {
+  async roleOf(app: AppRecord, user: UserRecord, q: DbQueries = this.db): Promise<AppRole | null> {
     if (app.owner_user_id === user.id) return "owner";
-    return roleFromGrants(app, user, await this.grants(app.id));
+    return roleFromGrants(app, user, await this.grants(app.id, q));
   }
 
-  async canEdit(app: AppRecord, user: UserRecord): Promise<boolean> {
-    const role = await this.roleOf(app, user);
+  async canEdit(app: AppRecord, user: UserRecord, q: DbQueries = this.db): Promise<boolean> {
+    const role = await this.roleOf(app, user, q);
     return role === "owner" || role === "editor";
+  }
+
+  /**
+   * Inside a transaction: takes the app owner's account lock (which every sharing change and preview copy takes) and
+   * checks, as the app is now, that `actor` may change its sharing (owner or editor; 403 otherwise). A permission
+   * checked before the transaction may have been revoked since. Returns the app read under the lock.
+   */
+  async lockSharing(q: DbQueries, appId: string, actor: UserRecord): Promise<AppRecord> {
+    let app = await this.getById(appId, q);
+    if (!app) throw new DomainError("app_not_found", 404);
+    if (this.quotas) {
+      await this.quotas.lock(q, app.owner_user_id);
+      app = (await this.getById(appId, q))!;
+    }
+    if (!(await this.canEdit(app, actor, q))) throw new DomainError("forbidden", 403);
+    return app;
   }
 
   async updateSharing(
@@ -513,18 +529,25 @@ export class Apps {
     q?: DbQueries,
   ): Promise<AppRecord> {
     if (!q) return this.db.transaction((tx) => this.updateSharing(appId, actor, patch, actorType, tx));
-    let app = await this.getById(appId, q);
-    if (!app) throw new DomainError("app_not_found", 404);
     const grantsChange = patch.upsertGrant !== undefined || patch.removeEmail !== undefined;
-    // Any visibility or grant change runs under the owner's account lock, the app read again (another request may have
-    // changed it meanwhile): becoming public counts against their public apps, and the app's PR previews (which mirror
-    // it) follow the change, never racing a preview copying the parent's sharing (`copyAclToPreview`).
-    if ((patch.visibility || grantsChange) && this.quotas) {
-      await this.quotas.lock(q, app.owner_user_id);
-      app = (await this.getById(appId, q))!;
-      if (patch.visibility === "public" && app.visibility !== "public" && app.state !== "deleted") {
-        await this.quotas.assertCanMakePublic(q, app, { self: actor.id === app.owner_user_id });
+    // Every sharing change runs under the owner's account lock, the app read again and the actor's permission checked
+    // again (another request may have changed either since the caller checked): becoming public counts against their
+    // public apps, and the app's PR previews (which mirror it) follow the change, never racing a preview copying the
+    // parent's sharing (`copyAclToPreview`).
+    const app = await this.lockSharing(q, appId, actor);
+    if (actorType === "agent") {
+      // Agents widen only through a human's approval: the caller decided none was needed from the app as it was then.
+      const rank: Record<Visibility, number> = { restricted: 0, org: 1, public: 2 };
+      if (patch.upsertGrant || (patch.visibility && rank[patch.visibility] > rank[app.visibility])) {
+        throw new DomainError(
+          "approval_required",
+          409,
+          `The sharing of '${app.slug}' changed meanwhile; this change now needs a human's approval. Try again.`,
+        );
       }
+    }
+    if (patch.visibility === "public" && app.visibility !== "public" && app.state !== "deleted" && this.quotas) {
+      await this.quotas.assertCanMakePublic(q, app, { self: actor.id === app.owner_user_id });
     }
     const updated = await this.applySharing(q, app, actor, patch, actorType);
     if (patch.visibility || grantsChange) {
@@ -579,6 +602,36 @@ export class Apps {
       );
       await this.publishAclInTx?.(q, preview.id);
     }
+  }
+
+  /**
+   * Syncs one live preview's grants with its parent's (the one-time reconcile of previews made before grants were
+   * fully synced), under the owner's account lock: audited and its ACL event committed in `q`'s transaction only when
+   * something changed. Visibility is left alone (narrowings already reached previews; widenings wait for a deploy).
+   */
+  async reconcilePreviewGrants(q: DbQueries, parentAppId: string, previewAppId: string): Promise<boolean> {
+    let parent = await this.getById(parentAppId, q);
+    if (!parent) return false;
+    if (this.quotas) {
+      await this.quotas.lock(q, parent.owner_user_id);
+      parent = (await this.getById(parentAppId, q))!;
+    }
+    const preview = await this.getById(previewAppId, q);
+    if (!preview || preview.state === "deleted") return false;
+    const synced = await this.syncGrantsFromParent(q, parent, previewAppId);
+    if (synced.removed.length === 0 && synced.upserted.length === 0) return false;
+    await q.run("UPDATE apps SET acl_epoch = acl_epoch + 1 WHERE id = ?", previewAppId);
+    await this.audit.record(
+      previewAppId,
+      "system",
+      "admin",
+      "app.share.updated",
+      `Grants synced with its parent app ${parent.slug} (one-time reconcile)`,
+      { ...synced, parent_app_id: parent.id },
+      q,
+    );
+    await this.publishAclInTx?.(q, previewAppId);
+    return true;
   }
 
   /**
@@ -815,23 +868,26 @@ export class Apps {
    * The preview mirrors its parent: its visibility and grants (a full sync, `syncGrantsFromParent`: grants revoked on
    * the parent since are removed). Under the owner's account lock, the parent read after taking it, so a change of
    * the parent's sharing (which its previews follow) can't commit between the read and the copy. A deleted parent's
-   * preview stays private. A live preview's ACL event commits with the copy.
+   * preview stays private. Only a real change bumps the preview's ACL epoch and, for a live preview, commits one ACL
+   * event with the copy (a restored preview is restored before its copy, so it gets its event too). Returns whether
+   * anything changed.
    */
-  async copyAclToPreview(sourceAppId: string, previewAppId: string, q?: DbQueries): Promise<void> {
+  async copyAclToPreview(sourceAppId: string, previewAppId: string, q?: DbQueries): Promise<boolean> {
     if (!q) return this.db.transaction((tx) => this.copyAclToPreview(sourceAppId, previewAppId, tx));
     let src = await this.getById(sourceAppId, q);
-    if (!src) return;
+    if (!src) return false;
     if (this.quotas) {
       await this.quotas.lock(q, src.owner_user_id);
       src = (await this.getById(sourceAppId, q))!;
     }
-    await q.run(
-      "UPDATE apps SET visibility = ?, acl_epoch = acl_epoch + 1 WHERE id = ?",
-      src.state === "deleted" ? "restricted" : src.visibility,
-      previewAppId,
-    );
+    const preview = await this.getById(previewAppId, q);
+    if (!preview) return false;
+    const visibility = src.state === "deleted" ? "restricted" : src.visibility;
     const synced = await this.syncGrantsFromParent(q, src, previewAppId);
-    if (synced.removed.length > 0 || synced.upserted.length > 0) {
+    const grantsChanged = synced.removed.length > 0 || synced.upserted.length > 0;
+    if (visibility === preview.visibility && !grantsChanged) return false;
+    await q.run("UPDATE apps SET visibility = ?, acl_epoch = acl_epoch + 1 WHERE id = ?", visibility, previewAppId);
+    if (grantsChanged) {
       await this.audit.record(
         previewAppId,
         src.owner_email,
@@ -842,8 +898,8 @@ export class Apps {
         q,
       );
     }
-    const preview = await this.getById(previewAppId, q);
-    if (preview && preview.state !== "deleted") await this.publishAclInTx?.(q, previewAppId);
+    if (preview.state !== "deleted") await this.publishAclInTx?.(q, previewAppId);
+    return true;
   }
 
   manifest(app: AppRecord): Partial<EasierManifest> {

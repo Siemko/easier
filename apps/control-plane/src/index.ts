@@ -97,6 +97,11 @@ if (import.meta.main) {
   void cleanupAuth();
   const authCleanupTimer = setInterval(() => void cleanupAuth(), 60 * 60 * 1000);
   authCleanupTimer.unref();
+  // PR previews made before their grants were fully synced with their parent's get it once (docs/operations/pr-previews.md).
+  void store.prPreviews
+    .reconcileGrants()
+    .then((n) => n > 0 && console.log(`[pr-previews] synced ${n} preview(s)' grants with their parent's`))
+    .catch((err) => console.error("[pr-previews] reconciling previews' grants failed (retried at the next start):", err));
   // Release pruning's hourly pass: retries removals that failed, and deleted apps' files (docs/operations/quotas.md).
   const stopReleaseSweep = startReleaseSweep(
     new ReleasePruner(

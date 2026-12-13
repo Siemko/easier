@@ -145,6 +145,9 @@ export class Approvals {
     // The decision and the change it approves commit together: a change refused (e.g. the owner's public apps
     // limit, checked under their account's lock) leaves the request pending.
     return this.db.transaction(async (tx) => {
+      // The decider's permission again, under the owner's account lock (every sharing change takes it): an editor
+      // removed since the check above can't decide.
+      await this.apps.lockSharing(tx, app.id, decider);
       // Conditional update: only one concurrent decision can win.
       const decided = await tx.run(
         "UPDATE approval_requests SET status = ?, decided_by = ? WHERE id = ? AND status = 'pending'",
