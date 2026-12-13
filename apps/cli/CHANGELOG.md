@@ -1,6 +1,6 @@
 # Changelog: easier-sh (CLI)
 
-## Unreleased
+## 0.1.2
 
 - **`easier usage`** and **`easier whoami`**: your plan's limits and how much of each you use. A deploy or share
   refused by a plan limit prints the reason (which limit, your usage, how to raise it).

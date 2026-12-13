@@ -1,6 +1,6 @@
 {
   "name": "easier-sh-mcp",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "MCP server for deploying and sharing Small Software on AWS via easier.sh",
   "license": "Apache-2.0",
   "type": "module",

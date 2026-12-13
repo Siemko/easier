@@ -1,6 +1,6 @@
 # Changelog: easier-sh-mcp
 
-## Unreleased
+## 0.1.2
 
 - **`get_usage`**: the account's plan and, per limit, how much is used and the maximum. A call refused by a plan
   limit returns `quota_exceeded` with the limit, usage and a message to relay to the user.
