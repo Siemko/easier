@@ -12,7 +12,12 @@ import { parseFunnelArgs } from "./ops/funnel.ts";
 import { createControlPlaneHandler } from "./server.ts";
 import { SMOKE_EMAIL } from "./smoke-account.ts";
 import { IapSseHub } from "./sse.ts";
-import { VIEWER_FIRST_VISIT } from "./store/activation.ts";
+import {
+  VIEWER_FIRST_VISIT,
+  VISIT_FUTURE_SKEW_MS,
+  VISIT_PAST_MARGIN_MS,
+  VISIT_REPORT_INTERVAL_MS,
+} from "./store/activation.ts";
 import { ControlPlaneStore, makeId, type UserRecord } from "./store/index.ts";
 
 const REPO = resolve(import.meta.dir, "../../..");
@@ -517,7 +522,20 @@ describe("what the control plane records for the funnel", () => {
     // Malformed visits refuse the report.
     expect((await report({ [app.id]: { viewer: -1 } })).status).toBe(400);
     expect((await report({ [app.id]: { viewer: 1, first_ms_since: "soon" } })).status).toBe(400);
+    expect((await report({ [app.id]: { viewer: 1, first_at_ms: -1 } })).status).toBe(400);
+    expect((await report({ [app.id]: { viewer: 1, first_at_ms: 1.5 } })).status).toBe(400);
     expect((await report([app.id])).status).toBe(400);
+    // A current IAP's report: its first_at_ms is the visit's time, whatever the age it also sends (for older control
+    // planes) says about the transit.
+    const { app: absolute } = await store.apps.createOrGet(alice, "absolute");
+    const visitedAt = Date.now() - 45_000;
+    expect((await report({ [absolute.id]: { viewer: 1, first_ms_since: 1_000, first_at_ms: visitedAt } })).status).toBe(204);
+    expect((await rows()).find((r) => r.app_id === absolute.id)).toMatchObject({ at: visitedAt, kind: "viewer" });
+  });
+
+  test("a first visit's time is the IAP's absolute one, bounded; an older IAP's age still works", async () => {
+    const dir = tmp("easier-funnel-test-");
+    await checkVisitTimes(await ControlPlaneStore.open({ dbPath: join(dir, "control-plane.db"), storageDir: join(dir, "storage") }));
   });
 
   test("two control-plane tasks record a first visit once; an app already recorded costs no query", async () => {
@@ -646,6 +664,87 @@ async function checkEarliestVisit(a: ControlPlaneStore, b: ControlPlaneStore): P
     VIEWER_FIRST_VISIT,
   );
   expect(Number(events!.n)).toBe(1);
+}
+
+/**
+ * The IAP's absolute first visit time is recorded, not the receipt minus its age (so a report's transit can't move a
+ * visit into the next week), within bounds: later than the receipt or older than the report interval (or the reported
+ * age) plus a margin is clamped, logged once per environment. An older IAP's age-only line works as before.
+ */
+async function checkVisitTimes(store: ControlPlaneStore): Promise<void> {
+  const alice = await store.users.upsert("alice@acme.com");
+  const app = async (name: string) => (await store.apps.createOrGet(alice, name)).app;
+  const at = async (id: string) =>
+    Number((await store.db.get<{ at: number }>("SELECT at FROM app_first_visits WHERE app_id = ?", id))!.at);
+  const warnings: unknown[][] = [];
+  const warn = console.warn;
+  console.warn = (...args: unknown[]) => void warnings.push(args);
+  try {
+    const monday = t("2026-12-07T00:00:00Z");
+    // Visited 1 s before Monday 00:00 UTC; the IAP sent its report 9 s later and it arrived 2 minutes after that.
+    const sunday = await app("sunday");
+    const received = monday + 2 * MIN + 8 * S;
+    await store.activation.noteVisits(
+      sunday.env_id,
+      { [sunday.id]: { viewer: 1, anonymous: 0, firstMsSince: 9 * S, firstAt: monday - S } },
+      received,
+    );
+    expect(await at(sunday.id)).toBe(monday - S);
+    expect(weekStart(await at(sunday.id))).toBe(monday - 7 * D);
+    // An IAP without first_at_ms: the receipt minus the age (here, the transit moves it into Monday's week).
+    const older = await app("older-iap");
+    await store.activation.noteVisits(older.env_id, { [older.id]: { viewer: 1, anonymous: 0, firstMsSince: 9 * S } }, received);
+    expect(await at(older.id)).toBe(received - 9 * S);
+    await store.activation.noteVisits(older.env_id, { [older.id]: { viewer: 0, anonymous: 1 } }, received - H);
+    expect(await at(older.id)).toBe(received - H);
+
+    const now = t("2026-12-09T12:00:00Z");
+    const earliest = now - VISIT_REPORT_INTERVAL_MS - VISIT_PAST_MARGIN_MS;
+    // Slightly ahead of the receipt (clock skew): the receipt, silently.
+    const skewed = await app("skewed");
+    await store.activation.noteVisits(skewed.env_id, { [skewed.id]: { viewer: 1, anonymous: 0, firstAt: now + 5 * S } }, now);
+    expect(await at(skewed.id)).toBe(now);
+    // Just inside the oldest bound: as reported.
+    const oldest = await app("oldest");
+    await store.activation.noteVisits(oldest.env_id, { [oldest.id]: { viewer: 1, anonymous: 0, firstAt: earliest } }, now);
+    expect(await at(oldest.id)).toBe(earliest);
+    // Carried over from undelivered reports: the reported age vouches for an older one.
+    const requeued = await app("requeued");
+    await store.activation.noteVisits(
+      requeued.env_id,
+      { [requeued.id]: { viewer: 1, anonymous: 0, firstMsSince: 40 * MIN, firstAt: now - 41 * MIN } },
+      now,
+    );
+    expect(await at(requeued.id)).toBe(now - 41 * MIN);
+    expect(warnings).toEqual([]);
+
+    // Out of bounds (an IAP's clock off): clamped, and logged once for the environment.
+    const future = await app("future");
+    const past = await app("past");
+    await store.activation.noteVisits(
+      future.env_id,
+      {
+        [future.id]: { viewer: 1, anonymous: 0, firstMsSince: 0, firstAt: now + VISIT_FUTURE_SKEW_MS + S },
+        [past.id]: { viewer: 1, anonymous: 0, firstMsSince: 10 * S, firstAt: earliest - S },
+      },
+      now,
+    );
+    expect(await at(future.id)).toBe(now);
+    expect(await at(past.id)).toBe(earliest);
+    const longAgo = await app("long-ago");
+    await store.activation.noteVisits(longAgo.env_id, { [longAgo.id]: { viewer: 1, anonymous: 0, firstAt: 0 } }, now);
+    expect(await at(longAgo.id)).toBe(earliest);
+    expect(warnings).toHaveLength(1);
+    expect(String(warnings[0]![0])).toContain(future.env_id);
+
+    // Earliest wins as before: a later absolute time changes nothing, an earlier one moves the row.
+    await store.activation.noteVisits(oldest.env_id, { [oldest.id]: { viewer: 0, anonymous: 1, firstAt: now + MIN } }, now + 2 * MIN);
+    expect(await at(oldest.id)).toBe(earliest);
+    await store.activation.noteVisits(skewed.env_id, { [skewed.id]: { viewer: 0, anonymous: 1, firstAt: now - MIN } }, now);
+    expect(await at(skewed.id)).toBe(now - MIN);
+  } finally {
+    console.warn = warn;
+  }
 }
 
 /** Two tasks (stores) on one database note the same app's visits at once: one row and one event. */
@@ -1007,6 +1106,15 @@ describe("weekly funnel email", () => {
       return s;
     };
     await checkVisitsOnce(await open(), await open());
+  });
+
+  test.skipIf(!databaseUrl)("Postgres: a first visit's time is the IAP's absolute one, bounded", async () => {
+    const admin = new SQL(databaseUrl!);
+    await admin.unsafe("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+    await admin.close();
+    const s = await ControlPlaneStore.open({ dbPath: ":memory:", databaseUrl, storageDir: tmp("easier-funnel-test-") });
+    cleanups.push(() => (s.db as PostgresAdapter).close());
+    await checkVisitTimes(s);
   });
 });
 

@@ -270,10 +270,11 @@ func TestVisitsAreCountedPerPeriodWithTheFirstAndRequeuedWhenUndelivered(t *test
 	tr.Visit("app_b", Viewer)
 	c.t = c.t.Add(20 * time.Second)
 	got := tr.SnapshotVisits()
-	if a := got["app_a"]; a.Viewer != 1 || a.Anonymous != 1 || a.FirstMsSince != 30_000 {
+	start := time.Unix(1_800_000_000, 0).UnixMilli()
+	if a := got["app_a"]; a.Viewer != 1 || a.Anonymous != 1 || a.FirstMsSince != 30_000 || a.FirstAtMs != start {
 		t.Fatalf("app_a: %+v", a)
 	}
-	if b := got["app_b"]; b.Viewer != 1 || b.Anonymous != 0 || b.FirstMsSince != 20_000 {
+	if b := got["app_b"]; b.Viewer != 1 || b.Anonymous != 0 || b.FirstMsSince != 20_000 || b.FirstAtMs != start+10_000 {
 		t.Fatalf("app_b: %+v", b)
 	}
 	// A new period: nothing until the next visit; an undelivered snapshot goes back, keeping its first visit.
@@ -284,7 +285,7 @@ func TestVisitsAreCountedPerPeriodWithTheFirstAndRequeuedWhenUndelivered(t *test
 	tr.Visit("app_a", Viewer)
 	tr.RequeueVisits(got)
 	merged := tr.SnapshotVisits()["app_a"]
-	if merged.Viewer != 2 || merged.Anonymous != 1 || merged.FirstMsSince != 35_000 {
+	if merged.Viewer != 2 || merged.Anonymous != 1 || merged.FirstMsSince != 35_000 || merged.FirstAtMs != start {
 		t.Fatalf("requeued: %+v", merged)
 	}
 	// Visits aren't requests: they don't list an app for sleep decisions.
@@ -304,7 +305,9 @@ func TestReportsCarryVisitsAndAnUndeliveredReportKeepsThem(t *testing.T) {
 	}))
 	defer cp.Close()
 	tr := NewTracker()
+	before := time.Now().UnixMilli()
 	tr.Visit("app_a", Viewer)
+	after := time.Now().UnixMilli()
 	r := &Reporter{ControlPlaneURL: cp.URL, EnvID: "e", TaskARN: "arn", Tracker: tr}
 	if err := r.Send(context.Background(), false); err == nil {
 		t.Fatal("a 409 must be an error")
@@ -321,6 +324,14 @@ func TestReportsCarryVisitsAndAnUndeliveredReportKeepsThem(t *testing.T) {
 		a, _ := visits["app_a"].(map[string]any)
 		if a["viewer"] != want {
 			t.Fatalf("report %d: %+v", i, got[i])
+		}
+		// The visit's own time, in Unix ms (UTC), in the undelivered report and the one that carried it again.
+		at, ok := a["first_at_ms"].(float64)
+		if !ok || int64(at) < before || int64(at) > after {
+			t.Fatalf("report %d: first_at_ms %v not in [%d, %d]", i, a["first_at_ms"], before, after)
+		}
+		if _, ok := a["first_ms_since"].(float64); !ok {
+			t.Fatalf("report %d: no first_ms_since for older control planes: %+v", i, a)
 		}
 	}
 	if _, ok := got[2]["visits"]; ok {

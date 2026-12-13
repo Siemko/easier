@@ -90,9 +90,12 @@ const (
 type Visits struct {
 	Viewer    int `json:"viewer,omitempty"`
 	Anonymous int `json:"anonymous,omitempty"`
-	// How long before the report the first of them came.
+	// How long before the report the first of them came (what a control plane older than first_at_ms reads).
 	FirstMsSince int64 `json:"first_ms_since"`
-	firstAt      time.Time
+	// When the first of them came, by this IAP's clock: Unix time in ms (UTC). The control plane prefers it, so the
+	// report's transit doesn't move the visit.
+	FirstAtMs int64 `json:"first_at_ms"`
+	firstAt   time.Time
 }
 
 // Visit counts a visit to any app (static, server or container): reported with the next snapshot, never used for
@@ -121,6 +124,7 @@ func (t *Tracker) SnapshotVisits() map[string]Visits {
 	for id, v := range t.visits {
 		snap := *v
 		snap.FirstMsSince = max(0, now.Sub(v.firstAt).Milliseconds())
+		snap.FirstAtMs = v.firstAt.UnixMilli()
 		out[id] = snap
 	}
 	t.visits = map[string]*Visits{}

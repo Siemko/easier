@@ -45,7 +45,8 @@ function parseLine(raw: unknown): ActivityLine | null {
 
 /**
  * A report's `visits` (the activation funnel's first viewer visits, docs/operations/funnel.md): per app, requests by
- * signed-in non-owners and anonymous page loads since the IAP's previous report. Empty when absent; null when malformed.
+ * signed-in non-owners and anonymous page loads since the IAP's previous report, and when the first of them came
+ * (`first_at_ms`, and its age `first_ms_since`). Empty when absent; null when malformed.
  */
 function parseVisits(raw: unknown): Record<string, VisitLine> | null {
   if (raw === undefined || raw === null) return {};
@@ -56,9 +57,16 @@ function parseVisits(raw: unknown): Record<string, VisitLine> | null {
   for (const [appId, value] of entries) {
     const v = value as Record<string, unknown> | null;
     if (!v || typeof v !== "object" || Array.isArray(v)) return null;
-    const [viewer, anonymous, first] = [v["viewer"] ?? 0, v["anonymous"] ?? 0, v["first_ms_since"]];
-    if (!isCount(viewer) || !isCount(anonymous) || (first !== undefined && !isCount(first))) return null;
-    out[appId] = { viewer, anonymous, ...(first !== undefined ? { firstMsSince: first as number } : {}) };
+    const [viewer, anonymous, first, firstAt] = [v["viewer"] ?? 0, v["anonymous"] ?? 0, v["first_ms_since"], v["first_at_ms"]];
+    if (!isCount(viewer) || !isCount(anonymous)) return null;
+    if ((first !== undefined && !isCount(first)) || (firstAt !== undefined && !isCount(firstAt))) return null;
+    out[appId] = {
+      viewer,
+      anonymous,
+      ...(first !== undefined ? { firstMsSince: first as number } : {}),
+      // An IAP older than first_at_ms sends only first_ms_since.
+      ...(firstAt !== undefined ? { firstAt: firstAt as number } : {}),
+    };
   }
   return out;
 }

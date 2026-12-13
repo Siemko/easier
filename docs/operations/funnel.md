@@ -89,8 +89,11 @@ Everything above comes from existing records, except three small additions:
   activity log. Never who. The IAP counts visits per app (`visits` in its activity report, every minute, for every
   kind of app; docs/design/4b-ecs-efs.md §6.4): requests by signed-in users other than the owner (by the route's owner
   grant and email), and page loads (`GET`/`HEAD` asking for HTML) by visitors who aren't signed in. `/__easier/*`
-  paths don't count. The control plane records an app's first one whatever the sleep mode, keeping the earliest
-  reported time: a report that arrives later (a delayed IAP) but carries an earlier visit moves the row's time earlier
+  paths don't count. A visit's time is the IAP's (`first_at_ms`, UTC ms), so a report received after Monday 00:00 UTC
+  keeps a Sunday visit in its week; it's bounded (clamped, logged once per environment, if the IAP's clock is off by
+  more than the report interval plus 5 minutes back, or 30 s ahead). An older IAP sends only the age
+  (`first_ms_since`), recorded as the receipt minus it. The control plane records an app's first one whatever the
+  sleep mode, keeping the earliest reported time: a report that arrives later (a delayed IAP) but carries an earlier visit moves the row's time earlier
   (a conditional update), whichever task receives it. Two tasks recording it at once insert one row (`ON CONFLICT DO
   NOTHING`); only the insert writes the audit event, whose time is when it was first recorded (the funnel reads the
   row). Each task remembers each app's recorded time, so a report no earlier than it costs no query. An IAP sign-in (the code exchange) is not a visit: the request that follows it
