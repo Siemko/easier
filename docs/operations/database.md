@@ -75,7 +75,14 @@ its `DATABASE_URL`; Aurora is going away):
   # 3. A fresh task authenticates with the secret's new value, as the new control-plane task will (`ops` helper from
   #    dataplane-tokens.md: a one-off of the control plane's task definition, PGPASSWORD resolved at its start).
   ops bun -e 'const sql = new Bun.SQL(process.env.DATABASE_URL); console.log(await sql`SELECT current_user, now()`); process.exit(0)'
-  # 4. Only if 3 printed easier_admin with exit code 0: roll the control plane.
+  ```
+
+  **Stop here** unless step 3's output shows a row with `current_user: "easier_admin"` and the task's exit code 0
+  (`ops` prints it but doesn't return it, so read it). If it doesn't, go to "If step 3 fails" below; rolling now would
+  leave no task able to connect. Only then, as a separate command:
+
+  ```bash
+  # 4. Roll the control plane.
   "${aws[@]}" ecs update-service --cluster easier-hosted-dev --service easier-hosted-dev-cp --force-new-deployment
   "${aws[@]}" ecs wait services-stable --cluster easier-hosted-dev --services easier-hosted-dev-cp
   ```
