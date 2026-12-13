@@ -54,9 +54,9 @@ revoked person still getting in, a new share not working yet, a quarantined app 
 - The API shows one thing and the app behaves otherwise: `GET /v1/apps/<id>/shares` lists the person (or `org` /
   `public`) but they get "Request access", or the reverse; the app is deleted or quarantined in the API but still
   serves; a renamed app answers only on its old hostname.
-- It happens only some of the time: the ALB spreads requests over the IAP tasks (two in `hosted-dev`), each with its
-  own stream, possibly to different control-plane tasks. One stale IAP of two is the common case, and looks like an
-  intermittent problem.
+- With several IAP tasks it happens only some of the time: the ALB spreads requests over them, each with its own
+  stream, possibly to different control-plane tasks, so one stale IAP looks like an intermittent problem. `hosted-dev`
+  runs one IAP task (`DesiredCount: 1`), so there a stale IAP is stale for every request.
 
 ## What to check
 
@@ -82,12 +82,16 @@ revoked person still getting in, a new share not working yet, a quarantined app 
    ```
 
 3. **The API's view** of the app (`GET /v1/apps/<id>/status`, `GET /v1/apps/<id>/shares`, its `acl_epoch`): what
-   the IAPs should converge to.
+   the IAPs should converge to. There is no endpoint that shows what an IAP holds: the only probe is a request through
+   it (as the affected person, or with `curl` against the app's URL); with several IAP tasks, repeat it a few times, since
+   the load balancer spreads requests across them.
 
 ## Remedies, in order
 
 1. **Wait a few seconds.** Events arrive within about a second; a resync reconnects within 0.5–5 s.
-2. **Roll the IAP service:** every task starts over with a fresh snapshot.
+2. **Roll the IAP service:** every task starts over with a fresh snapshot. This replaces all of the service's tasks,
+   not just a stale one; new tasks start beside the old ones (minimum healthy 100%), which stop once the new ones are
+   healthy.
 
    ```sh
    aws ecs update-service --profile private --region eu-west-1 --cluster easier-hosted-dev \
@@ -105,3 +109,7 @@ revoked person still getting in, a new share not working yet, a quarantined app 
 
    Rows are deleted an hour after they were written; a change with no row here was not committed (or published
    nothing: see the table above). To push an app's route and ACL again, deploy it (or roll back to its live release).
+
+There is no operator command that makes the control plane resync the IAPs: a resync happens only on a reconnect, a
+data-plane token revoke, an app domain move or a control-plane restart. Rolling the IAP service (remedy 2) is the way
+to force one.
