@@ -24,6 +24,13 @@ export const LISTENER_REFUSAL =
   "a control plane may serve its API through a rule on it (SharedAlbListenerArn); an admin has to move the API first";
 const LISTENER_TYPE = "AWS::ElasticLoadBalancingV2::Listener";
 
+// The RDS master password's secret: any update (even in place, e.g. of GenerateSecretString) can publish a new
+// password the instance never gets, and new tasks would be refused. Changing it is a manual rotation
+// (docs/operations/database.md); CI may only create it.
+export const DB_SECRET_REFUSAL =
+  "the database password's secret changes only by an admin's rotation (docs/operations/database.md)";
+const DB_SECRET_ID = "CpDbMasterSecret";
+
 const KNOWN_ACTIONS = new Set(["Add", "Modify", "Remove"]);
 const KNOWN_REPLACEMENTS = new Set(["True", "False", "Conditional"]);
 
@@ -81,6 +88,8 @@ export function reviewChanges(changes: unknown): Review {
       refusals.push(`${name}: unknown action ${JSON.stringify(row.action)}`);
     } else if (row.action === "Modify" && !KNOWN_REPLACEMENTS.has(row.replacement)) {
       refusals.push(`${name}: unknown replacement ${JSON.stringify(row.replacement)}`);
+    } else if (row.logicalId === DB_SECRET_ID && row.action !== "Add") {
+      refusals.push(`${name} (${row.type}): ${row.action === "Remove" ? "would be removed" : "would change"}; ${DB_SECRET_REFUSAL}`);
     } else if (STATEFUL_TYPES.has(row.type) && row.action === "Remove") {
       refusals.push(`${name} (${row.type}) would be removed`);
     } else if (STATEFUL_TYPES.has(row.type) && row.action === "Modify" && row.replacement !== "False") {

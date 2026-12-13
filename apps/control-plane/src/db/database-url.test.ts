@@ -47,8 +47,25 @@ describe("databaseUrlFromEnv", () => {
     expect(databaseUrlFromEnv({ DATABASE_URL: url, PGPASSWORD: "other" })).toBe(url);
   });
 
-  test("a value that isn't a URL is left to the driver", () => {
-    expect(databaseUrlFromEnv({ DATABASE_URL: "/tmp/not-a-url", PGPASSWORD: "x" })).toBe("/tmp/not-a-url");
+  test("a value that isn't a URL is left to the driver, with a warning that shows none of it", () => {
+    const warnings: string[] = [];
+    const warn = (message: string) => warnings.push(message);
+    const value = "host=db.internal user=easier_admin password=s3cret";
+    expect(databaseUrlFromEnv({ DATABASE_URL: value, PGPASSWORD: "x" }, warn)).toBe(value);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("DATABASE_URL");
+    expect(warnings[0]).toContain("PGPASSWORD");
+    for (const leak of ["s3cret", "db.internal", "easier_admin", value]) expect(warnings[0]).not.toContain(leak);
+    // Without PGPASSWORD nothing needs parsing: no warning.
+    expect(databaseUrlFromEnv({ DATABASE_URL: value }, warn)).toBe(value);
+    expect(warnings).toHaveLength(1);
+  });
+
+  test("parsed URLs don't warn", () => {
+    const warnings: string[] = [];
+    databaseUrlFromEnv({ DATABASE_URL: RDS, PGPASSWORD: "x" }, (m) => warnings.push(m));
+    databaseUrlFromEnv({ DATABASE_URL: RDS }, (m) => warnings.push(m));
+    expect(warnings).toEqual([]);
   });
 });
 

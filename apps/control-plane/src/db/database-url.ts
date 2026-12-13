@@ -7,7 +7,10 @@
  * Returns undefined without a `DATABASE_URL` (SQLite). Everything that opens the database (the control plane,
  * scripts/ops) reads it through here.
  */
-export function databaseUrlFromEnv(env: Record<string, string | undefined> = process.env): string | undefined {
+export function databaseUrlFromEnv(
+  env: Record<string, string | undefined> = process.env,
+  warn: (message: string) => void = console.warn,
+): string | undefined {
   const url = env["DATABASE_URL"];
   if (!url) return undefined;
   const password = env["PGPASSWORD"];
@@ -16,6 +19,8 @@ export function databaseUrlFromEnv(env: Record<string, string | undefined> = pro
   try {
     parsed = new URL(url);
   } catch {
+    // Nothing of the value: it may hold a password.
+    warn("[db] DATABASE_URL is not a URL, so PGPASSWORD wasn't put into it; passing it to the driver as it is");
     return url;
   }
   if (parsed.password) return url;

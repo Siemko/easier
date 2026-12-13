@@ -1,5 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { IAM_REFUSAL, LISTENER_REFUSAL, buildParameters, isEmptyChangeSet, reviewChanges } from "./change-set.ts";
+import {
+  DB_SECRET_REFUSAL,
+  IAM_REFUSAL,
+  LISTENER_REFUSAL,
+  buildParameters,
+  isEmptyChangeSet,
+  reviewChanges,
+} from "./change-set.ts";
 
 const change = (rc: Record<string, unknown>) => ({ Type: "Resource", ResourceChange: rc });
 const modify = (logicalId: string, type: string, replacement = "False") =>
@@ -66,6 +73,26 @@ describe("reviewChanges", () => {
     expect(reviewChanges([modify("IapHttpsListener", type, "False")]).refusals).toEqual([]);
     expect(reviewChanges([change({ Action: "Add", LogicalResourceId: "L", ResourceType: type })]).refusals).toEqual([]);
     expect(LISTENER_REFUSAL).toContain("SharedAlbListenerArn");
+  });
+
+  // An in-place update (e.g. of GenerateSecretString) publishes a new password the RDS instance never gets.
+  test("refuses any change to the database password's secret, even in place; adding it passes", () => {
+    const type = "AWS::SecretsManager::Secret";
+    for (const c of [
+      modify("CpDbMasterSecret", type, "False"),
+      modify("CpDbMasterSecret", type, "True"),
+      change({ Action: "Remove", LogicalResourceId: "CpDbMasterSecret", ResourceType: type }),
+    ]) {
+      const { refusals } = reviewChanges([modify("CpService", "AWS::ECS::Service"), c]);
+      expect(refusals).toHaveLength(1);
+      expect(refusals[0]).toStartWith(`CpDbMasterSecret (${type}): `);
+      expect(refusals[0]).toContain(DB_SECRET_REFUSAL);
+    }
+    expect(reviewChanges([change({ Action: "Add", LogicalResourceId: "CpDbMasterSecret", ResourceType: type })]).refusals)
+      .toEqual([]);
+    // Other secrets keep the stateful rule: in place passes.
+    expect(reviewChanges([modify("IapSecrets", type, "False")]).refusals).toEqual([]);
+    expect(DB_SECRET_REFUSAL).toContain("database.md");
   });
 
   test("a stateful modification without a Replacement value is refused", () => {

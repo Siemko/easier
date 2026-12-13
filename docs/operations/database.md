@@ -44,22 +44,57 @@ its `DATABASE_URL`; Aurora is going away):
   stack change), and the stateful guard denies both service roles deleting it.
 - An admin can read it: `aws secretsmanager get-secret-value --profile private --region eu-west-1 --secret-id
   easier/hosted-dev/cp-db-master --query SecretString --output text | jq -r .password`.
-- **No rotation**, automatic or by the template: tasks read the password when they start. Never change the secret's
-  `GenerateSecretString` in the template (an update generates a new value the instance wouldn't get). To change it
-  by hand (a short window of failed new connections; existing ones survive):
+- **No rotation**, automatic or by the template: tasks read the password when they start. CI refuses any change to
+  the secret's resource (`scripts/deploy/change-set.ts`): an in-place update, of `GenerateSecretString` say, would
+  publish a new password the instance never gets.
+
+  **Changing it by hand** (admin): expect a few minutes of control-plane 5xx and possibly `[sse] outbox poller
+  stalled` in its log ([IAP sync](iap-sync.md#the-outbox-reader-is-stalled)) while the running task's pool
+  reconnects, so do it at a quiet time. From the secret's
+  update until the new task serves, nothing can open a new connection with the password it has; existing
+  connections survive. The new password appears briefly as a command-line argument on your machine (`ps`); CloudTrail
+  hides `MasterUserPassword`.
 
   ```bash
   aws=(aws --profile private --region eu-west-1)
   new=$(openssl rand -hex 20)
+  # 1. The secret, then the instance (RDS applies it asynchronously, even with --apply-immediately).
   "${aws[@]}" secretsmanager put-secret-value --secret-id easier/hosted-dev/cp-db-master \
     --secret-string "$(jq -nc --arg p "$new" '{username: "easier_admin", password: $p}')"
   "${aws[@]}" rds modify-db-instance --db-instance-identifier easier-hosted-dev-cp-db --master-user-password "$new" --apply-immediately
-  "${aws[@]}" ecs update-service --cluster easier-hosted-dev --service easier-hosted-dev-cp --force-new-deployment
   unset new
+  # 2. Wait until the instance is available with nothing pending (status resetting-master-credentials meanwhile).
+  until [ "$("${aws[@]}" rds describe-db-instances --db-instance-identifier easier-hosted-dev-cp-db \
+    --query 'DBInstances[0].[DBInstanceStatus, length(keys(PendingModifiedValues))]' --output text)" = "$(printf 'available\t0')" ]; do
+    sleep 15
+  done
+  # 3. A fresh task authenticates with the secret's new value, as the new control-plane task will (`ops` helper from
+  #    dataplane-tokens.md: a one-off of the control plane's task definition, PGPASSWORD resolved at its start).
+  ops bun -e 'const sql = new Bun.SQL(process.env.DATABASE_URL); console.log(await sql`SELECT current_user, now()`); process.exit(0)'
+  # 4. Only if 3 printed easier_admin with exit code 0: roll the control plane.
+  "${aws[@]}" ecs update-service --cluster easier-hosted-dev --service easier-hosted-dev-cp --force-new-deployment
+  "${aws[@]}" ecs wait services-stable --cluster easier-hosted-dev --services easier-hosted-dev-cp
   ```
 
-  Until the new task serves, the old one's pool can't open new connections; a one-off task started in that window
-  gets the new password before the instance has it.
+  Then check: `curl -sS https://api.easier.sh/healthz` shows `iap_subscribers` at least 1 within a minute; the new
+  task's log shows `easier control-plane listening … (db=postgres, …)` and no `password authentication failed`;
+  `gh workflow run smoke.yml` passes.
+
+  **If step 3 fails** with `password authentication failed`, run step 2's wait and step 3 again once (the change may
+  still have been applying). If it still fails, put the previous password back on both sides, then verify and roll
+  as in steps 3 and 4:
+
+  ```bash
+  old=$("${aws[@]}" secretsmanager get-secret-value --secret-id easier/hosted-dev/cp-db-master \
+    --version-stage AWSPREVIOUS --query SecretString --output text | jq -r .password)
+  "${aws[@]}" secretsmanager put-secret-value --secret-id easier/hosted-dev/cp-db-master \
+    --secret-string "$(jq -nc --arg p "$old" '{username: "easier_admin", password: $p}')"
+  "${aws[@]}" rds modify-db-instance --db-instance-identifier easier-hosted-dev-cp-db --master-user-password "$old" --apply-immediately
+  unset old
+  ```
+
+  then step 2's wait, step 3 and step 4. The running task keeps its existing connections throughout; don't roll it
+  before step 3 passes, or the service has no task that can connect.
 
 While both databases exist **and `DatabaseEngine=aurora`**, the stack also has the task definition
 `easier-hosted-dev-cp-dbcopy`: the stock `postgres:16` image (the control-plane image has no `pg_dump`), with both
@@ -277,7 +312,10 @@ Expect tens of MB, only `plpgsql`, and a non-zero count (December 2026: 16.15 an
    scripts/deploy/ops-stack.sh ProtectStatefulResources=false
    aws=(aws --profile private --region eu-west-1)
    params=$("${aws[@]}" cloudformation describe-stacks --stack-name easier-hosted-dev-cp --query 'Stacks[0].Parameters[].ParameterKey' --output json |
-     jq -c 'map(if . == "AuroraDatabase" then {ParameterKey: ., ParameterValue: "disabled"} else {ParameterKey: ., UsePreviousValue: true} end)')
+     jq -c --arg pw "$(openssl rand -hex 24)" 'map(
+       if . == "AuroraDatabase" then {ParameterKey: ., ParameterValue: "disabled"}
+       elif . == "DbMasterPassword" then {ParameterKey: ., ParameterValue: $pw}   # Aurora gone: no live credential left in the stack
+       else {ParameterKey: ., UsePreviousValue: true} end)')
    "${aws[@]}" cloudformation create-change-set --stack-name easier-hosted-dev-cp --change-set-name admin-drop-aurora \
      --use-previous-template --parameters "$params" --capabilities CAPABILITY_NAMED_IAM \
      --role-arn arn:aws:iam::378529104742:role/easier-hosted-dev-cfn-admin
@@ -291,7 +329,9 @@ Expect tens of MB, only `plpgsql`, and a non-zero count (December 2026: 16.15 an
      --query 'DBClusterSnapshots[].[DBClusterSnapshotIdentifier,Status,SnapshotCreateTime]' --output text
    ```
 
-   Expect exactly `ControlPlaneDbCluster` and `ControlPlaneDbInstance` removed; anything else: stop. The stack keeps the admin service role until the next CI deploy passes its own. The final snapshot stays
+   The same change set sets `DbMasterPassword` (only Aurora used it) to a throwaway value nobody keeps, so the stack
+   stops holding a credential of the removed cluster (its final snapshot keeps the old one; a restore sets a new
+   password). Expect exactly `ControlPlaneDbCluster` and `ControlPlaneDbInstance` removed; anything else: stop. The stack keeps the admin service role until the next CI deploy passes its own. The final snapshot stays
    (cents a month); restoring it (`restore-db-cluster-from-snapshot`, outside the stack) is the last resort.
 
 Afterwards: the pre-release snapshot in [Roll-forward-only releases](releases.md) is an instance snapshot, and the
