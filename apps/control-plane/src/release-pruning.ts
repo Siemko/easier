@@ -13,6 +13,8 @@ export interface ReleaseArtifacts {
   removePrefix(prefix: string): Promise<void>;
   /** Total size of the objects under `prefix`. */
   prefixBytes(prefix: string): Promise<number>;
+  /** Whether any object is under `prefix` (empty ones included). */
+  hasObjects(prefix: string): Promise<boolean>;
 }
 
 /**
@@ -45,6 +47,10 @@ export function s3ReleaseArtifacts(s3: Pick<S3Client, "send">, bucket: string): 
       let bytes = 0;
       for await (const objects of list(prefix)) for (const o of objects) bytes += o.Size ?? 0;
       return bytes;
+    },
+    async hasObjects(prefix) {
+      for await (const objects of list(prefix)) if (objects.some((o) => o.Key)) return true;
+      return false;
     },
   };
 }
@@ -129,18 +135,18 @@ export class ReleasePruner {
     }
     // Defence in depth against a write that landed after its files were removed (an aborted PUT S3 completed anyway):
     // once the upload window has passed, the prefix is listed again. Files found count as storage again until they're
-    // removed; an empty prefix is final.
+    // removed; an empty prefix (no object listed, not even an empty one) is final.
     for (const release of await this.store.releases.unverifiedRemovals(app.id)) {
       if (now - Date.parse(release.created_at) < UNPUBLISHED_GRACE_MS) continue;
       try {
-        if (await this.bytesUnder(release)) {
+        if (await this.objectsUnder(release)) {
           await this.store.releases.markArtifactsPresent(release.id);
           for (const prefix of prefixes(release)) await this.artifacts?.removePrefix(prefix);
           await this.store.releases.markArtifactsRemoved(release.id, now);
           removed++;
           this.log(`[releases] files written after the cleanup of release ${release.id} (${app.slug}) were removed`);
         }
-        if (!(await this.bytesUnder(release))) await this.store.releases.markArtifactsVerified(release.id, now);
+        if (!(await this.objectsUnder(release))) await this.store.releases.markArtifactsVerified(release.id, now);
       } catch (err) {
         failed++;
         this.log(`[releases] checking the removed files of release ${release.id} (${app.slug}) failed: ${String(err)}`);
@@ -149,10 +155,9 @@ export class ReleasePruner {
     return { pruned: pruned.length, removed, failed };
   }
 
-  private async bytesUnder(release: ReleaseRecord): Promise<number> {
-    let bytes = 0;
-    if (this.artifacts) for (const prefix of prefixes(release)) bytes += await this.artifacts.prefixBytes(prefix);
-    return bytes;
+  private async objectsUnder(release: ReleaseRecord): Promise<boolean> {
+    if (this.artifacts) for (const prefix of prefixes(release)) if (await this.artifacts.hasObjects(prefix)) return true;
+    return false;
   }
 
   /** `pruneApp` in the background: never fails or delays the caller. */

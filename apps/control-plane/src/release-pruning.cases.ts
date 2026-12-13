@@ -24,6 +24,10 @@ export class FakeArtifacts implements ReleaseArtifacts {
     for (const [key, size] of this.objects) if (key.startsWith(prefix)) bytes += size;
     return bytes;
   }
+
+  async hasObjects(prefix: string): Promise<boolean> {
+    return [...this.objects.keys()].some((key) => key.startsWith(prefix));
+  }
 }
 
 const files = (n: number) => ({ "index.html": new Uint8Array(n).fill(65) });
@@ -158,6 +162,28 @@ export function releasePruningCases(label: string, open: () => ControlPlaneStore
     artifacts.put(release, 60);
     await pruner.pruneAll();
     expect(await artifacts.prefixBytes(`apps/${app.id}/`)).toBe(60);
+  });
+
+  test("an empty file written under a release whose files were removed is removed too before it's verified", async () => {
+    const { store, artifacts, pruner, owner, app } = await setup();
+    const release = await store.releases.create(app, owner, files(60), { actorType: "human", uploading: true });
+    artifacts.put(release, 60);
+    await store.releases.markUploadSettled(release.id, false);
+    await store.releases.discard(release);
+    expect(await pruner.pruneApp(app.id)).toMatchObject({ removed: 1 });
+    // A late zero-byte object (an empty file of the aborted upload) lands after the removal.
+    artifacts.put(release, 0);
+    await store.db.run(
+      "UPDATE releases SET created_at = ? WHERE id = ?",
+      new Date(Date.now() - 2 * 3600_000).toISOString(),
+      release.id,
+    );
+    expect(await pruner.pruneApp(app.id)).toEqual({ pruned: 0, removed: 1, failed: 0 });
+    expect([...artifacts.objects.keys()].filter((k) => k.includes(release.id))).toEqual([]);
+    const row = (await store.releases.get(app.id, release.id))!;
+    expect(Number(row.artifacts_removed_at)).toBeGreaterThan(0);
+    expect(Number(row.artifacts_verified_at)).toBeGreaterThan(0);
+    expect(await store.quotas.storageBytes(store.db, owner.id)).toBe(0);
   });
 
   test("the hourly pass finds an expired unpublished upload on an app with few releases", async () => {

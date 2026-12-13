@@ -84,6 +84,38 @@ function hangingBucket() {
   return { objects, client };
 }
 
+/**
+ * A bucket in memory whose credential lookup hangs until `resolve()`: like the AWS SDK, which resolves credentials
+ * before it looks at the request's abort signal, it doesn't stop waiting when the signal fires. Once resolved, the
+ * upload goes through (a late write).
+ */
+function credentialHangingBucket() {
+  const objects = new Map<string, number>();
+  let resolve!: () => void;
+  const credentials = new Promise<void>((r) => (resolve = r));
+  let puts = 0;
+  const client = {
+    async send(command: unknown): Promise<unknown> {
+      if (command instanceof PutObjectCommand) {
+        puts++;
+        await credentials;
+        objects.set(command.input.Key!, (command.input.Body as Uint8Array).byteLength);
+        return {};
+      }
+      if (command instanceof ListObjectsV2Command) {
+        const prefix = command.input.Prefix ?? "";
+        return { Contents: [...objects].filter(([k]) => k.startsWith(prefix)).map(([Key, Size]) => ({ Key, Size })) };
+      }
+      if (command instanceof DeleteObjectsCommand) {
+        for (const o of command.input.Delete?.Objects ?? []) objects.delete(o.Key!);
+        return {};
+      }
+      throw new Error("unexpected S3 command");
+    },
+  };
+  return { objects, client, resolve: () => resolve(), puts: () => puts };
+}
+
 let dir: string;
 let store: ControlPlaneStore;
 const saved: Record<string, string | undefined> = {};
@@ -231,5 +263,45 @@ describe("an upload that doesn't finish", () => {
     );
     expect(Number(row?.artifacts_removed_at)).toBeGreaterThan(0);
     expect(Number(row?.artifacts_verified_at)).toBeGreaterThan(0);
+  });
+
+  test("is cut off at its deadline even while the client is still looking up credentials", async () => {
+    const owner = await store.users.upsert("credential-hang@acme.com");
+    const { app } = await store.apps.createOrGet(owner, "credential-hang");
+    const bucket = credentialHangingBucket();
+    const pipeline = createDeployPipeline(store, new IapSseHub(store.db), undefined, undefined, {
+      client: bucket.client as unknown as Pick<S3Client, "send">,
+      name: "test-bucket",
+      uploadDeadlineMs: 50,
+    });
+    const deploy = pipeline.publish(app, owner, "human", {
+      "index.html": text("<h1>one</h1>"),
+      "two.html": text("<h1>two</h1>"),
+    });
+    expect(await within(deploy, 2_000)).toBe("done");
+    expect(await deploy.then(() => null, (e: { code?: string }) => e.code)).toBe("upload_timed_out");
+    const [release] = await store.db.all<{ id: string; upload: string; pruned_at: number | string }>(
+      "SELECT id, upload, pruned_at FROM releases WHERE app_id = ?",
+      app.id,
+    );
+    expect(release!.upload).toBe("failed");
+    expect(Number(release!.pruned_at)).toBeGreaterThan(0);
+    // No later file is started after the deadline.
+    expect(bucket.puts()).toBe(1);
+    await pipeline.pruner.pruneApp(app.id);
+
+    // The credentials arrive after all and the first PUT completes: harmless, a later pass removes it.
+    bucket.resolve();
+    await Bun.sleep(10);
+    expect(bucket.objects.size).toBe(1);
+    expect(bucket.puts()).toBe(1);
+    expect((await store.apps.getById(app.id))!.active_release_id).not.toBe(release!.id);
+    await store.db.run(
+      "UPDATE releases SET created_at = ? WHERE id = ?",
+      new Date(Date.now() - 2 * 3600_000).toISOString(),
+      release!.id,
+    );
+    await pipeline.pruner.pruneAll();
+    expect(bucket.objects.size).toBe(0);
   });
 });

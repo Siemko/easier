@@ -149,6 +149,14 @@ export interface DeployPipeline {
   readonly pruner: ReleasePruner;
 }
 
+/** Rejects with the signal's reason once it's aborted. */
+function rejectOnAbort(signal: AbortSignal): Promise<never> {
+  return new Promise((_, reject) => {
+    if (signal.aborted) reject(signal.reason);
+    else signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+  });
+}
+
 /** Comma-separated owner emails; `*` is everyone, empty or unset is nobody. */
 function ownerAllowlist(raw: string | undefined): (app: AppRecord) => boolean {
   const allowed = new Set(
@@ -190,16 +198,23 @@ export function createDeployPipeline(
     const deadline = AbortSignal.timeout(uploadDeadlineMs);
     for (const [path, bytes] of Object.entries(files)) {
       const request = AbortSignal.timeout(Math.min(UPLOAD_REQUEST_TIMEOUT_MS, uploadDeadlineMs));
+      const signal = AbortSignal.any([deadline, request]);
       try {
-        await s3.send(
+        signal.throwIfAborted();
+        const put = s3.send(
           new PutObjectCommand({
             Bucket: s3Bucket,
             Key: `apps/${appId}/${prefix}/${release.id}/${path}`,
             Body: bytes,
             ContentType: mimeFor(path),
           }),
-          { abortSignal: AbortSignal.any([deadline, request]) as never },
+          { abortSignal: signal as never },
         );
+        // The SDK looks at the signal only once it has credentials, so the wait is bounded here, credential lookup
+        // included. A PUT that still completes after this lands as a late write, which the pruner's second look
+        // removes (release-pruning.ts).
+        put.catch(() => {});
+        await Promise.race([put, rejectOnAbort(signal)]);
       } catch (err) {
         if (!deadline.aborted && !request.aborted) throw err;
         throw new DomainError(
