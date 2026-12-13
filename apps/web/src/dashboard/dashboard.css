@@ -1877,6 +1877,19 @@ div.ui-dialog-body.ui-dialog-desc {
   }
 }
 
+/* A PR's preview: which app it belongs to (it follows that app's sharing). */
+.preview-of {
+  justify-self: start;
+}
+
+.preview-of-link {
+  text-decoration: none;
+}
+
+.preview-of-link:hover {
+  color: var(--ui-text);
+}
+
 /* ── App page ─────────────────────────────────────────── */
 
 .app-head-meta {

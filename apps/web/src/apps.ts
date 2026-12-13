@@ -19,6 +19,8 @@ export interface AppSummary {
   readonly container_state?: ContainerRuntimeState["state"] | "";
   /** Container apps: 1 when the owner keeps the app awake (it never sleeps). */
   readonly always_on?: number | boolean;
+  /** A PR's preview: the app it previews, whose sharing it follows (changing its own is refused). Null otherwise. */
+  readonly preview_of?: { readonly id: string; readonly slug: string } | null;
 }
 
 export interface ApprovalSummary {
@@ -32,6 +34,8 @@ export interface ApprovalSummary {
   readonly payload?: {
     readonly target_visibility?: Visibility;
     readonly current_visibility?: Visibility;
+    /** An access request made on a PR's preview, filed against the app it previews (approving opens both). */
+    readonly via_preview?: { readonly id: string; readonly slug: string };
   };
 }
 

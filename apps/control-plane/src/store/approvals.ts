@@ -12,7 +12,15 @@ export class Approvals {
     private readonly audit: AuditLog,
   ) {}
 
-  async createAccessRequest(app: AppRecord, requester: UserRecord): Promise<ApprovalRecord> {
+  /**
+   * A request for access to a PR preview is filed against its parent: the preview follows the parent's sharing, so
+   * that is where the access can be granted (and approving it opens the preview too).
+   */
+  async createAccessRequest(requested: AppRecord, requester: UserRecord): Promise<ApprovalRecord> {
+    const parentOf = await this.apps.previewOf(requested.id);
+    const parent = parentOf ? await this.apps.getById(parentOf.id) : null;
+    const app = parent && parent.state !== "deleted" ? parent : requested;
+    const viaPreview = app === requested ? undefined : { id: requested.id, slug: requested.slug };
     const existing = await this.db.get<ApprovalRecord>(
       "SELECT * FROM approval_requests WHERE app_id = ? AND requested_by = ? AND action_kind = 'access_request' AND status = 'pending'",
       app.id,
@@ -31,7 +39,7 @@ export class Approvals {
       requested_by_email: requester.email,
       actor_type: "human",
       action_kind: "access_request",
-      payload_json: JSON.stringify({ email: requester.email, requested_role: "user" }),
+      payload_json: JSON.stringify({ email: requester.email, requested_role: "user", via_preview: viaPreview }),
       status: "pending",
       expires_at: expiresAt,
       created_at: now,
@@ -56,8 +64,10 @@ export class Approvals {
       requester.email,
       "human",
       "approval.requested",
-      `${requester.email} requested access to ${app.slug}`,
-      { approval_id: id },
+      viaPreview
+        ? `${requester.email} requested access to ${app.slug} (from its preview ${viaPreview.slug})`
+        : `${requester.email} requested access to ${app.slug}`,
+      { approval_id: id, ...(viaPreview ? { via_preview: viaPreview } : {}) },
     );
     return record;
   }

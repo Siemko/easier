@@ -52,7 +52,8 @@ export const EASIER_MCP_TOOLS: readonly McpToolSpec[] = [
   },
   {
     name: "share_app",
-    description: "Grant user/editor access or request human confirmation when widening visibility to org/public.",
+    description:
+      "Grant user/editor access or request human confirmation when widening visibility to org/public. A pull request's preview app (preview_of set) follows its parent's sharing: share the parent instead (409 preview_follows_parent).",
     requiresHumanApprovalWhen: "visibility widened to 'org' or 'public'",
   },
   {

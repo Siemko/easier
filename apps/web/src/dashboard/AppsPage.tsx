@@ -161,6 +161,13 @@ function AppRow(props: { readonly app: AppSummary; readonly scope: "mine" | "sha
           <ExternalLink size={12} aria-hidden="true" />
           <span class="ui-sr-only"> (opens in a new tab)</span>
         </a>
+        <Show when={props.app.preview_of}>
+          {(parent) => (
+            <span class="preview-of">
+              <Badge title={`A pull request's preview. It follows ${parent().slug}'s sharing.`}>Preview of {parent().slug}</Badge>
+            </span>
+          )}
+        </Show>
       </div>
       <div role="cell">
         <Show when={build()} fallback={<StatusDot tone={status().tone} label={status().label} />}>

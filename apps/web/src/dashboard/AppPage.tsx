@@ -313,6 +313,15 @@ function AppWorkspace(props: { readonly app: AppSummary }) {
               <ExternalLink size={13} aria-hidden="true" />
               <span class="ui-sr-only"> (opens in a new tab)</span>
             </a>
+            <Show when={props.app.preview_of}>
+              {(parent) => (
+                <Show when={store.appById(parent().id)} fallback={<Badge>Preview of {parent().slug}</Badge>}>
+                  <A href={`/apps/${parent().id}`} class="ui-badge ui-badge-muted preview-of-link">
+                    Preview of {parent().slug}
+                  </A>
+                </Show>
+              )}
+            </Show>
           </span>
         }
         actions={

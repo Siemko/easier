@@ -356,7 +356,10 @@ export function describeApproval(apr: ApprovalSummary): string {
     const target = apr.payload?.target_visibility ?? "org";
     return `widen ${apr.app_slug} to ${target === "public" ? "anyone with the link" : "your organization"}`;
   }
-  return `${apr.requested_by_email} access to ${apr.app_slug}`;
+  const preview = apr.payload?.via_preview;
+  return preview
+    ? `${apr.requested_by_email} access to ${apr.app_slug} (asked from its preview ${preview.slug})`
+    : `${apr.requested_by_email} access to ${apr.app_slug}`;
 }
 
 export const StoreContext = createContext<DashboardStore>();

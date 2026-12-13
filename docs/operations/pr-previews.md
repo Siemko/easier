@@ -39,9 +39,15 @@ A preview follows its parent's sharing. Share the parent app, not the preview.
 - **Audit and IAPs.** Each preview whose grants or visibility change this way gets an `app.share.updated` audit
   event (grants: who was removed and who was added or changed) and one ACL event for the IAPs, committed with the
   change. A copy that changes nothing records and sends nothing.
-- **Grants on a preview.** Sharing can still be edited on a preview directly, but only until the next sync (a
-  deploy, a reopen, or a change of the parent's grants). To give a reviewer only a preview, add them to the parent,
-  or accept that the access is temporary.
+- **Changing a preview's own sharing is refused** ([#24](https://github.com/Siemko/easier/issues/24)): every sync
+  would undo it, so `PUT /v1/apps/<preview>/shares` answers `409 {"error":"preview_follows_parent","parent":{"id",
+  "slug"},"message"}` for people and agents alike (before an agent's approval is asked for), and so does approving
+  a change filed before this. To give a reviewer a preview, add them to the parent. App payloads (`GET /v1/apps`, an
+  app's status, its shares, deploys) carry `preview_of: {id, slug}` (null for other apps); the dashboard shows
+  "Preview of <parent>" and a read-only Share dialog pointing at the parent's.
+- **Access requests.** Someone without access who asks for it on a preview's sign-in page files the request against
+  the parent (its payload's `via_preview` names the preview; the approvals list says "asked from its preview").
+  Approving it adds them to the parent, and so to its previews.
 
 Previews made before grants were synced this way are synced once when the control plane starts (each preview once,
 audited as `system`, with an ACL event only when something changed).

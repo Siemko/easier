@@ -3,7 +3,7 @@ import type { ContainerRuntime } from "../container-runtime.ts";
 import { createDeployPipeline, type DeployPipeline } from "../deploy.ts";
 import type { LambdaRuntime } from "../lambda-runtime.ts";
 import type { IapSseHub } from "../sse.ts";
-import type { AppRecord, ControlPlaneStore, UserRecord } from "../store/index.ts";
+import type { AppRecord, ControlPlaneStore, PreviewOf, UserRecord } from "../store/index.ts";
 import type { AuthResult } from "../store/sessions.ts";
 import { secretsEqual, type TokenKind } from "../store/tokens.ts";
 import { clearSessionCookie, jsonResponse, readSessionCookie, sessionCookie } from "./respond.ts";
@@ -69,7 +69,11 @@ export type AuthFailure = { readonly error: "unauthorized" | "token_expired"; re
 export type AppRouter = Router<Session>;
 
 /** An app as the API shows it: its URL, and everything but the serving token (the IAP's business). */
-export type AppView<T extends AppRecord = AppRecord> = Omit<T, "container_token"> & { readonly url: string };
+export type AppView<T extends AppRecord = AppRecord> = Omit<T, "container_token" | "preview_of"> & {
+  readonly url: string;
+  /** The app this one is a PR preview of (it follows that app's sharing); null for other apps. */
+  readonly preview_of: PreviewOf | null;
+};
 
 export type AppPayload = AppView & { readonly grants: readonly AclGrant[] };
 
@@ -99,8 +103,8 @@ export interface AppContext {
   issueCallbackRedirect(appHostname: string, code: string, returnTo: string, cpToken?: string): Response;
   /** Resolves an app by id or slug and checks the session's access; returns an error Response otherwise. */
   loadApp(appKey: string, session: Session, need: "view" | "edit"): Promise<AppRecord | Response>;
-  /** Every app the API returns goes through this. */
-  appView<T extends AppRecord>(app: T): AppView<T>;
+  /** Every app the API returns goes through this (`preview_of` is looked up unless `app` carries it). */
+  appView<T extends AppRecord>(app: T & { readonly preview_of?: PreviewOf | null }): Promise<AppView<T>>;
   appPayload(app: AppRecord): Promise<AppPayload>;
   /** Bearer token first, then the session cookie. `null`: no credentials; a failure says why they were rejected. */
   authenticate(req: Request): Promise<{ readonly session: Session } | { readonly failure: AuthFailure } | null>;
@@ -213,11 +217,20 @@ export function createAppContext(
       return allowed ? app : jsonResponse({ error: "forbidden" }, 403);
     },
 
-    appView: <T extends AppRecord>({ container_token: _, ...app }: T): AppView<T> =>
-      ({ ...app, url: appUrl(app.hostname) }) as AppView<T>,
+    appView: async <T extends AppRecord>({
+      container_token: _,
+      preview_of,
+      ...app
+    }: T & { readonly preview_of?: PreviewOf | null }): Promise<AppView<T>> =>
+      ({
+        ...app,
+        url: appUrl(app.hostname),
+        preview_of: preview_of !== undefined ? preview_of : await store.apps.previewOf(app.id),
+      }) as AppView<T>,
     appPayload: async ({ container_token: _, ...app }) => ({
       ...app,
       url: appUrl(app.hostname),
+      preview_of: await store.apps.previewOf(app.id),
       grants: await store.apps.grants(app.id),
     }),
 

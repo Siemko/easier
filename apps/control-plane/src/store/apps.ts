@@ -15,7 +15,18 @@ import {
   type UserRecord,
 } from "./records.ts";
 
-export type AppWithRole = AppRecord & { readonly role: AppRole; readonly grants: readonly AclGrant[] };
+/** The app a PR preview belongs to: the preview follows its sharing. */
+export interface PreviewOf {
+  readonly id: string;
+  readonly slug: string;
+}
+
+export type AppWithRole = AppRecord & {
+  readonly role: AppRole;
+  readonly grants: readonly AclGrant[];
+  /** Null unless the app is a PR preview. */
+  readonly preview_of: PreviewOf | null;
+};
 
 export type AppGrantRow = AclGrant & { readonly app_id: string };
 
@@ -483,13 +494,43 @@ export class Apps {
       ...visibleParams,
     );
     const grantsByApp = groupGrantsByApp(grantRows);
+    const previewRows = await this.db.all<{ preview_app_id: string; id: string; slug: string }>(
+      `SELECT p.preview_app_id, parent.id, parent.slug FROM pr_previews p JOIN apps parent ON parent.id = p.parent_app_id
+       WHERE p.preview_app_id IN (${visibleApps})`,
+      ...visibleParams,
+    );
+    const parentOf = new Map(previewRows.map((r) => [r.preview_app_id, { id: r.id, slug: r.slug }]));
     const result: AppWithRole[] = [];
     for (const app of apps) {
       const grants = grantsByApp.get(app.id) ?? [];
       const role = roleFromGrants(app, user, grants);
-      if (role) result.push({ ...app, role, grants });
+      if (role) result.push({ ...app, role, grants, preview_of: parentOf.get(app.id) ?? null });
     }
     return result;
+  }
+
+  /**
+   * Refuses a sharing change on a PR preview (`409 preview_follows_parent`, with the parent's id and slug): its sharing
+   * is its parent's, copied again at every deploy, so a change made here would be lost then.
+   */
+  async assertNotPreview(app: AppRecord, q: DbQueries = this.db): Promise<void> {
+    const parent = await this.previewOf(app.id, q);
+    if (!parent) return;
+    throw new DomainError(
+      "preview_follows_parent",
+      409,
+      `'${app.slug}' is a preview of '${parent.slug}' and follows its sharing, so changes here would be undone at its next deploy. Change the sharing of '${parent.slug}' instead.`,
+      { parent },
+    );
+  }
+
+  /** The app `appId` is a PR preview of (`pr_previews`), or null. */
+  async previewOf(appId: string, q: DbQueries = this.db): Promise<PreviewOf | null> {
+    return q.get<PreviewOf>(
+      `SELECT parent.id, parent.slug FROM pr_previews p JOIN apps parent ON parent.id = p.parent_app_id
+       WHERE p.preview_app_id = ?`,
+      appId,
+    );
   }
 
   async grants(appId: string, q: DbQueries = this.db): Promise<readonly AclGrant[]> {
@@ -551,6 +592,7 @@ export class Apps {
     // public apps, and the app's PR previews (which mirror it) follow the change, never racing a preview copying the
     // parent's sharing (`copyAclToPreview`).
     const app = await this.lockSharing(q, appId, actor);
+    await this.assertNotPreview(app, q);
     if (actorType === "agent") {
       // Agents widen only through a human's approval: the caller decided none was needed from the app as it was then.
       const rank: Record<Visibility, number> = { restricted: 0, org: 1, public: 2 };

@@ -132,17 +132,22 @@ export function previewGrantCases(label: string, backend: () => PreviewGrantsBac
     const parent = (await store.apps.createOrGet(user, unique("copy"))).app;
     await store.apps.updateSharing(parent.id, user, { upsertGrant: { email: carol, role: "user" } });
     const preview = await openPreview(store, user, parent);
-    // Grants the parent doesn't have (left by a copy before this fix, or added on the preview directly), and a role
-    // the parent has changed since.
-    await store.db.run(
-      `INSERT INTO app_acl_grants (app_id, principal_type, principal_id, role, granted_by, created_at)
-       VALUES (?, 'invite_email', ?, 'editor', ?, ?)`,
-      preview.app.id,
-      bob,
-      user.id,
-      new Date().toISOString(),
-    );
-    await store.apps.updateSharing(preview.app.id, user, { upsertGrant: { email: dave, role: "user" } });
+    // Grants the parent doesn't have (left by a copy before this fix, or added on the preview directly before that was
+    // refused), and a role the parent has changed since.
+    for (const [who, role] of [
+      [bob, "editor"],
+      [dave, "user"],
+    ] as const) {
+      await store.db.run(
+        `INSERT INTO app_acl_grants (app_id, principal_type, principal_id, role, granted_by, created_at)
+         VALUES (?, 'invite_email', ?, ?, ?, ?)`,
+        preview.app.id,
+        who,
+        role,
+        user.id,
+        new Date().toISOString(),
+      );
+    }
     await store.db.run("UPDATE app_acl_grants SET role = 'editor' WHERE app_id = ? AND principal_id = ?", parent.id, carol);
     expect(await grantsOf(store, preview.app.id)).toEqual(
       [`${bob}:editor`, `${carol}:user`, `${dave}:user`, `${user.email}:owner`].sort(),
@@ -586,5 +591,63 @@ export function previewGrantCases(label: string, backend: () => PreviewGrantsBac
     expect([after.visibility, after.acl_epoch]).toEqual([before.visibility, before.acl_epoch]);
     expect(await grantsOf(store, preview.app.id)).toEqual(grants);
     expect((await store.audit.listAppLogs(preview.app.id, 200)).length).toBe(audits);
+  });
+
+  test("a preview's sharing can't be changed on its own (issue #24): 409 with its parent, nothing written", async () => {
+    const [store] = backend().stores;
+    const user = await owner(store);
+    const parent = (await store.apps.createOrGet(user, unique("follows"))).app;
+    const preview = await openPreview(store, user, parent);
+    const before = (await store.apps.getById(preview.app.id))!;
+    const events = await aclEventCount(store, preview.app.id);
+    for (const patch of [
+      { upsertGrant: { email: email("x"), role: "user" as const } },
+      { removeEmail: user.email },
+      { visibility: "org" as const },
+      { visibility: "restricted" as const },
+    ]) {
+      for (const actorType of ["human", "agent"] as const) {
+        await expect(store.apps.updateSharing(preview.app.id, user, patch, actorType)).rejects.toMatchObject({
+          code: "preview_follows_parent",
+          status: 409,
+          details: { parent: { id: parent.id, slug: parent.slug } },
+        });
+      }
+    }
+    const after = (await store.apps.getById(preview.app.id))!;
+    expect([after.visibility, after.acl_epoch]).toEqual([before.visibility, before.acl_epoch]);
+    expect(await aclEventCount(store, preview.app.id)).toBe(events);
+    // The parent's own sharing still changes, and its preview follows.
+    await store.apps.updateSharing(parent.id, user, { upsertGrant: { email: email("y"), role: "user" } });
+    expect((await grantsOf(store, preview.app.id)).length).toBe(2);
+  });
+
+  test("preview_of: set on a preview (listed or looked up), null on other apps", async () => {
+    const [store] = backend().stores;
+    const user = await owner(store);
+    const parent = (await store.apps.createOrGet(user, unique("parent-of"))).app;
+    const preview = await openPreview(store, user, parent);
+    expect(await store.apps.previewOf(preview.app.id)).toEqual({ id: parent.id, slug: parent.slug });
+    expect(await store.apps.previewOf(parent.id)).toBeNull();
+    const listed = new Map((await store.apps.listForUser(user)).map((a) => [a.id, a.preview_of]));
+    expect(listed.get(preview.app.id)).toEqual({ id: parent.id, slug: parent.slug });
+    expect(listed.get(parent.id)).toBeNull();
+  });
+
+  test("an access request on a preview is filed against its parent; approving it opens both", async () => {
+    const [store] = backend().stores;
+    const user = await owner(store);
+    const parent = (await store.apps.createOrGet(user, unique("knock"))).app;
+    const preview = await openPreview(store, user, parent);
+    const visitor = await store.users.upsert(email("visitor"));
+    const request = await store.approvals.createAccessRequest(preview.app, visitor);
+    expect([request.app_id, request.app_slug]).toEqual([parent.id, parent.slug]);
+    expect(JSON.parse(request.payload_json)).toMatchObject({ via_preview: { id: preview.app.id, slug: preview.app.slug } });
+    // Asked again from the parent or the preview: the same request.
+    expect((await store.approvals.createAccessRequest(parent, visitor)).id).toBe(request.id);
+    expect((await store.approvals.createAccessRequest(preview.app, visitor)).id).toBe(request.id);
+    await store.approvals.decide(request.id, user, "approved");
+    expect(await grantsOf(store, parent.id)).toContain(`${visitor.email}:user`);
+    expect(await grantsOf(store, preview.app.id)).toContain(`${visitor.email}:user`);
   });
 }

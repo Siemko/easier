@@ -26,7 +26,7 @@ import { Sessions } from "./sessions.ts";
 import { Users } from "./users.ts";
 
 export { DomainError } from "../errors.ts";
-export type { AppWithRole } from "./apps.ts";
+export type { AppWithRole, PreviewOf } from "./apps.ts";
 export type { BuildRecord, BuildStatus, BuildSummary } from "./builds.ts";
 export type {
   CapacityLimits,
