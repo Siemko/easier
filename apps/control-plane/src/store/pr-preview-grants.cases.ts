@@ -674,9 +674,10 @@ export function previewGrantCases(label: string, backend: () => PreviewGrantsBac
     await legacyGrant(store, preview.app.id, reviewer.email, "editor", user);
 
     for (const viewer of [stranger, reviewer]) {
-      expect(await store.apps.previewOfFor(preview.app.id, viewer)).toBeNull();
+      // Still known to be a preview (its sharing can't change), without its parent.
+      expect(await store.apps.previewInfoFor(preview.app.id, viewer)).toEqual({ is_preview: true, preview_of: null });
       const listed = (await store.apps.listForUser(viewer)).find((a) => a.id === preview.app.id);
-      expect(listed?.preview_of).toBeNull();
+      expect([listed?.is_preview, listed?.preview_of]).toEqual([true, null]);
     }
     expect(await store.apps.previewOfFor(preview.app.id, user)).toEqual({ id: parent.id, slug: parent.slug });
     // Still refused for the reviewer, without naming the parent.
@@ -692,8 +693,15 @@ export function previewGrantCases(label: string, backend: () => PreviewGrantsBac
     const preview = await openPreview(store, user, parent);
     await store.apps.delete(parent.id, user);
     expect(await store.apps.previewOf(preview.app.id)).toBeNull();
-    expect((await store.apps.listForUser(user)).find((a) => a.id === preview.app.id)?.preview_of).toBeNull();
-    await store.apps.updateSharing(preview.app.id, user, { upsertGrant: { email: email("x"), role: "user" } });
+    const listed = (await store.apps.listForUser(user)).find((a) => a.id === preview.app.id);
+    expect([listed?.is_preview, listed?.preview_of]).toEqual([false, null]);
+    const x = email("x");
+    await store.apps.updateSharing(preview.app.id, user, { upsertGrant: { email: x, role: "user" } });
+    // A deploy's copy still queued when the parent was deleted keeps the preview private, and its grants.
+    await store.db.run("UPDATE apps SET visibility = 'org' WHERE id = ?", preview.app.id);
+    await store.apps.copyAclToPreview(parent.id, preview.app.id);
+    expect((await store.apps.getById(preview.app.id))!.visibility).toBe("restricted");
+    expect(await grantsOf(store, preview.app.id)).toContain(`${x}:user`);
 
     const visitor = await store.users.upsert(email("visitor"));
     const request = await store.approvals.createAccessRequest(preview.app, visitor);
@@ -732,7 +740,8 @@ export function previewGrantCases(label: string, backend: () => PreviewGrantsBac
     expect(row?.status).toBe("expired");
     expect(await grantsOf(store, preview.app.id)).not.toContain(`${visitor.email}:user`);
     const audit = (await store.audit.listAppLogs(preview.app.id)).find((e) => e.event_type === "approval.expired");
-    expect(audit?.message).toContain(`preview of ${parent.slug}`);
+    expect(audit?.message).toContain("pull request's preview");
+    expect(audit?.message).not.toContain(parent.slug);
     expect(await store.approvals.listPendingForOwner(user)).not.toContainEqual(expect.objectContaining({ id }));
   });
 }

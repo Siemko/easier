@@ -59,8 +59,8 @@ describe("sharing a PR preview (issue #24)", () => {
   test("app payloads say which app a preview belongs to", async () => {
     const { human, parent, preview } = await withPreview();
     const apps = (await human("GET", "/v1/apps")).body["apps"] as { id: string; preview_of: unknown }[];
-    expect(apps.find((a) => a.id === preview.id)?.preview_of).toEqual(parent);
-    expect(apps.find((a) => a.id === parent.id)?.preview_of).toBeNull();
+    expect(apps.find((a) => a.id === preview.id)).toMatchObject({ is_preview: true, preview_of: parent });
+    expect(apps.find((a) => a.id === parent.id)).toMatchObject({ is_preview: false, preview_of: null });
     expect((await human("GET", `/v1/apps/${preview.id}/status`)).body["app"]).toMatchObject({ preview_of: parent });
     expect((await human("GET", `/v1/apps/${preview.id}/shares`)).body["preview_of"]).toEqual(parent);
     expect((await human("GET", `/v1/apps/${parent.id}/shares`)).body["preview_of"]).toBeNull();
@@ -72,9 +72,9 @@ describe("sharing a PR preview (issue #24)", () => {
     await store.db.run("UPDATE apps SET visibility = 'public' WHERE id = ?", preview.id);
     const stranger = await login(`stranger-${++n}@elsewhere.org`, "human");
     const apps = (await stranger("GET", "/v1/apps")).body["apps"] as { id: string; preview_of: unknown }[];
-    expect(apps.find((a) => a.id === preview.id)?.preview_of).toBeNull();
+    expect(apps.find((a) => a.id === preview.id)).toMatchObject({ is_preview: true, preview_of: null });
     const status = await stranger("GET", `/v1/apps/${preview.id}/status`);
-    expect(status.body["app"]).toMatchObject({ preview_of: null });
+    expect(status.body["app"]).toMatchObject({ is_preview: true, preview_of: null });
     expect(JSON.stringify([apps, status.body])).not.toContain(parent.id);
   });
 

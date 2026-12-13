@@ -53,6 +53,8 @@ export class StalledReaderCheck {
   private inFlightProbe: Promise<string | null> | null = null;
   /** The last finished probe's result (null: it answered) and when it finished. */
   private lastProbe: { readonly failure: string | null; readonly at: number } | null = null;
+  /** Bumped when the reader recovers: a probe's result is kept only for the stall it started in. */
+  private stall = 0;
   private loggedVerdict: "broken" | "database" | null = null;
 
   constructor(private readonly options: StalledReaderCheckOptions) {
@@ -92,6 +94,7 @@ export class StalledReaderCheck {
     this.answeringSince = null;
     this.loggedVerdict = null;
     this.lastProbe = null;
+    this.stall += 1;
     return null;
   }
 
@@ -100,6 +103,7 @@ export class StalledReaderCheck {
     const last = this.lastProbe;
     if (last && this.now() - last.at < this.probeReuseMs) return last.failure;
     // A probe still running is waited on again rather than joined by another.
+    const stall = this.stall;
     this.inFlightProbe ??= this.options
       .probe()
       .then(
@@ -109,7 +113,7 @@ export class StalledReaderCheck {
       .then((failure) => {
         // Kept for later checks of this stall only: a probe finishing after the reader recovered says nothing about
         // the next one.
-        if (this.options.isStalled()) this.lastProbe = { failure, at: this.now() };
+        if (this.stall === stall && this.options.isStalled()) this.lastProbe = { failure, at: this.now() };
         return failure;
       })
       .finally(() => {

@@ -54,7 +54,8 @@ export function ShareDialog(props: {
   let emailInput: HTMLInputElement | undefined;
   // Reset on opening, and when the dialog moves to another app (a preview's note opens its parent's sharing).
   createComputed(on([() => props.open, () => props.app.id], ([open]) => open && setAccess(props.app.visibility)));
-  /** A PR's preview follows its parent's sharing: shown read-only, pointing at the parent. */
+  /** A PR's preview follows its parent's sharing: shown read-only, pointing at the parent when you can see it. */
+  const isPreview = () => !!props.app.is_preview || !!props.app.preview_of;
   const previewOf = () => props.app.preview_of ?? null;
   /** The parent, when this user can change its sharing (the list loaded it, and they manage it). */
   const parentApp = () => {
@@ -101,7 +102,7 @@ export function ShareDialog(props: {
       onOpenChange={props.onOpenChange}
       title={<>Share “{props.app.slug}”</>}
       description={
-        previewOf()
+        isPreview()
           ? "A preview of a pull request. It's shared with the same people as the app it previews."
           : "Everyone you add signs in with their work email before the app opens."
       }
@@ -115,6 +116,14 @@ export function ShareDialog(props: {
         </>
       }
     >
+      <Show when={isPreview() && !previewOf()}>
+        <Callout tone="info" title="This is a pull request's preview">
+          <p>
+            It follows the sharing of the app it previews, and every deploy copies it again, so people and access can't
+            be changed here. Ask that app's owner to share it instead.
+          </p>
+        </Callout>
+      </Show>
       <Show when={previewOf()}>
         {(parent) => (
           <Callout
@@ -146,7 +155,7 @@ export function ShareDialog(props: {
           </Callout>
         )}
       </Show>
-      <Show when={!previewOf()}>
+      <Show when={!isPreview()}>
         <form class="share-invite" onSubmit={invite} novalidate>
           <Field
             ref={(el) => (emailInput = el)}
@@ -195,7 +204,7 @@ export function ShareDialog(props: {
                 </Show>
               </span>
               <Badge tone={g.role === "owner" ? "pink" : "muted"}>{g.role[0]!.toUpperCase() + g.role.slice(1)}</Badge>
-              <Show when={g.role !== "owner" && !previewOf()} fallback={<span class="share-person-spacer" />}>
+              <Show when={g.role !== "owner" && !isPreview()} fallback={<span class="share-person-spacer" />}>
                 <IconButton
                   label={`Remove ${g.principal_id}`}
                   onClick={() => void store.revokeGrant(props.app, g.principal_id)}
@@ -209,7 +218,7 @@ export function ShareDialog(props: {
       </ul>
 
       <Show
-        when={!previewOf()}
+        when={!isPreview()}
         fallback={
           <>
             <h3 class="ui-section-label">General access</h3>

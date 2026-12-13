@@ -19,7 +19,9 @@ export interface AppSummary {
   readonly container_state?: ContainerRuntimeState["state"] | "";
   /** Container apps: 1 when the owner keeps the app awake (it never sleeps). */
   readonly always_on?: number | boolean;
-  /** A PR's preview: the app it previews, whose sharing it follows (changing its own is refused). Null otherwise. */
+  /** A PR's preview: it follows the sharing of the app it previews (changing its own is refused). */
+  readonly is_preview?: boolean;
+  /** The app it previews, when you can see that app; null otherwise. */
   readonly preview_of?: { readonly id: string; readonly slug: string } | null;
 }
 

@@ -24,6 +24,8 @@ export interface PreviewOf {
 export type AppWithRole = AppRecord & {
   readonly role: AppRole;
   readonly grants: readonly AclGrant[];
+  /** Whether the app is a PR preview following a live parent (its sharing can't be changed on its own). */
+  readonly is_preview: boolean;
   /** The app this PR preview follows, when the user can see it (`previewOfFor`); else null. */
   readonly preview_of: PreviewOf | null;
 };
@@ -500,7 +502,7 @@ export class Apps {
       ...visibleParams,
     );
     const parentOf = new Map(previewRows.map((r) => [r.preview_app_id, { id: r.id, slug: r.slug }]));
-    const result: Omit<AppWithRole, "preview_of">[] = [];
+    const result: Omit<AppWithRole, "preview_of" | "is_preview">[] = [];
     for (const app of apps) {
       const grants = grantsByApp.get(app.id) ?? [];
       const role = roleFromGrants(app, user, grants);
@@ -510,7 +512,7 @@ export class Apps {
     const listed = new Set(result.map((a) => a.id));
     return result.map((app) => {
       const parent = parentOf.get(app.id);
-      return { ...app, preview_of: parent && listed.has(parent.id) ? parent : null };
+      return { ...app, is_preview: !!parent, preview_of: parent && listed.has(parent.id) ? parent : null };
     });
   }
 
@@ -550,10 +552,20 @@ export class Apps {
     );
   }
 
-  /** `previewOf`, for `viewer`: null unless they can see the parent (never names an app they can't open). */
+  /** `previewOf`, for `viewer`: null unless they can see the parent (never identifies an app they can't open). */
   async previewOfFor(appId: string, viewer: UserRecord, q: DbQueries = this.db): Promise<PreviewOf | null> {
+    return (await this.previewInfoFor(appId, viewer, q)).preview_of;
+  }
+
+  /** Whether `appId` is a preview (said to anyone), and its parent when `viewer` can see it. */
+  async previewInfoFor(
+    appId: string,
+    viewer: UserRecord,
+    q: DbQueries = this.db,
+  ): Promise<{ readonly is_preview: boolean; readonly preview_of: PreviewOf | null }> {
     const parent = await this.previewOf(appId, q);
-    return parent && (await this.canSee(parent, viewer, q)) ? parent : null;
+    if (!parent) return { is_preview: false, preview_of: null };
+    return { is_preview: true, preview_of: (await this.canSee(parent, viewer, q)) ? parent : null };
   }
 
   private async canSee(ref: PreviewOf, user: UserRecord, q: DbQueries): Promise<boolean> {
@@ -973,7 +985,10 @@ export class Apps {
     // A deleted preview keeps the ACL it had (a restore copies again once it's live).
     if (!preview || preview.state === "deleted") return false;
     const visibility = src.state === "deleted" ? "restricted" : src.visibility;
-    const synced = await this.syncGrantsFromParent(q, src, previewAppId);
+    // A deleted parent's preview follows nothing (`previewOf`) and may have been shared on its own since: a copy
+    // still queued then only keeps it private.
+    const synced =
+      src.state === "deleted" ? { removed: [], upserted: [] } : await this.syncGrantsFromParent(q, src, previewAppId);
     const grantsChanged = synced.removed.length > 0 || synced.upserted.length > 0;
     const visibilityChanged = visibility !== preview.visibility;
     if (!visibilityChanged && !grantsChanged) return false;

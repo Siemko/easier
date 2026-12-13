@@ -161,12 +161,17 @@ function AppRow(props: { readonly app: AppSummary; readonly scope: "mine" | "sha
           <ExternalLink size={12} aria-hidden="true" />
           <span class="ui-sr-only"> (opens in a new tab)</span>
         </a>
-        <Show when={props.app.preview_of}>
-          {(parent) => (
-            <span class="preview-of">
-              <Badge title={`A pull request's preview. It follows ${parent().slug}'s sharing.`}>Preview of {parent().slug}</Badge>
-            </span>
-          )}
+        <Show when={props.app.is_preview || props.app.preview_of}>
+          <span class="preview-of">
+            <Show
+              when={props.app.preview_of}
+              fallback={<Badge title="A pull request's preview. It follows the sharing of the app it previews.">Preview</Badge>}
+            >
+              {(parent) => (
+                <Badge title={`A pull request's preview. It follows ${parent().slug}'s sharing.`}>Preview of {parent().slug}</Badge>
+              )}
+            </Show>
+          </span>
         </Show>
       </div>
       <div role="cell">

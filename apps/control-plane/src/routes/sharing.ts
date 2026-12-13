@@ -15,7 +15,7 @@ export function registerSharingRoutes(router: AppRouter, ctx: AppContext): void 
       visibility: app.visibility,
       org_domain: app.org_domain,
       acl_epoch: app.acl_epoch,
-      preview_of: await store.apps.previewOfFor(app.id, session.user),
+      ...(await store.apps.previewInfoFor(app.id, session.user)),
       grants: await store.apps.grants(app.id),
     });
   });

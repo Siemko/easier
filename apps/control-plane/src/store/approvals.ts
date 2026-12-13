@@ -179,8 +179,9 @@ export class Approvals {
           decider.email,
           "human",
           "approval.expired",
+          // Not naming the parent: the preview's log is read by its editors, who may not see it.
           `Approval of ${req.action_kind} (${approvalId}) refused: ${
-            parent ? `the app is a preview of ${parent.slug} and follows its sharing` : "the app was deleted"
+            parent ? "the app is a pull request's preview and follows its parent's sharing" : "the app was deleted"
           }`,
           { approval_id: approvalId, action_kind: req.action_kind },
           tx,

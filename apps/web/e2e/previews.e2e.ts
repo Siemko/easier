@@ -5,9 +5,11 @@ import { type AppRef, createStaticApp, expect, expectAccessible, test } from "./
  * The dev control plane has no GitHub, so `preview` is an ordinary app shown as a PR's preview of `parent`: its list
  * entry and status carry `preview_of`, as the control plane sends them for real previews (issue #24).
  */
-async function asPreviewOf(page: Page, preview: AppRef, parent: AppRef) {
+async function asPreviewOf(page: Page, preview: AppRef, parent: AppRef | null) {
   const patch = (a: Record<string, unknown>) =>
-    a["id"] === preview.id ? { ...a, preview_of: { id: parent.id, slug: parent.slug } } : a;
+    a["id"] === preview.id
+      ? { ...a, is_preview: true, preview_of: parent ? { id: parent.id, slug: parent.slug } : null }
+      : a;
   await page.route("**/v1/apps", async (route) => {
     if (route.request().method() !== "GET") return route.fallback();
     const response = await route.fetch();
@@ -61,4 +63,20 @@ test("a preview says whose preview it is, and its Share dialog sends people to t
   await expect(parentDialog).toBeHidden();
   await expect(shareButton).toBeFocused();
   expect(shareCalls).toEqual([]);
+});
+
+test("a preview whose parent you can't see is read-only too, without naming it", async ({ page }) => {
+  const preview = await createStaticApp(page, "pr-4-hidden");
+  await asPreviewOf(page, preview, null);
+  await page.goto("/apps");
+  await expect(page.getByRole("row", { name: new RegExp(preview.slug) }).getByText("Preview", { exact: true })).toBeVisible();
+
+  await page.goto(`/apps/${preview.id}`);
+  await page.getByRole("button", { name: "Share" }).click();
+  const dialog = page.getByRole("dialog", { name: `Share “${preview.slug}”` });
+  await expect(dialog.getByText("This is a pull request's preview")).toBeVisible();
+  await expect(dialog.getByLabel("Add people by email")).toHaveCount(0);
+  await expect(dialog.getByRole("radio")).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: /^Share / })).toHaveCount(0);
+  await expectAccessible(page);
 });

@@ -175,6 +175,20 @@ describe("StalledReaderCheck", () => {
     expect(state.probes).toBe(2);
   });
 
+  test("a probe from an earlier stall finishing during the next one isn't kept for it", async () => {
+    const gate = deferred();
+    const { state, check } = harness(() => gate.promise, 5_000);
+    state.stalled = true;
+    await check.brokenFor(); // stall A's probe, still running
+    state.stalled = false;
+    await check.brokenFor(); // A is over
+    state.stalled = true; // B starts; A's probe finishes during it
+    gate.resolve();
+    await Bun.sleep(0);
+    await check.brokenFor();
+    expect(state.probes).toBe(2);
+  });
+
   test("a reader that recovers while the probe runs is healthy", async () => {
     const state = { stalled: true };
     const check = new StalledReaderCheck({
