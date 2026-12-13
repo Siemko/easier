@@ -337,3 +337,108 @@ func TestSnapshotHonoursNewerTombstone(t *testing.T) {
 		t.Fatal("a live route keeps no tombstone")
 	}
 }
+
+// ACL events delivered out of order: the epoch decides, never arrival order. A grant published before its revocation
+// but delivered after it must not restore access.
+func TestStaleACLUpsertIsDropped(t *testing.T) {
+	acl := func(epoch int, visibility string, grantees ...string) string {
+		grants := ""
+		for i, g := range grantees {
+			if i > 0 {
+				grants += ","
+			}
+			grants += fmt.Sprintf(`{"principal_type":"invite_email","principal_id":%q,"role":"user"}`, g)
+		}
+		epochField := ""
+		if epoch > 0 {
+			epochField = fmt.Sprintf(`,"acl_epoch":%d`, epoch)
+		}
+		return fmt.Sprintf(`{"type":"acl.upsert","acl":{"app_id":"app_1","visibility":%q%s,"grants":[%s]}}`, visibility, epochField, grants)
+	}
+	role := func(s *Store, email string) string { return s.EvaluateRole("app_1", "", email, "") }
+	snapshot := func(epoch int, grantees string) string {
+		return fmt.Sprintf(`{"env_id":"e","routes":[{"app_id":"app_1","slug":"one","hostname":"one.easierapps.online","state":"active"}],
+			"acls":[{"app_id":"app_1","visibility":"restricted","acl_epoch":%d,"grants":[%s]}],"revoked_users":{}}`, epoch, grantees)
+	}
+	bob := `{"principal_type":"invite_email","principal_id":"bob@acme.com","role":"user"}`
+
+	t.Run("a delayed grant doesn't overwrite a newer revocation", func(t *testing.T) {
+		s := NewStore()
+		mustApply(t, s, "snapshot", snapshot(1, ""))
+		mustApply(t, s, "acl.upsert", acl(3, "restricted"))                 // bob revoked (epoch 3)
+		mustApply(t, s, "acl.upsert", acl(2, "restricted", "bob@acme.com")) // bob granted (epoch 2), delivered late
+		if got := role(s, "bob@acme.com"); got != "" {
+			t.Fatalf("a stale grant restored access: role %q", got)
+		}
+		if a, _ := s.ACLForApp("app_1"); a.ACLEpoch != 3 {
+			t.Fatalf("expected epoch 3 kept, got %d", a.ACLEpoch)
+		}
+	})
+
+	t.Run("an upsert at the held epoch is dropped (it is the ACL held)", func(t *testing.T) {
+		s := NewStore()
+		mustApply(t, s, "snapshot", snapshot(4, ""))
+		mustApply(t, s, "acl.upsert", acl(4, "public")) // the same epoch: the ACL held already
+		if got := role(s, "anyone@else.com"); got != "" {
+			t.Fatalf("an upsert at the held epoch was applied: role %q", got)
+		}
+	})
+
+	t.Run("a newer epoch applies, in order", func(t *testing.T) {
+		s := NewStore()
+		mustApply(t, s, "snapshot", snapshot(1, ""))
+		mustApply(t, s, "acl.upsert", acl(2, "restricted", "bob@acme.com"))
+		if got := role(s, "bob@acme.com"); got != "user" {
+			t.Fatalf("expected bob granted, got %q", got)
+		}
+		mustApply(t, s, "acl.upsert", acl(3, "restricted"))
+		if got := role(s, "bob@acme.com"); got != "" {
+			t.Fatalf("expected bob revoked, got %q", got)
+		}
+	})
+
+	t.Run("a snapshot replaces the ACL whatever its epoch", func(t *testing.T) {
+		s := NewStore()
+		mustApply(t, s, "snapshot", snapshot(1, ""))
+		mustApply(t, s, "acl.upsert", acl(9, "public"))
+		mustApply(t, s, "snapshot", snapshot(5, bob))
+		if got := role(s, "anyone@else.com"); got != "" {
+			t.Fatalf("the snapshot's ACL must replace the held one, got role %q", got)
+		}
+		if got := role(s, "bob@acme.com"); got != "user" {
+			t.Fatalf("expected the snapshot's grant, got %q", got)
+		}
+		// Events replayed after the snapshot (already in it) are dropped; newer ones apply.
+		mustApply(t, s, "acl.upsert", acl(4, "restricted"))
+		if got := role(s, "bob@acme.com"); got != "user" {
+			t.Fatalf("an event older than the snapshot was applied: role %q", got)
+		}
+		mustApply(t, s, "acl.upsert", acl(6, "restricted"))
+		if got := role(s, "bob@acme.com"); got != "" {
+			t.Fatalf("a newer event must apply, got %q", got)
+		}
+	})
+
+	t.Run("unversioned events (an older control plane) apply as before", func(t *testing.T) {
+		s := NewStore()
+		mustApply(t, s, "snapshot", snapshot(7, ""))
+		mustApply(t, s, "acl.upsert", acl(0, "restricted", "bob@acme.com"))
+		if got := role(s, "bob@acme.com"); got != "user" {
+			t.Fatalf("an unversioned upsert must apply, got %q", got)
+		}
+		// Held unversioned: any versioned upsert applies.
+		mustApply(t, s, "acl.upsert", acl(1, "restricted"))
+		if got := role(s, "bob@acme.com"); got != "" {
+			t.Fatalf("a versioned upsert over an unversioned ACL must apply, got %q", got)
+		}
+	})
+
+	t.Run("an app without an ACL takes any upsert", func(t *testing.T) {
+		s := NewStore()
+		mustApply(t, s, "snapshot", `{"env_id":"e","routes":[],"acls":[],"revoked_users":{}}`)
+		mustApply(t, s, "acl.upsert", acl(1, "restricted", "bob@acme.com"))
+		if got := role(s, "bob@acme.com"); got != "user" {
+			t.Fatalf("expected the first ACL applied, got %q", got)
+		}
+	})
+}

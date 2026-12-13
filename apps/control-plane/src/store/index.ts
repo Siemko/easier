@@ -155,7 +155,8 @@ export class ControlPlaneStore {
     this.environments = new Environments(db);
     this.integrations = new IntegrationRequests(db);
     this.dataplane = new DataPlane(db, this.apps, this.connectors);
-    // Previews narrowed with their parent: their ACL events commit with the change (sse.ts outbox).
+    // Sharing changes (an app's own, and its previews following it): their ACL events commit with the change (sse.ts
+    // outbox).
     this.apps.publishAclInTx = async (tx, appId) => {
       const app = await this.apps.getById(appId, tx);
       if (app) await appendOutboxEvent(tx, { type: "acl.upsert", acl: await this.dataplane.aclRecord(app, tx) }, app.env_id);

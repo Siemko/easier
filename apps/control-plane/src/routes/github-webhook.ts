@@ -2,6 +2,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { publishRouteDeleteInTx } from "../app-events.ts";
 import { buildProjectIfNeeded, cloneRepo } from "../deploy.ts";
 import { collectDirFiles } from "../files.ts";
 import { readText } from "../http/body.ts";
@@ -43,15 +44,17 @@ export type PreviewDeps = Pick<AppContext, "store" | "sse" | "containerRuntime">
   readonly deploys?: Pick<AppContext["deploys"], "pruner">;
 };
 
-function stopTask(deps: PreviewDeps, owner: UserRecord): OnPreviewDeleted {
+/** In the preview's delete transaction: its task's stop and the IAPs' route.delete commit with it. */
+function onDeleted(deps: PreviewDeps, owner: UserRecord): OnPreviewDeleted {
   return async (tx, appId) => {
     await deps.containerRuntime?.stopAppInTx(tx, appId, owner);
+    await publishRouteDeleteInTx(deps.store, deps.sse, tx, appId);
   };
 }
 
-function announceDeleted(deps: PreviewDeps, app: AppRecord): void {
+/** After a preview's delete committed (its route.delete with it): its task stops, its releases go. */
+function afterDeleted(deps: PreviewDeps, app: AppRecord): void {
   deps.containerRuntime?.kick();
-  deps.sse.broadcast({ type: "route.delete", app_id: app.id, route_version: app.route_version }, app.env_id);
   deps.deploys?.pruner.pruneLater(app.id);
 }
 
@@ -68,8 +71,8 @@ export async function recordPrEvent(
 ): Promise<RecordedPrEvent | null> {
   const owner = await deps.store.users.getById(parent.owner_user_id);
   if (!owner) return null;
-  const recorded = await deps.store.prPreviews.record(key, owner, event, stopTask(deps, owner));
-  if (recorded.deleted) announceDeleted(deps, recorded.deleted);
+  const recorded = await deps.store.prPreviews.record(key, owner, event, onDeleted(deps, owner));
+  if (recorded.deleted) afterDeleted(deps, recorded.deleted);
   return recorded;
 }
 
@@ -104,15 +107,15 @@ export async function deployPrPreview(
     failure = { error };
   }
   // Also after a failed publish: whatever it left behind of a closed PR's preview goes.
-  const retired = await deps.store.prPreviews.retireIfClosed(key, owner, stopTask(deps, owner));
+  const retired = await deps.store.prPreviews.retireIfClosed(key, owner, onDeleted(deps, owner));
   if (retired) {
-    announceDeleted(deps, retired);
+    afterDeleted(deps, retired);
     return "retired";
   }
   if (failure) {
     if (isQuotaExceeded(failure.error) && (claim.created || claim.restored)) {
-      const undone = await deps.store.prPreviews.undoClaim(key, owner, claim.app.id, generation, stopTask(deps, owner));
-      if (undone) announceDeleted(deps, undone);
+      const undone = await deps.store.prPreviews.undoClaim(key, owner, claim.app.id, generation, onDeleted(deps, owner));
+      if (undone) afterDeleted(deps, undone);
     }
     throw failure.error;
   }

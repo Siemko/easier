@@ -55,6 +55,31 @@ export function pauseBefore(store: ControlPlaneStore, match: (sql: string) => bo
   };
 }
 
+/**
+ * Tests: every statement through `store`'s transactions whose SQL matches `match` fails (e.g. the IAPs' outbox insert),
+ * so the transaction rolls back. Statements outside transactions are left alone. `restore()` puts the database back.
+ */
+export function failInTransactions(store: ControlPlaneStore, match: (sql: string) => boolean): { restore(): void } {
+  const db = store.db as unknown as { transaction: Function };
+  const original = db.transaction;
+  const fail = async (sql: string) => {
+    if (match(sql)) throw new Error(`forced failure: ${sql.trim().split("\n")[0]}`);
+  };
+  db.transaction = (fn: (tx: DbQueries) => Promise<unknown>) =>
+    (original as (f: (tx: DbQueries) => Promise<unknown>) => Promise<unknown>).call(store.db, (tx) =>
+      fn({
+        exec: async (sql) => (await fail(sql), tx.exec(sql)),
+        get: async (sql, ...params) => (await fail(sql), tx.get(sql, ...params)),
+        all: async (sql, ...params) => (await fail(sql), tx.all(sql, ...params)),
+        run: async (sql, ...params) => (await fail(sql), tx.run(sql, ...params)),
+      }),
+    );
+  return { restore: () => void (db.transaction = original) };
+}
+
+/** The IAPs' outbox insert (sse.ts). */
+export const outboxInsert = (sql: string): boolean => /^\s*INSERT INTO iap_events/.test(sql);
+
 /** "done" once `p` settled, or "waiting" if it hasn't within `ms` (it's blocked, e.g. on a lock the paused one holds). */
 export async function within(p: Promise<unknown>, ms = 300): Promise<"done" | "waiting"> {
   return Promise.race([

@@ -1,4 +1,4 @@
-import type { DbAdapter } from "../db/adapter.ts";
+import type { DbAdapter, DbQueries } from "../db/adapter.ts";
 import { DomainError } from "../errors.ts";
 import { ControlDocs, type ControlDocuments } from "./documents.ts";
 import { parseJsonOr, slugify, type ConnectorRecord } from "./records.ts";
@@ -36,8 +36,8 @@ export class Connectors {
     return rows.map(mapConnectorRow);
   }
 
-  async listForEnv(envId: string): Promise<readonly ConnectorRecord[]> {
-    const rows = await this.db.all<Record<string, unknown>>(
+  async listForEnv(envId: string, q: DbQueries = this.db): Promise<readonly ConnectorRecord[]> {
+    const rows = await q.all<Record<string, unknown>>(
       "SELECT * FROM connectors WHERE env_id = ? ORDER BY name ASC",
       envId,
     );

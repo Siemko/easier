@@ -245,3 +245,30 @@ func TestStreamedEventsInvalidateSecretsCache(t *testing.T) {
 		t.Fatalf("snapshot should invalidate app_2, got %v", m)
 	}
 }
+
+// The control plane replays events buffered while it loaded the snapshot, and an older control plane could publish an
+// ACL after a newer one: a stream's grant older than the revocation the IAP holds never restores access.
+func TestStreamedStaleACLIsDropped(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "event: snapshot\n")
+		fmt.Fprint(w, `data: {"env_id":"env_1","routes":[{"app_id":"app_1","hostname":"one.example.com","state":"active"}],"acls":[{"app_id":"app_1","visibility":"restricted","acl_epoch":3,"grants":[]}],"revoked_users":{}}`+"\n\n")
+		// Replayed: bob's grant (epoch 2) committed before the snapshot was read; its revocation (3) is in it.
+		fmt.Fprint(w, "id: 41\nevent: acl.upsert\n")
+		fmt.Fprint(w, `data: {"type":"acl.upsert","acl":{"app_id":"app_1","visibility":"restricted","acl_epoch":2,"grants":[{"principal_type":"invite_email","principal_id":"bob@acme.com","role":"user"}]}}`+"\n\n")
+		fmt.Fprint(w, "id: 42\nevent: acl.upsert\n")
+		fmt.Fprint(w, `data: {"type":"acl.upsert","acl":{"app_id":"app_1","visibility":"restricted","acl_epoch":4,"grants":[{"principal_type":"invite_email","principal_id":"carol@acme.com","role":"user"}]}}`+"\n\n")
+	}))
+	defer srv.Close()
+
+	store := state.NewStore()
+	if _, err := streamOnce(context.Background(), srv.URL, "env_1", "", store, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.EvaluateRole("app_1", "", "bob@acme.com", ""); got != "" {
+		t.Fatalf("a replayed grant older than the snapshot restored access: role %q", got)
+	}
+	if got := store.EvaluateRole("app_1", "", "carol@acme.com", ""); got != "user" {
+		t.Fatalf("a newer ACL must apply, got %q", got)
+	}
+}

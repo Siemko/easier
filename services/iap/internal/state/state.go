@@ -79,11 +79,13 @@ func withRunningSince(r RouteRecord, prev RouteRecord, hadPrev bool, stampUnknow
 }
 
 type ACLRecord struct {
-	AppID      string     `json:"app_id"`
-	Visibility string     `json:"visibility"`
-	OrgDomain  string     `json:"org_domain"`
-	ACLEpoch   int64      `json:"acl_epoch"`
-	Grants     []ACLGrant `json:"grants"`
+	AppID      string `json:"app_id"`
+	Visibility string `json:"visibility"`
+	OrgDomain  string `json:"org_domain"`
+	// ACLEpoch is bumped by the control plane with every change of the app's ACL (from 1; 0: unversioned). An
+	// acl.upsert at or below the epoch held is stale: dropped. Snapshots replace ACLs whatever their epoch.
+	ACLEpoch int64      `json:"acl_epoch"`
+	Grants   []ACLGrant `json:"grants"`
 }
 
 type ConnectorRecord struct {
@@ -349,6 +351,12 @@ func decodeEvent(eventType string, raw json.RawMessage) (decodedEvent, error) {
 			return decodedEvent{}, err
 		}
 		return decodedEvent{mutate: func(next *EnvState) {
+			// Versioned (an epoch from 1): an ACL at or below the epoch held is stale, built before a change already
+			// applied (e.g. a grant delayed past its revocation): dropped. Every change bumps the epoch, so an equal one
+			// is the same ACL. Unversioned (0: a control plane that doesn't send it) applies as before.
+			if prev, ok := next.ACLsByApp[payload.ACL.AppID]; ok && payload.ACL.ACLEpoch > 0 && payload.ACL.ACLEpoch <= prev.ACLEpoch {
+				return
+			}
 			next.ACLsByApp[payload.ACL.AppID] = payload.ACL
 		}}, nil
 

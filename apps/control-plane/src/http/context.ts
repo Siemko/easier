@@ -100,8 +100,6 @@ export interface AppContext {
   /** Every app the API returns goes through this. */
   appView<T extends AppRecord>(app: T): AppView<T>;
   appPayload(app: AppRecord): Promise<AppPayload>;
-  /** Pushes the app's route and ACL to its environment's IAPs. */
-  broadcastApp(app: AppRecord): Promise<void>;
   /** Bearer token first, then the session cookie. `null`: no credentials; a failure says why they were rejected. */
   authenticate(req: Request): Promise<{ readonly session: Session } | { readonly failure: AuthFailure } | null>;
   /** `authenticate`, for callers that only need the session. */
@@ -220,11 +218,6 @@ export function createAppContext(
       url: appUrl(app.hostname),
       grants: await store.apps.grants(app.id),
     }),
-
-    async broadcastApp(app) {
-      sse.broadcast({ type: "route.upsert", route: store.dataplane.routeRecord(app) }, app.env_id);
-      sse.broadcast({ type: "acl.upsert", acl: await store.dataplane.aclRecord(app) }, app.env_id);
-    },
 
     authenticate,
 

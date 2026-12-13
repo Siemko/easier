@@ -1,3 +1,4 @@
+import { publishAppChangeInTx } from "./app-events.ts";
 import type { IapSseHub } from "./sse.ts";
 import type { AppRecord, ControlPlaneStore } from "./store/index.ts";
 
@@ -83,11 +84,10 @@ export async function syncSmokeAccount(
     app = await store.apps.updateSharing(app.id, user, { visibility: "public" }, "human");
     changed = true;
   }
-  if (changed || !app.active_release_id) await broadcastApp(store, sse, app);
+  if (changed || !app.active_release_id) {
+    // Its route and ACL as they are, read and published in one transaction (with the ACL's epoch).
+    const appId = app.id;
+    await store.db.transaction((tx) => publishAppChangeInTx(store, sse, tx, appId, { acl: true, secrets: false }));
+  }
   return { enabled: true, appReady: true };
-}
-
-async function broadcastApp(store: ControlPlaneStore, sse: IapSseHub, app: AppRecord): Promise<void> {
-  await sse.broadcast({ type: "route.upsert", route: store.dataplane.routeRecord(app) }, app.env_id);
-  await sse.broadcast({ type: "acl.upsert", acl: await store.dataplane.aclRecord(app) }, app.env_id);
 }

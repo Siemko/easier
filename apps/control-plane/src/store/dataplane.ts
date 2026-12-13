@@ -66,13 +66,27 @@ export class DataPlane {
     return this.toAclRecord(app, await this.apps.grants(app.id, q));
   }
 
+  /**
+   * Everything is read in one transaction, so the snapshot is one moment of the database: an app's route, its ACL
+   * (visibility, epoch and grants) and the tombstones can't come from either side of a change committing meanwhile.
+   * On Postgres it is a read-only REPEATABLE READ transaction (one MVCC snapshot for every statement); SQLite's
+   * transaction holds the database lock, so nothing commits between its statements.
+   */
   async snapshot(envId: string): Promise<IapSnapshot & { readonly connectors: readonly ConnectorRecord[] }> {
-    // Live routes and tombstones come from ONE statement, so they are one consistent view: a delete committing
-    // meanwhile can't put an app in both (its live route at one version, its tombstone at a newer one). Tombstones are
-    // of apps deleted within TOMBSTONE_TTL_MS: a late event doesn't outlive that (events are delivered within seconds,
-    // and the outbox keeps them an hour), so older deletes needn't grow every snapshot forever.
+    return this.db.transaction(async (tx) => {
+      if (this.db.kind === "postgres") await tx.exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY");
+      return this.readSnapshot(tx, envId);
+    });
+  }
+
+  private async readSnapshot(
+    q: DbQueries,
+    envId: string,
+  ): Promise<IapSnapshot & { readonly connectors: readonly ConnectorRecord[] }> {
+    // Tombstones are of apps deleted within TOMBSTONE_TTL_MS: a late event doesn't outlive that (events are delivered
+    // within seconds, and the outbox keeps them an hour), so older deletes needn't grow every snapshot forever.
     const rows = (
-      await this.db.all<Record<string, unknown>>(
+      await q.all<Record<string, unknown>>(
         "SELECT * FROM apps WHERE env_id = ? AND (state != 'deleted' OR deleted_at > ?)",
         envId,
         Date.now() - TOMBSTONE_TTL_MS,
@@ -80,8 +94,7 @@ export class DataPlane {
     ).map(mapAppRow);
     const appRows = rows.filter((app) => app.state !== "deleted");
     const deleted = rows.filter((app) => app.state === "deleted");
-    // Grants of the apps read above, whatever happened to them since.
-    const grantRows = await this.db.all<AppGrantRow>(
+    const grantRows = await q.all<AppGrantRow>(
       `SELECT g.app_id, g.principal_type, g.principal_id, g.role FROM app_acl_grants g
        JOIN apps a ON a.id = g.app_id
        WHERE a.env_id = ?
@@ -97,7 +110,7 @@ export class DataPlane {
       acls.push(this.toAclRecord(app, grantsByApp.get(app.id) ?? []));
     }
 
-    const users = await this.db.all<{ id: string; session_ver: number | string }>(
+    const users = await q.all<{ id: string; session_ver: number | string }>(
       "SELECT id, session_ver FROM users WHERE session_ver > 1",
     );
     const revoked: Record<string, number> = {};
@@ -109,7 +122,7 @@ export class DataPlane {
       env_id: envId,
       routes,
       acls,
-      connectors: await this.connectors.listForEnv(envId),
+      connectors: await this.connectors.listForEnv(envId, q),
       revoked_users: revoked,
       deleted_routes: Object.fromEntries(deleted.map((d) => [d.id, d.route_version])),
     };

@@ -5,7 +5,7 @@ import { jsonResponse } from "../http/respond.ts";
 
 /** App sharing (with the agent approval escalation gate), access requests and approvals. */
 export function registerSharingRoutes(router: AppRouter, ctx: AppContext): void {
-  const { store, sse } = ctx;
+  const { store } = ctx;
 
   router.get("/v1/apps/:id/shares", "session", async ({ params, session }) => {
     const app = await ctx.loadApp(params["id"]!, session, "view");
@@ -69,6 +69,7 @@ export function registerSharingRoutes(router: AppRouter, ctx: AppContext): void 
       );
     }
 
+    // Its ACL event (and its previews') commits with the change (Apps.publishAclInTx).
     const updated = await store.apps.updateSharing(
       app.id,
       session.user,
@@ -79,7 +80,6 @@ export function registerSharingRoutes(router: AppRouter, ctx: AppContext): void 
       },
       session.actorType,
     );
-    sse.broadcast({ type: "acl.upsert", acl: await store.dataplane.aclRecord(updated) }, updated.env_id);
     return jsonResponse({
       status: "applied",
       app_id: updated.id,
@@ -111,15 +111,8 @@ export function registerSharingRoutes(router: AppRouter, ctx: AppContext): void 
     if (body.role !== undefined && body.role !== "user" && body.role !== "editor") {
       return jsonResponse({ error: "invalid_role" }, 400);
     }
-    const { approval, updatedApp } = await store.approvals.decide(
-      params["id"]!,
-      session.user,
-      body.decision,
-      body.role ?? "user",
-    );
-    if (updatedApp) {
-      sse.broadcast({ type: "acl.upsert", acl: await store.dataplane.aclRecord(updatedApp) }, updatedApp.env_id);
-    }
+    // An approved change's ACL event commits with the decision.
+    const { approval } = await store.approvals.decide(params["id"]!, session.user, body.decision, body.role ?? "user");
     return jsonResponse({ approval });
   });
 }

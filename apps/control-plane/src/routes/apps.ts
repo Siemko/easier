@@ -1,3 +1,4 @@
+import { publishAppChangeInTx, publishRouteDeleteInTx } from "../app-events.ts";
 import { idleWindow, sleepDecision, type ContainerSleepMode } from "../container-sleep.ts";
 import { optionalString, readJson } from "../http/body.ts";
 import type { AppContext, AppRouter } from "../http/context.ts";
@@ -72,11 +73,15 @@ export function registerAppRoutes(router: AppRouter, ctx: AppContext): void {
     const body = await readJson<{ name: string; slug: string }>(req);
     const slugInput = optionalString(body?.slug) ?? optionalString(body?.name);
     if (!slugInput) return jsonResponse({ error: "name or slug required" }, 400);
-    const { app, created } = await store.apps.createOrGet(session.user, slugInput);
+    // A new app's route and ACL events commit with it.
+    const { app, created } = await store.db.transaction(async (tx) => {
+      const result = await store.apps.createOrGet(session.user, slugInput, tx);
+      if (result.created) await publishAppChangeInTx(store, sse, tx, result.app.id, { acl: true, secrets: false });
+      return result;
+    });
     if (!created && !(await store.apps.canEdit(app, session.user))) {
       return jsonResponse({ error: "app_slug_taken_or_forbidden" }, 403);
     }
-    await ctx.broadcastApp(app);
     return jsonResponse({ app: await ctx.appPayload(app), created }, created ? 201 : 200);
   });
 
@@ -138,9 +143,14 @@ export function registerAppRoutes(router: AppRouter, ctx: AppContext): void {
     const app = await ctx.loadApp(params["id"]!, session, "edit");
     if (app instanceof Response) return app;
     const body = await readJson<{ slug: string }>(req);
-    if (typeof body?.slug !== "string" || !body.slug.trim()) return jsonResponse({ error: "slug required" }, 400);
-    const renamed = await store.apps.rename(app.id, body.slug, session.user);
-    sse.broadcast({ type: "route.upsert", route: store.dataplane.routeRecord(renamed) }, renamed.env_id);
+    const slug = body?.slug;
+    if (typeof slug !== "string" || !slug.trim()) return jsonResponse({ error: "slug required" }, 400);
+    // The new route (its old hostname gone) commits with the rename.
+    const renamed = await store.db.transaction(async (tx) => {
+      const next = await store.apps.rename(app.id, slug, session.user, tx);
+      await sse.publishInTx(tx, { type: "route.upsert", route: store.dataplane.routeRecord(next) }, next.env_id);
+      return next;
+    });
     return jsonResponse({ app: ctx.appView(renamed) });
   });
 
@@ -150,17 +160,13 @@ export function registerAppRoutes(router: AppRouter, ctx: AppContext): void {
     if (app instanceof Response) return app;
     if (app.owner_user_id !== session.user.id) return jsonResponse({ error: "only_owner_can_delete" }, 403);
     const containers = ctx.containerRuntime;
-    // The app's state and its task's stop commit together.
-    const deleted = await store.db.transaction(async (tx) => {
-      const record = await store.apps.delete(app.id, session.user, tx);
+    // The app's state, its task's stop and the IAPs' route.delete commit together.
+    await store.db.transaction(async (tx) => {
+      await store.apps.delete(app.id, session.user, tx);
       await containers?.stopAppInTx(tx, app.id, session.user);
-      return record;
+      await publishRouteDeleteInTx(store, sse, tx, app.id);
     });
     containers?.kick();
-    sse.broadcast(
-      { type: "route.delete", app_id: app.id, route_version: (deleted ?? app).route_version },
-      app.env_id,
-    );
     // A deleted app keeps no releases: its files go, and with them its storage.
     ctx.deploys.pruner.pruneLater(app.id);
     return jsonResponse({ ok: true, deleted_app_id: app.id });
@@ -178,8 +184,9 @@ export function registerAppRoutes(router: AppRouter, ctx: AppContext): void {
       // A container app needs its capacity slot back before it may run again (refused otherwise).
       const restart =
         action === "resume" && app.state === "quarantined" && (await containers?.prepareResume(app, session.user));
-      // The app's state and its task's stop (or restart) commit together, under the owner's account lock, and only from
-      // the state read above: an app deleted meanwhile (its slot maybe taken since) is never brought back.
+      // The app's state, its task's stop (or restart) and the IAPs' app.state event commit together, under the owner's
+      // account lock, and only from the state read above: an app deleted meanwhile (its slot maybe taken since) is never
+      // brought back.
       const updated = await store.db.transaction(async (tx) => {
         await store.quotas.lock(tx, app.owner_user_id);
         const next = await store.apps.setState(app.id, nextState, session.user.email, session.actorType, tx, [
@@ -187,10 +194,10 @@ export function registerAppRoutes(router: AppRouter, ctx: AppContext): void {
         ]);
         if (action === "quarantine") await containers?.stopAppInTx(tx, app.id, session.user);
         if (restart) await containers!.resumeInTx(tx, next, session.user);
+        await sse.publishInTx(tx, { type: "app.state", app_id: next.id, state: next.state }, next.env_id);
         return next;
       });
       containers?.kick();
-      sse.broadcast({ type: "app.state", app_id: updated.id, state: updated.state }, updated.env_id);
       return jsonResponse({ app: ctx.appView(updated) });
     });
   }

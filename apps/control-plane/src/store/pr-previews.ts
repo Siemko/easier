@@ -46,7 +46,7 @@ export type PreviewClaim =
   /** An app that isn't this PR's preview holds the slug: never adopted. */
   | { readonly kind: "slug_taken" };
 
-/** Runs with the app's deletion, in its transaction (stops a container app's task). */
+/** Runs with the app's deletion, in its transaction (stops a container app's task, publishes its route.delete). */
 export type OnPreviewDeleted = (tx: DbQueries, appId: string) => Promise<void>;
 
 interface PrPreviewRow {

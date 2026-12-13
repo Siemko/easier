@@ -8,6 +8,7 @@ import { openReadOnly } from "../db/read-only.ts";
 import { appDomainReadOnly, applyAppDomain, parseAppDomainArgs, type AppDomainArgs } from "../ops/app-domain.ts";
 import { createControlPlaneHandler } from "../server.ts";
 import { IapSseHub } from "../sse.ts";
+import { pauseBefore, within } from "../testing/pause.ts";
 import { appHostname, isValidAppDomain, MAX_APP_DOMAIN_LENGTH } from "./apps.ts";
 import { TOMBSTONE_TTL_MS } from "./dataplane.ts";
 import { ControlPlaneStore } from "./index.ts";
@@ -416,26 +417,23 @@ describe("moving an environment to another app domain", () => {
     const store = await sqliteTasks()(NEW);
     const alice = await store.users.upsert("alice@acme.com");
     const { app } = await store.apps.createOrGet(alice, "board");
-    // The app is deleted right after the snapshot's first read of the apps table (as another task's delete would).
-    const all = store.db.all.bind(store.db);
-    let deletedMidway = false;
-    store.db.all = (async (sql: string, ...params: unknown[]) => {
-      const rows = await all(sql, ...params);
-      if (!deletedMidway && /FROM apps\b/.test(sql)) {
-        deletedMidway = true;
-        await store.apps.delete(app.id, alice);
-      }
-      return rows;
-    }) as typeof store.db.all;
+    // The app is deleted right after the snapshot's read of the apps table (as another task's delete would). The
+    // snapshot is one transaction: the delete waits for it (SQLite; Postgres: store/iap-sync.cases.ts).
+    const pause = pauseBefore(store, (sql) => sql.includes("FROM app_acl_grants g"));
     try {
-      const snapshot = await store.dataplane.snapshot(ENV);
-      expect(deletedMidway).toBe(true);
+      const reading = store.dataplane.snapshot(ENV);
+      await pause.reached;
+      const deleting = store.apps.delete(app.id, alice);
+      expect(await within(deleting)).toBe("waiting");
+      pause.release();
+      const [snapshot] = await Promise.all([reading, deleting]);
       const live = snapshot.routes.map((r) => r.app_id);
       const dead = Object.keys(snapshot.deleted_routes ?? {});
       expect(live.filter((id) => dead.includes(id))).toEqual([]);
       expect(live).toEqual([app.id]); // as of the one read: live, at its version then
+      expect(snapshot.acls.map((a) => a.app_id)).toEqual([app.id]);
     } finally {
-      store.db.all = all;
+      pause.restore();
     }
     expect(Object.keys((await store.dataplane.snapshot(ENV)).deleted_routes ?? {})).toEqual([app.id]);
   });

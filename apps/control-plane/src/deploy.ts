@@ -5,6 +5,7 @@ import { PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { EasierManifest } from "@easier/schema";
 import { parseEnvSchema, scanTextForSecrets } from "@easier/varlock-bridge";
 import { Either, ParseResult, Schema } from "effect";
+import { publishAppChangeInTx } from "./app-events.ts";
 import { DomainError } from "./errors.ts";
 import { fileText, mimeFor, type DeployFiles } from "./files.ts";
 import type { ContainerRuntime } from "./container-runtime.ts";
@@ -310,10 +311,12 @@ export function createDeployPipeline(
         }
         // An older release still building must not go live after this one.
         if (lambdaRuntime) await lambdaRuntime.supersedeOlder(app.id, Number(release.seq_num));
-        // A container app leaving the container tier: its task stops once this commits.
-        updated = await store.releases.activate(app, release, actor, actorType, "deployed", (tx) =>
-          containerRuntime ? containerRuntime.leaveTierInTx(tx, app.id, actor) : Promise.resolve(),
-        );
+        // A container app leaving the container tier: its task stops once this commits. The IAPs' route and ACL events
+        // commit with the activation.
+        updated = await store.releases.activate(app, release, actor, actorType, "deployed", async (tx) => {
+          await containerRuntime?.leaveTierInTx(tx, app.id, actor);
+          await publishAppChangeInTx(store, sse, tx, app.id, { acl: true, secrets: false });
+        });
       } catch (err) {
         // Never leave a half-published release behind as a rollback target. One with files in the bucket is kept as
         // their cleanup record (pruned), and the pruner removes them now.
@@ -327,9 +330,7 @@ export function createDeployPipeline(
       containerRuntime?.kick();
       // Published: older releases beyond the kept ones can go (never before: a refused deploy prunes nothing).
       pruner.pruneLater(app.id);
-      sse.broadcast({ type: "route.upsert", route: store.dataplane.routeRecord(updated) }, updated.env_id);
-      sse.broadcast({ type: "acl.upsert", acl: await store.dataplane.aclRecord(updated) }, updated.env_id);
-      // Activation rewrote the runtime config from the release's env schema.
+      // Activation rewrote the runtime config from the release's env schema (after its commit): cached copies go now.
       sse.broadcast({ type: "app.secrets", app_id: updated.id }, updated.env_id);
       return { app: updated, release };
     },

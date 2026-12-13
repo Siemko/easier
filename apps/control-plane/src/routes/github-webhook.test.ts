@@ -17,7 +17,6 @@ let dir: string;
 let store: ControlPlaneStore;
 let handle: (req: Request) => Promise<Response>;
 let deps: PreviewDeps;
-const routeDeletes: string[] = [];
 let previousSecret: string | undefined;
 let alice: UserRecord;
 let parent: AppRecord;
@@ -32,10 +31,11 @@ beforeAll(async () => {
   dir = mkdtempSync(join(tmpdir(), "easier-gh-webhook-test-"));
   store = await ControlPlaneStore.open({ dbPath: ":memory:", storageDir: join(dir, "storage"), appDomain: "localhost" });
   const sse = new IapSseHub(store.db);
+  // Deletes publish their route.delete in their transaction (the outbox), never after the commit.
   const broadcast = sse.broadcast.bind(sse);
-  sse.broadcast = ((event: { type: string; app_id?: string }, envId?: string) => {
-    if (event.type === "route.delete" && event.app_id) routeDeletes.push(event.app_id);
-    return broadcast(event as never, envId as never);
+  sse.broadcast = ((event: { type: string }, envId: string) => {
+    if (event.type === "route.delete") throw new Error("route.delete must commit with the delete, not be broadcast");
+    return broadcast(event as never, envId);
   }) as typeof sse.broadcast;
   handle = createControlPlaneHandler(store, sse, { iapPort: 8080, webOrigin: "http://localhost:3000" });
   deps = { store, sse };
@@ -97,6 +97,13 @@ async function runJob(prNumber: number, generation: number) {
 const update = async (prNumber: number, action: PrAction = "synchronize") =>
   runJob(prNumber, await record(prNumber, action));
 
+/** The app ids of the route.delete events in the IAPs' outbox, in commit order. */
+const routeDeletes = async (): Promise<string[]> =>
+  (await store.db.all<{ event_json: string }>("SELECT event_json FROM iap_events ORDER BY seq"))
+    .map((r) => JSON.parse(r.event_json) as { type: string; app_id?: string })
+    .filter((e) => e.type === "route.delete")
+    .map((e) => e.app_id!);
+
 const state = async (appId: string) => (await store.apps.getById(appId))!.state;
 const previewOf = async (prNumber: number) => (await store.apps.getBySlug(`pr-${prNumber}-tool`))!;
 
@@ -124,7 +131,7 @@ describe("PR previews are associated with their parent, repository and PR", () =
 
     expect(await closeViaWebhook(20)).toEqual(["pr-20-tool"]);
     expect(await state(preview.id)).toBe("deleted");
-    expect(routeDeletes).toContain(preview.id);
+    expect(await routeDeletes()).toContain(preview.id);
     expect(await state((await previewOf(21)).id)).toBe("active");
     const audit = await store.audit.listAppLogs(preview.id);
     expect(audit.find((e) => e.event_type === "app.deleted")).toMatchObject({
@@ -215,7 +222,7 @@ describe("PR state changes when the webhook arrives; queued work runs only for t
     let previewId = "";
     let deleted: string[] = [];
     let currentAtPublish: boolean | undefined;
-    const before = routeDeletes.length;
+    const before = (await routeDeletes()).length;
     const result = await deployPrPreview(deps, parent, key(42), generation, async (app, _owner, isCurrent) => {
       previewId = app.id;
       currentAtPublish = await isCurrent();
@@ -226,7 +233,7 @@ describe("PR state changes when the webhook arrives; queued work runs only for t
     expect(deleted).toEqual(["pr-42-tool"]);
     expect(result).toBe("retired");
     expect(await state(previewId)).toBe("deleted");
-    expect(routeDeletes.slice(before).filter((id) => id === previewId)).toHaveLength(2);
+    expect((await routeDeletes()).slice(before).filter((id) => id === previewId)).toHaveLength(2);
   });
 
   test("a failed publish of a PR closed meanwhile still retires the preview, and the error isn't lost otherwise", async () => {

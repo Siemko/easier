@@ -557,6 +557,9 @@ export class Apps {
       await this.quotas.assertCanMakePublic(q, app, { self: actor.id === app.owner_user_id });
     }
     const updated = await this.applySharing(q, app, actor, patch, actorType);
+    // The IAPs' ACL event commits with the change (never published after it: a crash in between, or a late copy
+    // overtaking a newer revocation).
+    await this.publishAclInTx?.(q, appId);
     if (patch.visibility || grantsChange) {
       await this.followParent(q, updated, { visibility: patch.visibility, grants: grantsChange }, actor.email, actorType);
     }
@@ -689,7 +692,8 @@ export class Apps {
 
   /**
    * Appends an app's ACL event to the IAPs' outbox in a transaction (set by the store: the data plane's records live
-   * there). Used for previews following their parent's sharing.
+   * there), read in that transaction, so the event carries the `acl_epoch` its change committed. Every sharing change
+   * publishes through it: the app's own, and its previews following it.
    */
   publishAclInTx?: (q: DbQueries, appId: string) => Promise<void>;
 
@@ -818,37 +822,28 @@ export class Apps {
     return this.getById(appId, q);
   }
 
-  /** The new hostname is under the app's own environment's app domain. */
-  async rename(appId: string, newSlugRaw: string, actor: UserRecord): Promise<AppRecord> {
+  /** The new hostname is under the app's own environment's app domain. Through `q` when it must commit with others. */
+  async rename(appId: string, newSlugRaw: string, actor: UserRecord, q?: DbQueries): Promise<AppRecord> {
+    if (!q) return this.db.transaction((tx) => this.rename(appId, newSlugRaw, actor, tx));
     const newSlug = slugify(newSlugRaw);
-    return this.db.transaction(async (tx) => {
-      const app = await this.getById(appId, tx);
-      if (!app) throw new DomainError("app_not_found", 404);
-      const existing = await this.getBySlug(newSlug, tx);
-      if (existing && existing.id !== appId) {
-        throw new DomainError("slug_in_use", 409, `Slug '${newSlug}' is already in use`);
-      }
-      const hostname = appHostname(newSlug, await this.lockAppDomain(tx, app.env_id));
-      await tx.run(
-        `UPDATE apps SET slug = ?, hostname = ?, acl_epoch = acl_epoch + 1,
-           route_version = route_version + CASE WHEN hostname = ? THEN 0 ELSE 1 END
-         WHERE id = ?`,
-        newSlug,
-        hostname,
-        hostname,
-        appId,
-      );
-      await this.audit.record(
-        appId,
-        actor.email,
-        "human",
-        "app.renamed",
-        `Renamed app to ${newSlug} (${hostname})`,
-        {},
-        tx,
-      );
-      return (await this.getById(appId, tx))!;
-    });
+    const app = await this.getById(appId, q);
+    if (!app) throw new DomainError("app_not_found", 404);
+    const existing = await this.getBySlug(newSlug, q);
+    if (existing && existing.id !== appId) {
+      throw new DomainError("slug_in_use", 409, `Slug '${newSlug}' is already in use`);
+    }
+    const hostname = appHostname(newSlug, await this.lockAppDomain(q, app.env_id));
+    await q.run(
+      `UPDATE apps SET slug = ?, hostname = ?, acl_epoch = acl_epoch + 1,
+         route_version = route_version + CASE WHEN hostname = ? THEN 0 ELSE 1 END
+       WHERE id = ?`,
+      newSlug,
+      hostname,
+      hostname,
+      appId,
+    );
+    await this.audit.record(appId, actor.email, "human", "app.renamed", `Renamed app to ${newSlug} (${hostname})`, {}, q);
+    return (await this.getById(appId, q))!;
   }
 
   async setLambdaArn(q: DbQueries, appId: string, lambdaArn: string): Promise<void> {

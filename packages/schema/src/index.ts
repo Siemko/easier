@@ -145,6 +145,7 @@ export const IapAclRecord = Schema.Struct({
   app_id: Schema.String,
   visibility: Visibility,
   org_domain: Schema.optional(Schema.String),
+  /** Bumped by every change of the app's ACL: an IAP drops an `acl.upsert` at or below the epoch it holds. */
   acl_epoch: Schema.Number,
   grants: Schema.Array(AclGrant),
 });
