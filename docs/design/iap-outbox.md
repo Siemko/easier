@@ -29,21 +29,29 @@ transaction are folded into one; the payload is empty because readers always rea
 
 Each task subscribes once at start (`IapSseHub.start`, through `DbAdapter.listen`, i.e. Bun.SQL's `sql.listen`: one
 dedicated connection outside the pool, reconnected with exponential backoff and subscribed again, with a callback each
-time). The reader then reads:
+time; Bun reports no drop, only the re-subscription). `start()` waits up to `listenTimeoutMs` (5 s) for the
+subscription before its first read; if it isn't acknowledged by then the task starts polling and the subscription
+completes in the background. The reader then reads:
 
 - on every notification (a notification arriving during a read triggers one more read right after it, since that
   read may have started before the commit);
 - when the listener (re)subscribes: anything committed while it was down is read at once;
-- every 5 s anyway (`safetyPollIntervalMs`, capped at half of `stallResyncMs`), for notifications lost while the
-  listener's connection was down and not yet noticed;
-- every 300 ms (`pollIntervalMs`) while the listener isn't trusted: before it first subscribes, after `listen` failed
-  (retried every 30 s), and after a safety read found rows that no notification announced. The next notification or
-  re-subscription goes back to the 5 s safety read. A notification racing a safety read can trigger this for one
-  round, harmlessly.
+- 5 s after the previous read *started* (`safetyPollIntervalMs`, capped at half of `stallResyncMs`; at once if that's
+  already past), for notifications lost while the listener's connection was down and not yet noticed;
+- every 300 ms (`pollIntervalMs`, also start to start) while the listener isn't trusted: before it first subscribes,
+  after `listen` failed (retried every 30 s), and after a safety read found rows that no notification announced. The
+  next notification or re-subscription goes back to the 5 s safety read. A notification racing a safety read can
+  trigger this for one round, harmlessly.
 
-So an event reaches a stream a few milliseconds after its commit (it was 150 ms on average with the 300 ms poll), at
-most 5 s late for the first event after a silent listener failure, then 300 ms until it recovers. Ordering, gaps and
-late commits are unchanged: notifications only decide *when* the same read runs.
+Pruning runs beside the reads (one at a time, never awaited by a read), so a slow `DELETE` doesn't delay delivery. A
+timer checks the time of the last successful read every second (a quarter of `stallResyncMs` at most): after 30 s
+without one every stream resyncs, even while a read hangs.
+
+So an event reaches a stream a few milliseconds after its commit (p50 5.5 ms, max 12.5 ms, measured locally; with the
+300 ms poll it was 150 ms on average by arithmetic, not measured). With a listener that died unnoticed, which nothing
+detects at the application level (there's no listener keepalive), an event waits at most one safety interval plus one read (about 5 s),
+then 300 ms until notifications return. Ordering, gaps and late commits are unchanged: notifications only decide
+*when* the same read runs.
 
 Why Bun.SQL's `listen` (Bun 1.4.5): it is built in (no dependency in the production image), handles reconnection and
 re-subscription, and keeps the listener off the pool, so a `LISTEN` session is never handed to a query or a
@@ -57,7 +65,8 @@ covers every insert path, present and future.
 `PostgresAdapter` opens a pool of up to 10 connections (`max: 10`) that close after 60 s unused (`idleTimeout: 60`),
 plus the listener, all with `application_name = easier-control-plane`. An idle task holds about 2–4 pooled
 connections (its loops run at the same moments) and 1 listener; bursts of requests open more, up to 11 per task. A
-rolling deploy briefly runs two tasks, ops one-off tasks add their own pool.
+rolling deploy briefly runs two tasks, ops one-off tasks add their own pool. The listener stays connected for good,
+so on Aurora Serverless v2 it would keep the cluster from auto-pausing (irrelevant on RDS, which doesn't pause).
 
 ## Periodic queries at idle
 
@@ -65,7 +74,7 @@ Per control-plane task, with nothing deploying (statements per run):
 
 | Loop | Interval | Statements | Notes |
 | --- | --- | --- | --- |
-| Outbox read (`sse.ts`) | on notify + 5 s (was 300 ms) | 1 (+1 while gaps are pending) | prune `DELETE` every 60 s |
+| Outbox read (`sse.ts`) | on notify + 5 s (was 300 ms) | 1 (+1 while gaps are pending) | prune `DELETE` every 60 s, beside the reads |
 | Lambda reconcile (`lambda-runtime.ts`) | 5 s | 2 (was 4) | "any build in flight?" stands in for stuck/building/deploying reads; function sync due |
 | Container reconcile (`container-runtime.ts`) | 5 s | 2 | deploying container builds, services due; each due app's own pass (lease, reads) at its `retry_at` (30 s running, 60 s doubling to 10 min idle) |
 | Stuck-wake gauge (`container-runtime.ts`) | 60 s | 1 | |
@@ -76,7 +85,8 @@ Per control-plane task, with nothing deploying (statements per run):
 
 Measured on 2026-12-13:
 
-- **Production** (Aurora Serverless v2, one control-plane task, one IAP, two sleeping container apps; read-only
+- **Production, before this change** (not measured again since; Aurora Serverless v2, one control-plane task, one
+  IAP, two sleeping container apps; read-only
   one-off task, 60 s of `pg_stat_user_tables` deltas; `pg_stat_statements` is preloaded but not created): 5.8
   transactions/s. `iap_events` was read 200 times a minute (about 57%), `release_builds` 104, `container_services` 38,
   `releases` 26, `apps` 25, the rest under 10. 10 pooled connections were open, all but one idle for minutes. The

@@ -16,12 +16,15 @@ revoked person still getting in, a new share not working yet, a quarantined app 
   commit order, whichever task wrote them. Rows are kept for an hour. On Postgres a trigger on `iap_events` sends a
   `NOTIFY iap_events` in the inserting transaction, so it arrives when (and only if) the insert commits; each task
   keeps one extra connection that `LISTEN`s on it and reads the outbox as soon as it is notified (within milliseconds),
-  plus a **safety read every 5 s** for notifications lost while that connection was down. When the listener's
-  connection drops, Bun reconnects it (with backoff) and the task reads the outbox once it is subscribed again
-  (`[sse] resubscribed to outbox notifications`). If a safety read finds rows nobody notified (`[sse] outbox rows
-  arrived without a notification; polling every 300 ms`) the task polls every 300 ms until a notification shows the
-  listener works again. A task that can't `LISTEN` at all (`[sse] can't listen for outbox notifications`) polls every
-  300 ms and retries every 30 s. On SQLite (local development, one process) the outbox is polled every 300 ms.
+  plus a **safety read every 5 s** (5 s after the previous one started) for notifications lost while that connection
+  was down. After a deploy each task logs `[sse] subscribed to outbox notifications` once at start. Bun doesn't report
+  when the listener's connection drops; it reconnects it (with backoff), the task logs `[sse] resubscribed to outbox
+  notifications` and reads the outbox at once. If a safety read finds rows nobody notified (`[sse] outbox rows arrived
+  without a notification; polling every 300 ms`) the task polls every 300 ms until a notification arrives again
+  (`[sse] outbox notifications arrive again; safety read every 5000 ms`). So with a listener that died unnoticed an
+  event waits at most about 5 s plus one read, then 300 ms. A task that can't `LISTEN` at all (`[sse] can't listen for
+  outbox notifications`) polls every 300 ms and retries every 30 s. On SQLite (local development, one process) the
+  outbox is polled every 300 ms.
 - **The stream.** An IAP holds one stream (`GET /v1/dataplane/environments/<env>/stream`) to one control-plane task.
   On connect it gets a **snapshot** (every live route and ACL, revoked users, connectors, the tombstones of apps
   deleted in the last 24 hours), read in one transaction (read-only `REPEATABLE READ` on Postgres), then the events.
@@ -114,8 +117,6 @@ revoked person still getting in, a new share not working yet, a quarantined app 
 
    ```sql
    SELECT seq, env_id, created_at, left(event_json, 120) FROM iap_events ORDER BY seq DESC LIMIT 20;
-   -- Each control-plane task should have one listener (application_name easier-control-plane):
-   SELECT pid, application_name, backend_start, state FROM pg_stat_activity WHERE query ILIKE 'LISTEN%';
    ```
 
    Rows are deleted an hour after they were written; a change with no row here was not committed (or published
@@ -124,3 +125,39 @@ revoked person still getting in, a new share not working yet, a quarantined app 
 There is no operator command that makes the control plane resync the IAPs: a resync happens only on a reconnect, a
 data-plane token revoke, an app domain move or a control-plane restart. Rolling the IAP service (remedy 2) is the way
 to force one.
+
+## A task polls every 300 ms instead of listening
+
+Its log says `[sse] outbox rows arrived without a notification` or `[sse] can't listen for outbox notifications`, with
+no `[sse] outbox notifications arrive again` or `resubscribed` since. Events still arrive, in order, within 300 ms;
+the cost is database load. Run the queries below as one-off tasks: the `ops` helper and its `bun -e` audit-trail
+example in [Data-plane tokens](dataplane-tokens.md), with these queries instead.
+
+1. **The trigger exists and is enabled** (`tgenabled` is `O`; `D` is disabled, and no row means it is missing: the
+   next control-plane start creates it again, `ALTER TABLE iap_events ENABLE TRIGGER iap_events_notify` re-enables it):
+
+   ```sql
+   SELECT tgname, tgenabled FROM pg_trigger WHERE tgrelid = 'iap_events'::regclass AND tgname = 'iap_events_notify';
+   ```
+
+2. **Each task has one listener.** `client_addr` is the task's private IP:
+
+   ```sql
+   SELECT pid, client_addr, backend_start, state FROM pg_stat_activity
+   WHERE application_name = 'easier-control-plane' AND query ILIKE 'LISTEN%';
+   ```
+
+   ```sh
+   aws ecs describe-tasks --profile private --region eu-west-1 --cluster easier-hosted-dev \
+     --tasks $(aws ecs list-tasks --profile private --region eu-west-1 --cluster easier-hosted-dev \
+       --service-name easier-hosted-dev-cp --query 'taskArns' --output text) \
+     --query 'tasks[].[taskArn, attachments[0].details[?name==`privateIPv4Address`].value | [0]]' --output text
+   ```
+
+3. **A task without a listener:** replace it. With several control-plane tasks stop that one
+   (`aws ecs stop-task --cluster easier-hosted-dev --task <id> --reason "outbox listener gone"`: the service starts
+   another, its IAP streams reconnect elsewhere and resync); with one, roll the service so the new task starts first
+   (`aws ecs update-service --cluster easier-hosted-dev --service easier-hosted-dev-cp --force-new-deployment`).
+
+There is no log line per notification, so a `SELECT pg_notify('iap_events', '')` probe shows nothing; the listener
+query above is the check.

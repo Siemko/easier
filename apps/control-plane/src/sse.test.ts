@@ -376,7 +376,7 @@ describe("IapSseHub outbox", () => {
     const left = await store.db.all<{ event_json: string }>("SELECT event_json FROM iap_events ORDER BY seq");
     expect(left.map((r) => (JSON.parse(r.event_json) as { app_id: string }).app_id)).toEqual(["recent", "fresh"]);
 
-    // The poller prunes too, at most once per interval.
+    // The poller prunes too, at most once per interval, off the read path (stop() waits for it).
     await store.db.run(
       "INSERT INTO iap_events (env_id, event_json, created_at) VALUES (?, ?, ?)",
       "env-a",
@@ -385,6 +385,7 @@ describe("IapSseHub outbox", () => {
     );
     const polling = hub(store.db, { pruneIntervalMs: 60_000 });
     await polling.poll();
+    await polling.stop();
     expect(await store.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM iap_events")).toEqual({ n: 2 });
   });
 
@@ -419,6 +420,94 @@ describe("IapSseHub outbox", () => {
     await late.end();
     expect(late.frames.map((f) => f.event)).toEqual(["snapshot"]);
     expect(h.subscriberCount()).toBe(0);
+  });
+
+  /** `store.db` with delays, and a listener that subscribes but never delivers a notification (silently dead). */
+  function silentListener(
+    db: DbAdapter,
+    delays: { readonly read?: number; readonly prune?: number; readonly hang?: () => boolean },
+  ): DbAdapter {
+    return {
+      kind: db.kind,
+      exec: (sql) => db.exec(sql),
+      get: (sql, ...params) => db.get(sql, ...params),
+      all: async (sql, ...params) => {
+        if (delays.hang?.()) return new Promise(() => {});
+        await Bun.sleep(delays.read ?? 0);
+        return db.all(sql, ...params);
+      },
+      run: async (sql, ...params) => {
+        if (/^DELETE FROM iap_events/.test(sql)) await Bun.sleep(delays.prune ?? 0);
+        return db.run(sql, ...params);
+      },
+      transaction: (fn) => db.transaction(fn),
+      listen: async (_channel, _onNotify, onListen) => {
+        onListen();
+        return { unlisten: async () => {} };
+      },
+    };
+  }
+
+  test("with a silent listener a row waits at most one interval plus one read: start to start, pruning off the read path", async () => {
+    const store = await openStore(tempDir());
+    const interval = 150;
+    const read = 40;
+    const h = hub(silentListener(store.db, { read, prune: 300 }), {
+      pollIntervalMs: interval,
+      safetyPollIntervalMs: interval,
+      pruneIntervalMs: 0,
+    });
+    const original = console.warn;
+    console.warn = () => {};
+    try {
+      await h.start();
+      const sub = sseReader(h.subscribe("env-a", emptySnapshot("env-a")));
+      await sub.until((f) => f.length === 1);
+      const latencies: number[] = [];
+      for (let i = 0; i < 8; i++) {
+        await Bun.sleep(Math.random() * interval);
+        const at = performance.now();
+        await store.db.run(
+          "INSERT INTO iap_events (env_id, event_json, created_at) VALUES (?, ?, ?)",
+          "env-a",
+          JSON.stringify(del(`app_${i}`)),
+          Date.now(),
+        );
+        await sub.until((f) => f.length === i + 2);
+        latencies.push(performance.now() - at);
+      }
+      // Measured from the pass's end (with the 300 ms prune awaited) it would be up to ~500 ms.
+      expect(Math.max(...latencies)).toBeLessThan(interval + read + 70);
+      await sub.cancel();
+    } finally {
+      console.warn = original;
+    }
+  });
+
+  test("a read that hangs resyncs every stream after stallResyncMs, without waiting for it to return", async () => {
+    const store = await openStore(tempDir());
+    let hang = false;
+    const h = new IapSseHub(silentListener(store.db, { hang: () => hang }), {
+      pollIntervalMs: 20,
+      safetyPollIntervalMs: 20,
+      stallResyncMs: 100,
+    });
+    await h.start();
+    const sub = sseReader(h.subscribe("env-a", emptySnapshot("env-a")));
+    await sub.until((f) => f.length === 1);
+    const original = console.warn;
+    const warnings: unknown[] = [];
+    console.warn = (...args: unknown[]) => void warnings.push(args);
+    try {
+      hang = true;
+      const hungAt = Date.now();
+      await sub.end(1_000);
+      expect(Date.now() - hungAt).toBeLessThan(500);
+    } finally {
+      console.warn = original;
+    }
+    expect(warnings.map(String).join("\n")).toContain("outbox poller stalled");
+    await h.stop(50);
   });
 
   test("a failed payload is never retried (a late copy could overtake newer state); a resync marker is written instead", async () => {

@@ -50,7 +50,8 @@ export interface IapSseHubOptions {
   readonly pollIntervalMs?: number;
   /**
    * Postgres, while listening: every insert's notification wakes the reader at once, and the outbox is also read this
-   * often, for notifications lost while the listener's connection was down. Capped at half of `stallResyncMs`.
+   * long after the previous read started, for notifications lost while the listener's connection was down. Capped at
+   * half of `stallResyncMs`.
    */
   readonly safetyPollIntervalMs?: number;
   /** How long `start()` waits for the listener before it starts polling anyway (it keeps trying meanwhile). */
@@ -194,6 +195,11 @@ export class IapSseHub {
   /** The listener is subscribed and, as far as we can tell, receives every notification. */
   private listening = false;
   private subscribedBefore = false;
+  private stallTimer: ReturnType<typeof setInterval> | null = null;
+  /** The `lastPollOkAt` of the stall the watch already resynced for. */
+  private stallReportedFor = -1;
+  /** The prune in progress (one at a time, never awaited by a read). */
+  private pruning: Promise<void> | null = null;
   private running = false;
   private stopped = false;
   private lastPruneAt = 0;
@@ -405,9 +411,11 @@ export class IapSseHub {
     this.stopped = false;
     const listening = this.ensureListening();
     if (listening) await Promise.race([listening, Bun.sleep(this.listenTimeoutMs)]);
+    const startedAt = Date.now();
     await this.poll();
+    this.startStallWatch();
     // A notification during the first read may have started the loop already.
-    if (!this.loopPolling && !this.pollTimer) this.schedulePoll(this.idleDelay());
+    if (!this.loopPolling && !this.pollTimer) this.schedulePoll(this.delayAfter(startedAt));
   }
 
   /**
@@ -419,9 +427,34 @@ export class IapSseHub {
     this.stopped = true;
     if (this.pollTimer) clearTimeout(this.pollTimer);
     this.pollTimer = null;
+    if (this.stallTimer) clearInterval(this.stallTimer);
+    this.stallTimer = null;
     for (const sub of [...this.subscribers]) sub.close();
     const unlisten = this.unlisten();
-    await Promise.race([Promise.all([this.publishChain, this.pollChain, unlisten]), Bun.sleep(timeoutMs)]);
+    await Promise.race([
+      Promise.all([this.publishChain, this.pollChain, this.pruning, unlisten]),
+      Bun.sleep(timeoutMs),
+    ]);
+  }
+
+  /**
+   * Resyncs every stream once no read has succeeded for `stallResyncMs`, without waiting for a hung read to return
+   * (the read itself checks too, when it returns: streams opened meanwhile resync again).
+   */
+  private startStallWatch(): void {
+    if (this.stallTimer || !this.running) return;
+    const every = Math.max(10, Math.min(1_000, this.stallResyncMs / 4));
+    this.stallTimer = setInterval(() => {
+      const since = this.lastPollOkAt;
+      if (Date.now() - since <= this.stallResyncMs || this.stallReportedFor === since) return;
+      this.stallReportedFor = since;
+      this.resyncLocal(() => true, "outbox poller stalled");
+    }, every);
+  }
+
+  /** The delay until the next regular read: `idleDelay` after the previous one started (now, if that's past). */
+  private delayAfter(startedAt: number): number {
+    return Math.max(0, startedAt + this.idleDelay() - Date.now());
   }
 
   /** Whether the outbox is read on notifications (else it is polled every `pollIntervalMs`). */
@@ -478,6 +511,9 @@ export class IapSseHub {
 
   private onNotify(): void {
     if (!this.running) return;
+    if (!this.listening && this.subscribedBefore) {
+      console.info(`[sse] outbox notifications arrive again; safety read every ${this.safetyPollIntervalMs} ms`);
+    }
     this.listening = true;
     this.wake();
   }
@@ -576,6 +612,7 @@ export class IapSseHub {
   private async loopPoll(): Promise<void> {
     this.pollTimer = null;
     this.loopPolling = true;
+    const startedAt = Date.now();
     const expected = this.notified || this.backlog;
     this.notified = false;
     let more = false;
@@ -595,7 +632,7 @@ export class IapSseHub {
     }
     this.backlog = more;
     void this.ensureListening();
-    this.schedulePoll(more || this.notified ? 0 : this.idleDelay());
+    this.schedulePoll(more || this.notified ? 0 : this.delayAfter(startedAt));
   }
 
   private async pollOnce(): Promise<PollResult> {
@@ -603,7 +640,7 @@ export class IapSseHub {
     if (!this.cursor) {
       this.cursor = new OutboxCursor(await this.currentSequence(), this.gapGraceMs);
       this.lastPollOkAt = now;
-      await this.maybePrune(now);
+      this.maybePrune(now);
       return { more: false, found: false };
     }
 
@@ -647,7 +684,7 @@ export class IapSseHub {
         }
       });
     }
-    await this.maybePrune(now);
+    this.maybePrune(now);
     return { more: rows.length >= this.batchSize, found: rows.length + gapRows.length > 0 };
   }
 
@@ -671,14 +708,18 @@ export class IapSseHub {
     return Math.max(max, last);
   }
 
-  private async maybePrune(now: number): Promise<void> {
-    if (now - this.lastPruneAt < this.pruneIntervalMs) return;
+  /** Starts a prune when one is due and none is running; reads never wait for it. */
+  private maybePrune(now: number): void {
+    if (this.pruning || now - this.lastPruneAt < this.pruneIntervalMs) return;
     this.lastPruneAt = now;
-    try {
-      await this.prune(now);
-    } catch (err) {
-      console.error("[sse] outbox prune failed:", err);
-    }
+    this.pruning = this.prune(now)
+      .then(
+        () => undefined,
+        (err: unknown) => console.error("[sse] outbox prune failed:", err),
+      )
+      .finally(() => {
+        this.pruning = null;
+      });
   }
 
   private deliver(row: OutboxRow): void {

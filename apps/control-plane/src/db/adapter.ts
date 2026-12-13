@@ -211,8 +211,8 @@ export class PostgresAdapter implements DbAdapter {
   private readonly queries: DbQueries;
   private readonly scope = new TransactionScope();
 
-  constructor(databaseUrl: string, applicationName = "easier-control-plane") {
-    this.sql = new SQL(databaseUrl, { ...PG_POOL, connection: { application_name: applicationName } });
+  constructor(databaseUrl: string) {
+    this.sql = new SQL(databaseUrl, { ...PG_POOL, connection: { application_name: "easier-control-plane" } });
     this.queries = pgQueries(this.sql);
   }
 
