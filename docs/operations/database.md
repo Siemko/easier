@@ -80,6 +80,9 @@ Expect tens of MB, only `plpgsql`, and a non-zero count (December 2026: 16.15 an
    echo "$rds_host"     # easier-hosted-dev-cp-db.<id>.eu-west-1.rds.amazonaws.com
    ```
 
+   Shell variables and functions last only in the shell that set them: in a new terminal (the maintenance window
+   often is one), run this command and step 2's `dbcopy` definition again.
+
    To back out later: leave it empty, or remove it as in step 6 with `RdsDatabase=disabled` (deletion protection off
    first: `aws rds modify-db-instance --db-instance-identifier easier-hosted-dev-cp-db --no-deletion-protection
    --apply-immediately`).
@@ -103,8 +106,8 @@ Expect tens of MB, only `plpgsql`, and a non-zero count (December 2026: 16.15 an
    `continue-update-rollback` instead and delete the instance by hand once it allows it: until then a new
    `RdsDatabase=enabled` fails on the name. Then fix the cause and run step 1 again.
 
-2. **Rehearse** (required): copies a consistent snapshot while the control plane runs, to time the copy and catch
-   restore errors before the window. This helper runs the task, prints its log (`dbcopy/dbcopy/<task id>`) and
+2. **Rehearse** (required, about 2–3 minutes): copies a consistent snapshot while the control plane runs, to time
+   the copy and catch restore errors before the window. This helper runs the task, prints its log (`dbcopy/dbcopy/<task id>`) and
    returns the container's exit code (non-zero, or no exit code because the task never ran, is a failure: stop):
 
    ```bash
