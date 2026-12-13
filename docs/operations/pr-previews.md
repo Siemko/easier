@@ -29,7 +29,9 @@ A preview follows its parent's sharing. Share the parent app, not the preview.
 - **Grants.** Every change of the parent's grants (a person added or removed, a role changed) reaches its live
   previews at once, in the same transaction. It runs under the owner's account lock, like the deploy's copy, so a
   copy running at the same time can't bring back a revoked grant; the person changing the sharing is checked again
-  under that lock (an editor removed meanwhile can't change sharing or decide an approval).
+  under that lock (an editor removed meanwhile can't change sharing or decide an approval), and so is the app: the
+  sharing of an app deleted meanwhile can't change (404), and a pending approval of a deleted app can't be approved
+  (it expires; denying it is still recorded). Deleted previews are never synced.
 - **Owner.** The preview's owner grant is its own and always stays.
 - **Audit and IAPs.** Each preview whose grants or visibility change this way gets an `app.share.updated` audit
   event (grants: who was removed and who was added or changed) and one ACL event for the IAPs, committed with the

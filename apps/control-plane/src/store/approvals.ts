@@ -144,10 +144,30 @@ export class Approvals {
     }>(req.payload_json, {});
     // The decision and the change it approves commit together: a change refused (e.g. the owner's public apps
     // limit, checked under their account's lock) leaves the request pending.
-    return this.db.transaction(async (tx) => {
-      // The decider's permission again, under the owner's account lock (every sharing change takes it): an editor
-      // removed since the check above can't decide.
-      await this.apps.lockSharing(tx, app.id, decider);
+    const result = await this.db.transaction(async (tx) => {
+      // The decider's permission again, under the owner's account lock (every sharing change and delete takes it): an
+      // editor removed since the check above can't decide. An app deleted since can't have the request approved: it
+      // expires (denying it is still recorded).
+      const locked = await this.apps.lockSharing(tx, app.id, decider, { allowDeleted: true });
+      if (locked.state === "deleted" && decision === "approved") {
+        const expired = await tx.run(
+          "UPDATE approval_requests SET status = 'expired' WHERE id = ? AND status = 'pending'",
+          approvalId,
+        );
+        if (expired.changes !== 1) {
+          throw new DomainError("approval_already_decided", 409, "Approval request already decided");
+        }
+        await this.audit.record(
+          app.id,
+          decider.email,
+          "human",
+          "approval.expired",
+          `Approval of ${req.action_kind} (${approvalId}) refused: the app was deleted`,
+          { approval_id: approvalId, action_kind: req.action_kind },
+          tx,
+        );
+        return null;
+      }
       // Conditional update: only one concurrent decision can win.
       const decided = await tx.run(
         "UPDATE approval_requests SET status = ?, decided_by = ? WHERE id = ? AND status = 'pending'",
@@ -193,5 +213,9 @@ export class Approvals {
       const updatedApproval = (await tx.get<ApprovalRecord>("SELECT * FROM approval_requests WHERE id = ?", approvalId))!;
       return { approval: updatedApproval, updatedApp };
     });
+    if (!result) {
+      throw new DomainError("app_not_found", 404, "The app was deleted; the approval request has expired");
+    }
+    return result;
   }
 }

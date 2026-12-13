@@ -501,17 +501,24 @@ export class Apps {
   }
 
   /**
-   * Inside a transaction: takes the app owner's account lock (which every sharing change and preview copy takes) and
-   * checks, as the app is now, that `actor` may change its sharing (owner or editor; 403 otherwise). A permission
-   * checked before the transaction may have been revoked since. Returns the app read under the lock.
+   * Inside a transaction: takes the app owner's account lock (which every sharing change, delete and preview copy
+   * takes) and checks, as the app is now, that it isn't deleted (404; unless `allowDeleted`) and that `actor` may
+   * change its sharing (owner or editor; 403 otherwise). Both may have changed since the caller checked them. Returns
+   * the app read under the lock.
    */
-  async lockSharing(q: DbQueries, appId: string, actor: UserRecord): Promise<AppRecord> {
+  async lockSharing(
+    q: DbQueries,
+    appId: string,
+    actor: UserRecord,
+    options: { readonly allowDeleted?: boolean } = {},
+  ): Promise<AppRecord> {
     let app = await this.getById(appId, q);
     if (!app) throw new DomainError("app_not_found", 404);
     if (this.quotas) {
       await this.quotas.lock(q, app.owner_user_id);
       app = (await this.getById(appId, q))!;
     }
+    if (app.state === "deleted" && !options.allowDeleted) throw new DomainError("app_not_found", 404);
     if (!(await this.canEdit(app, actor, q))) throw new DomainError("forbidden", 403);
     return app;
   }
@@ -885,19 +892,21 @@ export class Apps {
     const visibility = src.state === "deleted" ? "restricted" : src.visibility;
     const synced = await this.syncGrantsFromParent(q, src, previewAppId);
     const grantsChanged = synced.removed.length > 0 || synced.upserted.length > 0;
-    if (visibility === preview.visibility && !grantsChanged) return false;
+    const visibilityChanged = visibility !== preview.visibility;
+    if (!visibilityChanged && !grantsChanged) return false;
     await q.run("UPDATE apps SET visibility = ?, acl_epoch = acl_epoch + 1 WHERE id = ?", visibility, previewAppId);
-    if (grantsChanged) {
-      await this.audit.record(
-        previewAppId,
-        src.owner_email,
-        "git",
-        "app.share.updated",
-        `Grants synced with its parent app ${src.slug}`,
-        { ...synced, parent_app_id: src.id },
-        q,
-      );
-    }
+    const message = !visibilityChanged
+      ? `Grants synced with its parent app ${src.slug}`
+      : `Visibility set to ${visibility}${grantsChanged ? " and grants synced" : ""} from its parent app ${src.slug}`;
+    await this.audit.record(
+      previewAppId,
+      src.owner_email,
+      "git",
+      "app.share.updated",
+      message,
+      { ...(visibilityChanged ? { visibility } : {}), ...(grantsChanged ? synced : {}), parent_app_id: src.id },
+      q,
+    );
     if (preview.state !== "deleted") await this.publishAclInTx?.(q, previewAppId);
     return true;
   }

@@ -364,4 +364,120 @@ export function previewGrantCases(label: string, backend: () => PreviewGrantsBac
     expect(await store.prPreviews.reconcileGrants()).toBe(0);
     expect(await grantsOf(store, stale.app.id)).toContain(`${bob}:user`);
   });
+
+  /** The first statement of a sharing change's transaction (the owner's account lock, or the approval's update). */
+  const firstSharingStatement = (sql: string) =>
+    /^\s*UPDATE (users SET quota_seq|approval_requests SET status)/.test(sql);
+
+  test("a sharing change that passed its checks before its app was deleted is refused, and reaches no preview", async () => {
+    const { stores } = backend();
+    const user = await owner(stores[0]);
+    const bob = email("bob");
+    const parent = (await stores[0].apps.createOrGet(user, unique("deleted"))).app;
+    const preview = await openPreview(stores[0], user, parent);
+    // Forced order: the change (the route checked the app is live and the user may edit it) stops at its transaction's
+    // first statement; meanwhile the parent is deleted; then the change goes ahead.
+    const pause = pauseBefore(stores[0], firstSharingStatement);
+    let deletedFirst = false;
+    let result: unknown;
+    try {
+      const change = stores[0].apps.updateSharing(parent.id, user, { upsertGrant: { email: bob, role: "user" } }).then(
+        (r) => r,
+        (e: unknown) => e,
+      );
+      await pause.reached;
+      const del = stores[1].apps.delete(parent.id, user);
+      // On Postgres the delete commits now; SQLite serializes it after the change (a legitimate order).
+      deletedFirst = (await within(del)) === "done";
+      if (label === "pg") expect(deletedFirst).toBe(true);
+      pause.release();
+      [result] = await Promise.all([change, del]);
+    } finally {
+      pause.restore();
+    }
+    if (deletedFirst) {
+      expect(result).toMatchObject({ code: "app_not_found", status: 404 });
+      expect(await grantsOf(stores[0], parent.id)).not.toContain(`${bob}:user`);
+      expect(await grantsOf(stores[0], preview.app.id)).not.toContain(`${bob}:user`);
+    }
+    // Either way the deleted parent's preview is private (narrowed with it).
+    expect((await stores[0].apps.getById(preview.app.id))!.visibility).toBe("restricted");
+  });
+
+  test("an approval whose app is deleted before the decision commits can't be approved; it expires", async () => {
+    const { stores } = backend();
+    const user = await owner(stores[0]);
+    const frank = email("frank");
+    const parent = (await stores[0].apps.createOrGet(user, unique("apr-deleted"))).app;
+    const preview = await openPreview(stores[0], user, parent);
+    const approval = await stores[0].approvals.createShareWiden(parent, user, "restricted", { email: frank, role: "user" });
+    const pause = pauseBefore(stores[0], firstSharingStatement);
+    let deletedFirst = false;
+    let decided: unknown;
+    try {
+      const decide = stores[0].approvals.decide(approval.id, user, "approved").then(
+        (r) => r,
+        (e: unknown) => e,
+      );
+      await pause.reached;
+      const del = stores[1].apps.delete(parent.id, user);
+      deletedFirst = (await within(del)) === "done";
+      if (label === "pg") expect(deletedFirst).toBe(true);
+      pause.release();
+      [decided] = await Promise.all([decide, del]);
+    } finally {
+      pause.restore();
+    }
+    if (deletedFirst) {
+      expect(decided).toMatchObject({ code: "app_not_found", status: 404 });
+      expect(await grantsOf(stores[0], preview.app.id)).not.toContain(`${frank}:user`);
+      const row = await stores[0].db.get<{ status: string }>("SELECT status FROM approval_requests WHERE id = ?", approval.id);
+      expect(row?.status).toBe("expired");
+      const audit = (await stores[0].audit.listAppLogs(parent.id)).find((e) => e.event_type === "approval.expired");
+      expect(audit?.message).toContain("deleted");
+    }
+
+    // Decided after the delete (no race): refused the same way.
+    const george = email("george");
+    const late = await stores[0].approvals.createShareWiden(parent, user, "restricted", { email: george, role: "user" });
+    await expect(stores[0].approvals.decide(late.id, user, "approved")).rejects.toMatchObject({ code: "app_not_found" });
+    const lateRow = await stores[0].db.get<{ status: string }>("SELECT status FROM approval_requests WHERE id = ?", late.id);
+    expect(lateRow?.status).toBe("expired");
+    expect(await grantsOf(stores[0], preview.app.id)).not.toContain(`${george}:user`);
+    // Denying one is still recorded.
+    const denied = await stores[0].approvals.createShareWiden(parent, user, "restricted", { email: george, role: "user" });
+    expect((await stores[0].approvals.decide(denied.id, user, "denied")).approval.status).toBe("denied");
+  });
+
+  test("a deleted app's (or preview's) sharing can't be changed", async () => {
+    const [store] = backend().stores;
+    const user = await owner(store);
+    const parent = (await store.apps.createOrGet(user, unique("gone"))).app;
+    const preview = await openPreview(store, user, parent);
+    await store.prPreviews.record(preview.key, user, { action: "closed", at: 5_000 });
+    await expect(
+      store.apps.updateSharing(preview.app.id, user, { upsertGrant: { email: email("x"), role: "user" } }),
+    ).rejects.toMatchObject({ code: "app_not_found", status: 404 });
+    await store.apps.delete(parent.id, user);
+    await expect(store.apps.updateSharing(parent.id, user, { removeEmail: email("y") })).rejects.toMatchObject({
+      code: "app_not_found",
+    });
+  });
+
+  test("a copy that only changes the preview's visibility is audited too", async () => {
+    const [store] = backend().stores;
+    const user = await owner(store);
+    const parent = (await store.apps.createOrGet(user, unique("vis"))).app;
+    const preview = await openPreview(store, user, parent);
+    await store.apps.updateSharing(parent.id, user, { visibility: "org" });
+    const events = await aclEventCount(store, preview.app.id);
+    expect(await store.apps.copyAclToPreview(parent.id, preview.app.id)).toBe(true);
+    expect(await aclEventCount(store, preview.app.id)).toBe(events + 1);
+    const audit = (await store.audit.listAppLogs(preview.app.id)).find((e) => e.message.startsWith("Visibility"));
+    expect(audit).toMatchObject({
+      event_type: "app.share.updated",
+      message: `Visibility set to org from its parent app ${parent.slug}`,
+    });
+    expect(JSON.parse(audit!.metadata_json)).toMatchObject({ visibility: "org", parent_app_id: parent.id });
+  });
 }
