@@ -19,6 +19,16 @@ Ordering is handled by `OutboxCursor` and is the same whatever wakes the reader:
 - more than 1,000 gaps, a publish that failed for good, or no successful read for 30 s (`stallResyncMs`) resync
   every stream. A resync closes the stream; the IAP reconnects and loads a snapshot.
 
+On Postgres, a transaction can reserve a `seq` before a task positions its cursor and commit it after a stream's
+snapshot, below the cursor (issue 25). So at start the cursor also tracks the holes among the last 1,000 seqs up to
+its position (the seqs with no visible row) as startup gaps. They are re-read like gaps, and one that commits resyncs
+its environment's streams. A startup gap that stays missing for 10 s expires without a resync: it was a rollback or
+a pruned row, and on a quiet outbox, where pruning leaves the whole window empty, a resync would close every stream
+opened in the task's first seconds. Startup gaps don't count toward the 1,000-gap limit, and until they expire
+pruning keeps every row from the oldest one on (like any pending gap). A reservation more than 1,000 seqs below the
+start, or one that commits after the grace, is still missed (the grace limits gaps above the cursor the same way). SQLite needs none of this: its reads wait for open
+transactions, and its sequence only counts committed rows.
+
 ## Waking the reader
 
 **Postgres: `LISTEN`/`NOTIFY` with a safety read.** A statement-level trigger (`iap_events_notify`, created by

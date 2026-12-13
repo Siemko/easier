@@ -138,6 +138,20 @@ describe("OutboxCursor", () => {
     expect(cursor.position).toBe(13);
     expect(cursor.accept([row(1_000_000)], 2).overflow).toBe(true);
   });
+
+  test("startup holes: one that shows up is late; the rest expire silently, outside the gap limit", () => {
+    const cursor = new OutboxCursor(10, 2_000, 3);
+    cursor.trackStartupHoles([5, 7, 8, 9, 11], 0);
+    expect(cursor.pendingGaps().sort((a, b) => a - b)).toEqual([5, 7, 8, 9]);
+    const first = cursor.accept([row(7), row(14)], 1_000);
+    expect(seqs(first.late)).toEqual([7]);
+    expect(seqs(first.inOrder)).toEqual([14]);
+    expect(first.overflow).toBe(false); // 3 new gaps fit, whatever the startup holes
+    const later = cursor.accept([], 2_000);
+    expect(later.expired).toBe(0);
+    expect(cursor.pendingGaps().sort((a, b) => a - b)).toEqual([11, 12, 13]);
+    expect(cursor.accept([row(5)], 2_100).late).toEqual([]);
+  });
 });
 
 describe("IapSseHub outbox", () => {
@@ -969,6 +983,78 @@ describe.skipIf(!databaseUrl)("IapSseHub outbox on Postgres", () => {
     await hubB.broadcast(del("after"), "pg-env-r");
     await sub.until((f) => f.length === 3, 1_000);
     expect(sub.events().map((f) => f.data.app_id)).toEqual(["during", "after"]);
+    await sub.cancel();
+  });
+
+  /** Opens a transaction that inserts one outbox row (reserving its seq) and stays open until `end` is called. */
+  async function openOutboxTx(sql: SQL, envId: string, appId: string) {
+    let inserted!: () => void;
+    let end!: (commit: boolean) => void;
+    const insertedP = new Promise<void>((r) => (inserted = r));
+    const endP = new Promise<boolean>((r) => (end = r));
+    const done = sql
+      .begin(async (tx) => {
+        await tx.unsafe("INSERT INTO iap_events (env_id, event_json, created_at) VALUES ($1, $2, $3)", [
+          envId,
+          JSON.stringify(del(appId)),
+          Date.now(),
+        ]);
+        inserted();
+        if (!(await endP)) throw new Error("rollback");
+      })
+      .catch(() => undefined);
+    await insertedP;
+    return {
+      commit: () => (end(true), done),
+      rollback: () => (end(false), done),
+    };
+  }
+
+  test("an event reserved before the hub started and committed after a stream's snapshot resyncs that stream", async () => {
+    const store = await openStore(tempDir(), databaseUrl);
+    const sql = new SQL(databaseUrl!, { max: 2 });
+    cleanups.push(() => sql.close());
+    const tx = await openOutboxTx(sql, "pg-env-s", "reserved-before-start");
+    const h = hub(store.db, { pollIntervalMs: 20, gapGraceMs: 60_000 });
+    await h.start();
+    const sub = sseReader(h.subscribe("pg-env-s", emptySnapshot("pg-env-s")));
+    const other = sseReader(h.subscribe("pg-env-t", emptySnapshot("pg-env-t")));
+    await sub.until((f) => f.length === 1);
+    await other.until((f) => f.length === 1);
+    await tx.commit();
+    // The snapshot predates the commit: the stream must get the event or resync (here: resync, as for any late row).
+    await sub.end(2_000);
+    expect(sub.events()).toEqual([]);
+    expect(h.subscriberCount()).toBe(1);
+    await other.cancel();
+  });
+
+  test("startup holes that never commit (rollbacks, pruned rows) expire without resyncing anyone", async () => {
+    const store = await openStore(tempDir(), databaseUrl);
+    const sql = new SQL(databaseUrl!, { max: 2 });
+    cleanups.push(() => sql.close());
+    // Earlier rows pruned and a reservation that will roll back: every seq below the start is a hole.
+    await store.db.run("DELETE FROM iap_events");
+    const tx = await openOutboxTx(sql, "pg-env-u", "rolled-back");
+    const h = hub(store.db, { pollIntervalMs: 20, gapGraceMs: 100 });
+    await h.start();
+    const sub = sseReader(h.subscribe("pg-env-u", emptySnapshot("pg-env-u")));
+    await sub.until((f) => f.length === 1);
+    const original = console.warn;
+    const warnings: unknown[] = [];
+    console.warn = (...args: unknown[]) => void warnings.push(args);
+    try {
+      await tx.rollback();
+      await Bun.sleep(300); // past the grace: the holes expired
+      await h.poll();
+      await h.broadcast(del("after"), "pg-env-u");
+      await sub.until((f) => f.length === 2, 1_000);
+    } finally {
+      console.warn = original;
+    }
+    expect(warnings.map(String).join("\n")).not.toContain("resyncing");
+    expect(sub.events().map((f) => f.data.app_id)).toEqual(["after"]);
+    expect(h.subscriberCount()).toBe(1);
     await sub.cancel();
   });
 
