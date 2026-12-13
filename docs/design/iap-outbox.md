@@ -27,11 +27,17 @@ tracked pruning keeps every row from the oldest one on (like any pending gap). T
 60 s have passed since the hole scan (`startupGapGraceMs`) and, checked just before a read, no other session of the
 database has a transaction that began before the position was read (`pg_stat_activity.xact_start`); whatever is still
 missing then is a rollback or a pruned row. A resync would fix nothing there, and on a quiet outbox, where pruning
-leaves the whole window empty, it would close every stream opened in the task's first minute on each start. An older
-transaction keeps them tracked until it ends: re-checked at each read, in practice at most about a minute, since the
-control plane's connections end transactions idle for 60 s and statements running 60 s
-(`idle_in_transaction_session_timeout`, `statement_timeout`), but a `psql` session left in a transaction holds them
-(and the pruning of newer rows) until it ends. Sessions of another role are only seen with `pg_read_all_stats`.
+leaves the whole window empty, it would close every stream opened in the task's first minute on each start.
+
+An older transaction keeps the startup gaps tracked until it ends (re-checked at each read). The control plane's
+connections end a transaction left idle for 60 s and a statement running for 60 s
+(`idle_in_transaction_session_timeout`, `statement_timeout`), which ends most stuck ones, but neither limits a
+transaction's total age: one that keeps issuing short queries, or a `psql` session left after `BEGIN` (without those
+settings), stays open for as long as it likes, and the startup gaps with it. Meanwhile pruning stops at the oldest
+startup gap, so such a transaction keeps the outbox from being pruned until it ends. The check sees other roles'
+sessions only with `pg_read_all_stats`: on RDS the master user has it (through `rds_superuser`, a member of
+`pg_monitor`); an install where the control plane connects as a separate role, while other roles also write to the
+outbox, must grant `pg_read_all_stats` to the control plane's role, or those writers' transactions don't count.
 
 A reservation more than 1,000 seqs below the start is still missed, as is a row in a gap above the cursor that
 commits after that gap expired (10 s; that expiry does resync every stream, but its snapshots predate the commit):

@@ -147,7 +147,7 @@ describe("OutboxCursor", () => {
     expect(seqs(first.late)).toEqual([7]);
     expect(seqs(first.inOrder)).toEqual([14]);
     expect(first.overflow).toBe(false); // 3 new gaps fit, whatever the startup holes
-    // Past the regular grace they neither expire nor count as expired; they are due at 60 s.
+    // Past the regular grace the ordinary gaps 11–13 expire (3); the startup holes stay, due only at 60 s.
     const later = cursor.accept([], 3_000);
     expect(later.expired).toBe(3);
     expect(cursor.pendingGaps().sort((a, b) => a - b)).toEqual([5, 8, 9]);
@@ -1035,10 +1035,13 @@ describe.skipIf(!databaseUrl)("IapSseHub outbox on Postgres", () => {
     await other.cancel();
   });
 
-  /** `db`, with its first `get` (the cursor's position read) delayed, counting the reads that re-query gaps. */
+  /**
+   * `db`, with its first `get` (the cursor's position read) delayed, counting the reads that re-query gaps and the
+   * checks for transactions older than the start (made once the startup holes are due).
+   */
   function instrumented(db: DbAdapter, firstGetDelayMs = 0) {
     let delay = firstGetDelayMs;
-    const counts = { gapReads: 0 };
+    const counts = { gapReads: 0, olderTxChecks: 0 };
     const wrapped: DbAdapter = {
       kind: db.kind,
       exec: (sql) => db.exec(sql),
@@ -1046,6 +1049,7 @@ describe.skipIf(!databaseUrl)("IapSseHub outbox on Postgres", () => {
         const ms = delay;
         delay = 0;
         await Bun.sleep(ms);
+        if (/pg_stat_activity/.test(sql)) counts.olderTxChecks += 1;
         return db.get(sql, ...params);
       },
       all: (sql, ...params) => {
@@ -1092,13 +1096,21 @@ describe.skipIf(!databaseUrl)("IapSseHub outbox on Postgres", () => {
     const sql = new SQL(databaseUrl!, { max: 2 });
     cleanups.push(() => sql.close());
     const tx = await openOutboxTx(sql, "pg-env-o", "reserved-long-before");
-    const h = hub(store.db, { gapGraceMs: 100, startupGapGraceMs: 100 });
+    const { db, counts } = instrumented(store.db);
+    const h = hub(db, { gapGraceMs: 100, startupGapGraceMs: 100 });
     await h.poll();
     const sub = sseReader(h.subscribe("pg-env-o", emptySnapshot("pg-env-o")));
     await sub.until((f) => f.length === 1);
-    await Bun.sleep(150); // past the grace: the holes are due, but a transaction older than the start is still open
+    // Read until the holes are due and two checks found the transaction older than the start still open.
+    const deadline = Date.now() + 5_000;
+    while (counts.olderTxChecks < 2) {
+      if (Date.now() > deadline) throw new Error("the startup holes never became due");
+      await h.poll();
+      await Bun.sleep(20);
+    }
+    const gapReads = counts.gapReads;
     await h.poll();
-    await h.poll();
+    expect(counts.gapReads).toBe(gapReads + 1); // still tracked
     await tx.commit();
     await h.poll();
     await sub.end(1_000);
