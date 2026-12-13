@@ -42,7 +42,8 @@ async function until(condition: () => boolean | Promise<boolean>, timeoutMs = 10
 }
 
 describe("StalledReaderCheck", () => {
-  function harness(probe: () => Promise<unknown> = async () => undefined) {
+  /** Every check probes unless `probeReuseMs` says otherwise. */
+  function harness(probe: () => Promise<unknown> = async () => undefined, probeReuseMs = 0) {
     const state = { stalled: false, now: 0, probes: 0 };
     const check = new StalledReaderCheck({
       isStalled: () => state.stalled,
@@ -52,6 +53,7 @@ describe("StalledReaderCheck", () => {
       },
       unhealthyAfterMs: 180_000,
       probeGuardMs: 20,
+      probeReuseMs,
       now: () => state.now,
     });
     return { state, check: { brokenFor: () => quietly(() => check.brokenFor()) } };
@@ -103,6 +105,59 @@ describe("StalledReaderCheck", () => {
     expect(await check.brokenFor()).toBeNull();
     state.now += 600_000;
     expect(await check.brokenFor()).toBeNull();
+    expect(state.probes).toBe(1);
+  });
+
+  test("checks in a row share one probe's result for the reuse window, its failures too", async () => {
+    let answers = true;
+    const { state, check } = harness(async () => {
+      if (!answers) throw new Error("connection refused");
+    }, 5_000);
+    state.stalled = true;
+    for (let i = 0; i < 20; i++) expect(await check.brokenFor()).toBeNull();
+    expect(state.probes).toBe(1);
+    state.now += 4_999;
+    answers = false;
+    await check.brokenFor();
+    expect(state.probes).toBe(1);
+    state.now += 1;
+    expect(await check.brokenFor()).toBeNull();
+    expect(state.probes).toBe(2);
+    // The failure stands for the window too: an answer right after it doesn't start the grace.
+    answers = true;
+    await check.brokenFor();
+    expect(state.probes).toBe(2);
+    state.now += 5_000;
+    expect(await check.brokenFor()).toBeNull();
+    expect(state.probes).toBe(3);
+    state.now += 180_000;
+    expect(await check.brokenFor()).toBe(180_000);
+    expect(state.probes).toBe(4);
+  });
+
+  test("a new stall doesn't reuse a probe from before the reader recovered", async () => {
+    const { state, check } = harness(async () => undefined, 5_000);
+    state.stalled = true;
+    await check.brokenFor();
+    state.stalled = false;
+    await check.brokenFor();
+    state.stalled = true;
+    await check.brokenFor();
+    expect(state.probes).toBe(2);
+  });
+
+  test("a probe still running is joined, not counted as reusable, until it finishes", async () => {
+    const gate = deferred();
+    const { state, check } = harness(() => gate.promise, 5_000);
+    state.stalled = true;
+    // Past the 20 ms guard: no answer, which counts as the database; the probe keeps running.
+    expect(await check.brokenFor()).toBeNull();
+    expect(await check.brokenFor()).toBeNull();
+    expect(state.probes).toBe(1);
+    gate.resolve();
+    await Bun.sleep(0);
+    state.now += 4_000;
+    await check.brokenFor();
     expect(state.probes).toBe(1);
   });
 

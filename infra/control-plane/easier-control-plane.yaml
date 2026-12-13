@@ -963,6 +963,10 @@ Resources:
       DesiredCount: 1
       LaunchType: FARGATE
       DeploymentConfiguration:
+        # The replacement starts before the old task stops (deploys, and an unhealthy task replacing itself), so the API
+        # keeps answering with one task: docs/operations/iap-sync.md#the-outbox-reader-is-stalled.
+        MaximumPercent: 200
+        MinimumHealthyPercent: 100
         DeploymentCircuitBreaker:
           Enable: true
           Rollback: !If [CircuitBreakerRollbackEnabled, true, false]

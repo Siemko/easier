@@ -7,6 +7,11 @@ import { jsonResponse } from "../http/respond.ts";
 export const STALLED_READER_UNHEALTHY_MS = 3 * 60_000;
 /** The probe's limit for connecting and answering, well inside the ALB's 5 s health check timeout. */
 export const PROBE_TIMEOUT_MS = 2_000;
+/**
+ * How long a probe's answer stands for later checks: `/healthz` is public, so requests in a row while the reader is
+ * stalled share one fresh connection per this long instead of opening one each. Well under the ALB's 15 s interval.
+ */
+export const PROBE_REUSE_MS = 5_000;
 /** The outbox reader's kind of query: it waits for the same table locks as the reader's reads. */
 const PROBE_SQL = "SELECT seq FROM iap_events ORDER BY seq DESC LIMIT 1";
 
@@ -23,6 +28,8 @@ export interface StalledReaderCheckOptions {
   readonly unhealthyAfterMs?: number;
   /** A probe still running after this long counts as no answer (the probe has its own, shorter limit). */
   readonly probeGuardMs?: number;
+  /** A finished probe's result is reused by checks within this long of its end (default `PROBE_REUSE_MS`). */
+  readonly probeReuseMs?: number;
   readonly now?: () => number;
 }
 
@@ -33,20 +40,25 @@ export interface StalledReaderCheckOptions {
  * finds the reader stalled reads the outbox on a fresh connection (`probe`). The task is broken (unhealthy) once the
  * probe has answered on every check for `unhealthyAfterMs` while the reader stayed stalled, re-checked after the probe
  * returns. A probe that fails or doesn't answer in time means the database is the problem: healthy, and the grace
- * starts over. Checks while the reader isn't stalled never query the database; one probe runs at a time.
+ * starts over. Checks while the reader isn't stalled never query the database; one probe runs at a time, and checks
+ * within `probeReuseMs` of a probe's end take its result instead of probing again.
  */
 export class StalledReaderCheck {
   private readonly unhealthyAfterMs: number;
   private readonly probeGuardMs: number;
+  private readonly probeReuseMs: number;
   private readonly now: () => number;
   /** Since when every probe answered during the current stall (null: not stalled, or the last probe failed). */
   private answeringSince: number | null = null;
   private inFlightProbe: Promise<string | null> | null = null;
+  /** The last finished probe's result (null: it answered) and when it finished. */
+  private lastProbe: { readonly failure: string | null; readonly at: number } | null = null;
   private loggedVerdict: "broken" | "database" | null = null;
 
   constructor(private readonly options: StalledReaderCheckOptions) {
     this.unhealthyAfterMs = options.unhealthyAfterMs ?? STALLED_READER_UNHEALTHY_MS;
     this.probeGuardMs = options.probeGuardMs ?? PROBE_TIMEOUT_MS + 1_000;
+    this.probeReuseMs = options.probeReuseMs ?? PROBE_REUSE_MS;
     this.now = options.now ?? Date.now;
   }
 
@@ -79,11 +91,14 @@ export class StalledReaderCheck {
   private recovered(): null {
     this.answeringSince = null;
     this.loggedVerdict = null;
+    this.lastProbe = null;
     return null;
   }
 
   /** Null when the probe answered; else why not. */
   private async probeOnce(): Promise<string | null> {
+    const last = this.lastProbe;
+    if (last && this.now() - last.at < this.probeReuseMs) return last.failure;
     // A probe still running is waited on again rather than joined by another.
     this.inFlightProbe ??= this.options
       .probe()
@@ -91,6 +106,10 @@ export class StalledReaderCheck {
         () => null,
         (err: unknown) => String((err as Error)?.message ?? err),
       )
+      .then((failure) => {
+        this.lastProbe = { failure, at: this.now() };
+        return failure;
+      })
       .finally(() => {
         this.inFlightProbe = null;
       });

@@ -148,7 +148,7 @@ The slowest legitimate queries (IAP snapshots, outbox pruning, the funnel report
 under a second on a database of this size, and no transaction waits on anything but its own statements, so a minute
 is a wide margin; lock waits count towards `statement_timeout`. The outbox listener's connection gets the same
 parameters but only sits idle outside a transaction, which neither limits (`idle_session_timeout` is not set).
-Schema migrations run without the statement timeout but with a 60 s `lock_timeout` (below). For a one-off longer
+Schema migrations run without the statement timeout but with lock limits of their own (below). For a one-off longer
 query in an `ops` session, `SET statement_timeout = 0` first (the `ops bun -e` one-liners don't use the adapter and
 have no limit).
 
@@ -183,10 +183,19 @@ IF NOT EXISTS` isn't atomic in Postgres). A waiting task's session shows `SELECT
 `pg_stat_activity`; the holder is the `pid` of the granted row in `pg_locks` with `locktype = 'advisory'`. The holder
 dying releases the lock with its connection.
 
-That connection has a 60 s `lock_timeout` (`PG_TIMEOUTS.exclusiveLockTimeoutMs`): a migration waiting longer for a
-table lock (an admin's open transaction in `psql`, say) or for the migration lock itself fails with `PostgresError:
-canceling statement due to lock timeout`, `errno: "55P03"`, instead of hanging. The task then exits and ECS starts
-another, which tries again; close the blocking session (`pg_blocking_pids`, above) to let it through.
+That connection has two lock limits, both through `lock_timeout`:
+
+- **60 s for the migration lock** (`PG_TIMEOUTS.exclusiveWaitMs`): another task's run is worth waiting for.
+- **5 s for every lock after it** (`PG_TIMEOUTS.exclusiveLockTimeoutMs`): the schema statements. A schema change
+  waiting for a table's lock makes every later query on that table wait behind it, so during a rolling deploy the old
+  task's API would stall for as long as the new task's migration waits (`ALTER TABLE … ADD COLUMN IF NOT EXISTS` takes
+  the table's exclusive lock even when the column is there).
+
+A migration waiting longer (behind an admin's open transaction in `psql`, say, or a migration lock held by a stuck
+task) fails with `PostgresError: canceling statement due to lock timeout`, `errno: "55P03"`, instead of hanging. The
+task then exits and ECS starts another, which tries again; close the blocking session (`pg_blocking_pids`, above) to
+let it through. A rolling deploy's old task only holds table locks for its own short queries, so a 5 s wait there is
+rare, and its retry goes through.
 
 ## Migration
 

@@ -135,7 +135,8 @@ describe.skipIf(!databaseUrl)("PostgresAdapter timeouts", () => {
     expect(PG_TIMEOUTS).toEqual({
       statementTimeoutMs: 60_000,
       idleInTransactionTimeoutMs: 60_000,
-      exclusiveLockTimeoutMs: 60_000,
+      exclusiveWaitMs: 60_000,
+      exclusiveLockTimeoutMs: 5_000,
     });
     expect(row).toEqual({ statement: "1min", idle: "1min" });
   });
