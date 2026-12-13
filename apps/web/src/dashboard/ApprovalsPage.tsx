@@ -67,9 +67,10 @@ function ApprovalItem(props: { readonly apr: ApprovalSummary; readonly highlight
     // Where focus goes once this request leaves the list: the next one, else the previous one, else the heading.
     const neighbour = (el?.nextElementSibling ?? el?.previousElementSibling) as HTMLElement | null;
     setBusy(true);
-    const done = await store.decide(props.apr, decision, role());
+    await store.decide(props.apr, decision, role());
     setBusy(false);
-    if (done && !el?.isConnected) {
+    // Gone once decided, or after a refusal that expired it (its app deleted, or a preview's change filed before #24).
+    if (!el?.isConnected) {
       (neighbour?.isConnected ? neighbour : document.querySelector<HTMLElement>("#main [data-page-title]"))?.focus();
     }
   };

@@ -717,6 +717,8 @@ export class Apps {
       await this.quotas.lock(q, parent.owner_user_id);
       parent = (await this.getById(parentAppId, q))!;
     }
+    // A deleted parent's preview follows nothing (`previewOf`): its grants may have changed on their own since.
+    if (parent.state === "deleted") return false;
     const preview = await this.getById(previewAppId, q);
     if (!preview || preview.state === "deleted") return false;
     const synced = await this.syncGrantsFromParent(q, parent, previewAppId);
@@ -993,16 +995,24 @@ export class Apps {
     const visibilityChanged = visibility !== preview.visibility;
     if (!visibilityChanged && !grantsChanged) return false;
     await q.run("UPDATE apps SET visibility = ?, acl_epoch = acl_epoch + 1 WHERE id = ?", visibility, previewAppId);
-    const message = !visibilityChanged
-      ? `Grants synced with its parent app ${src.slug}`
-      : `Visibility set to ${visibility}${grantsChanged ? " and grants synced" : ""} from its parent app ${src.slug}`;
+    // A deleted parent isn't named: the preview's editors read this log, and the preview no longer follows it.
+    const parentDeleted = src.state === "deleted";
+    const message = parentDeleted
+      ? `Visibility set to ${visibility} (its parent app was deleted)`
+      : !visibilityChanged
+        ? `Grants synced with its parent app ${src.slug}`
+        : `Visibility set to ${visibility}${grantsChanged ? " and grants synced" : ""} from its parent app ${src.slug}`;
     await this.audit.record(
       previewAppId,
       src.owner_email,
       "git",
       "app.share.updated",
       message,
-      { ...(visibilityChanged ? { visibility } : {}), ...(grantsChanged ? synced : {}), parent_app_id: src.id },
+      {
+        ...(visibilityChanged ? { visibility } : {}),
+        ...(grantsChanged ? synced : {}),
+        ...(parentDeleted ? {} : { parent_app_id: src.id }),
+      },
       q,
     );
     await this.publishAclInTx?.(q, previewAppId);

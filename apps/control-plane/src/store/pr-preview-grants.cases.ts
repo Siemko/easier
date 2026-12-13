@@ -690,6 +690,8 @@ export function previewGrantCases(label: string, backend: () => PreviewGrantsBac
     const [store] = backend().stores;
     const user = await owner(store);
     const parent = (await store.apps.createOrGet(user, unique("orphan"))).app;
+    const bob = email("bob");
+    await store.apps.updateSharing(parent.id, user, { upsertGrant: { email: bob, role: "editor" } });
     const preview = await openPreview(store, user, parent);
     await store.apps.delete(parent.id, user);
     expect(await store.apps.previewOf(preview.app.id)).toBeNull();
@@ -702,6 +704,13 @@ export function previewGrantCases(label: string, backend: () => PreviewGrantsBac
     await store.apps.copyAclToPreview(parent.id, preview.app.id);
     expect((await store.apps.getById(preview.app.id))!.visibility).toBe("restricted");
     expect(await grantsOf(store, preview.app.id)).toContain(`${x}:user`);
+    const copied = (await store.audit.listAppLogs(preview.app.id)).find((e) => e.message.includes("parent app was deleted"));
+    expect(copied?.metadata_json).not.toContain(parent.id);
+    expect(copied?.message).not.toContain(parent.slug);
+    // Nor does the one-time reconcile of previews made before #22 copy a deleted parent's grants back.
+    await store.apps.updateSharing(preview.app.id, user, { removeEmail: bob });
+    expect(await store.db.transaction((tx) => store.apps.reconcilePreviewGrants(tx, parent.id, preview.app.id))).toBe(false);
+    expect(await grantsOf(store, preview.app.id)).not.toContain(`${bob}:editor`);
 
     const visitor = await store.users.upsert(email("visitor"));
     const request = await store.approvals.createAccessRequest(preview.app, visitor);
