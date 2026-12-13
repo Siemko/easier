@@ -342,6 +342,9 @@ Expect tens of MB, only `plpgsql`, and a non-zero count (December 2026: 16.15 an
      --query 'Changes[].ResourceChange.[Action,LogicalResourceId,Replacement]' --output table
    "${aws[@]}" cloudformation execute-change-set --stack-name easier-hosted-dev-cp --change-set-name admin-drop-aurora
    "${aws[@]}" cloudformation wait stack-update-complete --stack-name easier-hosted-dev-cp
+   # The deletes happen in UPDATE_COMPLETE_CLEANUP_IN_PROGRESS (about 15 minutes with the final snapshot); if the wait
+   # above errored for any reason, don't re-enable the guard until this prints UPDATE_COMPLETE:
+   "${aws[@]}" cloudformation describe-stacks --stack-name easier-hosted-dev-cp --query 'Stacks[0].StackStatus' --output text
    scripts/deploy/ops-stack.sh ProtectStatefulResources=true
    "${aws[@]}" rds describe-db-cluster-snapshots --db-cluster-identifier easier-hosted-dev-cp-pg --snapshot-type manual \
      --query 'DBClusterSnapshots[].[DBClusterSnapshotIdentifier,Status,SnapshotCreateTime]' --output text
