@@ -1,0 +1,67 @@
+import type { DbQueries } from "../db/adapter.ts";
+import type { ControlPlaneStore } from "../store/index.ts";
+
+export interface Pause {
+  /** Resolves once a matching statement is about to run (it waits for `release`). */
+  readonly reached: Promise<void>;
+  /** Lets the paused statement (and everything after it) run. */
+  release(): void;
+  /** Puts the store's database back as it was. */
+  restore(): void;
+}
+
+/**
+ * Tests: forces an interleaving. The first statement through `store`'s database (directly or inside a transaction)
+ * whose SQL matches `match` waits, just before it runs, until `release()`; meanwhile the test runs other requests
+ * (through another store on Postgres: another connection pool). Only that one statement waits.
+ */
+export function pauseBefore(store: ControlPlaneStore, match: (sql: string) => boolean): Pause {
+  const db = store.db as unknown as Record<string, unknown> & DbQueries & { transaction: Function };
+  const original = { get: db.get, all: db.all, run: db.run, exec: db.exec, transaction: db.transaction };
+  let armed = true;
+  let reached!: () => void;
+  let release!: () => void;
+  const reachedP = new Promise<void>((r) => (reached = r));
+  const gate = new Promise<void>((r) => (release = r));
+  const hold = async (sql: string) => {
+    if (!armed || !match(sql)) return;
+    armed = false;
+    reached();
+    await gate;
+  };
+  const wrap = (q: DbQueries): DbQueries => ({
+    exec: async (sql) => (await hold(sql), q.exec(sql)),
+    get: async (sql, ...params) => (await hold(sql), q.get(sql, ...params)),
+    all: async (sql, ...params) => (await hold(sql), q.all(sql, ...params)),
+    run: async (sql, ...params) => (await hold(sql), q.run(sql, ...params)),
+  });
+  const direct = wrap({
+    exec: (original.exec as DbQueries["exec"]).bind(db),
+    get: (original.get as DbQueries["get"]).bind(db),
+    all: (original.all as DbQueries["all"]).bind(db),
+    run: (original.run as DbQueries["run"]).bind(db),
+  });
+  Object.assign(db, direct, {
+    transaction: (fn: (tx: DbQueries) => Promise<unknown>) =>
+      (original.transaction as (f: (tx: DbQueries) => Promise<unknown>) => Promise<unknown>).call(db, (tx) => fn(wrap(tx))),
+  });
+  return {
+    reached: reachedP,
+    release: () => release(),
+    restore: () => {
+      release();
+      Object.assign(db, original);
+    },
+  };
+}
+
+/** "done" once `p` settled, or "waiting" if it hasn't within `ms` (it's blocked, e.g. on a lock the paused one holds). */
+export async function within(p: Promise<unknown>, ms = 300): Promise<"done" | "waiting"> {
+  return Promise.race([
+    p.then(
+      () => "done" as const,
+      () => "done" as const,
+    ),
+    Bun.sleep(ms).then(() => "waiting" as const),
+  ]);
+}

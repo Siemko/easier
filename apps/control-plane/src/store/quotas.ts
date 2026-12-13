@@ -244,8 +244,11 @@ export class Quotas {
    * build is being started, count at least `BUILD_RESERVATION_MINUTES` (their reservation) until they end.
    */
   async buildMinutes(q: DbQueries, userId: string, now: number): Promise<number> {
-    const from = startOfMonth(now);
-    const to = startOfNextMonth(now);
+    return Math.ceil((await this.buildMs(q, userId, startOfMonth(now), startOfNextMonth(now), now)) / MINUTE_MS);
+  }
+
+  /** `buildMinutes`' count, in ms, of the part of each build (or reservation) within [from, to), as of `now`. */
+  private async buildMs(q: DbQueries, userId: string, from: number, to: number, now: number): Promise<number> {
     const rows = await q.all<{
       release_at: string;
       status: string | null;
@@ -279,7 +282,7 @@ export class Quotas {
       end = Math.min(end, start + MAX_BUILD_MS);
       ms += Math.max(0, Math.min(end, to) - Math.max(start, from));
     }
-    return Math.ceil(ms / MINUTE_MS);
+    return ms;
   }
 
   /**
@@ -439,17 +442,31 @@ export class Quotas {
       });
     }
     if (release.needsBuild) {
-      const minutes = await this.buildMinutes(q, userId, now);
+      // The reservation [now, now + 10 min) counts in each UTC month for its part there, as usage does: near midnight
+      // on the 1st, part of it falls in the next month.
       const maxMinutes = account.limits.build_minutes_per_month;
-      if (minutes + BUILD_RESERVATION_MINUTES > maxMinutes) {
-        const resetsAt = startOfNextMonth(now);
+      const end = now + BUILD_RESERVATION_MS;
+      for (let from = startOfMonth(now); from < end; from = startOfNextMonth(from)) {
+        const to = startOfNextMonth(from);
+        const usedMs = await this.buildMs(q, userId, from, to, now);
+        const reservedMs = Math.min(end, to) - Math.max(now, from);
+        if (Math.ceil((usedMs + reservedMs) / MINUTE_MS) <= maxMinutes) continue;
+        const minutes = Math.ceil(usedMs / MINUTE_MS);
+        const thisMonth = from <= now;
+        const needed = Math.ceil(reservedMs / MINUTE_MS);
         throw quotaExceeded({
           limit: "build_minutes_per_month",
           used: minutes,
           max: maxMinutes,
           plan: account.plan,
-          message: `${who.self ? "Your" : "This app's owner's"} server app builds used ${minutes} of ${maxMinutes} build minutes this month on the ${planName} plan, and a build needs ${BUILD_RESERVATION_MINUTES} free. Static deploys still work; build minutes reset ${humanizeIn(resetsAt - now)} (${new Date(resetsAt).toISOString().slice(0, 10)}).`,
-          extra: { resets_at: new Date(resetsAt).toISOString(), reservation: BUILD_RESERVATION_MINUTES },
+          message: thisMonth
+            ? `${who.self ? "Your" : "This app's owner's"} server app builds used ${minutes} of ${maxMinutes} build minutes this month on the ${planName} plan, and a build needs ${needed} free. Static deploys still work; build minutes reset ${humanizeIn(to - now)} (${new Date(to).toISOString().slice(0, 10)}).`
+            : `${who.self ? "Your" : "This app's owner's"} server app builds already have ${minutes} of ${maxMinutes} build minutes of next month (from ${new Date(from).toISOString().slice(0, 10)}) on the ${planName} plan, and a build starting now needs ${needed} of them. Static deploys still work.`,
+          extra: {
+            resets_at: new Date(to).toISOString(),
+            reservation: BUILD_RESERVATION_MINUTES,
+            month: new Date(from).toISOString().slice(0, 7),
+          },
         });
       }
     }

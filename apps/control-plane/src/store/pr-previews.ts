@@ -179,13 +179,21 @@ export class PrPreviews {
   }
 
   /**
-   * Takes back a preview this work just created or restored whose deploy was then refused (a concurrent deploy used
-   * the last of a quota): deleted again, as if by its PR's close, so the PR's next event can restore it.
+   * Takes back a preview the work queued at `generation` just created or restored whose deploy was then refused (a
+   * concurrent deploy used the last of a quota): deleted again, as if by its PR's close, so the PR's next event can
+   * restore it. Only while `generation` is still the PR's latest event: a newer event's work owns the preview then
+   * (it may have published into it already).
    */
-  async undoClaim(key: PrKey, owner: UserRecord, appId: string, onDeleted?: OnPreviewDeleted): Promise<AppRecord | null> {
+  async undoClaim(
+    key: PrKey,
+    owner: UserRecord,
+    appId: string,
+    generation: number,
+    onDeleted?: OnPreviewDeleted,
+  ): Promise<AppRecord | null> {
     return this.db.transaction(async (tx) => {
       const row = await this.lock(tx, key);
-      if (row.preview_app_id !== appId) return null;
+      if (row.preview_app_id !== appId || row.generation !== generation) return null;
       const app = await this.apps.getById(appId, tx);
       if (!app || app.state === "deleted") return null;
       const deleted = (await this.apps.delete(app.id, owner, tx, "git")) ?? app;

@@ -112,7 +112,7 @@ export async function deployPrPreview(
   }
   if (failure) {
     if (isQuotaExceeded(failure.error) && (claim.created || claim.restored)) {
-      const undone = await deps.store.prPreviews.undoClaim(key, owner, claim.app.id, stopTask(deps, owner));
+      const undone = await deps.store.prPreviews.undoClaim(key, owner, claim.app.id, generation, stopTask(deps, owner));
       if (undone) announceDeleted(deps, undone);
     }
     throw failure.error;

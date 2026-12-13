@@ -37,6 +37,8 @@ export function releaseDbEngine(app: Pick<AppRecord, "db_engine">, files: Deploy
 
 /** Releases each app keeps (the live one always among them); older ones are pruned (release-pruning.ts). */
 export const KEPT_RELEASES = 10;
+/** A release not published yet is kept this long after its creation (its deploy may still be under way). */
+const UNPUBLISHED_GRACE_MS = 60 * 60_000;
 
 export function releasePruned(release: Pick<ReleaseRecord, "seq_num">): DomainError {
   return new DomainError(
@@ -166,8 +168,9 @@ export class Releases {
   }
 
   /**
-   * Prunes the app's releases beyond the kept ones (`KEPT_RELEASES`: the live one and the most recent others; releases
-   * a build, the Lambda function or the ECS service still uses are kept too). A deleted app keeps none. Under the app's
+   * Prunes the app's releases beyond the kept ones (`KEPT_RELEASES`: the live one and the most recent other published
+   * ones; releases created in the last hour and not published yet, and any a build, the Lambda function or the ECS
+   * service still uses or a queued op targets, are kept too). A deleted app keeps none. Under the app's
    * row lock, like activation (`markActive`), so a release never goes live while it's pruned. Returns the releases
    * pruned now, and every pruned release whose artifacts aren't removed yet (these included).
    */
@@ -185,10 +188,16 @@ export class Releases {
       );
       const keep = new Set<string>();
       if (app.state !== "deleted") {
+        // The live release and the most recent other published ones (the rollback targets): a release not published
+        // yet never takes a rollback target's place. One created lately (its files being uploaded, its build being
+        // started) is kept as well; an older one never went live and never will (a failed or abandoned deploy).
         if (app.active_release_id) keep.add(app.active_release_id);
         for (const r of kept) {
           if (keep.size >= KEPT_RELEASES) break;
-          keep.add(r.id);
+          if (r.activated_at !== null) keep.add(r.id);
+        }
+        for (const r of kept) {
+          if (r.activated_at === null && now - Date.parse(r.created_at) < UNPUBLISHED_GRACE_MS) keep.add(r.id);
         }
         const inUse = await tx.all<{ id: string }>(
           `SELECT release_id AS id FROM release_builds WHERE app_id = ? AND status IN ('queued', 'building', 'deploying')

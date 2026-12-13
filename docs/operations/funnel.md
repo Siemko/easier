@@ -49,7 +49,7 @@ or `public` or someone other than the owner has a grant: `app.share.updated` eve
 
 - **sign-up → URL**: first shared URL minus sign-up.
 - **deploy start → URL**: first shared URL minus the start of the deploy the app was serving at that moment (when its
-  release was created). Sharing before deploying gives the deploy's own duration; sharing later gives the time until
+  release was created; after a rollback (`app.rolled_back`), the release rolled back to). Sharing before deploying gives the deploy's own duration; sharing later gives the time until
   the share.
 
 **Step conversions** (cohort view): *deploy → share*, of the cohort's users who deployed, how many shared; *share →
@@ -89,9 +89,11 @@ Everything above comes from existing records, except three small additions:
   activity log. Never who. The IAP counts visits per app (`visits` in its activity report, every minute, for every
   kind of app; docs/design/4b-ecs-efs.md §6.4): requests by signed-in users other than the owner (by the route's owner
   grant and email), and page loads (`GET`/`HEAD` asking for HTML) by visitors who aren't signed in. `/__easier/*`
-  paths don't count. The control plane records an app's first one whatever the sleep mode; two tasks recording it at
-  once insert one row (`ON CONFLICT DO NOTHING`; only the winner writes the event), and an app already recorded costs
-  no query (each task remembers it). An IAP sign-in (the code exchange) is not a visit: the request that follows it
+  paths don't count. The control plane records an app's first one whatever the sleep mode, keeping the earliest
+  reported time: a report that arrives later (a delayed IAP) but carries an earlier visit moves the row's time earlier
+  (a conditional update), whichever task receives it. Two tasks recording it at once insert one row (`ON CONFLICT DO
+  NOTHING`); only the insert writes the audit event, whose time is when it was first recorded (the funnel reads the
+  row). Each task remembers each app's recorded time, so a report no earlier than it costs no query. An IAP sign-in (the code exchange) is not a visit: the request that follows it
   is, in the IAP's next report.
 - **`users.active_d7_at`**: one timestamp per user, the first authenticated request or app sign-in inside their day-7
   window; written at most once, and never outside the window (an app sign-in reads the user's row first and writes
@@ -162,7 +164,9 @@ states (`state`, `claimed_by`):
 | `retry` | SES refused it (a 4xx answer: throttling, a rejected address; nothing went out) | claimable again an hour later, up to 5 attempts |
 | `uncertain` | it may have gone: the send timed out (30 s), the connection dropped, SES answered 5xx, or it went out but recording that failed | never sent again automatically |
 
-The send makes one attempt (no SDK retry, which could deliver twice). An `uncertain` week (or one stuck in `sending`
+The send makes one attempt (no SDK retry, which could deliver twice). A week sent by a version without these states
+(`sent_at` set, `state` empty) is marked `sent` by the migration, and both send paths also refuse a week with
+`sent_at` set (an older task may still write such rows during a rolling deploy). An `uncertain` week (or one stuck in `sending`
 because its task died) is logged (`[funnel] WARNING: … may or may not have been sent`) and left to an operator: ask
 the operators whether it arrived, and if not, `scripts/ops/funnel.ts --send --force`. A week the control plane missed
 entirely (down from Monday to the next Monday) is not sent late. It is off while `EASIER_OPERATOR_EMAILS` is empty.

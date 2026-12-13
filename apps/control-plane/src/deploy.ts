@@ -232,7 +232,6 @@ export function createDeployPipeline(
         manifest,
         ...(container ? { serverTier: "container" as const } : {}),
       });
-      pruner.pruneLater(app.id);
       if (container) {
         // A container app holds a capacity slot from its first deploy on: refused when none is left, and then the
         // release goes too (it was never published).
@@ -249,7 +248,10 @@ export function createDeployPipeline(
         try {
           // The app keeps serving its current release until the build is deployed (see LambdaRuntime and
           // ContainerRuntime).
-          return { app, release, build: await lambdaRuntime.startBuild(app, release, files, actor, actorType) };
+          const build = await lambdaRuntime.startBuild(app, release, files, actor, actorType);
+          // Admitted for good (its build row protects it): older releases beyond the kept ones can go.
+          pruner.pruneLater(app.id);
+          return { app, release, build };
         } catch (err) {
           await store.releases
             .discard(release)
@@ -275,6 +277,8 @@ export function createDeployPipeline(
       }
 
       containerRuntime?.kick();
+      // Published: older releases beyond the kept ones can go (never before: a refused deploy prunes nothing).
+      pruner.pruneLater(app.id);
       sse.broadcast({ type: "route.upsert", route: store.dataplane.routeRecord(updated) }, updated.env_id);
       sse.broadcast({ type: "acl.upsert", acl: await store.dataplane.aclRecord(updated) }, updated.env_id);
       // Activation rewrote the runtime config from the release's env schema.

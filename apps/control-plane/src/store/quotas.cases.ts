@@ -9,7 +9,8 @@ import { PLANS, type QuotaLimit, type QuotaOverrides } from "../plans.ts";
 import { deployPrPreview } from "../routes/github-webhook.ts";
 import { IapSseHub } from "../sse.ts";
 import type { AppRecord, ControlPlaneStore, UserRecord } from "./index.ts";
-import { isQuotaExceeded } from "./quotas.ts";
+import { pauseBefore, within } from "../testing/pause.ts";
+import { isQuotaExceeded, Quotas } from "./quotas.ts";
 
 export interface QuotaBackend {
   /** Two stores on one database (the same one twice on SQLite, whose connection serializes transactions). */
@@ -266,6 +267,42 @@ export function quotaCases(label: string, backend: () => QuotaBackend): void {
     expect(await store.quotas.buildMinutes(store.db, user.id, Date.UTC(2027, 1, 1, 0, 30))).toBe(0);
   });
 
+  test("build minutes: admission near midnight on the 1st splits its reservation between the two months", async () => {
+    const [store] = backend().stores;
+    // The setup's own server releases are admitted at today's time: a high limit until the checks.
+    const user = await account({ build_minutes_per_month: 1_000 });
+    const limit = () => store.quotas.setOverrides(user.id, { build_minutes_per_month: 20 }, "ops@easier.test", "test");
+    const { app } = await store.apps.createOrGet(user, slug("split"));
+    const build = async (start: number, minutes: number) => {
+      const release = await store.releases.create(app, user, serverFiles(), { actorType: "human" });
+      await store.builds.create(app.id, release.id);
+      await store.db.run("UPDATE releases SET created_at = ? WHERE id = ?", new Date(start).toISOString(), release.id);
+      await store.db.run(
+        "UPDATE release_builds SET status = 'succeeded', created_at = ?, built_at = ?, finished_at = ? WHERE release_id = ?",
+        new Date(start).toISOString(),
+        new Date(start + minutes * 60_000).toISOString(),
+        new Date(start + minutes * 60_000).toISOString(),
+        release.id,
+      );
+    };
+    // 11 of 20 minutes used in December; at 23:59 a build's 10-minute reservation is 1 minute in December, 9 in January.
+    await build(Date.UTC(2026, 11, 31, 12, 0), 11);
+    await limit();
+    const at2359 = new Quotas(store.db, store.audit, () => Date.UTC(2026, 11, 31, 23, 59));
+    await at2359.assertCanDeploy(store.db, user.id, { bytes: 1, needsBuild: true });
+    // January already has 12 minutes (12 + 9 > 20): refused, about January.
+    await store.quotas.setOverrides(user.id, { build_minutes_per_month: 1_000 }, "ops@easier.test", "test");
+    await build(Date.UTC(2027, 0, 1, 0, 30), 12);
+    await limit();
+    const err = await refusal(at2359.assertCanDeploy(store.db, user.id, { bytes: 1, needsBuild: true }));
+    expect(err.details).toMatchObject({ limit: "build_minutes_per_month", used: 12, max: 20, month: "2027-01" });
+    expect(err.message).toContain("of next month (from 2027-01-01)");
+    // Earlier in the day the whole reservation is in December: 11 + 10 > 20, refused about December.
+    const at2300 = new Quotas(store.db, store.audit, () => Date.UTC(2026, 11, 31, 23, 0));
+    const december = await refusal(at2300.assertCanDeploy(store.db, user.id, { bytes: 1, needsBuild: true }));
+    expect(december.details).toMatchObject({ used: 11, max: 20, month: "2026-12" });
+  });
+
   test("public apps: making one more public is refused; other visibilities don't count", async () => {
     const [store] = backend().stores;
     const user = await account({ public_apps: 1 });
@@ -315,17 +352,86 @@ export function quotaCases(label: string, backend: () => QuotaBackend): void {
     const user = await account({ public_apps: 1 });
     const a = (await stores[0].apps.createOrGet(user, slug("race-a"))).app;
     const b = (await stores[0].apps.createOrGet(user, slug("race-b"))).app;
-    for (let round = 0; round < 15; round++) {
-      await stores[0].apps.updateSharing(b.id, user, { visibility: "restricted" });
-      await stores[0].apps.updateSharing(a.id, user, { visibility: "public" });
-      // "a" made public again (it already is), made private, and "b" made public: at most one may end up public.
-      await Promise.allSettled([
-        stores[0].apps.updateSharing(a.id, user, { visibility: "public" }),
-        stores[1].apps.updateSharing(a.id, user, { visibility: "restricted" }),
-        stores[round % 2]!.apps.updateSharing(b.id, user, { visibility: "public" }),
-      ]);
-      expect(await stores[0].quotas.publicApps(stores[0].db, user.id)).toBeLessThanOrEqual(1);
+    await stores[0].apps.updateSharing(a.id, user, { visibility: "public" });
+    // Forced order: "a" (already public) is made public again and stops right before its write; meanwhile "a" is made
+    // private and "b" public (each runs, or waits for the paused request's lock); then the paused write goes ahead.
+    const pause = pauseBefore(stores[0], (sql) => sql.startsWith("UPDATE apps SET visibility = ? WHERE id = ?"));
+    try {
+      const again = stores[0].apps.updateSharing(a.id, user, { visibility: "public" });
+      await pause.reached;
+      const narrow = stores[1].apps.updateSharing(a.id, user, { visibility: "restricted" });
+      await within(narrow);
+      const other = stores[1].apps.updateSharing(b.id, user, { visibility: "public" });
+      await within(other);
+      pause.release();
+      await Promise.allSettled([again, narrow, other]);
+    } finally {
+      pause.restore();
     }
+    expect(await stores[0].quotas.publicApps(stores[0].db, user.id)).toBeLessThanOrEqual(1);
+  });
+
+  test("public apps: narrowing a public parent narrows its previews with it, so they never count over the cap", async () => {
+    const [store] = backend().stores;
+    const user = await account({ public_apps: 1 });
+    const parent = (await store.apps.createOrGet(user, slug("narrow-parent"))).app;
+    await store.apps.updateSharing(parent.id, user, { visibility: "public" });
+    const preview = await openPreview(store, user, parent);
+    await store.apps.copyAclToPreview(parent.id, preview.app.id);
+    expect((await store.apps.getById(preview.app.id))!.visibility).toBe("public");
+
+    await store.apps.updateSharing(parent.id, user, { visibility: "org" });
+    expect((await store.apps.getById(preview.app.id))!.visibility).toBe("org");
+    expect(await store.quotas.publicApps(store.db, user.id)).toBe(0);
+    const audit = (await store.audit.listAppLogs(preview.app.id)).find((e) => e.message.includes("with its parent"));
+    expect(audit?.message).toBe(`Narrowed to org with its parent app ${parent.slug}`);
+    // The IAPs hear of it with the change.
+    const events = await store.db.all<{ event_json: string }>("SELECT event_json FROM iap_events");
+    expect(
+      events.some((e) => {
+        const event = JSON.parse(e.event_json) as { type: string; acl?: { app_id: string; visibility: string } };
+        return event.type === "acl.upsert" && event.acl?.app_id === preview.app.id && event.acl.visibility === "org";
+      }),
+    ).toBe(true);
+    // The slot is free for another app.
+    const other = (await store.apps.createOrGet(user, slug("narrow-other"))).app;
+    await store.apps.updateSharing(other.id, user, { visibility: "public" });
+    expect(await store.quotas.publicApps(store.db, user.id)).toBe(1);
+
+    // Deleting a public parent makes its previews private too.
+    await store.apps.updateSharing(other.id, user, { visibility: "restricted" });
+    await store.apps.updateSharing(parent.id, user, { visibility: "public" });
+    await store.apps.copyAclToPreview(parent.id, preview.app.id);
+    await store.apps.delete(parent.id, user);
+    expect((await store.apps.getById(preview.app.id))!.visibility).toBe("restricted");
+    expect(await store.quotas.publicApps(store.db, user.id)).toBe(0);
+  });
+
+  test("public apps: a preview copying its parent's visibility can't race the parent being narrowed", async () => {
+    const { stores } = backend();
+    const user = await account({ public_apps: 1 });
+    const parent = (await stores[0].apps.createOrGet(user, slug("copy-parent"))).app;
+    await stores[0].apps.updateSharing(parent.id, user, { visibility: "public" });
+    const preview = await openPreview(stores[0], user, parent);
+    const other = (await stores[0].apps.createOrGet(user, slug("copy-other"))).app;
+    // Forced order: the copy read the parent (public) and stops right before writing the preview's visibility;
+    // meanwhile the parent goes private and another app public; then the copy writes.
+    const pause = pauseBefore(stores[0], (sql) =>
+      sql.startsWith("UPDATE apps SET visibility = ?, acl_epoch = acl_epoch + 1 WHERE id = ?"),
+    );
+    try {
+      const copy = stores[0].apps.copyAclToPreview(parent.id, preview.app.id);
+      await pause.reached;
+      const narrow = stores[1].apps.updateSharing(parent.id, user, { visibility: "restricted" });
+      await within(narrow);
+      const widen = stores[1].apps.updateSharing(other.id, user, { visibility: "public" });
+      await within(widen);
+      pause.release();
+      await Promise.allSettled([copy, narrow, widen]);
+    } finally {
+      pause.restore();
+    }
+    expect(await stores[0].quotas.publicApps(stores[0].db, user.id)).toBeLessThanOrEqual(1);
   });
 
   test("public apps: an approval refused for the limit stays pending, atomically with the check", async () => {
@@ -427,6 +533,45 @@ export function quotaCases(label: string, backend: () => QuotaBackend): void {
     await refusal(deployPrPreview({ store, sse }, parent, key, generation, publish, { bytes: 10, needsBuild: false }));
     expect((await store.apps.listForUser(user)).length).toBe(before);
     expect(await store.quotas.openPreviews(store.db, user.id)).toBe(0);
+  });
+
+  test("previews: an older job's refused publish never undoes a preview a newer event's job published", async () => {
+    const [store] = backend().stores;
+    const sse = new IapSseHub(store.db);
+    const user = await account({ deploys_per_day: 1 });
+    const parent = (await store.apps.createOrGet(user, slug("gen-parent"))).app;
+    const key = { parentAppId: parent.id, repo: `github:${++repo}`, prNumber: 5 };
+    const first = await store.prPreviews.record(key, user, { action: "opened", at: 1_000 });
+    // The first event's job creates the preview, then stops before publishing.
+    let resume!: () => void;
+    let stopped!: () => void;
+    const paused = new Promise<void>((r) => (stopped = r));
+    const gate = new Promise<void>((r) => (resume = r));
+    const older = deployPrPreview(
+      { store, sse },
+      parent,
+      key,
+      first.generation,
+      async (app, owner) => {
+        stopped();
+        await gate;
+        await store.releases.create(app, owner, staticFiles(), { actorType: "git" });
+      },
+      { bytes: 10, needsBuild: false },
+    );
+    await paused;
+    // A newer event's job publishes into it (the day's last deploy); then the older one is refused.
+    const second = await store.prPreviews.record(key, user, { action: "synchronize", at: 2_000 });
+    expect(
+      await deployPrPreview({ store, sse }, parent, key, second.generation, async (app, owner) => {
+        await store.releases.create(app, owner, staticFiles(), { actorType: "git" });
+      }),
+    ).toBe("published");
+    resume();
+    await refusal(older);
+    const preview = (await store.apps.getBySlug(`pr-5-${parent.slug}`))!;
+    expect(preview.state).toBe("active");
+    expect(await store.releases.list(preview.id)).toHaveLength(1);
   });
 
   test("previews: a preview added for a deploy that is then refused anyway is deleted again, and can come back", async () => {

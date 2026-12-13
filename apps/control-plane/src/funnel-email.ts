@@ -85,7 +85,8 @@ export async function weekStatus(q: DbQueries, period: string): Promise<WeekStat
 
 export function describeWeekStatus(period: string, status: WeekStatus | null): string {
   const s = status ?? { state: "" as WeekState, attempts: 0, sentAt: 0, lastError: "" };
-  switch (s.state) {
+  // Written by a version without delivery states: sent.
+  switch (s.sentAt > 0 && s.state === "" ? "sent" : s.state) {
     case "sent":
       return `Week of ${period}: sent ${new Date(s.sentAt).toISOString()}`;
     case "sending":
@@ -251,7 +252,7 @@ export class WeeklyFunnelEmail {
     await ensureRow(this.db, period);
     const { changes } = await this.db.run(
       `UPDATE scheduled_reports SET state = 'sending', claimed_by = ?, claimed_until = ?, attempts = attempts + 1
-       WHERE kind = ? AND period = ? AND state IN ('', 'retry') AND claimed_until <= ? AND attempts < ?`,
+       WHERE kind = ? AND period = ? AND state IN ('', 'retry') AND sent_at = 0 AND claimed_until <= ? AND attempts < ?`,
       this.claimant,
       now + sendTimeoutMs,
       KIND,
@@ -288,7 +289,7 @@ export async function sendWeeklyFunnelEmailNow(
   const claimant = claimantId("ops-script");
   const { changes } = await db.run(
     `UPDATE scheduled_reports SET state = 'sending', claimed_by = ?, claimed_until = ?, attempts = attempts + 1
-     WHERE kind = ? AND period = ? AND (? = 1 OR state IN ('', 'retry'))`,
+     WHERE kind = ? AND period = ? AND (? = 1 OR (state IN ('', 'retry') AND sent_at = 0))`,
     claimant,
     options.now + (options.sendTimeoutMs ?? SEND_TIMEOUT_MS),
     KIND,

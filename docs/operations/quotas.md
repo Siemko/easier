@@ -17,7 +17,7 @@ operator can override single limits of one account (`users.quota_overrides_json`
 | `deploys_per_day` | Releases created for the owner's apps in the last 24 hours (rolling), by anyone and any channel: dashboard, CLI, MCP, API, GitHub push, PR previews | 50 | 1,000 | 429 + `Retry-After` |
 | `build_minutes_per_month` | Builds of server releases (Lambda and ECS) of the owner's apps in the calendar month (UTC), see below | 300 | 3,000 | 402 |
 | `storage_bytes` | Bytes of the owner's releases whose files are kept (each app keeps its last 10 releases), see below | 1 GiB | 50 GiB | 402 |
-| `public_apps` | The owner's apps with `visibility = public` (not deleted); a PR preview mirroring a public parent doesn't count, one made public on its own does. Organization-wide and per-person sharing don't count (wording for org sharing on consumer domains comes with issue #4). | 3 | 100 | 402 |
+| `public_apps` | The owner's apps with `visibility = public` (not deleted); a PR preview mirroring a public parent doesn't count, one made public on its own does. Previews mirror their parent: narrowing or deleting the parent narrows them with it. Organization-wide and per-person sharing don't count (wording for org sharing on consumer domains comes with issue #4). | 3 | 100 | 402 |
 | `awake_containers` | "Database apps awake at once": the owner's apps with persistent storage holding a capacity slot (running, starting, or always on; sleeping apps don't count), across every environment | 3 | 10 | 402 |
 
 **Free-plan rationale** (costs on the hosted account; reviewed by the owner):
@@ -46,16 +46,19 @@ plane start, `smoke-account.ts`) and the operators' own accounts: put yours on i
 A build counts from its creation until its image was ready (`release_builds.built_at`), else until it ended; at most
 60 minutes per build. **Months:** a build counts in each calendar month (UTC) for the part of it that falls in that
 month (a build from 23:55 on the 31st to 00:02 counts 5 minutes in the old month and 2 in the new one); the check and
-the usage report count the same way. **Reservation:** admitting a server deploy reserves 10 minutes: it's refused unless
-the minutes used plus 10 fit in the month's, and a build that hasn't started yet or is still running counts at least
-its 10 minutes until it ends. So concurrent deploys see each other, and together they can only go over the month's
+the usage report count the same way. **Reservation:** admitting a server deploy reserves the 10 minutes from now:
+it's refused unless, in each month that reservation falls in, the minutes used there plus its part there fit (at
+23:59 on the 31st, 1 minute counts in the old month and 9 in the new one; a refusal about the new month says so and
+carries `month`). A build that hasn't started yet or is still running counts at least its 10 minutes until it ends. So concurrent deploys see each other, and together they can only go over the month's
 minutes by what a build runs past its 10 minutes (builds take 1–3 minutes; 60 at most). Static deploys use none.
 
 ### Storage and release pruning
 
-Each app keeps its **last 10 releases**: the live one always, and the 9 most recent others (plus any release a build,
-the Lambda function or the ECS service still uses). After every deploy, the control plane prunes the rest
-(`release-pruning.ts`, in the background): a pruned release leaves the app's release list (dashboard, CLI, API), can't
+Each app keeps its **last 10 releases**: the live one always, and the 9 most recent other published ones (its rollback
+targets). Also kept: a release created in the last hour that isn't published yet (its files being uploaded, its build
+being started), and any release a build, the Lambda function or the ECS service still uses or a queued op targets; an
+older release that never went live is pruned. After every deploy that went live, or whose build started, the control
+plane prunes the rest (`release-pruning.ts`, in the background; never for a refused deploy): a pruned release leaves the app's release list (dashboard, CLI, API), can't
 be rolled back to (409 `release_pruned`), and its files are removed from the bucket (`apps/<app>/static|releases/
 <release>/`) and the control plane's storage. A deleted app keeps none: its releases are pruned when it's deleted.
 
@@ -90,12 +93,16 @@ Server-side, in the store, so every channel (dashboard, CLI, MCP and the API its
 - **PR previews**: the push is cloned first; the preview is created (or a reopened PR's preview restored) only within
   `previews` and once its deploy is admitted, in one transaction. A preview this work added whose publish is then
   refused anyway (a concurrent deploy used the last of a quota) is deleted again, so the PR's next event can bring it
-  back.
+  back; only while that event is still the PR's latest (a newer event's work owns the preview, and may have published
+  into it).
 - **Pausing or resuming an app**: only from the state it was read in, under the owner's lock: an app deleted meanwhile
   is never brought back (404).
 - **Making an app public** (`PUT /v1/apps/:id/shares`, an approved agent request): `public_apps`. An agent asking to
   make an app public over the limit is refused at once (no approval is created); an approval's decision and the change
-  commit together, so one refused for the limit stays pending.
+  commit together, so one refused for the limit stays pending. Every visibility change takes the owner's lock: a
+  narrowed parent narrows its live previews in the same transaction (audited on each preview, `app.share.updated`,
+  their ACL events committed with it), as does deleting the parent (to private); a preview copying its parent's
+  visibility (each deploy) reads the parent under the same lock.
 - **Waking or starting a database app** (deploy, rollback, resume, always on, a visitor's wake, `container-wake.ts`):
   `awake_containers`, from the owner's plan, across environments. `EASIER_CONTAINER_CAP_PER_OWNER`, when set, is a
   ceiling on every plan's cap (unset: the plan alone). The environment's own cap (`EASIER_CONTAINER_CAP_PER_ENV`, 25)
@@ -105,9 +112,8 @@ Server-side, in the store, so every channel (dashboard, CLI, MCP and the API its
 (`UPDATE users SET quota_seq = quota_seq + 1`: a row lock on Postgres; SQLite serializes transactions), and reads the
 state it checks after taking the lock. Awake database apps take the environment's capacity lock, then the owner's.
 Tests: `store/quotas.cases.ts` and `release-pruning.cases.ts`, on SQLite and Postgres, including concurrent requests at
-each boundary. Lowering things (making an app private, deleting one) never takes the lock and never refuses; a
-parent made private turns its public previews into counted public apps, and new public apps are refused until the
-owner is under the limit again.
+each boundary, with the interleavings that matter forced deterministically (`testing/pause.ts` stops a statement
+until the test lets it go). Narrowing never refuses.
 
 ## The refusal
 

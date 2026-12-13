@@ -364,6 +364,47 @@ describe("activation funnel", () => {
     expect(report.weekly[0]!.sharedUrl.fromDeployStart).toEqual({ n: 2, p50Ms: D, p90Ms: 4 * D });
   });
 
+  test("a rollback is replayed: the URL's deploy start is the release the app was serving then", async () => {
+    const store = await ControlPlaneStore.open({ dbPath: ":memory:", storageDir: tmp("easier-funnel-test-") });
+    const db = store.db;
+    const lena = await store.users.upsert("lena@acme.com");
+    await db.run("UPDATE users SET created_at = ? WHERE id = ?", "2026-11-09T09:00:00.000Z", lena.id);
+    const { app } = await store.apps.createOrGet(lena, "lena-one");
+    const release = async (seq: number, createdAt: string, activatedAt: string) => {
+      const id = makeId("rel");
+      await db.run(
+        `INSERT INTO releases (id, app_id, seq_num, created_by, actor_type, source_hash, file_count, created_at, activated_at, channel)
+         VALUES (?, ?, ?, ?, 'human', 'h', 1, ?, ?, 'cli')`,
+        id,
+        app.id,
+        seq,
+        lena.id,
+        createdAt,
+        activatedAt,
+      );
+      return id;
+    };
+    const audit = (type: string, at: string, metadata: object) =>
+      db.run(
+        `INSERT INTO audit_events (id, app_id, actor_email, actor_type, event_type, message, metadata_json, created_at)
+         VALUES (?, ?, ?, 'human', ?, '', ?, ?)`,
+        makeId("aud"),
+        app.id,
+        lena.email,
+        type,
+        JSON.stringify(metadata),
+        at,
+      );
+    // #1 starts 10:00 and goes live; #2 starts 10:20 and goes live; a rollback to #1 at 10:30; shared at 10:36.
+    const r1 = await release(1, "2026-11-10T10:00:00.000Z", "2026-11-10T10:00:10.000Z");
+    await release(2, "2026-11-10T10:20:00.000Z", "2026-11-10T10:20:10.000Z");
+    await audit("app.rolled_back", "2026-11-10T10:30:00.000Z", { release_id: r1, seq_num: 1 });
+    await audit("app.share.updated", "2026-11-10T10:36:00.000Z", { visibility: "public" });
+    const report = await computeFunnel(db, { asOf: AS_OF, weeks: 4, operators: new Set() });
+    // 36 min from #1's start (the release it served), not 16 from #2's.
+    expect(report.weekly[0]!.sharedUrl.fromDeployStart).toEqual({ n: 1, p50Ms: 36 * MIN, p90Ms: 36 * MIN });
+  });
+
   test("percentiles are nearest-rank; weeks start on Monday (UTC)", () => {
     expect(percentile([], 50)).toBeNull();
     expect(percentile([7], 90)).toBe(7);
@@ -549,6 +590,12 @@ describe("what the control plane records for the funnel", () => {
     for (const [u, active] of cases) expect((await activeAt(u)) > 0).toBe(active);
   });
 
+  test("a later report carrying an earlier first visit moves it earlier; a later one changes nothing", async () => {
+    const dir = tmp("easier-funnel-test-");
+    const open = () => ControlPlaneStore.open({ dbPath: join(dir, "control-plane.db"), storageDir: join(dir, "storage") });
+    await checkEarliestVisit(await open(), await open());
+  });
+
   test("GET /v1/me says whether the user is an operator", async () => {
     const { store, handle } = await harness();
     process.env["EASIER_OPERATOR_EMAILS"] = OPERATOR;
@@ -562,6 +609,44 @@ describe("what the control plane records for the funnel", () => {
     expect(await me("alice@acme.com")).toBe(false);
   });
 });
+
+/**
+ * Task `a` records a Monday visit first; then `b`, and `a` again (past its cache), get reports of a Sunday visit (an
+ * IAP's report delayed past Monday): the earliest wins. The audit event stays the first one.
+ */
+async function checkEarliestVisit(a: ControlPlaneStore, b: ControlPlaneStore): Promise<void> {
+  const alice = await a.users.upsert("alice@acme.com");
+  const { app } = await a.apps.createOrGet(alice, "late-report");
+  const monday = t("2026-12-07T00:05:00Z");
+  const at = async () => Number((await a.db.get<{ at: number }>("SELECT at FROM app_first_visits WHERE app_id = ?", app.id))!.at);
+  expect(await a.activation.noteVisits(app.env_id, { [app.id]: { viewer: 1, anonymous: 0 } }, monday)).toBe(1);
+  expect(await at()).toBe(monday);
+  // Another task: a report received a minute later whose first visit was 20 minutes before (Sunday 23:46).
+  await b.activation.noteVisits(app.env_id, { [app.id]: { viewer: 0, anonymous: 2, firstMsSince: 20 * MIN } }, monday + MIN);
+  expect(await at()).toBe(monday - 19 * MIN);
+  // The same task that cached Monday: an even earlier one still gets through.
+  await a.activation.noteVisits(app.env_id, { [app.id]: { viewer: 1, anonymous: 0, firstMsSince: 30 * MIN } }, monday + MIN);
+  expect(await at()).toBe(monday - 29 * MIN);
+  expect(await a.db.get("SELECT kind FROM app_first_visits WHERE app_id = ?", app.id)).toEqual({ kind: "viewer" });
+  // A later visit changes nothing (and, cached, costs no query).
+  let queries = 0;
+  const db = b.db as unknown as Record<string, (...args: unknown[]) => unknown>;
+  for (const name of ["get", "all", "run"]) {
+    const original = db[name]!.bind(b.db);
+    db[name] = (...args: unknown[]) => {
+      queries++;
+      return original(...args);
+    };
+  }
+  await b.activation.noteVisits(app.env_id, { [app.id]: { viewer: 3, anonymous: 0 } }, monday + H);
+  expect(queries).toBe(0);
+  expect(await at()).toBe(monday - 29 * MIN);
+  const events = await a.db.get<{ n: number | string }>(
+    "SELECT COUNT(*) AS n FROM audit_events WHERE event_type = ?",
+    VIEWER_FIRST_VISIT,
+  );
+  expect(Number(events!.n)).toBe(1);
+}
 
 /** Two tasks (stores) on one database note the same app's visits at once: one row and one event. */
 async function checkVisitsOnce(a: ControlPlaneStore, b: ControlPlaneStore): Promise<void> {
@@ -709,6 +794,47 @@ describe("weekly funnel email", () => {
   }
 
   const subject = (week: string) => `Easier activation funnel: week of ${week}`;
+
+  /**
+   * A week recorded as sent by a version without delivery states (`sent_at` set, `state` empty): the upgrade's
+   * migration marks it sent, and the send paths check `sent_at` too (an older task may still write such rows during a
+   * rolling deploy).
+   */
+  async function checkSentBeforeStates(open: () => Promise<ControlPlaneStore>) {
+    const store = await open();
+    const sentAt = t("2026-12-07T07:00:05Z");
+    const legacyRow = (period: string) =>
+      store.db.run(
+        "INSERT INTO scheduled_reports (kind, period, sent_at, state) VALUES ('funnel_weekly', ?, ?, '')",
+        period,
+        sentAt,
+      );
+    await legacyRow("2026-11-30");
+    await open(); // the upgrade
+    await open(); // and again: idempotent
+    expect(await status(store.db, "2026-11-30")).toEqual({ state: "sent", last_error: "" });
+    const sent: Email[] = [];
+    let clock = MONDAY_9;
+    const task = new WeeklyFunnelEmail(store.db, {
+      now: () => clock,
+      operators: () => OPERATORS,
+      send: async (e) => void sent.push(e),
+    });
+    expect(await task.tick()).toBe("taken");
+
+    // Written by an older task after the upgrade: still never sent again.
+    await legacyRow("2026-12-07");
+    clock = MONDAY_9 + 7 * D;
+    expect(await task.tick()).toBe("taken");
+    const now = await sendWeeklyFunnelEmailNow(store.db, {
+      now: clock,
+      operators: OPERATORS,
+      force: false,
+      send: async (e) => void sent.push(e),
+    });
+    expect(now).toMatchObject({ outcome: "refused", period: "2026-12-07" });
+    expect(sent).toEqual([]);
+  }
   const status = async (db: DbQueries, period: string) =>
     (await db.get<{ state: string; last_error: string }>(
       "SELECT state, last_error FROM scheduled_reports WHERE kind = 'funnel_weekly' AND period = ?",
@@ -795,6 +921,13 @@ describe("weekly funnel email", () => {
     await checkSingleton(h);
   });
 
+  test("SQLite: a week sent before delivery states existed is never sent again", async () => {
+    const dir = tmp("easier-funnel-test-");
+    await checkSentBeforeStates(() =>
+      ControlPlaneStore.open({ dbPath: join(dir, "control-plane.db"), storageDir: join(dir, "storage") }),
+    );
+  });
+
   test("off without operators: nothing is claimed or sent", async () => {
     const store = await ControlPlaneStore.open({ dbPath: ":memory:", storageDir: tmp("easier-funnel-test-") });
     const sent: Email[] = [];
@@ -836,6 +969,31 @@ describe("weekly funnel email", () => {
     });
     checkReport(await computeFunnel(h.stores[1]!.db, { asOf: AS_OF, weeks: 4, operators: OPERATORS }));
     await checkSingleton(h);
+  });
+
+  test.skipIf(!databaseUrl)("Postgres: a week sent before delivery states existed is never sent again", async () => {
+    const admin = new SQL(databaseUrl!);
+    await admin.unsafe("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+    await admin.close();
+    const dir = tmp("easier-funnel-test-");
+    await checkSentBeforeStates(async () => {
+      const s = await ControlPlaneStore.open({ dbPath: ":memory:", databaseUrl, storageDir: dir });
+      cleanups.push(() => (s.db as PostgresAdapter).close());
+      return s;
+    });
+  });
+
+  test.skipIf(!databaseUrl)("Postgres: the earliest reported first visit wins", async () => {
+    const admin = new SQL(databaseUrl!);
+    await admin.unsafe("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+    await admin.close();
+    const dir = tmp("easier-funnel-test-");
+    const open = async () => {
+      const s = await ControlPlaneStore.open({ dbPath: ":memory:", databaseUrl, storageDir: dir });
+      cleanups.push(() => (s.db as PostgresAdapter).close());
+      return s;
+    };
+    await checkEarliestVisit(await open(), await open());
   });
 
   test.skipIf(!databaseUrl)("Postgres: two control-plane tasks record a first visit once", async () => {

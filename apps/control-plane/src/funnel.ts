@@ -188,7 +188,8 @@ interface AppFacts {
 }
 
 /**
- * Replays an app's events: live from a release's activation while its state is active and it isn't deleted; shared
+ * Replays an app's events: live from a release's activation (a deploy, or a rollback to an older release: the release it
+ * serves sets the deploy start) while its state is active and it isn't deleted; shared
  * while its visibility is org or public or someone other than the owner has a grant. Same-millisecond events apply in
  * the order they were read.
  */
@@ -252,13 +253,16 @@ export async function loadUserFacts(
 
   // Each app's first activation: the release that first went live, when its deploy started, and how it came in.
   const releases = await q.all<Record<string, unknown>>(
-    "SELECT app_id, created_at, activated_at, actor_type, channel FROM releases WHERE activated_at IS NOT NULL",
+    "SELECT id, app_id, created_at, activated_at, actor_type, channel FROM releases WHERE activated_at IS NOT NULL",
   );
+  /** When each release's deploy started, for rollbacks to it. */
+  const releaseStarts = new Map<string, number>();
   for (const r of releases) {
     const app = apps.get(String(r["app_id"]));
     const activatedAt = ms(r["activated_at"]);
     if (!app || !before(activatedAt)) continue;
     const startedAt = ms(r["created_at"]) ?? activatedAt!;
+    releaseStarts.set(String(r["id"]), startedAt);
     app.events.push({ at: activatedAt!, kind: "activated", startedAt });
     if (
       app.firstActivationAt === null ||
@@ -273,14 +277,19 @@ export async function loadUserFacts(
 
   const changes = await q.all<Record<string, unknown>>(
     `SELECT app_id, event_type, metadata_json, created_at FROM audit_events
-     WHERE event_type IN ('app.share.updated', 'app.state.changed', 'app.deleted') ORDER BY created_at, id`,
+     WHERE event_type IN ('app.share.updated', 'app.state.changed', 'app.deleted', 'app.rolled_back')
+     ORDER BY created_at, id`,
   );
   for (const c of changes) {
     const app = apps.get(String(c["app_id"]));
     const at = ms(c["created_at"]);
     if (!app || !before(at)) continue;
     const meta = parseSharing(String(c["metadata_json"] ?? "{}"));
-    if (c["event_type"] === "app.deleted") app.events.push({ at: at!, kind: "deleted" });
+    if (c["event_type"] === "app.rolled_back") {
+      // The app serves the target release again (its own activation is older): that deploy's start counts.
+      const startedAt = releaseStarts.get(String((meta as { release_id?: unknown }).release_id ?? ""));
+      if (startedAt !== undefined) app.events.push({ at: at!, kind: "activated", startedAt });
+    } else if (c["event_type"] === "app.deleted") app.events.push({ at: at!, kind: "deleted" });
     else if (c["event_type"] === "app.state.changed") {
       app.events.push({ at: at!, kind: "state", active: (meta as { state?: unknown }).state === "active" });
     } else {

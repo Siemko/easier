@@ -2,6 +2,7 @@ import { mkdirSync } from "node:fs";
 import { S3Client } from "@aws-sdk/client-s3";
 import { PostgresAdapter, retryWhileSqliteBusy, SqliteAdapter, type DbAdapter } from "../db/adapter.ts";
 import { migrate } from "../db/migrate.ts";
+import { appendOutboxEvent } from "../sse.ts";
 import { Activation } from "./activation.ts";
 import { AppConfig } from "./app-config.ts";
 import { Apps } from "./apps.ts";
@@ -154,6 +155,11 @@ export class ControlPlaneStore {
     this.environments = new Environments(db);
     this.integrations = new IntegrationRequests(db);
     this.dataplane = new DataPlane(db, this.apps, this.connectors);
+    // Previews narrowed with their parent: their ACL events commit with the change (sse.ts outbox).
+    this.apps.publishAclInTx = async (tx, appId) => {
+      const app = await this.apps.getById(appId, tx);
+      if (app) await appendOutboxEvent(tx, { type: "acl.upsert", acl: await this.dataplane.aclRecord(app, tx) }, app.env_id);
+    };
     this.dataplaneTokens = new DataPlaneTokens(db, this.audit);
     this.iapActivity = new IapActivity(db);
     this.prPreviews = new PrPreviews(db, this.apps, this.quotas);

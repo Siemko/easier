@@ -595,6 +595,8 @@ export async function migrate(db: DbAdapter, options: { readonly defaultEnvId: s
   `);
   await ensureColumn(db, "scheduled_reports", "state", "TEXT NOT NULL DEFAULT ''");
   await ensureColumn(db, "scheduled_reports", "claimed_by", "TEXT NOT NULL DEFAULT ''");
+  // Weeks sent before delivery states existed (sent_at set, state empty) are sent: never again (idempotent).
+  await db.run("UPDATE scheduled_reports SET state = 'sent' WHERE sent_at > 0 AND state = ''");
 
   // Per-account quotas (plans.ts, store/quotas.ts): the account's plan, an operator's overrides of single limits, and
   // a counter bumped to lock the account's row while a quota check and what it allows commit together. Each release's

@@ -70,6 +70,27 @@ export function releasePruningCases(label: string, open: () => ControlPlaneStore
     expect(await pruner.pruneApp(app.id)).toEqual({ pruned: 0, removed: 0, failed: 0 });
   });
 
+  test("a release not published yet never takes a rollback target's place; an old unpublished one goes", async () => {
+    const { store, pruner, owner, app, deploy } = await setup();
+    const published: ReleaseRecord[] = [];
+    for (let i = 0; i < 10; i++) published.push(await deploy());
+    // A deploy under way (its files being uploaded, or refused later and discarded): pruning meanwhile keeps all 10.
+    const uploading = await store.releases.create(app, owner, files(10), { actorType: "human" });
+    expect(await pruner.pruneApp(app.id)).toEqual({ pruned: 0, removed: 0, failed: 0 });
+    await store.releases.discard(uploading);
+    expect((await store.releases.list(app.id)).map((r) => r.id).sort()).toEqual(published.map((r) => r.id).sort());
+    // One that never went live and never will (created over an hour ago, no build): pruned.
+    const abandoned = await store.releases.create(app, owner, files(10), { actorType: "human" });
+    await store.db.run(
+      "UPDATE releases SET created_at = ? WHERE id = ?",
+      new Date(Date.now() - 2 * 3600_000).toISOString(),
+      abandoned.id,
+    );
+    expect(await pruner.pruneApp(app.id)).toMatchObject({ pruned: 1 });
+    expect(Number((await store.releases.get(app.id, abandoned.id))!.pruned_at)).toBeGreaterThan(0);
+    expect(await store.releases.list(app.id)).toHaveLength(10);
+  });
+
   test("a pruned release can't be rolled back to or go live", async () => {
     const { store, pruner, owner, app, deploy } = await setup();
     const releases: ReleaseRecord[] = [];
