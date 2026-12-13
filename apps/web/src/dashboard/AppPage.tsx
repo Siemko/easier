@@ -605,6 +605,7 @@ function ReleasesTab(props: { readonly app: AppSummary; readonly ws: Workspace; 
           )}
         </For>
       </ol>
+      <p class="ui-help">Each app keeps its last 10 releases; older ones are removed and can't be rolled back to.</p>
     </Show>
   );
 }

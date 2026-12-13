@@ -7,8 +7,9 @@ body:
     attributes:
       value: |
         Each account on easier.sh has a plan with limits (see **Settings → Plan and usage**, or run `easier usage`).
-        This issue is **public**: don't include your email address, secrets or anything private. We'll reply here
-        and may ask you to confirm the request from your account.
+        This issue is **public**: don't include your email address, secrets or anything private. We'll reply here.
+        To check the request comes from the account, we'll email the owner of the app you name below and ask them
+        to confirm.
   - type: dropdown
     id: limit
     attributes:

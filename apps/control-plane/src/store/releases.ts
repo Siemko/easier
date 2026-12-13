@@ -42,7 +42,7 @@ export function releasePruned(release: Pick<ReleaseRecord, "seq_num">): DomainEr
   return new DomainError(
     "release_pruned",
     409,
-    `Release #${release.seq_num} was removed: each app keeps its last ${KEPT_RELEASES} releases. Deploy it again instead.`,
+    `Release #${release.seq_num} was removed: each app keeps its last ${KEPT_RELEASES} releases. Deploy your files again to bring it back.`,
   );
 }
 

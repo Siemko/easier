@@ -416,11 +416,17 @@ Resources:
                   - s3:PutObject
                   - s3:GetObject
                   - s3:ListBucket
-                  # Release pruning removes old releases' files (release-pruning.ts).
-                  - s3:DeleteObject
                 Resource:
                   - !Sub "arn:aws:s3:::easier-${EnvId}-${AWS::AccountId}-data"
                   - !Sub "arn:aws:s3:::easier-${EnvId}-${AWS::AccountId}-data/*"
+              # Release pruning removes old releases' files (release-pruning.ts), and only those: never control/,
+              # db-backups/, files/ or _staging/ (the bucket isn't versioned).
+              - Effect: Allow
+                Action:
+                  - s3:DeleteObject
+                Resource:
+                  - !Sub "arn:aws:s3:::easier-${EnvId}-${AWS::AccountId}-data/apps/*/static/*"
+                  - !Sub "arn:aws:s3:::easier-${EnvId}-${AWS::AccountId}-data/apps/*/releases/*"
               # The data bucket's SSE-KMS key, only through S3.
               - Effect: Allow
                 Action:
