@@ -929,7 +929,7 @@ function AlwaysOnSwitch(props: { readonly app: AppSummary }) {
       <span class="ui-switch-text">
         <Switch.Label class="ui-switch-label">Keep this app awake</Switch.Label>
         <Switch.Description class="ui-switch-desc">
-          It never sleeps, and counts toward your awake apps limit. Off, it sleeps after an hour without visits and
+          It never sleeps, and counts toward your plan's database apps awake at once. Off, it sleeps after an hour without visits and
           wakes on the next one.
         </Switch.Description>
       </span>
@@ -979,9 +979,20 @@ function SettingsTab(props: { readonly app: AppSummary }) {
         </form>
       </Card>
 
-      <Show when={props.app.role === "owner" && props.app.runtime_tier === "container"}>
+      <Show when={props.app.runtime_tier === "container"}>
         <Card title="Sleep">
-          <AlwaysOnSwitch app={props.app} />
+          <Show
+            when={props.app.role === "owner"}
+            fallback={
+              <p class="ui-muted">
+                {props.app.always_on
+                  ? "The owner keeps this app awake: it never sleeps."
+                  : "It sleeps after an hour without visits and wakes on the next one. Only the owner can keep it awake."}
+              </p>
+            }
+          >
+            <AlwaysOnSwitch app={props.app} />
+          </Show>
         </Card>
       </Show>
 

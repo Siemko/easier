@@ -29,7 +29,8 @@ notify the alerts topic `easier-hosted-dev-alerts` (email, `[easier] …`), and 
   wake, normally within about 5 s of the request) to the app serving. It includes the deployment gate, stray waits and
   the retry after an infrastructure failure. Only wake ops count (`trigger` `request`, `anonymous`, `cron`, `webhook`,
   `status`, `run_now`, `operator` or `always_on`). A deploy, rollback or resume of a sleeping app records `app.woke`
-  too, but its line is `StartFromSleepSeconds`.
+  too, but its line is `StartFromSleepSeconds`. The wake-failed and stuck-wake alarms also cover wake ops only: a
+  deploy that fails to start a sleeping app shows up as a failed deploy, not as one of these alarms.
 - Missing data never alarms (`TreatMissingData: notBreaching`). For the outcome metrics, missing data means no wakes.
   The outcome alarms show `INSUFFICIENT_DATA` until the first wake outcome.
 - For `StuckWakes`, missing data means no control-plane task counted. Either the control plane is down, which
@@ -85,8 +86,8 @@ control-plane constant (`STUCK_WAKE_AFTER_MS`), not a parameter.
 
 Expected causes that aren't a platform fault:
 
-- Not a deploy, rollback or resume of a sleeping app: those register a new revision and may pull a new image, so
-  they're reported as `StartFromSleepSeconds`, which doesn't alarm. To see how long they took, query
+- A deploy, rollback or resume of a sleeping app isn't judged by this alarm: it registers a new revision and may
+  pull a new image, so it's reported as `StartFromSleepSeconds`, which doesn't alarm. To see how long they took, query
   `filter event = "app.woke" and ispresent(StartFromSleepSeconds)`.
 - **An app that boots slowly**: the app's own health check may take up to its 3-minute start period. Read the app's
   log tail before treating it as a platform problem.

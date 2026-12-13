@@ -44,7 +44,7 @@ test("the owner keeps a database app awake with a switch; a refusal over the pla
   await page.goto(`/apps/${app.id}?tab=settings`);
   const toggle = page.getByRole("switch", { name: "Keep this app awake" });
   await expect(toggle).not.toBeChecked();
-  await expect(toggle).toHaveAccessibleDescription(/It never sleeps, and counts toward your awake apps limit\./);
+  await expect(toggle).toHaveAccessibleDescription(/It never sleeps, and counts toward your plan's database apps awake at once\./);
   await expectAccessible(page);
   // People click the visible label or track (the input itself is visually hidden).
   const label = page.getByText("Keep this app awake", { exact: true });
@@ -97,4 +97,5 @@ test("only the owner of a database app has the always-on switch", async ({ page 
   await page.goto(`/apps/${shared.id}?tab=settings`);
   await expect(page.getByRole("button", { name: "Rename" })).toBeVisible();
   await expect(page.getByRole("switch")).toHaveCount(0);
+  await expect(page.getByText("Only the owner can keep it awake.")).toBeVisible();
 });
