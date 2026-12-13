@@ -388,6 +388,21 @@ export class LambdaRuntime {
   }
 
   private async tickOnce(): Promise<void> {
+    // While no build is in flight (most passes), one query stands in for the three below.
+    let builds = true;
+    await this.step("build check", async () => {
+      builds = await this.store.builds.anyInFlight();
+    });
+    if (builds) await this.buildSteps();
+    else this.emptyLogSince.clear();
+    await this.step("function sync", async () => {
+      for (const appId of await this.store.lambdaFunctions.dueForSync(Date.now())) {
+        this.launch(appId, () => this.syncFunction(appId));
+      }
+    });
+  }
+
+  private async buildSteps(): Promise<void> {
     await this.step("build timeouts", () => this.expireStuckBuilds());
     await this.step("build polling", () => this.pollBuilds());
     await this.step("deploys", async () => {
@@ -395,11 +410,6 @@ export class LambdaRuntime {
       // Container releases are rolled out by the ContainerRuntime.
       for (const build of await this.store.builds.listDeploying("serverless")) {
         if (build.next_attempt_at <= now) this.launch(build.app_id, () => this.deployBuild(build.release_id));
-      }
-    });
-    await this.step("function sync", async () => {
-      for (const appId of await this.store.lambdaFunctions.dueForSync(Date.now())) {
-        this.launch(appId, () => this.syncFunction(appId));
       }
     });
   }

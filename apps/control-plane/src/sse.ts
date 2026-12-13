@@ -1,5 +1,6 @@
 import type { IapSnapshot, IapSyncEvent } from "@easier/schema";
-import type { DbAdapter, DbQueries } from "./db/adapter.ts";
+import type { DbAdapter, DbQueries, DbSubscription } from "./db/adapter.ts";
+import { OUTBOX_CHANNEL } from "./db/migrate.ts";
 
 interface Subscriber {
   readonly envId: string;
@@ -42,8 +43,20 @@ export interface OutboxRow {
 }
 
 export interface IapSseHubOptions {
-  /** How often the outbox is polled for events published by any control-plane process. */
+  /**
+   * How often the outbox is polled for events published by any control-plane process, when nothing tells this process
+   * about them: on SQLite, and on Postgres while its listener isn't subscribed (or seems to miss notifications).
+   */
   readonly pollIntervalMs?: number;
+  /**
+   * Postgres, while listening: every insert's notification wakes the reader at once, and the outbox is also read this
+   * often, for notifications lost while the listener's connection was down. Capped at half of `stallResyncMs`.
+   */
+  readonly safetyPollIntervalMs?: number;
+  /** How long `start()` waits for the listener before it starts polling anyway (it keeps trying meanwhile). */
+  readonly listenTimeoutMs?: number;
+  /** Delay before trying to subscribe again after `listen` failed. */
+  readonly listenRetryMs?: number;
   /** How long a missing seq below the highest one seen is re-queried before it is given up (forcing a resync). */
   readonly gapGraceMs?: number;
   readonly retentionMs?: number;
@@ -60,6 +73,13 @@ const KEEPALIVE_MS = 15_000;
 const MAX_TRACKED_GAPS = 1_000;
 /** Internal outbox marker (never forwarded to IAPs): subscribers of `env_id` must resync from a snapshot. */
 const RESYNC_EVENT = "control.resync";
+
+interface PollResult {
+  /** A full batch was read: more rows may be waiting. */
+  readonly more: boolean;
+  /** Any row (new or a late gap) was read. */
+  readonly found: boolean;
+}
 
 export interface CursorBatch {
   /** New rows past the previous high-water mark, in seq order: safe to deliver as-is. */
@@ -136,7 +156,9 @@ export class OutboxCursor {
 
 /**
  * Fans IAP sync events out to data-plane SSE streams. Events go through the `iap_events` outbox table, so a stream
- * connected to any control-plane process receives events published by every process.
+ * connected to any control-plane process receives events published by every process. On Postgres each insert
+ * notifies the `iap_events` channel when it commits (a trigger, see migrate.ts) and every process reads the outbox when
+ * notified, plus every few seconds in case a notification was lost; on SQLite (one process) it polls.
  *
  * Correctness rule: whenever this process can't be sure a subscriber saw every event in order (a gap committed late
  * or never resolved, a poll stall, a publish that failed for good), it closes the affected streams instead of
@@ -145,6 +167,9 @@ export class OutboxCursor {
 export class IapSseHub {
   private readonly subscribers = new Set<Subscriber>();
   private readonly pollIntervalMs: number;
+  private readonly safetyPollIntervalMs: number;
+  private readonly listenTimeoutMs: number;
+  private readonly listenRetryMs: number;
   private readonly gapGraceMs: number;
   private readonly retentionMs: number;
   private readonly pruneIntervalMs: number;
@@ -156,6 +181,19 @@ export class IapSseHub {
   private publishChain: Promise<unknown> = Promise.resolve();
   private pollChain: Promise<unknown> = Promise.resolve();
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
+  /** The poll loop is reading (a wake-up meanwhile makes it read again right after). */
+  private loopPolling = false;
+  /** A notification arrived since the loop's last read started. */
+  private notified = false;
+  /** The loop's last read filled a batch: the next one reads the rest. */
+  private backlog = false;
+  /** Postgres: the outbox listener (null until subscribed). */
+  private subscription: DbSubscription | null = null;
+  private listenAttempt: Promise<void> | null = null;
+  private nextListenAt = 0;
+  /** The listener is subscribed and, as far as we can tell, receives every notification. */
+  private listening = false;
+  private subscribedBefore = false;
   private running = false;
   private stopped = false;
   private lastPruneAt = 0;
@@ -182,6 +220,9 @@ export class IapSseHub {
     this.resyncRetryWindowMs = options.resyncRetryWindowMs ?? 1_000;
     this.publishBackoffMs = options.publishBackoffMs ?? 100;
     this.stallResyncMs = options.stallResyncMs ?? 30_000;
+    this.safetyPollIntervalMs = Math.min(options.safetyPollIntervalMs ?? 5_000, this.stallResyncMs / 2);
+    this.listenTimeoutMs = options.listenTimeoutMs ?? 5_000;
+    this.listenRetryMs = options.listenRetryMs ?? 30_000;
   }
 
   /**
@@ -354,13 +395,19 @@ export class IapSseHub {
     return this.subscribers.size;
   }
 
-  /** Positions the cursor at the end of the outbox and starts polling it. */
+  /**
+   * Subscribes to the outbox's notifications (Postgres), positions the cursor at the end of the outbox and starts
+   * reading it: on each notification, and every `safetyPollIntervalMs` while listening (else every `pollIntervalMs`).
+   */
   async start(): Promise<void> {
     if (this.running) return;
     this.running = true;
     this.stopped = false;
+    const listening = this.ensureListening();
+    if (listening) await Promise.race([listening, Bun.sleep(this.listenTimeoutMs)]);
     await this.poll();
-    this.schedulePoll(this.pollIntervalMs);
+    // A notification during the first read may have started the loop already.
+    if (!this.loopPolling && !this.pollTimer) this.schedulePoll(this.idleDelay());
   }
 
   /**
@@ -373,7 +420,76 @@ export class IapSseHub {
     if (this.pollTimer) clearTimeout(this.pollTimer);
     this.pollTimer = null;
     for (const sub of [...this.subscribers]) sub.close();
-    await Promise.race([Promise.all([this.publishChain, this.pollChain]), Bun.sleep(timeoutMs)]);
+    const unlisten = this.unlisten();
+    await Promise.race([Promise.all([this.publishChain, this.pollChain, unlisten]), Bun.sleep(timeoutMs)]);
+  }
+
+  /** Whether the outbox is read on notifications (else it is polled every `pollIntervalMs`). */
+  isListening(): boolean {
+    return this.listening;
+  }
+
+  /**
+   * Subscribes to the outbox channel unless subscribed (or trying) already; a failed attempt is retried after
+   * `listenRetryMs`, from the poll loop. Null when there is nothing to do (no `listen`: SQLite).
+   */
+  private ensureListening(): Promise<void> | null {
+    const listen = this.db.listen?.bind(this.db);
+    if (!listen || !this.running || this.subscription || this.listenAttempt) return null;
+    if (Date.now() < this.nextListenAt) return null;
+    this.listenAttempt = listen(
+      OUTBOX_CHANNEL,
+      () => this.onNotify(),
+      () => this.onListen(),
+    )
+      .then(async (subscription) => {
+        if (!this.running) {
+          await subscription.unlisten().catch(() => undefined);
+          return;
+        }
+        this.subscription = subscription;
+      })
+      .catch((err: unknown) => {
+        this.nextListenAt = Date.now() + this.listenRetryMs;
+        console.error(`[sse] can't listen for outbox notifications; polling every ${this.pollIntervalMs} ms:`, err);
+      })
+      .finally(() => {
+        this.listenAttempt = null;
+      });
+    return this.listenAttempt;
+  }
+
+  private async unlisten(): Promise<void> {
+    await this.listenAttempt;
+    const subscription = this.subscription;
+    this.subscription = null;
+    this.listening = false;
+    await subscription?.unlisten().catch((err: unknown) => console.error("[sse] unlisten failed:", err));
+  }
+
+  /** The listener (re)subscribed: from now on notifications arrive. Anything committed meanwhile is read now. */
+  private onListen(): void {
+    if (!this.running) return;
+    console.info(`[sse] ${this.subscribedBefore ? "re" : ""}subscribed to outbox notifications`);
+    this.subscribedBefore = true;
+    this.listening = true;
+    this.wake();
+  }
+
+  private onNotify(): void {
+    if (!this.running) return;
+    this.listening = true;
+    this.wake();
+  }
+
+  /** Reads the outbox right away (again right after the read in progress, which may have started before the commit). */
+  private wake(): void {
+    this.notified = true;
+    if (this.running && !this.loopPolling) this.schedulePoll(0);
+  }
+
+  private idleDelay(): number {
+    return this.listening ? this.safetyPollIntervalMs : this.pollIntervalMs;
   }
 
   /**
@@ -435,7 +551,11 @@ export class IapSseHub {
    * Delivers outbox rows not seen yet to local subscribers (the first call only positions the cursor at the current
    * end of the outbox). Resolves to true when a full batch was read and more rows may be waiting.
    */
-  poll(): Promise<boolean> {
+  async poll(): Promise<boolean> {
+    return (await this.read()).more;
+  }
+
+  private read(): Promise<PollResult> {
     const run = this.pollChain.then(() => this.pollOnce());
     this.pollChain = run.catch(() => undefined);
     return run;
@@ -449,25 +569,42 @@ export class IapSseHub {
 
   private schedulePoll(delayMs: number): void {
     if (!this.running) return;
-    this.pollTimer = setTimeout(async () => {
-      this.pollTimer = null;
-      let more = false;
-      try {
-        more = await this.poll();
-      } catch (err) {
-        console.error("[sse] outbox poll failed:", err);
-      }
-      this.schedulePoll(more ? 0 : this.pollIntervalMs);
-    }, delayMs);
+    if (this.pollTimer) clearTimeout(this.pollTimer);
+    this.pollTimer = setTimeout(() => void this.loopPoll(), delayMs);
   }
 
-  private async pollOnce(): Promise<boolean> {
+  private async loopPoll(): Promise<void> {
+    this.pollTimer = null;
+    this.loopPolling = true;
+    const expected = this.notified || this.backlog;
+    this.notified = false;
+    let more = false;
+    try {
+      const result = await this.read();
+      more = result.more;
+      if (this.listening && !expected && !this.notified && result.found) {
+        // Rows nobody told us about (before or during the read): the listener may be down, or about to deliver them.
+        // Poll at the regular rate until a notification or a re-subscription shows it works.
+        this.listening = false;
+        console.warn(`[sse] outbox rows arrived without a notification; polling every ${this.pollIntervalMs} ms`);
+      }
+    } catch (err) {
+      console.error("[sse] outbox poll failed:", err);
+    } finally {
+      this.loopPolling = false;
+    }
+    this.backlog = more;
+    void this.ensureListening();
+    this.schedulePoll(more || this.notified ? 0 : this.idleDelay());
+  }
+
+  private async pollOnce(): Promise<PollResult> {
     const now = Date.now();
     if (!this.cursor) {
       this.cursor = new OutboxCursor(await this.currentSequence(), this.gapGraceMs);
       this.lastPollOkAt = now;
       await this.maybePrune(now);
-      return false;
+      return { more: false, found: false };
     }
 
     const rows = await this.db.all<OutboxRow>(
@@ -511,7 +648,7 @@ export class IapSseHub {
       });
     }
     await this.maybePrune(now);
-    return rows.length >= this.batchSize;
+    return { more: rows.length >= this.batchSize, found: rows.length + gapRows.length > 0 };
   }
 
   /** Highest seq handed out so far (the sequence, not MAX(seq), so pruning an empty table doesn't fake gaps). */

@@ -12,8 +12,16 @@ revoked person still getting in, a new share not working yet, a quarantined app 
   failed outbox write rolls the change back (the API answers 500, nothing changed). Exceptions: `app.secrets` and
   `connector.upsert` are still published right after their commit (on failure the environment's IAPs are made to
   resync; a crash in between leaves the IAP's cached secrets until their 30-second cache expires or the next resync).
-- **Delivery.** Every control-plane task polls the outbox (every 300 ms) and forwards new rows to the IAP streams it
-  holds, in commit order, whichever task wrote them. Rows are kept for an hour.
+- **Delivery.** Every control-plane task reads new outbox rows and forwards them to the IAP streams it holds, in
+  commit order, whichever task wrote them. Rows are kept for an hour. On Postgres a trigger on `iap_events` sends a
+  `NOTIFY iap_events` in the inserting transaction, so it arrives when (and only if) the insert commits; each task
+  keeps one extra connection that `LISTEN`s on it and reads the outbox as soon as it is notified (within milliseconds),
+  plus a **safety read every 5 s** for notifications lost while that connection was down. When the listener's
+  connection drops, Bun reconnects it (with backoff) and the task reads the outbox once it is subscribed again
+  (`[sse] resubscribed to outbox notifications`). If a safety read finds rows nobody notified (`[sse] outbox rows
+  arrived without a notification; polling every 300 ms`) the task polls every 300 ms until a notification shows the
+  listener works again. A task that can't `LISTEN` at all (`[sse] can't listen for outbox notifications`) polls every
+  300 ms and retries every 30 s. On SQLite (local development, one process) the outbox is polled every 300 ms.
 - **The stream.** An IAP holds one stream (`GET /v1/dataplane/environments/<env>/stream`) to one control-plane task.
   On connect it gets a **snapshot** (every live route and ACL, revoked users, connectors, the tombstones of apps
   deleted in the last 24 hours), read in one transaction (read-only `REPEATABLE READ` on Postgres), then the events.
@@ -61,8 +69,9 @@ revoked person still getting in, a new share not working yet, a quarantined app 
 ## What to check
 
 1. **The control plane's log** (`/easier/hosted-dev/control-plane`): `[sse] resyncing N IAP stream(s): <reason>` (the
-   reason says why), `[sse] failed to publish …` and `[sse] outbox poll failed` (database trouble), `[dataplane] refused
-   the stream of …` (an IAP task the control plane doesn't accept).
+   reason says why), `[sse] failed to publish …` and `[sse] outbox poll failed` (database trouble), `[sse] … without a
+   notification` and `[sse] can't listen …` (notifications don't arrive: events come every 300 ms by polling meanwhile,
+   still in order), `[dataplane] refused the stream of …` (an IAP task the control plane doesn't accept).
 
    ```sh
    aws logs filter-log-events --profile private --region eu-west-1 --log-group-name /easier/hosted-dev/control-plane \
@@ -105,6 +114,8 @@ revoked person still getting in, a new share not working yet, a quarantined app 
 
    ```sql
    SELECT seq, env_id, created_at, left(event_json, 120) FROM iap_events ORDER BY seq DESC LIMIT 20;
+   -- Each control-plane task should have one listener (application_name easier-control-plane):
+   SELECT pid, application_name, backend_start, state FROM pg_stat_activity WHERE query ILIKE 'LISTEN%';
    ```
 
    Rows are deleted an hour after they were written; a change with no row here was not committed (or published

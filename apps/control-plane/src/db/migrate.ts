@@ -17,6 +17,34 @@ export async function ensureColumn(db: DbAdapter, table: string, col: string, dd
   }
 }
 
+/** The channel every insert into the outbox notifies (sse.ts listens on it). */
+export const OUTBOX_CHANNEL = "iap_events";
+
+/**
+ * Postgres: every statement inserting into `iap_events` sends a `NOTIFY iap_events` in its own transaction, so it is
+ * delivered when (and only if) the insert commits, whichever code path or process wrote it. The payload is empty (the
+ * listeners read new rows from the table) and Postgres folds a transaction's identical notifications into one.
+ * Serialized by an advisory lock, as control-plane tasks may start together.
+ */
+async function ensureOutboxNotify(db: DbAdapter): Promise<void> {
+  await db.transaction(async (tx) => {
+    await tx.get("SELECT pg_advisory_xact_lock(hashtext('easier.migrate.iap_events_notify'))");
+    await tx.run(
+      `CREATE OR REPLACE FUNCTION iap_events_notify() RETURNS trigger LANGUAGE plpgsql AS $$
+       BEGIN PERFORM pg_notify('${OUTBOX_CHANNEL}', ''); RETURN NULL; END $$`,
+    );
+    const exists = await tx.get(
+      "SELECT 1 AS present FROM pg_trigger WHERE tgname = 'iap_events_notify' AND tgrelid = 'iap_events'::regclass",
+    );
+    if (!exists) {
+      await tx.run(
+        `CREATE TRIGGER iap_events_notify AFTER INSERT ON iap_events
+         FOR EACH STATEMENT EXECUTE FUNCTION iap_events_notify()`,
+      );
+    }
+  });
+}
+
 export async function migrate(db: DbAdapter, options: { readonly defaultEnvId: string }): Promise<void> {
   await db.exec(`
     CREATE TABLE IF NOT EXISTS users (
@@ -183,6 +211,7 @@ export async function migrate(db: DbAdapter, options: { readonly defaultEnvId: s
     );
     CREATE INDEX IF NOT EXISTS iap_events_created_at_idx ON iap_events (created_at);
   `);
+  if (db.kind === "postgres") await ensureOutboxNotify(db);
 
   // Service-account fencing: generation high-water mark survives token revocation (Sessions.ensureServiceToken).
   await db.exec(`

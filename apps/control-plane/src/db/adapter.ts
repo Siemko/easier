@@ -20,6 +20,16 @@ export interface DbAdapter extends DbQueries {
    * never call the adapter itself (only `tx`): on SQLite that waits for the transaction it is part of and hangs.
    */
   transaction<T>(fn: (tx: DbQueries) => Promise<T>): Promise<T>;
+  /**
+   * Postgres only: subscribes to `NOTIFY`s on `channel` over one dedicated connection (outside the pool). Resolves once
+   * the server acknowledged the `LISTEN`. If that connection drops it is reopened and subscribed again, and `onListen`
+   * runs each time (initially too); notifications sent meanwhile are lost.
+   */
+  listen?(channel: string, onNotify: () => void, onListen: () => void): Promise<DbSubscription>;
+}
+
+export interface DbSubscription {
+  unlisten(): Promise<void>;
 }
 
 /**
@@ -189,14 +199,20 @@ export function pgQueries(sql: PgRunner): DbQueries {
   };
 }
 
+/**
+ * The pool: up to `max` connections for bursts of requests, each closed after `idleTimeout` seconds unused, so an idle
+ * task holds one or two (its loops reuse the most recently used connection) plus the outbox listener's.
+ */
+const PG_POOL = { max: 10, idleTimeout: 60 } as const;
+
 export class PostgresAdapter implements DbAdapter {
   readonly kind = "postgres" as const;
   private readonly sql: SQL;
   private readonly queries: DbQueries;
   private readonly scope = new TransactionScope();
 
-  constructor(databaseUrl: string) {
-    this.sql = new SQL(databaseUrl);
+  constructor(databaseUrl: string, applicationName = "easier-control-plane") {
+    this.sql = new SQL(databaseUrl, { ...PG_POOL, connection: { application_name: applicationName } });
     this.queries = pgQueries(this.sql);
   }
 
@@ -229,5 +245,10 @@ export class PostgresAdapter implements DbAdapter {
   transaction<T>(fn: (tx: DbQueries) => Promise<T>): Promise<T> {
     this.scope.assertOutside();
     return this.sql.begin((tx) => this.scope.run(() => fn(pgQueries(tx)))) as Promise<T>;
+  }
+
+  /** Bun.SQL's `listen`: one dedicated connection per pool, reconnected with backoff. */
+  listen(channel: string, onNotify: () => void, onListen: () => void): Promise<DbSubscription> {
+    return this.sql.listen(channel, () => onNotify(), onListen);
   }
 }

@@ -82,6 +82,14 @@ export class Builds {
     return row ? mapBuild(row) : null;
   }
 
+  /** Whether any build is queued, building or deploying (the reconcile loop's cheap check while idle). */
+  async anyInFlight(): Promise<boolean> {
+    const row = await this.db.get<{ found: unknown }>(
+      "SELECT 1 AS found FROM release_builds WHERE status IN ('queued', 'building', 'deploying') LIMIT 1",
+    );
+    return row !== null;
+  }
+
   async listByStatus(statuses: readonly BuildStatus[]): Promise<BuildRecord[]> {
     const rows = await this.db.all<Record<string, unknown>>(
       `SELECT * FROM release_builds WHERE status IN (${placeholders(statuses.length)}) ORDER BY created_at`,

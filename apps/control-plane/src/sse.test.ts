@@ -401,6 +401,7 @@ describe("IapSseHub outbox", () => {
     };
     const h = new IapSseHub(counting, { pollIntervalMs: 5 });
     await h.start();
+    expect(h.isListening()).toBe(false); // SQLite: polled
     const sub = sseReader(h.subscribe("env-a", emptySnapshot("env-a")));
     await sub.until((f) => f.length === 1);
     await Bun.sleep(30);
@@ -582,5 +583,152 @@ describe.skipIf(!databaseUrl)("IapSseHub outbox on Postgres", () => {
 
     await hubA.stop();
     await envB.end();
+  });
+
+  // Polling alone would take a minute (stallResyncMs caps the safety poll at half of it).
+  const notifyOnly = { pollIntervalMs: 60_000, safetyPollIntervalMs: 60_000, stallResyncMs: 120_000 };
+
+  async function listenerPids(sql: SQL): Promise<number[]> {
+    const rows = (await sql.unsafe(
+      `SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND query ILIKE 'LISTEN%'
+       AND state = 'idle' AND pid <> pg_backend_pid()`,
+    )) as Array<{ pid: number }>;
+    return rows.map((r) => r.pid);
+  }
+
+  test("a commit's notification wakes the readers of other processes at once; a rollback sends nothing", async () => {
+    const dir = tempDir();
+    const [storeA, storeB, storeC] = [
+      await openStore(dir, databaseUrl),
+      await openStore(dir, databaseUrl),
+      await openStore(dir, databaseUrl),
+    ];
+    const hubA = hub(storeA.db, notifyOnly);
+    const hubC = hub(storeC.db, notifyOnly);
+    const hubB = hub(storeB.db);
+    await Promise.all([hubA.start(), hubC.start()]);
+    expect([hubA.isListening(), hubC.isListening()]).toEqual([true, true]);
+    const onA = sseReader(hubA.subscribe("pg-env-n", emptySnapshot("pg-env-n")));
+    const onC = sseReader(hubC.subscribe("pg-env-n", emptySnapshot("pg-env-n")));
+    await onA.until((f) => f.length === 1);
+    await onC.until((f) => f.length === 1);
+
+    await hubB.broadcast(del("one"), "pg-env-n");
+    await onA.until((f) => f.length === 2, 1_000);
+    await onC.until((f) => f.length === 2, 1_000);
+
+    // Published inside a transaction: nothing until it commits, then delivered at once (in order after the rest).
+    let commit!: () => void;
+    const committed = new Promise<void>((r) => (commit = r));
+    let inserted!: () => void;
+    const insertedP = new Promise<void>((r) => (inserted = r));
+    const tx = storeB.db.transaction(async (q) => {
+      await hubB.publishInTx(q, del("in-tx"), "pg-env-n");
+      inserted();
+      await committed;
+    });
+    await insertedP;
+    await expect(onA.until((f) => f.length === 3, 300)).rejects.toThrow(/timed out/);
+    commit();
+    await tx;
+    await onA.until((f) => f.length === 3, 1_000);
+    await onC.until((f) => f.length === 3, 1_000);
+
+    // A rolled-back insert notifies nobody: the next event is the next delivered one.
+    await storeB.db
+      .transaction(async (q) => {
+        await hubB.publishInTx(q, del("rolled-back"), "pg-env-n");
+        throw new Error("abort");
+      })
+      .catch(() => undefined);
+    await hubB.broadcast(del("two"), "pg-env-n");
+    await onA.until((f) => f.length === 4, 1_000);
+    await onC.until((f) => f.length === 4, 1_000);
+    for (const sub of [onA, onC]) {
+      expect(sub.events().map((f) => f.data.app_id)).toEqual(["one", "in-tx", "two"]);
+      await sub.cancel();
+    }
+  });
+
+  test("a missed notification is caught by the safety poll, which then polls fast until notifications return", async () => {
+    const dir = tempDir();
+    const [storeA, storeB] = [await openStore(dir, databaseUrl), await openStore(dir, databaseUrl)];
+    const hubA = hub(storeA.db, { pollIntervalMs: 20, safetyPollIntervalMs: 400 });
+    const hubB = hub(storeB.db);
+    await hubA.start();
+    expect(hubA.isListening()).toBe(true);
+    const sub = sseReader(hubA.subscribe("pg-env-m", emptySnapshot("pg-env-m")));
+    await sub.until((f) => f.length === 1);
+
+    const original = console.warn;
+    const warnings: unknown[] = [];
+    console.warn = (...args: unknown[]) => void warnings.push(args);
+    try {
+      await storeB.db.exec("ALTER TABLE iap_events DISABLE TRIGGER iap_events_notify");
+      try {
+        await hubB.broadcast(del("silent"), "pg-env-m");
+        await sub.until((f) => f.length === 2, 2_000);
+      } finally {
+        await storeB.db.exec("ALTER TABLE iap_events ENABLE TRIGGER iap_events_notify");
+      }
+    } finally {
+      console.warn = original;
+    }
+    expect(warnings.map(String).join("\n")).toContain("without a notification");
+    expect(hubA.isListening()).toBe(false);
+
+    // The next notification shows the listener works: back to the slow safety poll.
+    await hubB.broadcast(del("loud"), "pg-env-m");
+    await sub.until((f) => f.length === 3, 1_000);
+    expect(hubA.isListening()).toBe(true);
+    expect(sub.events().map((f) => f.data.app_id)).toEqual(["silent", "loud"]);
+    await sub.cancel();
+  });
+
+  test("a listener whose connection drops resubscribes and reads what was published meanwhile", async () => {
+    const dir = tempDir();
+    const [storeA, storeB] = [await openStore(dir, databaseUrl), await openStore(dir, databaseUrl)];
+    const admin = new SQL(databaseUrl!, { max: 1 });
+    cleanups.push(() => admin.close());
+    const before = new Set(await listenerPids(admin));
+    const hubA = hub(storeA.db, notifyOnly);
+    const hubB = hub(storeB.db);
+    await hubA.start();
+    const sub = sseReader(hubA.subscribe("pg-env-r", emptySnapshot("pg-env-r")));
+    await sub.until((f) => f.length === 1);
+    const mine = (await listenerPids(admin)).filter((pid) => !before.has(pid));
+    expect(mine).toHaveLength(1);
+
+    await admin.unsafe("SELECT pg_terminate_backend($1)", [mine[0]]);
+    // Published while nobody listens: read when the listener is back (onlisten), not a minute later.
+    await hubB.broadcast(del("during"), "pg-env-r");
+    await sub.until((f) => f.length === 2, 10_000);
+    const deadline = Date.now() + 10_000;
+    let again: number[] = [];
+    while (again.length === 0 && Date.now() < deadline) {
+      again = (await listenerPids(admin)).filter((pid) => !before.has(pid) && pid !== mine[0]);
+      if (again.length === 0) await Bun.sleep(50);
+    }
+    expect(again).toHaveLength(1);
+
+    await hubB.broadcast(del("after"), "pg-env-r");
+    await sub.until((f) => f.length === 3, 1_000);
+    expect(sub.events().map((f) => f.data.app_id)).toEqual(["during", "after"]);
+    await sub.cancel();
+  });
+
+  test("stop() unsubscribes the listener", async () => {
+    const store = await openStore(tempDir(), databaseUrl);
+    const admin = new SQL(databaseUrl!, { max: 1 });
+    cleanups.push(() => admin.close());
+    const before = (await listenerPids(admin)).length;
+    const h = new IapSseHub(store.db, notifyOnly);
+    await h.start();
+    expect((await listenerPids(admin)).length).toBe(before + 1);
+    await h.stop();
+    expect(h.isListening()).toBe(false);
+    const deadline = Date.now() + 5_000;
+    while ((await listenerPids(admin)).length > before && Date.now() < deadline) await Bun.sleep(50);
+    expect((await listenerPids(admin)).length).toBe(before);
   });
 });
