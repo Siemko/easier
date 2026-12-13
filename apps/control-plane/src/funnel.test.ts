@@ -13,6 +13,8 @@ import { createControlPlaneHandler } from "./server.ts";
 import { SMOKE_EMAIL } from "./smoke-account.ts";
 import { IapSseHub } from "./sse.ts";
 import {
+  MAX_DATE_MS,
+  MAX_VISIT_AGE_MS,
   VIEWER_FIRST_VISIT,
   VISIT_FUTURE_SKEW_MS,
   VISIT_PAST_MARGIN_MS,
@@ -531,6 +533,58 @@ describe("what the control plane records for the funnel", () => {
     const visitedAt = Date.now() - 45_000;
     expect((await report({ [absolute.id]: { viewer: 1, first_ms_since: 1_000, first_at_ms: visitedAt } })).status).toBe(204);
     expect((await rows()).find((r) => r.app_id === absolute.id)).toMatchObject({ at: visitedAt, kind: "viewer" });
+    // A time no Date can hold refuses the whole report before any of it is recorded.
+    const { app: before1 } = await store.apps.createOrGet(alice, "batched-before");
+    const { app: after1 } = await store.apps.createOrGet(alice, "batched-after");
+    for (const bad of [MAX_DATE_MS + 1, Number.MAX_SAFE_INTEGER]) {
+      const res = await report({
+        [before1.id]: { viewer: 1, first_at_ms: visitedAt },
+        [absolute.id]: { viewer: 1, first_at_ms: bad },
+        [after1.id]: { viewer: 1, first_at_ms: visitedAt },
+      });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: "invalid_report" });
+    }
+    expect((await rows()).filter((r) => r.app_id === before1.id || r.app_id === after1.id)).toEqual([]);
+    // The latest a Date can hold is clamped (to the receipt), with the rest of the batch recorded.
+    const warn = console.warn;
+    console.warn = () => {};
+    cleanups.push(() => (console.warn = warn));
+    const { app: farFuture } = await store.apps.createOrGet(alice, "far-future");
+    const clamped = await report({ [farFuture.id]: { viewer: 1, first_at_ms: MAX_DATE_MS }, [after1.id]: { viewer: 1, first_at_ms: visitedAt } });
+    expect(clamped.status).toBe(204);
+    expect(Number((await rows()).find((r) => r.app_id === farFuture.id)!.at)).toBeLessThanOrEqual(Date.now());
+    expect((await rows()).find((r) => r.app_id === after1.id)).toMatchObject({ at: visitedAt });
+  });
+
+  test("recording one app's first visit failing doesn't abort the others in the report", async () => {
+    const dir = tmp("easier-funnel-test-");
+    const store = await ControlPlaneStore.open({ dbPath: join(dir, "control-plane.db"), storageDir: join(dir, "storage") });
+    const alice = await store.users.upsert("alice@acme.com");
+    const { app: broken } = await store.apps.createOrGet(alice, "broken");
+    const { app: fine } = await store.apps.createOrGet(alice, "fine");
+    const get = store.db.get.bind(store.db);
+    store.db.get = ((sql: string, ...params: unknown[]) => {
+      if (params[0] === broken.id) return Promise.reject(new Error("connection reset"));
+      return get(sql, ...params);
+    }) as typeof store.db.get;
+    const errors: unknown[][] = [];
+    const error = console.error;
+    console.error = (...args: unknown[]) => void errors.push(args);
+    cleanups.push(() => (console.error = error));
+    const now = Date.now();
+    const recorded = await store.activation.noteVisits(
+      fine.env_id,
+      { [broken.id]: { viewer: 1, anonymous: 0, firstAt: now }, [fine.id]: { viewer: 1, anonymous: 0, firstAt: now } },
+      now,
+    );
+    expect(recorded).toBe(1);
+    expect(await store.db.all("SELECT app_id FROM app_first_visits")).toEqual([{ app_id: fine.id }]);
+    expect(errors).toHaveLength(1);
+    expect(String(errors[0]![0])).toContain(broken.id);
+    // Not cached as recorded: its next report records it.
+    store.db.get = get;
+    expect(await store.activation.noteVisits(fine.env_id, { [broken.id]: { viewer: 1, anonymous: 0 } }, now)).toBe(1);
   });
 
   test("a first visit's time is the IAP's absolute one, bounded; an older IAP's age still works", async () => {
@@ -672,8 +726,8 @@ async function checkEarliestVisit(a: ControlPlaneStore, b: ControlPlaneStore): P
  * age) plus a margin is clamped, logged once per environment. An older IAP's age-only line works as before.
  */
 async function checkVisitTimes(store: ControlPlaneStore): Promise<void> {
-  const alice = await store.users.upsert("alice@acme.com");
-  const app = async (name: string) => (await store.apps.createOrGet(alice, name)).app;
+  // An owner each (the free plan's app limit).
+  const app = async (name: string) => (await store.apps.createOrGet(await store.users.upsert(`${name}@acme.com`), name)).app;
   const at = async (id: string) =>
     Number((await store.db.get<{ at: number }>("SELECT at FROM app_first_visits WHERE app_id = ?", id))!.at);
   const warnings: unknown[][] = [];
@@ -736,6 +790,27 @@ async function checkVisitTimes(store: ControlPlaneStore): Promise<void> {
     expect(await at(longAgo.id)).toBe(earliest);
     expect(warnings).toHaveLength(1);
     expect(String(warnings[0]![0])).toContain(future.env_id);
+    expect(String(warnings[0]![0])).toContain("[funnel] clamped an IAP's first visit time");
+
+    // The reported age counts up to a day, whatever the IAP says: for carried-over visits and for an older IAP's age.
+    const dayOld = await app("day-old");
+    await store.activation.noteVisits(
+      dayOld.env_id,
+      { [dayOld.id]: { viewer: 1, anonymous: 0, firstMsSince: 23 * H, firstAt: now - 23 * H - MIN } },
+      now,
+    );
+    expect(await at(dayOld.id)).toBe(now - 23 * H - MIN);
+    const ancient = await app("ancient");
+    await store.activation.noteVisits(
+      ancient.env_id,
+      { [ancient.id]: { viewer: 1, anonymous: 0, firstMsSince: 30 * D, firstAt: now - 30 * D } },
+      now,
+    );
+    expect(await at(ancient.id)).toBe(now - MAX_VISIT_AGE_MS - VISIT_PAST_MARGIN_MS);
+    const ancientOlder = await app("ancient-older-iap");
+    await store.activation.noteVisits(ancientOlder.env_id, { [ancientOlder.id]: { viewer: 1, anonymous: 0, firstMsSince: 30 * D } }, now);
+    expect(await at(ancientOlder.id)).toBe(now - MAX_VISIT_AGE_MS);
+    expect(MAX_VISIT_AGE_MS).toBe(D);
 
     // Earliest wins as before: a later absolute time changes nothing, an earlier one moves the row.
     await store.activation.noteVisits(oldest.env_id, { [oldest.id]: { viewer: 0, anonymous: 1, firstAt: now + MIN } }, now + 2 * MIN);

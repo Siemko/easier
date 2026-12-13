@@ -503,9 +503,11 @@ then every 60 s, and once more with `bye: true` on graceful shutdown. While slee
   (`app_first_visits`, docs/operations/funnel.md), not sleep; undelivered ones are carried into the next report. The
   CP records `first_at_ms`, so a report's transit doesn't move the visit (e.g. across a week's start), bounded: no
   later than the report's receipt and no earlier than the receipt minus the report interval (or `first_ms_since`, for
-  carried-over visits) plus 5 minutes; outside, it's clamped to the bound and logged once per environment (beyond
-  30 s in the future, below that it's clock skew). A line without `first_at_ms` (an older IAP) is recorded at the
-  receipt minus `first_ms_since`; an older CP ignores `first_at_ms`.
+  carried-over visits, counted up to 24 h) plus 5 minutes; outside, it's clamped to the bound and logged once per
+  environment (beyond 30 s in the future, below that it's clock skew). A `first_at_ms` beyond what a date holds
+  refuses the report. A line without `first_at_ms` (an older IAP) is recorded at the receipt minus `first_ms_since`
+  (up to 24 h); an older CP ignores `first_at_ms`. One app's recording failing doesn't stop the others'
+  (docs/operations/funnel.md).
 - Storage, both carrying `env_id`: `iap_members` (registration, `last_seq`, `last_report_at`, `bye_at`, retirement,
   reports after retirement) and `iap_activity`. `iap_activity` keeps one row per app of the member's latest report:
   last request times, in flight, requests by class, first request. Reports live in the database, so a CP restart

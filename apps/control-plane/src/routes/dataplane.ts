@@ -2,7 +2,7 @@ import { readJson } from "../http/body.ts";
 import type { AppContext, AppRouter } from "../http/context.ts";
 import { wakeStatus, type WakeTrigger } from "../container-wake.ts";
 import { jsonResponse } from "../http/respond.ts";
-import type { VisitLine } from "../store/activation.ts";
+import { MAX_DATE_MS, type VisitLine } from "../store/activation.ts";
 import { REQUEST_CLASSES, type ActivityLine, type ActivityReport, type RequestClass } from "../store/index.ts";
 
 const TASK_ARN = /^arn:aws[a-z-]*:ecs:[a-z0-9-]+:\d{12}:task\/[A-Za-z0-9_-]{1,255}\/[A-Za-z0-9]{1,64}$/;
@@ -59,7 +59,9 @@ function parseVisits(raw: unknown): Record<string, VisitLine> | null {
     if (!v || typeof v !== "object" || Array.isArray(v)) return null;
     const [viewer, anonymous, first, firstAt] = [v["viewer"] ?? 0, v["anonymous"] ?? 0, v["first_ms_since"], v["first_at_ms"]];
     if (!isCount(viewer) || !isCount(anonymous)) return null;
-    if ((first !== undefined && !isCount(first)) || (firstAt !== undefined && !isCount(firstAt))) return null;
+    if (first !== undefined && !isCount(first)) return null;
+    // A time no Date can hold refuses the report (before any of it is recorded).
+    if (firstAt !== undefined && (!isCount(firstAt) || firstAt > MAX_DATE_MS)) return null;
     out[appId] = {
       viewer,
       anonymous,

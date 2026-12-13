@@ -89,11 +89,9 @@ Everything above comes from existing records, except three small additions:
   activity log. Never who. The IAP counts visits per app (`visits` in its activity report, every minute, for every
   kind of app; docs/design/4b-ecs-efs.md §6.4): requests by signed-in users other than the owner (by the route's owner
   grant and email), and page loads (`GET`/`HEAD` asking for HTML) by visitors who aren't signed in. `/__easier/*`
-  paths don't count. A visit's time is the IAP's (`first_at_ms`, UTC ms), so a report received after Monday 00:00 UTC
-  keeps a Sunday visit in its week; it's bounded (clamped, logged once per environment, if the IAP's clock is off by
-  more than the report interval plus 5 minutes back, or 30 s ahead). An older IAP sends only the age
-  (`first_ms_since`), recorded as the receipt minus it. The control plane records an app's first one whatever the
-  sleep mode, keeping the earliest reported time: a report that arrives later (a delayed IAP) but carries an earlier visit moves the row's time earlier
+  paths don't count. Its time is the IAP's (see [Where a visit's time comes from](#where-a-visits-time-comes-from)).
+  The control plane records an app's first one whatever the sleep mode, keeping the earliest reported time: a report
+  that arrives later (a delayed IAP) but carries an earlier visit moves the row's time earlier
   (a conditional update), whichever task receives it. Two tasks recording it at once insert one row (`ON CONFLICT DO
   NOTHING`); only the insert writes the audit event, whose time is when it was first recorded (the funnel reads the
   row). Each task remembers each app's recorded time, so a report no earlier than it costs no query. An IAP sign-in (the code exchange) is not a visit: the request that follows it
@@ -106,6 +104,26 @@ Not covered: an owner visiting their own public app while signed out counts as a
 them apart), as does an operator signed in to someone's app as a viewer (support); IAPs report only on ECS (not in a
 local `bun run dev`); API reads before these records existed (older day-7 activity comes from deploys and audited
 actions only).
+
+### Where a visit's time comes from
+
+The IAP's clock: each app's line in a report carries `first_at_ms`, when the first visit since the previous report
+came (Unix ms, UTC), so a report received after Monday 00:00 UTC keeps a Sunday visit in Sunday's week. An older IAP
+sends only the visit's age at the report (`first_ms_since`); the control plane records the receipt time minus it, with
+the age counted up to 24 h. `first_at_ms` is bounded by the receipt time:
+
+- Up to 30 s after the receipt (clock skew): recorded at the receipt, silently.
+- More than 30 s after it, or earlier than receipt − max(60 s, reported age) − 5 min, with the reported age counted up
+  to 24 h: clamped to that bound (the receipt, or the earliest time) and logged. The reported age extends the lookback
+  for visits carried over from reports that weren't delivered (a control-plane outage), so an IAP can move a first
+  visit back about a day at most.
+- A `first_at_ms` no date can hold (beyond 8.64e15) refuses the report (400 `invalid_report`).
+
+The log line, in `/easier/hosted-dev/control-plane`, starts with `[funnel] clamped an IAP's first visit time`
+(followed by the environment, the app, and the reported, received and recorded times). It's logged once per
+environment per control-plane task, so several tasks, or a restart, log it again. A clamp costs little: the visit
+lands at the bound, minutes off its real time, which rarely changes a weekly count. If you see it, check the clock of
+the environment's IAP tasks; a line that repeats every few minutes (across tasks and restarts) needs a look.
 
 ## Operators
 
