@@ -1,0 +1,205 @@
+/**
+ * PR previews mirror their parent's grants (issue #22). Cases shared by the SQLite (pr-preview-grants.test.ts) and
+ * Postgres (pr-preview-grants.pg.test.ts) suites; on Postgres the races run through two stores (two connection pools).
+ */
+import { expect, test } from "bun:test";
+import { pauseBefore, within } from "../testing/pause.ts";
+import type { AppRecord, ControlPlaneStore, UserRecord } from "./index.ts";
+
+export interface PreviewGrantsBackend {
+  /** Two stores on one database (the same one twice on SQLite, whose connection serializes transactions). */
+  readonly stores: readonly [ControlPlaneStore, ControlPlaneStore];
+}
+
+export function previewGrantCases(label: string, backend: () => PreviewGrantsBackend): void {
+  let n = 0;
+  let repo = 5000;
+  const unique = (name: string) => `${name}-${label}-${++n}-${Math.random().toString(36).slice(2, 6)}`;
+  const email = (name: string) => `${unique(name)}@acme.com`;
+  const owner = (store: ControlPlaneStore): Promise<UserRecord> => store.users.upsert(email("owner"));
+
+  /** A PR's preview of `parent`, created and given its parent's sharing like a deploy does. */
+  const openPreview = async (store: ControlPlaneStore, user: UserRecord, parent: AppRecord, at = 1_000) => {
+    const key = { parentAppId: parent.id, repo: `github:${++repo}`, prNumber: 1 };
+    const { generation } = await store.prPreviews.record(key, user, { action: "opened", at });
+    const claim = await store.prPreviews.claim(key, user, unique("pr"), generation);
+    if (claim.kind !== "ready") throw new Error(claim.kind);
+    await store.apps.copyAclToPreview(parent.id, claim.app.id);
+    return { key, app: claim.app };
+  };
+
+  const grantsOf = async (store: ControlPlaneStore, appId: string) =>
+    (await store.apps.grants(appId)).map((g) => `${g.principal_id}:${g.role}`).sort();
+
+  /** The grants of the latest ACL event of `appId` in the IAPs' outbox. */
+  const lastAclEvent = async (store: ControlPlaneStore, appId: string) => {
+    const rows = await store.db.all<{ event_json: string }>("SELECT event_json FROM iap_events ORDER BY seq DESC");
+    for (const row of rows) {
+      const event = JSON.parse(row.event_json) as {
+        type: string;
+        acl?: { app_id: string; grants: { principal_id: string; role: string }[] };
+      };
+      if (event.type === "acl.upsert" && event.acl?.app_id === appId) {
+        return event.acl.grants.map((g) => `${g.principal_id}:${g.role}`).sort();
+      }
+    }
+    return null;
+  };
+
+  test("a grant revoked on the parent is revoked on its live previews in the same commit, audited, with ACL events", async () => {
+    const [store] = backend().stores;
+    const user = await owner(store);
+    const bob = email("bob");
+    const carol = email("carol");
+    const parent = (await store.apps.createOrGet(user, unique("parent"))).app;
+    await store.apps.updateSharing(parent.id, user, { upsertGrant: { email: bob, role: "user" } });
+    await store.apps.updateSharing(parent.id, user, { upsertGrant: { email: carol, role: "editor" } });
+    const preview = await openPreview(store, user, parent);
+    expect(await grantsOf(store, preview.app.id)).toEqual([`${bob}:user`, `${carol}:editor`, `${user.email}:owner`].sort());
+
+    // Rolled back with the parent's change: the preview's revocation is part of the same transaction.
+    await expect(
+      store.db.transaction(async (tx) => {
+        await store.apps.updateSharing(parent.id, user, { removeEmail: bob }, "human", tx);
+        expect((await store.apps.grants(preview.app.id, tx)).some((g) => g.principal_id === bob)).toBe(false);
+        throw new Error("rolled back");
+      }),
+    ).rejects.toThrow("rolled back");
+    expect(await grantsOf(store, preview.app.id)).toContain(`${bob}:user`);
+
+    const epoch = (await store.apps.getById(preview.app.id))!.acl_epoch;
+    await store.apps.updateSharing(parent.id, user, { removeEmail: bob });
+    expect(await grantsOf(store, parent.id)).toEqual([`${carol}:editor`, `${user.email}:owner`].sort());
+    expect(await grantsOf(store, preview.app.id)).toEqual([`${carol}:editor`, `${user.email}:owner`].sort());
+    expect((await store.apps.getById(preview.app.id))!.acl_epoch).toBeGreaterThan(epoch);
+    expect(await lastAclEvent(store, preview.app.id)).toEqual([`${carol}:editor`, `${user.email}:owner`].sort());
+    // Found by its content: audit entries written within one millisecond have no order.
+    const audit = (await store.audit.listAppLogs(preview.app.id)).find(
+      (e) => e.message.startsWith("Grants synced") && (JSON.parse(e.metadata_json) as { removed?: string[] }).removed?.length,
+    );
+    expect(audit?.event_type).toBe("app.share.updated");
+    expect(audit?.actor_email).toBe(user.email);
+    expect(audit?.message).toBe(`Grants synced with its parent app ${parent.slug}`);
+    expect(JSON.parse(audit!.metadata_json)).toMatchObject({ removed: [bob], upserted: [], parent_app_id: parent.id });
+
+    // A change that leaves the preview as it is audits nothing on it.
+    const audits = (await store.audit.listAppLogs(preview.app.id)).length;
+    await store.apps.updateSharing(parent.id, user, { removeEmail: bob });
+    expect((await store.audit.listAppLogs(preview.app.id)).length).toBe(audits);
+
+    // The owner's grant is never removed, from the parent or its previews.
+    await store.apps.updateSharing(parent.id, user, { removeEmail: user.email });
+    expect(await grantsOf(store, preview.app.id)).toContain(`${user.email}:owner`);
+  });
+
+  test("role changes on the parent follow on its previews, both ways", async () => {
+    const [store] = backend().stores;
+    const user = await owner(store);
+    const bob = email("bob");
+    const parent = (await store.apps.createOrGet(user, unique("roles"))).app;
+    await store.apps.updateSharing(parent.id, user, { upsertGrant: { email: bob, role: "user" } });
+    const preview = await openPreview(store, user, parent);
+    expect(await grantsOf(store, preview.app.id)).toContain(`${bob}:user`);
+
+    await store.apps.updateSharing(parent.id, user, { upsertGrant: { email: bob, role: "editor" } });
+    expect(await grantsOf(store, preview.app.id)).toContain(`${bob}:editor`);
+    expect(await lastAclEvent(store, preview.app.id)).toContain(`${bob}:editor`);
+    await store.apps.updateSharing(parent.id, user, { upsertGrant: { email: bob, role: "user" } });
+    expect(await grantsOf(store, preview.app.id)).toContain(`${bob}:user`);
+
+    // A preview of another app isn't touched.
+    const other = (await store.apps.createOrGet(user, unique("other"))).app;
+    await store.apps.updateSharing(other.id, user, { upsertGrant: { email: bob, role: "editor" } });
+    const otherPreview = await openPreview(store, user, other);
+    await store.apps.updateSharing(parent.id, user, { removeEmail: bob });
+    expect(await grantsOf(store, otherPreview.app.id)).toContain(`${bob}:editor`);
+  });
+
+  test("the deploy-time copy is a full sync: stale and preview-only grants go, roles follow", async () => {
+    const [store] = backend().stores;
+    const user = await owner(store);
+    const bob = email("bob");
+    const carol = email("carol");
+    const dave = email("dave");
+    const parent = (await store.apps.createOrGet(user, unique("copy"))).app;
+    await store.apps.updateSharing(parent.id, user, { upsertGrant: { email: carol, role: "user" } });
+    const preview = await openPreview(store, user, parent);
+    // Grants the parent doesn't have (left by a copy before this fix, or added on the preview directly), and a role
+    // the parent has changed since.
+    await store.db.run(
+      `INSERT INTO app_acl_grants (app_id, principal_type, principal_id, role, granted_by, created_at)
+       VALUES (?, 'invite_email', ?, 'editor', ?, ?)`,
+      preview.app.id,
+      bob,
+      user.id,
+      new Date().toISOString(),
+    );
+    await store.apps.updateSharing(preview.app.id, user, { upsertGrant: { email: dave, role: "user" } });
+    await store.db.run("UPDATE app_acl_grants SET role = 'editor' WHERE app_id = ? AND principal_id = ?", parent.id, carol);
+    expect(await grantsOf(store, preview.app.id)).toEqual(
+      [`${bob}:editor`, `${carol}:user`, `${dave}:user`, `${user.email}:owner`].sort(),
+    );
+
+    await store.apps.copyAclToPreview(parent.id, preview.app.id);
+    expect(await grantsOf(store, preview.app.id)).toEqual([`${carol}:editor`, `${user.email}:owner`].sort());
+    expect(await lastAclEvent(store, preview.app.id)).toEqual([`${carol}:editor`, `${user.email}:owner`].sort());
+    const synced = (await store.audit.listAppLogs(preview.app.id))
+      .filter((e) => e.event_type === "app.share.updated" && e.message === `Grants synced with its parent app ${parent.slug}`)
+      .map((e) => JSON.parse(e.metadata_json) as { removed: string[]; upserted: unknown[] })
+      .find((m) => m.removed.length > 0);
+    expect(synced?.removed.sort()).toEqual([bob, dave].sort());
+    expect(synced?.upserted).toEqual([{ principal: carol, role: "editor" }]);
+  });
+
+  test("a reopened PR's preview comes back with its parent's current grants", async () => {
+    const [store] = backend().stores;
+    const user = await owner(store);
+    const bob = email("bob");
+    const carol = email("carol");
+    const parent = (await store.apps.createOrGet(user, unique("reopen"))).app;
+    await store.apps.updateSharing(parent.id, user, { upsertGrant: { email: bob, role: "editor" } });
+    let at = 1_000;
+    const preview = await openPreview(store, user, parent, (at += 1000));
+    expect(await grantsOf(store, preview.app.id)).toContain(`${bob}:editor`);
+
+    // Closed (the preview deleted with bob's grant), then bob removed from the parent and carol added.
+    await store.prPreviews.record(preview.key, user, { action: "closed", at: (at += 1000) });
+    await store.apps.updateSharing(parent.id, user, { removeEmail: bob });
+    await store.apps.updateSharing(parent.id, user, { upsertGrant: { email: carol, role: "user" } });
+
+    const reopened = await store.prPreviews.record(preview.key, user, { action: "reopened", at: (at += 1000) });
+    const restored = await store.prPreviews.claim(preview.key, user, "unused", reopened.generation);
+    expect(restored).toMatchObject({ kind: "ready", restored: true });
+    expect(await grantsOf(store, preview.app.id)).toEqual([`${carol}:user`, `${user.email}:owner`].sort());
+  });
+
+  test("a preview copying its parent's grants can't race a grant being revoked on the parent", async () => {
+    const { stores } = backend();
+    const user = await owner(stores[0]);
+    const bob = email("bob");
+    const parent = (await stores[0].apps.createOrGet(user, unique("race"))).app;
+    await stores[0].apps.updateSharing(parent.id, user, { upsertGrant: { email: bob, role: "user" } });
+    // Created, not yet given its parent's sharing (the deploy's copy).
+    const key = { parentAppId: parent.id, repo: `github:${++repo}`, prNumber: 1 };
+    const { generation } = await stores[0].prPreviews.record(key, user, { action: "opened", at: 1_000 });
+    const claim = await stores[0].prPreviews.claim(key, user, unique("pr"), generation);
+    if (claim.kind !== "ready") throw new Error(claim.kind);
+    // Forced order: the copy read the parent's grants (bob's included) and stops right before writing bob's to the
+    // preview; meanwhile bob is removed from the parent; then the copy writes.
+    const pause = pauseBefore(stores[0], (sql) => sql.trimStart().startsWith("INSERT INTO app_acl_grants"));
+    try {
+      const copy = stores[0].apps.copyAclToPreview(parent.id, claim.app.id);
+      await pause.reached;
+      const revoke = stores[1].apps.updateSharing(parent.id, user, { removeEmail: bob });
+      // It waits for the copy (the owner's account lock on Postgres; SQLite serializes transactions).
+      expect(await within(revoke)).toBe("waiting");
+      pause.release();
+      await Promise.all([copy, revoke]);
+    } finally {
+      pause.restore();
+    }
+    expect(await grantsOf(stores[0], parent.id)).toEqual([`${user.email}:owner`]);
+    expect(await grantsOf(stores[0], claim.app.id)).toEqual([`${user.email}:owner`]);
+    expect(await lastAclEvent(stores[0], claim.app.id)).toEqual([`${user.email}:owner`]);
+  });
+}

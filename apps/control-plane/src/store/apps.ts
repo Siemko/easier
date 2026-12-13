@@ -515,10 +515,11 @@ export class Apps {
     if (!q) return this.db.transaction((tx) => this.updateSharing(appId, actor, patch, actorType, tx));
     let app = await this.getById(appId, q);
     if (!app) throw new DomainError("app_not_found", 404);
-    // Any visibility change runs under the owner's account lock, the app read again (another request may have changed
-    // it meanwhile): becoming public counts against their public apps, and a narrowing narrows the app's PR previews
-    // (which mirror it) with it, never racing a preview copying the parent's visibility (`copyAclToPreview`).
-    if (patch.visibility && this.quotas) {
+    const grantsChange = patch.upsertGrant !== undefined || patch.removeEmail !== undefined;
+    // Any visibility or grant change runs under the owner's account lock, the app read again (another request may have
+    // changed it meanwhile): becoming public counts against their public apps, and the app's PR previews (which mirror
+    // it) follow the change, never racing a preview copying the parent's sharing (`copyAclToPreview`).
+    if ((patch.visibility || grantsChange) && this.quotas) {
       await this.quotas.lock(q, app.owner_user_id);
       app = (await this.getById(appId, q))!;
       if (patch.visibility === "public" && app.visibility !== "public" && app.state !== "deleted") {
@@ -526,19 +527,23 @@ export class Apps {
       }
     }
     const updated = await this.applySharing(q, app, actor, patch, actorType);
-    if (patch.visibility) await this.narrowPreviews(q, updated, patch.visibility, actor.email, actorType);
+    if (patch.visibility || grantsChange) {
+      await this.followParent(q, updated, { visibility: patch.visibility, grants: grantsChange }, actor.email, actorType);
+    }
     return updated;
   }
 
   /**
-   * Narrows the live PR previews of `parent` that are wider than `visibility` to it (previews mirror their parent: a
-   * preview made public on its own goes private with its parent too), audited on each, with their ACL events committed
-   * in `q`'s transaction. Run under the owner's account lock.
+   * The live PR previews of `parent` follow a change of its sharing (previews mirror their parent): those wider than
+   * `visibility` are narrowed to it (a preview made public on its own goes private with its parent too), and with
+   * `grants` their grants are synced to the parent's (`syncGrantsFromParent`: a person removed from the parent loses
+   * its previews too). Audited on each preview changed, with its ACL event committed in `q`'s transaction. Run under
+   * the owner's account lock.
    */
-  private async narrowPreviews(
+  private async followParent(
     q: DbQueries,
     parent: AppRecord,
-    visibility: Visibility,
+    change: { readonly visibility?: Visibility; readonly grants?: boolean },
     actorEmail: string,
     actorType: string,
   ): Promise<void> {
@@ -549,15 +554,27 @@ export class Apps {
       parent.id,
     );
     for (const preview of previews) {
-      if (rank[preview.visibility] <= rank[visibility]) continue;
-      await q.run("UPDATE apps SET visibility = ?, acl_epoch = acl_epoch + 1 WHERE id = ?", visibility, preview.id);
+      const visibility =
+        change.visibility && rank[preview.visibility] > rank[change.visibility] ? change.visibility : undefined;
+      const synced = change.grants ? await this.syncGrantsFromParent(q, parent, preview.id) : null;
+      const grantsChanged = synced !== null && (synced.removed.length > 0 || synced.upserted.length > 0);
+      if (!visibility && !grantsChanged) continue;
+      if (visibility) {
+        await q.run("UPDATE apps SET visibility = ?, acl_epoch = acl_epoch + 1 WHERE id = ?", visibility, preview.id);
+      } else {
+        await q.run("UPDATE apps SET acl_epoch = acl_epoch + 1 WHERE id = ?", preview.id);
+      }
+      const what = !visibility
+        ? "Grants synced"
+        : `Narrowed to ${visibility}${grantsChanged ? " and grants synced" : ""}`;
+      const message = `${what} with its parent app ${parent.slug}`;
       await this.audit.record(
         preview.id,
         actorEmail,
         actorType,
         "app.share.updated",
-        `Narrowed to ${visibility} with its parent app ${parent.slug}`,
-        { visibility, parent_app_id: parent.id },
+        message,
+        { ...(visibility ? { visibility } : {}), ...(grantsChanged ? synced : {}), parent_app_id: parent.id },
         q,
       );
       await this.publishAclInTx?.(q, preview.id);
@@ -565,8 +582,54 @@ export class Apps {
   }
 
   /**
+   * Makes the preview's grants its parent's: grants the parent doesn't have are removed and the parent's are added or
+   * get its role. The preview's owner grant is its own and stays; the parent's owner grant isn't copied. A grant added
+   * on the preview directly lasts until the next sync. Returns what changed.
+   */
+  private async syncGrantsFromParent(
+    q: DbQueries,
+    parent: AppRecord,
+    previewAppId: string,
+  ): Promise<{ readonly removed: readonly string[]; readonly upserted: readonly { principal: string; role: AppRole }[] }> {
+    const key = (g: AclGrant) => `${g.principal_type}:${g.principal_id}`;
+    const parentGrants = (await this.grants(parent.id, q)).filter((g) => g.role !== "owner");
+    const previewGrants = new Map((await this.grants(previewAppId, q)).map((g) => [key(g), g]));
+    const wanted = new Set(parentGrants.map(key));
+    const removed: string[] = [];
+    const upserted: { principal: string; role: AppRole }[] = [];
+    for (const [k, g] of previewGrants) {
+      if (g.role === "owner" || wanted.has(k)) continue;
+      await q.run(
+        "DELETE FROM app_acl_grants WHERE app_id = ? AND principal_type = ? AND principal_id = ?",
+        previewAppId,
+        g.principal_type,
+        g.principal_id,
+      );
+      removed.push(g.principal_id);
+    }
+    const now = new Date().toISOString();
+    for (const g of parentGrants) {
+      const current = previewGrants.get(key(g));
+      if (current && (current.role === g.role || current.role === "owner")) continue;
+      await q.run(
+        `INSERT INTO app_acl_grants (app_id, principal_type, principal_id, role, granted_by, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT (app_id, principal_type, principal_id) DO UPDATE SET role = excluded.role`,
+        previewAppId,
+        g.principal_type,
+        g.principal_id,
+        g.role,
+        parent.owner_user_id,
+        now,
+      );
+      upserted.push({ principal: g.principal_id, role: g.role });
+    }
+    return { removed, upserted };
+  }
+
+  /**
    * Appends an app's ACL event to the IAPs' outbox in a transaction (set by the store: the data plane's records live
-   * there). Used for previews narrowed with their parent.
+   * there). Used for previews following their parent's sharing.
    */
   publishAclInTx?: (q: DbQueries, appId: string) => Promise<void>;
 
@@ -691,7 +754,7 @@ export class Apps {
       appId,
     );
     await this.audit.record(appId, actor.email, actorType, "app.deleted", `Deleted app ${app.slug}`, {}, q);
-    await this.narrowPreviews(q, app, "restricted", actor.email, actorType);
+    await this.followParent(q, app, { visibility: "restricted" }, actor.email, actorType);
     return this.getById(appId, q);
   }
 
@@ -749,9 +812,10 @@ export class Apps {
   }
 
   /**
-   * The preview mirrors its parent: its visibility and grants. Under the owner's account lock, the parent read after
-   * taking it, so a narrowing of the parent (which narrows its previews) can't commit between the read and the copy.
-   * A deleted parent's preview stays private.
+   * The preview mirrors its parent: its visibility and grants (a full sync, `syncGrantsFromParent`: grants revoked on
+   * the parent since are removed). Under the owner's account lock, the parent read after taking it, so a change of
+   * the parent's sharing (which its previews follow) can't commit between the read and the copy. A deleted parent's
+   * preview stays private. A live preview's ACL event commits with the copy.
    */
   async copyAclToPreview(sourceAppId: string, previewAppId: string, q?: DbQueries): Promise<void> {
     if (!q) return this.db.transaction((tx) => this.copyAclToPreview(sourceAppId, previewAppId, tx));
@@ -766,21 +830,20 @@ export class Apps {
       src.state === "deleted" ? "restricted" : src.visibility,
       previewAppId,
     );
-    const grants = await this.grants(sourceAppId, q);
-    const now = new Date().toISOString();
-    for (const g of grants) {
-      await q.run(
-        `INSERT INTO app_acl_grants (app_id, principal_type, principal_id, role, granted_by, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT (app_id, principal_type, principal_id) DO UPDATE SET role = excluded.role`,
+    const synced = await this.syncGrantsFromParent(q, src, previewAppId);
+    if (synced.removed.length > 0 || synced.upserted.length > 0) {
+      await this.audit.record(
         previewAppId,
-        g.principal_type,
-        g.principal_id,
-        g.role,
-        src.owner_user_id,
-        now,
+        src.owner_email,
+        "git",
+        "app.share.updated",
+        `Grants synced with its parent app ${src.slug}`,
+        { ...synced, parent_app_id: src.id },
+        q,
       );
     }
+    const preview = await this.getById(previewAppId, q);
+    if (preview && preview.state !== "deleted") await this.publishAclInTx?.(q, previewAppId);
   }
 
   manifest(app: AppRecord): Partial<EasierManifest> {
