@@ -254,6 +254,7 @@ for (const engine of ["sqlite", "postgres"] as const)
         WakeFailed: 1,
         app_id: h.appId,
         failures: 1,
+        op_kind: "wake",
         _aws: { CloudWatchMetrics: [{ Metrics: [{ Name: "WakeFailed", Unit: "Count" }] }] },
       });
       await h.afterGrace();

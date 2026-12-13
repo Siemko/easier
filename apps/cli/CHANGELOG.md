@@ -7,6 +7,8 @@
 - **`easier always-on <app> on|off`**: keep an app with a database awake (it never sleeps, and counts toward your
   plan's database apps awake at once), or let it sleep when idle again. `easier always-on <app>` shows which. Owner
   only; agent tokens are refused.
+- A deploy whose upload took too long prints the server's explanation (what can cause it, what to do) instead of the
+  raw response.
 
 ## 0.1.1
 

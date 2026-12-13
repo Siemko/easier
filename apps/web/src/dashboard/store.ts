@@ -60,22 +60,43 @@ export function createDashboardStore(initialUser: UserSummary, hooks: { readonly
   const sharedApps = createMemo(() => apps().filter((a) => a.owner_email !== user().email));
   const appById = (id: string) => apps().find((a) => a.id === id) ?? null;
 
+  // A refresh's answer is a snapshot from when it was asked: it's dropped when a change was sent or acknowledged since
+  // (it may predate the change, and would undo what the change showed) or when a newer refresh already applied.
+  let mutations = 0;
+  let refreshes = 0;
+  let appliedRefresh = 0;
+  /** Wraps a change sent to the API: refreshes asked before it, or while it runs, don't apply. */
+  const mutate = async <T>(change: () => Promise<T>): Promise<T> => {
+    mutations++;
+    try {
+      return await change();
+    } finally {
+      mutations++;
+    }
+  };
+
   const refresh = async () => {
+    const seq = ++refreshes;
+    const mutationsAtStart = mutations;
+    const stale = () => mutations !== mutationsAtStart || seq < appliedRefresh;
     try {
       const [me, appsData, aprData] = await Promise.all([
         apiRequest<{ user: UserSummary }>("/v1/me"),
         apiRequest<{ apps: AppSummary[] }>("/v1/apps"),
         apiRequest<{ approvals: ApprovalSummary[] }>("/v1/approvals"),
       ]);
+      if (stale()) return;
+      appliedRefresh = seq;
       setUser((prev) => (JSON.stringify(prev) === JSON.stringify(me.user) ? prev : me.user));
       setData("apps", reconcile(withGrantKeys(appsData.apps), { key: "id" }));
       setData("approvals", reconcile(aprData.approvals, { key: "id" }));
       setOffline(null);
+      setLoaded(true);
     } catch (err) {
+      if (stale()) return;
+      setLoaded(true);
       if (err instanceof ApiError && err.status === 401) return;
       setOffline(describeError(err));
-    } finally {
-      setLoaded(true);
     }
   };
 
@@ -91,10 +112,10 @@ export function createDashboardStore(initialUser: UserSummary, hooks: { readonly
     window.removeEventListener("focus", onFocus);
   });
 
-  /** Runs an API action with toast feedback; returns whether it succeeded. */
+  /** Runs an API action with toast feedback, then refreshes; returns whether it succeeded. */
   const run = async (failTitle: string, action: () => Promise<string | void>): Promise<boolean> => {
     try {
-      const msg = await action();
+      const msg = await mutate(action);
       if (msg) notify.ok(msg);
       await refresh();
       return true;
@@ -138,26 +159,29 @@ export function createDashboardStore(initialUser: UserSummary, hooks: { readonly
   /** Creates the app (or reuses one you own with that slug) and deploys a release to it. Returns the app. */
   const deploy = async (slug: string, source: DeploySource): Promise<AppSummary | null> => {
     try {
-      const { app } = await apiRequest<{ app: AppSummary }>("/v1/apps", {
-        method: "POST",
-        body: JSON.stringify({ name: slug }),
-      });
-      const res =
-        source.kind === "zip"
-          ? await apiRequest<DeployResponse>(`/v1/apps/${app.id}/deploy-zip`, {
-              method: "POST",
-              headers: { "Content-Type": "application/zip" },
-              body: source.zip,
-            })
-          : source.kind === "github"
-            ? await apiRequest<DeployResponse>(`/v1/apps/${app.id}/deploy-github`, {
+      const { app, res } = await mutate(async () => {
+        const { app } = await apiRequest<{ app: AppSummary }>("/v1/apps", {
+          method: "POST",
+          body: JSON.stringify({ name: slug }),
+        });
+        const res =
+          source.kind === "zip"
+            ? await apiRequest<DeployResponse>(`/v1/apps/${app.id}/deploy-zip`, {
                 method: "POST",
-                body: JSON.stringify({ repo_url: source.repoUrl }),
+                headers: { "Content-Type": "application/zip" },
+                body: source.zip,
               })
-            : await apiRequest<DeployResponse>(`/v1/apps/${app.id}/deploy`, {
-                method: "POST",
-                body: JSON.stringify({ files: source.files }),
-              });
+            : source.kind === "github"
+              ? await apiRequest<DeployResponse>(`/v1/apps/${app.id}/deploy-github`, {
+                  method: "POST",
+                  body: JSON.stringify({ repo_url: source.repoUrl }),
+                })
+              : await apiRequest<DeployResponse>(`/v1/apps/${app.id}/deploy`, {
+                  method: "POST",
+                  body: JSON.stringify({ files: source.files }),
+                });
+        return { app, res };
+      });
       await refresh();
       void followBuild(app, res);
       return app;
@@ -204,7 +228,12 @@ export function createDashboardStore(initialUser: UserSummary, hooks: { readonly
   const setAlwaysOn = (app: Pick<AppSummary, "id" | "slug">, on: boolean) =>
     run(on ? `Could not keep ${app.slug} awake` : `Could not let ${app.slug} sleep`, async () => {
       try {
-        await apiRequest(`/v1/apps/${app.id}/always-on`, { method: "PUT", body: JSON.stringify({ always_on: on }) });
+        const res = await apiRequest<{ app?: { always_on?: number | boolean } }>(`/v1/apps/${app.id}/always-on`, {
+          method: "PUT",
+          body: JSON.stringify({ always_on: on }),
+        });
+        // Shown at once, whatever a refresh still in flight says.
+        setData("apps", (a) => a.id === app.id, { always_on: res.app?.always_on ?? (on ? 1 : 0) });
       } catch (err) {
         // The refusals without a message of their own (quota_exceeded and the rest already explain themselves).
         const plain = err instanceof ApiError && err.message === err.code ? ALWAYS_ON_REFUSALS[err.code] : undefined;

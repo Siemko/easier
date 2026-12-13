@@ -220,7 +220,8 @@ export function createDeployPipeline(
         throw new DomainError(
           "upload_timed_out",
           504,
-          "Uploading the release's files took too long, so nothing was published. Try again.",
+          "Uploading the release's files took too long, so nothing was published. Large folders or a slow connection " +
+            "can cause this: try again, or deploy a smaller set of files or a zip.",
         );
       }
     }

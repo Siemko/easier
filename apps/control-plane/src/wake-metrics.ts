@@ -23,8 +23,8 @@ export type WakeOutcome =
    * deploy, rollback, resume, restore or config op starting the app from sleep otherwise.
    */
   | { readonly kind: "woke"; readonly durationMs: number; readonly trigger: string; readonly opKind: string }
-  /** `app.wake_failed`: the wake ended asleep, with wakes refused for a cooldown. */
-  | { readonly kind: "failed"; readonly failures: number };
+  /** `app.wake_failed`: the wake ended asleep, with wakes refused for a cooldown. `opKind` is the op that failed. */
+  | { readonly kind: "failed"; readonly failures: number; readonly opKind: string };
 
 function emf(envId: string, now: number, name: string, unit: string, value: number, fields: Record<string, unknown>) {
   return JSON.stringify({
@@ -49,6 +49,7 @@ export function wakeMetricLine(envId: string, appId: string, outcome: WakeOutcom
       event: "app.wake_failed",
       app_id: appId,
       failures: outcome.failures,
+      op_kind: outcome.opKind,
     });
   }
   const name = outcome.opKind === "wake" ? "WakeDurationSeconds" : "StartFromSleepSeconds";

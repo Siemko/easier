@@ -238,7 +238,16 @@ describe("an upload that doesn't finish", () => {
     });
     const deploy = pipeline.publish(app, owner, "human", { "index.html": text("<h1>slow</h1>") });
     expect(await within(deploy, 2_000)).toBe("done");
-    expect(await deploy.then(() => null, (e: { code?: string }) => e.code)).toBe("upload_timed_out");
+    const refusal = await deploy.then(
+      () => null,
+      (e: { code?: string; status?: number; message?: string }) => [e.code, e.status, e.message],
+    );
+    expect(refusal).toEqual([
+      "upload_timed_out",
+      504,
+      "Uploading the release's files took too long, so nothing was published. Large folders or a slow connection can " +
+        "cause this: try again, or deploy a smaller set of files or a zip.",
+    ]);
     const [release] = await store.db.all<{ id: string; upload: string; pruned_at: number | string }>(
       "SELECT id, upload, pruned_at FROM releases WHERE app_id = ?",
       app.id,

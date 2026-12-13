@@ -78,7 +78,7 @@ describe("wake metrics (CloudWatch EMF)", () => {
   });
 
   test("a failed wake: WakeFailed = 1", () => {
-    expect(JSON.parse(wakeMetricLine("hosted-dev", "app_1", { kind: "failed", failures: 2 }, NOW))).toEqual({
+    expect(JSON.parse(wakeMetricLine("hosted-dev", "app_1", { kind: "failed", failures: 2, opKind: "wake" }, NOW))).toEqual({
       _aws: {
         Timestamp: NOW,
         CloudWatchMetrics: [
@@ -90,6 +90,7 @@ describe("wake metrics (CloudWatch EMF)", () => {
       event: "app.wake_failed",
       app_id: "app_1",
       failures: 2,
+      op_kind: "wake",
     });
   });
 

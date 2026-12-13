@@ -17,7 +17,7 @@ notify the alerts topic `easier-hosted-dev-alerts` (email, `[easier] …`), and 
   of the lines: search for them in the logs, they are never dimensions. No metric filter and no IAM permission are
   involved.
   - `WakeFailed` / `WakeDurationSeconds`: one line for each `app.wake_failed` / `app.woke` audit event, after the
-    transaction that recorded it committed.
+    transaction that recorded it committed. Both carry the op (`op_kind`).
   - `StartFromSleepSeconds`: instead of `WakeDurationSeconds` when the `app.woke` op wasn't a wake: a deploy,
     rollback, resume, restore or config op started the sleeping app (`op_kind` and `trigger` say which). It can
     include a cold image pull, so no alarm reads it; it's there to graph.

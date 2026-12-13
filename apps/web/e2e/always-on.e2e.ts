@@ -6,7 +6,12 @@ import { type AppRef, createStaticApp, expect, expectAccessible, test } from "./
  * patched, and the always-on answer is the test's (the real response's CORS headers, the test's status and body).
  */
 async function asDatabaseApp(page: Page, app: AppRef, role = "owner") {
-  const state = { alwaysOn: 0, refusal: null as null | { status: number; body: Record<string, unknown> } };
+  const state = {
+    alwaysOn: 0,
+    refusal: null as null | { status: number; body: Record<string, unknown> },
+    /** Holds the next GET /v1/apps answer (as the server gave it when asked) until this settles. */
+    hold: null as null | { readonly until: Promise<void>; readonly onHeld: () => void },
+  };
   const requests: unknown[] = [];
   const patch = (a: Record<string, unknown>) =>
     a["id"] === app.id
@@ -16,7 +21,16 @@ async function asDatabaseApp(page: Page, app: AppRef, role = "owner") {
     if (route.request().method() !== "GET") return route.fallback();
     const response = await route.fetch();
     const body = (await response.json()) as { apps: Record<string, unknown>[] };
-    await route.fulfill({ response, json: { ...body, apps: body.apps.map(patch) } });
+    const json = { ...body, apps: body.apps.map(patch) };
+    const hold = state.hold;
+    if (hold) {
+      state.hold = null;
+      hold.onHeld();
+      await hold.until;
+      await route.fulfill({ response, json, headers: { ...response.headers(), "x-test-held": "1" } });
+      return;
+    }
+    await route.fulfill({ response, json });
   });
   await page.route(`**/v1/apps/${app.id}/status`, async (route) => {
     const response = await route.fetch();
@@ -82,6 +96,42 @@ test("the owner keeps a database app awake with a switch; a refusal over the pla
   await expect(page.getByRole("status").filter({ hasText: `${app.slug} sleeps when idle again` })).toBeVisible();
   await expect(toggle).not.toBeChecked();
   expect(requests).toEqual([{ always_on: true }, { always_on: true }, { always_on: true }, { always_on: false }]);
+});
+
+test("an apps refresh that started before the switch was flipped can't flip it back", async ({ page }) => {
+  const app = await createStaticApp(page, "stale-refresh");
+  const { state } = await asDatabaseApp(page, app);
+  await page.goto(`/apps/${app.id}?tab=settings`);
+  const toggle = page.getByRole("switch", { name: "Keep this app awake" });
+  await expect(toggle).not.toBeChecked();
+
+  // A background refresh (the dashboard refreshes when the window gets focus) asks while the app may still sleep;
+  // its answer (always_on 0) is held.
+  let release!: () => void;
+  const until = new Promise<void>((resolve) => (release = resolve));
+  const held = new Promise<void>((onHeld) => (state.hold = { until, onHeld }));
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await held;
+
+  await page.getByText("Keep this app awake", { exact: true }).click();
+  await expect(page.getByRole("status").filter({ hasText: `${app.slug} stays awake` })).toBeVisible();
+  await expect(toggle).toBeChecked();
+  expect(state.alwaysOn).toBe(1);
+
+  // Every change of the switch from now on.
+  await page.evaluate(() => {
+    const root = document.querySelector(".ui-switch")!;
+    const seen: boolean[] = [];
+    (window as unknown as { switchStates: boolean[] }).switchStates = seen;
+    new MutationObserver(() => seen.push(root.hasAttribute("data-checked"))).observe(root, { attributes: true });
+  });
+  const landed = page.waitForResponse((r) => r.headers()["x-test-held"] === "1");
+  release();
+  await (await landed).finished();
+  // Long enough for the dashboard to have applied it (well short of the next 5 s poll).
+  await page.waitForTimeout(500);
+  await expect(toggle).toBeChecked();
+  expect(await page.evaluate(() => (window as unknown as { switchStates: boolean[] }).switchStates)).not.toContain(false);
 });
 
 test("only the owner of a database app has the always-on switch", async ({ page }) => {

@@ -472,6 +472,36 @@ describe("@easier/cli", () => {
     }
   });
 
+  test("a deploy whose upload timed out prints the server's explanation", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "easier-cli-upload-"));
+    writeFileSync(join(dir, "index.html"), "<h1>hi</h1>");
+    const message =
+      "Uploading the release's files took too long, so nothing was published. Large folders or a slow connection can " +
+      "cause this: try again, or deploy a smaller set of files or a zip.";
+    const cfg = {
+      apiUrl: "https://cp.example.test",
+      configDir: join(dir, "cfg"),
+      fetchImpl: (async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url.endsWith("/v1/me")) return Response.json({ user: { email: "alice@acme.com" }, actor_type: "human" });
+        if (url.endsWith("/v1/apps")) return Response.json({ app: { id: "app_1", slug: "site", url: "", visibility: "restricted" } });
+        if (url.endsWith("/v1/apps/app_1/deploy-static")) {
+          return Response.json({ error: "upload_timed_out", message }, { status: 504 });
+        }
+        throw new Error(`Unexpected network call: ${url}`);
+      }) as typeof fetch,
+    };
+    try {
+      expect((await runCli(["login", "--token", "eas_cli"], cfg)).exitCode).toBe(0);
+      expect(await runCli(["deploy", join(dir, "index.html"), "--name", "site"], cfg)).toEqual({
+        exitCode: 1,
+        output: `Deploy failed (504): ${message}`,
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("always-on turns an app's sleep off and on, shows it, and explains refusals", async () => {
     const configDir = mkdtempSync(join(tmpdir(), "easier-cli-always-on-"));
     writeFileSync(
@@ -495,7 +525,11 @@ describe("@easier/cli", () => {
         if (url.endsWith("/v1/apps/db/always-on") && method === "PUT") {
           if (answer.status !== 200) return Response.json(answer.body, { status: answer.status });
           alwaysOn = JSON.parse(String(init?.body)).always_on ? 1 : 0;
-          return Response.json({ app: { slug: "db", always_on: alwaysOn } });
+          return Response.json({ app: { slug: "db", runtime_tier: "container", always_on: alwaysOn } });
+        }
+        // The server clears always on for any app; one that isn't a container never slept anyway.
+        if (url.endsWith("/v1/apps/site/always-on") && method === "PUT") {
+          return Response.json({ app: { slug: "site", runtime_tier: "static", always_on: 0 } });
         }
         throw new Error(`Unexpected network call: ${method} ${url}`);
       }) as typeof fetch,
@@ -522,6 +556,10 @@ describe("@easier/cli", () => {
       expect((await runCli(["always-on", "db", "off"], cfg)).output).toStartWith("db sleeps after an hour");
       expect(calls.at(-1)?.body).toBe(JSON.stringify({ always_on: false }));
       expect(await runCli(["always-on", "site"], cfg)).toEqual({
+        exitCode: 0,
+        output: "site never sleeps (only apps with a database do).",
+      });
+      expect(await runCli(["always-on", "site", "off"], cfg)).toEqual({
         exitCode: 0,
         output: "site never sleeps (only apps with a database do).",
       });

@@ -2432,7 +2432,7 @@ export class ContainerRuntime {
         inTx: (tx) => this.store.audit.record(app.id, "system", "system", "app.wake_failed", message, { failures }, tx),
       },
     );
-    this.wakeMetric(app.id, { kind: "failed", failures });
+    this.wakeMetric(app.id, { kind: "failed", failures, opKind: row.op_kind });
   }
 
   /**

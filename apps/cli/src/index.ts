@@ -257,11 +257,19 @@ async function waitForRollback(
   return { ok: false, message: "Still rolling back after 20 minutes; check the dashboard for progress." };
 }
 
-/** A refusal for people: the server's message for a quota refusal (it says which limit and how to raise it). */
+/** Refusals whose server message is written for people. */
+const EXPLAINED_REFUSALS = new Set(["quota_exceeded", "upload_timed_out"]);
+
+/**
+ * A refusal for people: the server's message for a quota refusal (it says which limit and how to raise it) or an
+ * upload that timed out (what can cause it, what to do).
+ */
 export function failureDetail(text: string): string {
   try {
     const body = JSON.parse(text) as { error?: unknown; message?: unknown };
-    if (body.error === "quota_exceeded" && typeof body.message === "string") return body.message;
+    if (typeof body.error === "string" && EXPLAINED_REFUSALS.has(body.error) && typeof body.message === "string") {
+      return body.message;
+    }
   } catch {}
   return text;
 }
@@ -337,6 +345,10 @@ function alwaysOnRefusal(text: string): string {
     if (typeof body.message === "string" && body.message) return body.message;
   } catch {}
   return text;
+}
+
+function neverSleeps(slug: string): string {
+  return `${slug} never sleeps (only apps with a database do).`;
 }
 
 function alwaysOnMessage(slug: string, on: boolean): string {
@@ -750,9 +762,7 @@ async function runAuthenticated(
       const res = await doFetch(`${appUrl}/status`, { headers: authHeaders });
       if (!res.ok) return { exitCode: 1, output: `Failed to read ${appSlug} (${res.status}): ${await res.text()}` };
       const { app } = (await res.json()) as { app: { slug: string; runtime_tier?: string; always_on?: number | boolean } };
-      if (app.runtime_tier !== "container") {
-        return { exitCode: 0, output: `${app.slug} never sleeps (only apps with a database do).` };
-      }
+      if (app.runtime_tier !== "container") return { exitCode: 0, output: neverSleeps(app.slug) };
       return { exitCode: 0, output: alwaysOnMessage(app.slug, !!app.always_on) };
     }
     const res = await doFetch(`${appUrl}/always-on`, {
@@ -763,7 +773,9 @@ async function runAuthenticated(
     if (!res.ok) {
       return { exitCode: 1, output: `Always on failed (${res.status}): ${alwaysOnRefusal(await res.text())}` };
     }
-    const { app } = (await res.json()) as { app: { slug: string } };
+    // Turning it off succeeds for any app; one that isn't a container never slept.
+    const { app } = (await res.json()) as { app: { slug: string; runtime_tier?: string } };
+    if (app.runtime_tier !== "container") return { exitCode: 0, output: neverSleeps(app.slug) };
     return { exitCode: 0, output: alwaysOnMessage(app.slug, value === "on") };
   }
 
