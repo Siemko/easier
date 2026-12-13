@@ -59,8 +59,8 @@ accepted once a read succeeds again. Snapshot-only requests (`?oneshot=1`) are s
 So an event reaches a stream a few milliseconds after its commit (p50 5.5 ms, max 12.5 ms, measured locally; with the
 300 ms poll it was 150 ms on average by arithmetic, not measured). With a listener that died unnoticed, which nothing
 detects at the application level (there's no listener keepalive), an event waits at most one safety interval plus
-one read (about 5 s), then 300 ms until notifications return. Ordering, gaps and late commits are unchanged: notifications only decide
-*when* the same read runs.
+one read (about 5 s), then 300 ms until notifications return. Ordering, gaps and late commits are unchanged:
+notifications only decide *when* the same read runs.
 
 Why Bun.SQL's `listen` (Bun 1.4.5): it is built in (no dependency in the production image), handles reconnection and
 re-subscription, and keeps the listener off the pool, so a `LISTEN` session is never handed to a query or a

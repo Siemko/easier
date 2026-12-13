@@ -41,9 +41,11 @@ revoked person still getting in, a new share not working yet, a quarantined app 
   never showed up (`outbox gap(s) expired`), too many missing rows (`too many outbox gaps`), a poller that couldn't
   read for 30 s (`outbox poller stalled`), a publish that failed (`lost …`), a data-plane token revoked, the app domain
   moved, or the control-plane task stopping (a deploy). While a task's reader stays stalled it refuses new streams with
-  a 503 (`[sse] refusing new IAP streams (first: env …): no successful outbox read for N s`, once per stall; the IAP
-  logs `unexpected status 503`), so an IAP keeps the state it has and retries with backoff (behind the load balancer it may reach another task)
-  until that task reads again. An IAP that never had a snapshot stays unhealthy meanwhile.
+  a 503 (`[sse] refusing new IAP streams (first: env …): no successful outbox read for N s`, logged once per stall and
+  naming only the first environment refused; every environment's streams are refused). The IAP logs `unexpected
+  status 503`, keeps the state it has and retries with backoff (behind the load balancer it may reach another task)
+  until that task reads again. An IAP that never had a snapshot stays unhealthy meanwhile. See
+  [The outbox reader is stalled](#the-outbox-reader-is-stalled).
 - **No periodic full resync.** Nothing reloads a snapshot on a timer: a healthy stream stays open indefinitely (a
   keepalive every 15 s) and the IAP's view is only rebuilt when it (re)connects. That happens on the cases above, on
   network drops, on IAP or control-plane restarts and deploys, and when an IAP's activity report is refused as not
@@ -89,7 +91,8 @@ revoked person still getting in, a new share not working yet, a quarantined app 
    a fresh snapshot), `[iap-sse] stream disconnected (…), reconnecting in …` and `unexpected status 401/403 …` (the
    data-plane token or the task was refused: see [Data-plane tokens](dataplane-tokens.md)), `[iap-sse] failed to apply
    event …`. A task whose last `connected to` is older than the change, with no disconnect since, holds a live stream
-   and should have received it.
+   and should have received it. `unexpected status 503` means a control-plane task refused the stream because its
+   outbox reader is stalled: search the control plane's log for `refusing new IAP streams`.
 
    ```sh
    aws logs filter-log-events --profile private --region eu-west-1 --log-group-name /easier/hosted-dev/iap \
@@ -129,6 +132,22 @@ revoked person still getting in, a new share not working yet, a quarantined app 
 There is no operator command that makes the control plane resync the IAPs: a resync happens only on a reconnect, a
 data-plane token revoke, an app domain move or a control-plane restart. Rolling the IAP service (remedy 2) is the way
 to force one.
+
+## The outbox reader is stalled
+
+The control plane logs `[sse] outbox poller stalled` (every open stream is resynced once) and `[sse] refusing new IAP
+streams …`; IAPs log `unexpected status 503` and keep serving what they hold. It clears by itself on the task's next
+successful read. If it doesn't within a minute or two:
+
+1. **The database.** Look for `[sse] outbox poll failed` in the control plane's log (its error says why) and at the
+   database's health: connections, CPU (on a burstable instance, its CPU credit balance) and storage in the RDS
+   console or CloudWatch.
+2. **One task or all.** With several control-plane tasks, a stall on only one points at that task: replace it as in
+   [A task polls every 300 ms instead of listening](#a-task-polls-every-300-ms-instead-of-listening), step 3. With one
+   task (`hosted-dev`), roll the service the same way.
+3. **What users see meanwhile.** Apps keep serving from the IAPs' last state, but changes (sharing, deletes, new
+   deploys' routes) don't reach them, and an IAP task that starts during the stall stays unhealthy, so an IAP deploy
+   then fails its health checks and rolls back while the old tasks keep serving.
 
 ## A task polls every 300 ms instead of listening
 
