@@ -4,6 +4,8 @@
 
 - **`get_usage`**: the account's plan and, per limit, how much is used and the maximum. A call refused by a plan
   limit returns `quota_exceeded` with the limit, usage and a message to relay to the user.
+- `get_app_status` tells the agent about `app.always_on` (an app with a database the owner keeps awake) and that only
+  the owner can change it (dashboard or `easier always-on`); there is no tool for it.
 
 ## 0.1.1
 

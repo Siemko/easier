@@ -4,6 +4,9 @@
 
 - **`easier usage`** and **`easier whoami`**: your plan's limits and how much of each you use. A deploy or share
   refused by a plan limit prints the reason (which limit, your usage, how to raise it).
+- **`easier always-on <app> on|off`**: keep an app with a database awake (it never sleeps, and counts toward your
+  plan's database apps awake at once), or let it sleep when idle again. `easier always-on <app>` shows which. Owner
+  only; agent tokens are refused.
 
 ## 0.1.1
 

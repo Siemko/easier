@@ -864,6 +864,71 @@
   color: var(--ui-dim);
 }
 
+/* Switch (Kobalte Switch) */
+
+.ui-switch {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.ui-switch-text {
+  display: grid;
+  gap: 0.2rem;
+  min-width: 0;
+}
+
+.ui-switch-label {
+  font-size: 0.87rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ui-switch-desc {
+  font-size: 0.82rem;
+  line-height: 1.5;
+  color: var(--ui-muted);
+}
+
+.ui-switch-control {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  width: 40px;
+  height: 22px;
+  padding: 2px;
+  border-radius: 999px;
+  border: 1.5px solid var(--ui-input-line);
+  background: var(--ui-surface-3);
+  cursor: pointer;
+  transition:
+    background 0.12s,
+    border-color 0.12s;
+}
+
+.ui-switch-thumb {
+  width: 15px;
+  height: 15px;
+  border-radius: 999px;
+  background: var(--ui-muted);
+  transition: transform 0.12s;
+}
+
+.ui-switch[data-checked] .ui-switch-control {
+  border-color: var(--ui-pink);
+  background: var(--ui-pink);
+}
+
+.ui-switch[data-checked] .ui-switch-thumb {
+  background: var(--ui-on-pink);
+  transform: translateX(18px);
+}
+
+.ui-switch:has(.ui-switch-input:focus-visible) .ui-switch-control {
+  box-shadow: var(--ui-focus);
+}
+
 /* Segmented control */
 
 .ui-seg {

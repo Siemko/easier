@@ -42,7 +42,9 @@ export const EASIER_MCP_TOOLS: readonly McpToolSpec[] = [
     description:
       "Return app state, URL, visibility, releases, grants, env schema status, and `build` (the latest server " +
       "release's build: queued, building, deploying, succeeded or failed). Apps using SQLite (persistent storage) " +
-      "also return `runtime`: state (running, updating, restarting or failed) and last_error.",
+      "also return `runtime`: state (running, updating, restarting, failed, asleep or waking) and last_error, and " +
+      "`app.always_on` (1: the owner keeps it awake, it never sleeps). Agents can't change always on; the owner can, " +
+      "in the dashboard or with `easier always-on <app> on|off`.",
   },
   {
     name: "set_app_config",

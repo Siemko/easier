@@ -802,7 +802,8 @@ Sleeping costs only EFS storage (≈ $0.33/GB-month, backups ≈ $0.06/GB-month)
 - **Wake alarms** (as built, before sleep opens to every owner). Both are in the ops stack (`infra/ops/easier-ops.yaml`)
   and notify the alerts topic:
   - `easier-<env>-wake-failed`: `WakeFailed` Sum ≥ `WakeFailedThreshold` (1) in 5 minutes.
-  - `easier-<env>-slow-wake`: `WakeDurationSeconds` Maximum > `SlowWakeSeconds` (180) in 5 minutes.
+  - `easier-<env>-slow-wake`: `WakeDurationSeconds` Maximum > `SlowWakeSeconds` (180) in 5 minutes. Wake ops only:
+    a deploy, rollback or resume starting a sleeping app writes `StartFromSleepSeconds`, which no alarm reads.
   - `easier-<env>-stuck-wake`: `StuckWakes` Maximum ≥ `StuckWakeThreshold` (1) in 2 consecutive 5-minute periods.
 
   Missing data never alarms. The control plane emits the metrics as CloudWatch Embedded Metric Format lines into its

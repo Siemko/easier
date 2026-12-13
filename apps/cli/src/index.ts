@@ -138,6 +138,7 @@ export function formatHelp(): string {
     "  easier logs <app>                                  Show redacted runtime & audit logs",
     "  easier env set <app> KEY=VAL                       Write @sensitive secret to Data Plane",
     "  easier rollback <app> [release_id]                 Roll back to the previous (or a given) release",
+    "  easier always-on <app> [on|off]                    Keep an app with a database awake (owner only), or show it",
     "  easier quarantine <app> | resume <app>             Instant Kill Switch pause/resume",
     "  easier version                                     Print CLI version",
   ].join("\n");
@@ -316,6 +317,32 @@ export function formatUsage(usage: UsageReport, now: number = Date.now()): strin
   }
   if (usage.upgrade_url) lines.push(`Need more? ${usage.upgrade_url}`);
   return lines.join("\n");
+}
+
+const ALWAYS_ON_USAGE = "Usage: easier always-on <app> [on|off]";
+
+/** Refusals the API sends without a message of its own. */
+const ALWAYS_ON_REFUSALS: Readonly<Record<string, string>> = {
+  agents_cannot_set_always_on: "Agent tokens can't keep apps awake; sign in with your own CLI token.",
+  only_owner_can_set_always_on: "Only the app's owner can keep it awake.",
+  not_a_container_app: "Only apps with a database sleep, so only they can be kept awake.",
+};
+
+/** An always-on refusal in plain words: ours, else the server's message (a plan limit says which and how to raise it). */
+function alwaysOnRefusal(text: string): string {
+  const known = ALWAYS_ON_REFUSALS[parseErrorCode(text) ?? ""];
+  if (known) return known;
+  try {
+    const body = JSON.parse(text) as { message?: unknown };
+    if (typeof body.message === "string" && body.message) return body.message;
+  } catch {}
+  return text;
+}
+
+function alwaysOnMessage(slug: string, on: boolean): string {
+  return on
+    ? `${slug} is always on: it never sleeps, and counts toward your plan's database apps awake at once.`
+    : `${slug} sleeps after an hour without requests and wakes on the next one.`;
 }
 
 function parseErrorCode(text: string): string | undefined {
@@ -711,6 +738,33 @@ async function runAuthenticated(
       return { exitCode: 1, output: `Release #${data.release.seq_num} is not live. ${outcome.message}` };
     }
     return { exitCode: 0, output: done };
+  }
+
+  if (cmd === "always-on") {
+    const [appSlug, value] = rest;
+    if (!appSlug || (value !== undefined && value !== "on" && value !== "off")) {
+      return { exitCode: 1, output: ALWAYS_ON_USAGE };
+    }
+    const appUrl = `${apiUrl}/v1/apps/${encodeURIComponent(appSlug)}`;
+    if (value === undefined) {
+      const res = await doFetch(`${appUrl}/status`, { headers: authHeaders });
+      if (!res.ok) return { exitCode: 1, output: `Failed to read ${appSlug} (${res.status}): ${await res.text()}` };
+      const { app } = (await res.json()) as { app: { slug: string; runtime_tier?: string; always_on?: number | boolean } };
+      if (app.runtime_tier !== "container") {
+        return { exitCode: 0, output: `${app.slug} never sleeps (only apps with a database do).` };
+      }
+      return { exitCode: 0, output: alwaysOnMessage(app.slug, !!app.always_on) };
+    }
+    const res = await doFetch(`${appUrl}/always-on`, {
+      method: "PUT",
+      headers: authHeaders,
+      body: JSON.stringify({ always_on: value === "on" }),
+    });
+    if (!res.ok) {
+      return { exitCode: 1, output: `Always on failed (${res.status}): ${alwaysOnRefusal(await res.text())}` };
+    }
+    const { app } = (await res.json()) as { app: { slug: string } };
+    return { exitCode: 0, output: alwaysOnMessage(app.slug, value === "on") };
   }
 
   if (cmd === "quarantine" || cmd === "resume") {

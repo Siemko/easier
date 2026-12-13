@@ -38,6 +38,12 @@ export type DeploySource =
   | { readonly kind: "zip"; readonly zip: ArrayBuffer }
   | { readonly kind: "github"; readonly repoUrl: string };
 
+const ALWAYS_ON_REFUSALS: Readonly<Record<string, string>> = {
+  only_owner_can_set_always_on: "Only the app's owner can keep it awake.",
+  agents_cannot_set_always_on: "Agents can't keep apps awake; a person has to.",
+  not_a_container_app: "Only apps with a database sleep, so only they can be kept awake.",
+};
+
 export function createDashboardStore(initialUser: UserSummary, hooks: { readonly onSignedOut: () => void }) {
   const [user, setUser] = createSignal<UserSummary>(initialUser);
   // A store, reconciled by id on every refresh: an app or approval keeps its object identity across polls, so `<For>`
@@ -194,6 +200,19 @@ export function createDashboardStore(initialUser: UserSummary, hooks: { readonly
     });
   };
 
+  /** Always on (owner only): the app never sleeps, and holds one of the owner's awake apps. */
+  const setAlwaysOn = (app: Pick<AppSummary, "id" | "slug">, on: boolean) =>
+    run(on ? `Could not keep ${app.slug} awake` : `Could not let ${app.slug} sleep`, async () => {
+      try {
+        await apiRequest(`/v1/apps/${app.id}/always-on`, { method: "PUT", body: JSON.stringify({ always_on: on }) });
+      } catch (err) {
+        // The refusals without a message of their own (quota_exceeded and the rest already explain themselves).
+        const plain = err instanceof ApiError && err.message === err.code ? ALWAYS_ON_REFUSALS[err.code] : undefined;
+        throw plain ? new Error(plain) : err;
+      }
+      return on ? `${app.slug} stays awake` : `${app.slug} sleeps when idle again`;
+    });
+
   const deleteApp = (app: Pick<AppSummary, "id" | "slug">) =>
     run(`Could not delete ${app.slug}`, async () => {
       await apiRequest(`/v1/apps/${app.id}`, { method: "DELETE" });
@@ -287,6 +306,7 @@ export function createDashboardStore(initialUser: UserSummary, hooks: { readonly
     grant,
     revokeGrant,
     togglePause,
+    setAlwaysOn,
     deleteApp,
     renameApp,
     decide,

@@ -44,6 +44,7 @@ built in the cloud; `deploy` waits for the build and prints its log tail if it f
 | `easier logs <app>` | Redacted runtime and audit logs |
 | `easier env set <app> KEY=VAL` | Store a secret for the app |
 | `easier rollback <app> [release_id]` | Roll back to the previous (or a given) release |
+| `easier always-on <app> [on\|off]` | Keep an app with a database awake (it never sleeps, and counts toward your plan's database apps awake at once), or let it sleep when idle again; without `on`/`off`, show which. Owner only, not with an agent token |
 | `easier quarantine <app>` / `easier resume <app>` | Kill switch: take an app offline and bring it back |
 | `easier version` | Print the CLI version |
 

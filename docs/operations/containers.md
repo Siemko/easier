@@ -85,8 +85,10 @@ The IAPs on ECS register on their stream connection and report per-app activity 
     the cooldown.
 - **Run Now** wakes the app, waits until it runs, then sends the cron, all within 120 s. Otherwise it answers 504
   and nothing ran.
-- **Always on.** The owner keeps an app awake with `PUT /v1/apps/<id>/always-on {"always_on": true}`: it never
-  sleeps and holds one of the owner's slots (409 when none is free).
+- **Always on.** The owner keeps an app awake from the app's Settings in the dashboard, with
+  `easier always-on <app> on|off`, or with `PUT /v1/apps/<id>/always-on {"always_on": true}` (agents are refused): it
+  never sleeps and holds one of the owner's slots (402 `quota_exceeded` when the plan's are used up, 409 when the
+  environment's are).
 - **Observability.** The editor status shows `runtime.sleep` (decision, `blocked_by`, `sleeps_in_s`, `asleep_since`)
   and `wake_failed_until`. Decision changes are logged as `[container-sleep] <app>: …`, and the audit log records
   `app.slept`, `app.woke` (trigger and wake duration), `app.wake_failed` and `app.wake_refused`. Every sleep, or

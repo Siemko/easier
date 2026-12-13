@@ -471,4 +471,76 @@ describe("@easier/cli", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("always-on turns an app's sleep off and on, shows it, and explains refusals", async () => {
+    const configDir = mkdtempSync(join(tmpdir(), "easier-cli-always-on-"));
+    writeFileSync(
+      join(configDir, "credentials.json"),
+      JSON.stringify({ apiUrl: "https://cp.example.test", token: "t", email: "alice@acme.com" }),
+    );
+    const calls: Array<{ method: string; url: string; body?: string }> = [];
+    let answer: { status: number; body: Record<string, unknown> } = { status: 200, body: {} };
+    let alwaysOn = 0;
+    const cfg = {
+      apiUrl: "https://cp.example.test",
+      configDir,
+      fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        calls.push({ method, url, ...(typeof init?.body === "string" ? { body: init.body } : {}) });
+        if (url.endsWith("/v1/apps/db/status")) {
+          return Response.json({ app: { slug: "db", runtime_tier: "container", always_on: alwaysOn } });
+        }
+        if (url.endsWith("/v1/apps/site/status")) return Response.json({ app: { slug: "site", runtime_tier: "static", always_on: 0 } });
+        if (url.endsWith("/v1/apps/db/always-on") && method === "PUT") {
+          if (answer.status !== 200) return Response.json(answer.body, { status: answer.status });
+          alwaysOn = JSON.parse(String(init?.body)).always_on ? 1 : 0;
+          return Response.json({ app: { slug: "db", always_on: alwaysOn } });
+        }
+        throw new Error(`Unexpected network call: ${method} ${url}`);
+      }) as typeof fetch,
+    };
+    try {
+      expect(await runCli(["always-on"], cfg)).toEqual({ exitCode: 1, output: "Usage: easier always-on <app> [on|off]" });
+      expect((await runCli(["always-on", "db", "yes"], cfg)).exitCode).toBe(1);
+      expect(calls).toEqual([]);
+
+      expect(await runCli(["always-on", "db"], cfg)).toEqual({
+        exitCode: 0,
+        output: "db sleeps after an hour without requests and wakes on the next one.",
+      });
+      expect(await runCli(["always-on", "db", "on"], cfg)).toEqual({
+        exitCode: 0,
+        output: "db is always on: it never sleeps, and counts toward your plan's database apps awake at once.",
+      });
+      expect(calls.at(-1)).toEqual({
+        method: "PUT",
+        url: "https://cp.example.test/v1/apps/db/always-on",
+        body: JSON.stringify({ always_on: true }),
+      });
+      expect((await runCli(["always-on", "db"], cfg)).output).toStartWith("db is always on");
+      expect((await runCli(["always-on", "db", "off"], cfg)).output).toStartWith("db sleeps after an hour");
+      expect(calls.at(-1)?.body).toBe(JSON.stringify({ always_on: false }));
+      expect(await runCli(["always-on", "site"], cfg)).toEqual({
+        exitCode: 0,
+        output: "site never sleeps (only apps with a database do).",
+      });
+
+      const quota = "You already have 3 of 3 database apps awake on the Free plan; let one sleep or pause it first.";
+      answer = { status: 402, body: { error: "quota_exceeded", limit: "awake_containers", message: quota } };
+      expect(await runCli(["always-on", "db", "on"], cfg)).toEqual({ exitCode: 1, output: `Always on failed (402): ${quota}` });
+      answer = { status: 403, body: { error: "agents_cannot_set_always_on" } };
+      expect(await runCli(["always-on", "db", "on"], cfg)).toEqual({
+        exitCode: 1,
+        output: "Always on failed (403): Agent tokens can't keep apps awake; sign in with your own CLI token.",
+      });
+      answer = { status: 403, body: { error: "only_owner_can_set_always_on" } };
+      expect((await runCli(["always-on", "db", "off"], cfg)).output).toBe(
+        "Always on failed (403): Only the app's owner can keep it awake.",
+      );
+      expect(alwaysOn).toBe(0);
+    } finally {
+      rmSync(configDir, { recursive: true, force: true });
+    }
+  });
 });

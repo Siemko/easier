@@ -6,7 +6,7 @@ notify the alerts topic `easier-hosted-dev-alerts` (email, `[easier] …`), and 
 | Alarm | Fires when | Metric |
 | --- | --- | --- |
 | `easier-hosted-dev-wake-failed` | ≥ 1 wake failed in 5 minutes (`app.wake_failed`) | `WakeFailed`, Sum |
-| `easier-hosted-dev-slow-wake` | a wake completed in 5 minutes took over 180 s (`app.woke`) | `WakeDurationSeconds`, Maximum |
+| `easier-hosted-dev-slow-wake` | a wake completed in 5 minutes took over 180 s (`app.woke` of a wake op) | `WakeDurationSeconds`, Maximum |
 | `easier-hosted-dev-stuck-wake` | ≥ 1 wake still in progress 15 minutes after its op started, in two 5-minute periods in a row | `StuckWakes`, Maximum |
 
 ## How they work
@@ -18,14 +18,18 @@ notify the alerts topic `easier-hosted-dev-alerts` (email, `[easier] …`), and 
   involved.
   - `WakeFailed` / `WakeDurationSeconds`: one line for each `app.wake_failed` / `app.woke` audit event, after the
     transaction that recorded it committed.
+  - `StartFromSleepSeconds`: instead of `WakeDurationSeconds` when the `app.woke` op wasn't a wake: a deploy,
+    rollback, resume, restore or config op started the sleeping app (`op_kind` and `trigger` say which). It can
+    include a cold image pull, so no alarm reads it; it's there to graph.
   - `StuckWakes`: a gauge. Every control-plane task counts once a minute, on its reconcile loop, and reports 0 too.
     It counts the environment's apps whose route is `waking`, or whose wake op is still stopping or starting, 15
     minutes (`STUCK_WAKE_AFTER_MS`) after the op started. The line lists the first 20 app ids (`app_ids`). Every task
     reports the same count; the alarm takes the maximum.
 - The wake duration is `app.woke`'s `wake_duration_ms`: from the wake op starting (the reconciler picks up the queued
   wake, normally within about 5 s of the request) to the app serving. It includes the deployment gate, stray waits and
-  the retry after an infrastructure failure. A deploy, rollback or resume of a sleeping app is also a wake (`trigger`
-  `deploy`, `rollback`, `resume`).
+  the retry after an infrastructure failure. Only wake ops count (`trigger` `request`, `anonymous`, `cron`, `webhook`,
+  `status`, `run_now`, `operator` or `always_on`). A deploy, rollback or resume of a sleeping app records `app.woke`
+  too, but its line is `StartFromSleepSeconds`.
 - Missing data never alarms (`TreatMissingData: notBreaching`). For the outcome metrics, missing data means no wakes.
   The outcome alarms show `INSUFFICIENT_DATA` until the first wake outcome.
 - For `StuckWakes`, missing data means no control-plane task counted. Either the control plane is down, which
@@ -81,8 +85,9 @@ control-plane constant (`STUCK_WAKE_AFTER_MS`), not a parameter.
 
 Expected causes that aren't a platform fault:
 
-- **A deploy, rollback or resume of a sleeping app** (`trigger` `deploy`, `rollback` or `resume`): it registers a new
-  revision and may pull a new image, so it can take longer than a wake.
+- Not a deploy, rollback or resume of a sleeping app: those register a new revision and may pull a new image, so
+  they're reported as `StartFromSleepSeconds`, which doesn't alarm. To see how long they took, query
+  `filter event = "app.woke" and ispresent(StartFromSleepSeconds)`.
 - **An app that boots slowly**: the app's own health check may take up to its 3-minute start period. Read the app's
   log tail before treating it as a platform problem.
 - **Many wakes at once**, e.g. `scripts/ops/container-wake.ts --all` before leaving enabled mode: concurrent image

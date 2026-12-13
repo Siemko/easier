@@ -1,3 +1,4 @@
+import { Switch } from "@kobalte/core/switch";
 import { Tabs } from "@kobalte/core/tabs";
 import { A, useNavigate, useParams, useSearchParams } from "@solidjs/router";
 import ChevronRight from "lucide-solid/icons/chevron-right";
@@ -486,7 +487,9 @@ function OverviewTab(props: {
           value={runtimeLabel(props.app)}
           hint={
             props.ws.container
-              ? containerStateHint(props.ws.container.state)
+              ? [containerStateHint(props.ws.container.state), props.app.always_on ? "kept awake" : ""]
+                  .filter(Boolean)
+                  .join(" · ")
               : props.app.runtime_tier === "static" || !props.app.runtime_tier
                 ? "Static files — always ready, nothing to wake up"
                 : undefined
@@ -906,6 +909,38 @@ function JobsTab(props: { readonly app: AppSummary; readonly ws: Workspace; read
   );
 }
 
+/** The owner's always-on switch: shows the asked-for state while the request runs, then the app's. */
+function AlwaysOnSwitch(props: { readonly app: AppSummary }) {
+  const store = useStore();
+  const [pending, setPending] = createSignal<boolean | null>(null);
+  const checked = () => pending() ?? !!props.app.always_on;
+  // Not disabled while the request runs (that would drop keyboard focus): a second flip waits for the answer.
+  const change = async (on: boolean) => {
+    if (pending() !== null) return;
+    setPending(on);
+    try {
+      await store.setAlwaysOn(props.app, on);
+    } finally {
+      setPending(null);
+    }
+  };
+  return (
+    <Switch class="ui-switch" checked={checked()} onChange={(on) => void change(on)}>
+      <span class="ui-switch-text">
+        <Switch.Label class="ui-switch-label">Keep this app awake</Switch.Label>
+        <Switch.Description class="ui-switch-desc">
+          It never sleeps, and counts toward your awake apps limit. Off, it sleeps after an hour without visits and
+          wakes on the next one.
+        </Switch.Description>
+      </span>
+      <Switch.Input class="ui-switch-input" />
+      <Switch.Control class="ui-switch-control">
+        <Switch.Thumb class="ui-switch-thumb" />
+      </Switch.Control>
+    </Switch>
+  );
+}
+
 function SettingsTab(props: { readonly app: AppSummary }) {
   const store = useStore();
   const ui = useUi();
@@ -943,6 +978,12 @@ function SettingsTab(props: { readonly app: AppSummary }) {
           </Button>
         </form>
       </Card>
+
+      <Show when={props.app.role === "owner" && props.app.runtime_tier === "container"}>
+        <Card title="Sleep">
+          <AlwaysOnSwitch app={props.app} />
+        </Card>
+      </Show>
 
       <Card title={props.app.state === "quarantined" ? "Paused" : "Pause the app"}>
         <div class="ui-row ui-row-between">

@@ -5,7 +5,12 @@ const NOW = 1_800_000_000_000;
 
 describe("wake metrics (CloudWatch EMF)", () => {
   test("a completed wake: WakeDurationSeconds, dimension Environment only, the app id a plain field", () => {
-    const line = wakeMetricLine("hosted-dev", "app_1", { kind: "woke", durationMs: 181_500, trigger: "request" }, NOW);
+    const line = wakeMetricLine(
+      "hosted-dev",
+      "app_1",
+      { kind: "woke", durationMs: 181_500, trigger: "request", opKind: "wake" },
+      NOW,
+    );
     expect(line).not.toContain("\n");
     expect(JSON.parse(line)).toEqual({
       _aws: {
@@ -23,7 +28,53 @@ describe("wake metrics (CloudWatch EMF)", () => {
       event: "app.woke",
       app_id: "app_1",
       trigger: "request",
+      op_kind: "wake",
     });
+  });
+
+  test("every request-driven wake trigger is a WakeDurationSeconds", () => {
+    for (const trigger of ["request", "anonymous", "cron", "webhook", "status", "run_now", "operator", "always_on"]) {
+      const line = JSON.parse(
+        wakeMetricLine("hosted-dev", "app_1", { kind: "woke", durationMs: 30_000, trigger, opKind: "wake" }, NOW),
+      );
+      expect([line._aws.CloudWatchMetrics[0].Metrics[0].Name, line.WakeDurationSeconds, line.trigger]).toEqual([
+        "WakeDurationSeconds",
+        30,
+        trigger,
+      ]);
+    }
+  });
+
+  test("a deploy, rollback, resume (any op but a wake) starting a sleeping app: StartFromSleepSeconds, never WakeDurationSeconds", () => {
+    for (const opKind of ["deploy", "rollback", "resume", "restore", "config"]) {
+      const line = JSON.parse(
+        wakeMetricLine("hosted-dev", "app_1", { kind: "woke", durationMs: 240_000, trigger: opKind, opKind }, NOW),
+      );
+      expect(line).toEqual({
+        _aws: {
+          Timestamp: NOW,
+          CloudWatchMetrics: [
+            {
+              Namespace: "Easier/ControlPlane",
+              Dimensions: [["Environment"]],
+              Metrics: [{ Name: "StartFromSleepSeconds", Unit: "Seconds" }],
+            },
+          ],
+        },
+        Environment: "hosted-dev",
+        StartFromSleepSeconds: 240,
+        event: "app.woke",
+        app_id: "app_1",
+        trigger: opKind,
+        op_kind: opKind,
+      });
+    }
+    // The op decides, not the trigger: a deploy's start is never a wake.
+    const replaced = JSON.parse(
+      wakeMetricLine("hosted-dev", "app_1", { kind: "woke", durationMs: 240_000, trigger: "request", opKind: "deploy" }, NOW),
+    );
+    expect(replaced.WakeDurationSeconds).toBeUndefined();
+    expect(replaced.StartFromSleepSeconds).toBe(240);
   });
 
   test("a failed wake: WakeFailed = 1", () => {
@@ -71,6 +122,8 @@ describe("wake metrics (CloudWatch EMF)", () => {
     expect(template).toContain("  WakeFailedThreshold:\n    Type: Number\n    Default: 1\n");
     expect(template).toContain("  SlowWakeSeconds:\n    Type: Number\n    Default: 180\n");
     expect(template).toContain("  StuckWakeThreshold:\n    Type: Number\n    Default: 1\n");
+    // Starts from sleep by a deploy, rollback or resume don't page.
+    expect(template).not.toContain("MetricName: StartFromSleepSeconds");
     for (const [name, alarm, metric, stat, threshold, operator, periods] of [
       ["WakeFailedAlarm", "wake-failed", "WakeFailed", "Sum", "WakeFailedThreshold", "GreaterThanOrEqualToThreshold", 1],
       ["SlowWakeAlarm", "slow-wake", "WakeDurationSeconds", "Maximum", "SlowWakeSeconds", "GreaterThanThreshold", 1],

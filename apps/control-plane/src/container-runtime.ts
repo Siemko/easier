@@ -2652,7 +2652,12 @@ export class ContainerRuntime {
       return activated;
     });
     if (row.wake_trigger) {
-      this.wakeMetric(app.id, { kind: "woke", durationMs: now - (row.op_started_at || now), trigger: row.wake_trigger });
+      this.wakeMetric(app.id, {
+        kind: "woke",
+        durationMs: now - (row.op_started_at || now),
+        trigger: row.wake_trigger,
+        opKind: row.op_kind,
+      });
     }
     this.info(
       app.id,

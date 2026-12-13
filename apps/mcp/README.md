@@ -42,7 +42,7 @@ Requires Node.js 20 or later.
 | `list_connectors` | Managed connectors and their usage docs (no credentials) |
 | `read_env_schema` | The app's `.env.schema` declarations and which keys are set (never values) |
 | `deploy_app` | Secret scan, build and deploy a directory or inline files as a private app |
-| `get_app_status` | State, URL, sharing, releases, build progress and runtime state |
+| `get_app_status` | State, URL, sharing, releases, build progress, runtime state and whether the app is kept awake (always on; only its owner can change that) |
 | `get_app_logs` | Redacted runtime, deploy and audit logs |
 | `set_app_config` | Set non-sensitive config; refuses secret values |
 | `share_app` | Share with people; widening to org/public asks a human to confirm |

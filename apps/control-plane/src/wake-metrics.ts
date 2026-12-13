@@ -17,8 +17,12 @@ export const STUCK_WAKE_CHECK_MS = 60_000;
 const STUCK_WAKE_IDS_LISTED = 20;
 
 export type WakeOutcome =
-  /** `app.woke`: the wake op (from the reconciler picking up the request) to the app serving. */
-  | { readonly kind: "woke"; readonly durationMs: number; readonly trigger: string }
+  /**
+   * `app.woke`: the op (from the reconciler picking it up) to the app serving. `opKind` is the op that got it there:
+   * `wake` for a wake asked for by a request, cron, webhook, status check, "Run now", an operator or always-on; a
+   * deploy, rollback, resume, restore or config op starting the app from sleep otherwise.
+   */
+  | { readonly kind: "woke"; readonly durationMs: number; readonly trigger: string; readonly opKind: string }
   /** `app.wake_failed`: the wake ended asleep, with wakes refused for a cooldown. */
   | { readonly kind: "failed"; readonly failures: number };
 
@@ -34,15 +38,26 @@ function emf(envId: string, now: number, name: string, unit: string, value: numb
   });
 }
 
-/** The EMF line for one wake outcome: WakeDurationSeconds (woke) or WakeFailed = 1 (failed). */
+/**
+ * The EMF line for one wake outcome: WakeDurationSeconds for a wake op, StartFromSleepSeconds for any other op starting
+ * a sleeping app (a deploy's start can include a cold image pull; the slow-wake alarm reads WakeDurationSeconds only),
+ * or WakeFailed = 1 (failed).
+ */
 export function wakeMetricLine(envId: string, appId: string, outcome: WakeOutcome, now: number): string {
-  return outcome.kind === "woke"
-    ? emf(envId, now, "WakeDurationSeconds", "Seconds", outcome.durationMs / 1000, {
-        event: "app.woke",
-        app_id: appId,
-        trigger: outcome.trigger,
-      })
-    : emf(envId, now, "WakeFailed", "Count", 1, { event: "app.wake_failed", app_id: appId, failures: outcome.failures });
+  if (outcome.kind === "failed") {
+    return emf(envId, now, "WakeFailed", "Count", 1, {
+      event: "app.wake_failed",
+      app_id: appId,
+      failures: outcome.failures,
+    });
+  }
+  const name = outcome.opKind === "wake" ? "WakeDurationSeconds" : "StartFromSleepSeconds";
+  return emf(envId, now, name, "Seconds", outcome.durationMs / 1000, {
+    event: "app.woke",
+    app_id: appId,
+    trigger: outcome.trigger,
+    op_kind: outcome.opKind,
+  });
 }
 
 /** The gauge: how many of the environment's wakes are stuck (0 included), with the first ids. */

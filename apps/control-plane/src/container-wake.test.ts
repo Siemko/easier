@@ -197,7 +197,16 @@ for (const engine of ["sqlite", "postgres"] as const)
         WakeDurationSeconds: wokeMeta.wake_duration_ms / 1000,
         app_id: h.appId,
         trigger: "request",
-        _aws: { CloudWatchMetrics: [{ Namespace: "Easier/ControlPlane", Dimensions: [["Environment"]] }] },
+        op_kind: "wake",
+        _aws: {
+          CloudWatchMetrics: [
+            {
+              Namespace: "Easier/ControlPlane",
+              Dimensions: [["Environment"]],
+              Metrics: [{ Name: "WakeDurationSeconds", Unit: "Seconds" }],
+            },
+          ],
+        },
       });
       // The evaluator closes the sleep (the accepted wake counts as the request).
       await h.runtime.sleep.tick();
@@ -271,6 +280,14 @@ for (const engine of ["sqlite", "postgres"] as const)
       await h.rounds(3);
       expect(wakeMetrics(h, "app.wake_failed").map((m) => m["failures"])).toEqual([1, 2]);
       expect(wakeMetrics(h, "app.woke").map((m) => m["trigger"])).toEqual(["deploy"]);
+      // The deploy's start from sleep is its own metric: the slow-wake alarm (WakeDurationSeconds) never sees it.
+      const [started] = wakeMetrics(h, "app.woke");
+      expect(started!["WakeDurationSeconds"]).toBeUndefined();
+      expect(started).toMatchObject({
+        op_kind: "deploy",
+        StartFromSleepSeconds: JSON.parse((await audits(h, "app.woke"))[0]!.metadata_json).wake_duration_ms / 1000,
+        _aws: { CloudWatchMetrics: [{ Metrics: [{ Name: "StartFromSleepSeconds", Unit: "Seconds" }] }] },
+      });
       await expectOneMetricPerOutcome(h);
     });
 

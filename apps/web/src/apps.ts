@@ -17,6 +17,8 @@ export interface AppSummary {
   readonly grants: readonly AclGrant[];
   /** Container apps: what the app's task is doing ("" for other apps). A sleeping app stays `state: "active"`. */
   readonly container_state?: ContainerRuntimeState["state"] | "";
+  /** Container apps: 1 when the owner keeps the app awake (it never sleeps). */
+  readonly always_on?: number | boolean;
 }
 
 export interface ApprovalSummary {

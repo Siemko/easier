@@ -459,7 +459,8 @@ Resources:
 
   # Container sleep (4b.2). The control plane writes the metrics as Embedded Metric Format lines into its log group
   # (apps/control-plane/src/wake-metrics.ts), dimension Environment only: WakeFailed and WakeDurationSeconds once per
-  # app.wake_failed / app.woke, and the StuckWakes gauge every minute from every control-plane task. No wake means no
+  # app.wake_failed / app.woke (a deploy, rollback or resume starting a sleeping app writes StartFromSleepSeconds
+  # instead, which no alarm reads), and the StuckWakes gauge every minute from every control-plane task. No wake means no
   # outcome data, which is fine; no StuckWakes data means no task counted (cp-no-healthy-targets covers a control
   # plane that is down).
   WakeFailedAlarm:
