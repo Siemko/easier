@@ -477,7 +477,7 @@ describe("@easier/cli", () => {
     writeFileSync(join(dir, "index.html"), "<h1>hi</h1>");
     const message =
       "Uploading the release's files took too long, so nothing was published. Large folders or a slow connection can " +
-      "cause this: try again, or deploy a smaller set of files or a zip.";
+      "cause this: try again, or deploy fewer or smaller files.";
     const cfg = {
       apiUrl: "https://cp.example.test",
       configDir: join(dir, "cfg"),
