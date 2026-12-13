@@ -289,8 +289,18 @@ function formatAmount(unit: UsageLimit["unit"], value: number): string {
   return `${Math.ceil(value / 1024)} KB`;
 }
 
+/** "in less than a minute", "in about 40 minutes", "in about 5 hours", "in 3 days" (as the control plane says it). */
+export function humanizeIn(ms: number): string {
+  const minutes = Math.ceil(ms / 60_000);
+  if (minutes <= 1) return "in less than a minute";
+  if (minutes < 90) return `in about ${minutes} minutes`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 48) return `in about ${hours} hours`;
+  return `in ${Math.round(hours / 24)} days`;
+}
+
 /** `GET /v1/me/usage` as plain text: one line per limit, flagging the ones that are used up. */
-export function formatUsage(usage: UsageReport): string {
+export function formatUsage(usage: UsageReport, now: number = Date.now()): string {
   const width = Math.max(...usage.limits.map((l) => l.label.length));
   const lines = [`Plan: ${usage.plan.name}`];
   for (const l of usage.limits) {
@@ -298,9 +308,9 @@ export function formatUsage(usage: UsageReport): string {
     const full = l.used >= l.max ? "  (limit reached)" : "";
     const when =
       l.resets_at && l.window === "rolling_24h" && l.used >= l.max
-        ? `  next deploy possible ${l.resets_at.slice(0, 16).replace("T", " ")} UTC`
+        ? `  you can deploy again ${humanizeIn(Date.parse(l.resets_at) - now)}`
         : l.resets_at && l.window === "calendar_month"
-          ? `  resets ${l.resets_at.slice(0, 10)}`
+          ? `  resets ${humanizeIn(Date.parse(l.resets_at) - now)}`
           : "";
     lines.push(`  ${l.label.padEnd(width)}  ${amount}${full}${when}`);
   }

@@ -486,21 +486,25 @@ export class ContainerServices {
         await tx.run("UPDATE container_services SET capacity_reserved_at = ? WHERE app_id = ?", now, appId);
         return { reserved: true };
       }
-      const counts = await tx.get<{ env_count: number | string; owner_count: number | string }>(
-        `SELECT COUNT(*) AS env_count,
-                COALESCE(SUM(CASE WHEN a.owner_email = ? THEN 1 ELSE 0 END), 0) AS owner_count
-         FROM container_services c JOIN apps a ON a.id = c.app_id
+      const counts = await tx.get<{ env_count: number | string }>(
+        `SELECT COUNT(*) AS env_count FROM container_services c JOIN apps a ON a.id = c.app_id
          WHERE c.capacity_reserved = 1 AND a.env_id = ?`,
-        ownerEmail,
         envId,
       );
       if (Number(counts?.env_count ?? 0) >= limits.perEnvironment) return { reserved: false, reason: "environment" };
-      // The owner's cap is their plan's awake_containers (under the optional deployment-wide ceiling).
+      // The owner's cap is their plan's awake_containers (under the optional deployment-wide ceiling), across every
+      // environment: their reservations are serialized by their account's lock, taken after the environment's.
+      await this.quotas?.lockByEmail(tx, ownerEmail);
+      const owner = await tx.get<{ owner_count: number | string }>(
+        `SELECT COUNT(*) AS owner_count FROM container_services c JOIN apps a ON a.id = c.app_id
+         WHERE c.capacity_reserved = 1 AND a.owner_email = ?`,
+        ownerEmail,
+      );
       const plan = this.quotas
         ? await this.quotas.awakeContainerLimit(tx, ownerEmail)
         : { plan: DEFAULT_PLAN, max: PLANS[DEFAULT_PLAN].limits.awake_containers };
       const ownerMax = Math.min(plan.max, limits.perOwner ?? Number.POSITIVE_INFINITY);
-      const ownerCount = Number(counts?.owner_count ?? 0);
+      const ownerCount = Number(owner?.owner_count ?? 0);
       if (ownerCount >= ownerMax) {
         return { reserved: false, reason: "owner", used: ownerCount, max: ownerMax, plan: plan.plan };
       }

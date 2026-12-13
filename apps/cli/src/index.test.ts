@@ -416,12 +416,13 @@ describe("@easier/cli", () => {
 
   test("whoami and usage print the plan's limits; a quota refusal prints the server's explanation", async () => {
     const dir = mkdtempSync(join(tmpdir(), "easier-cli-usage-"));
+    const at = (msFromNow: number) => new Date(Date.now() + msFromNow).toISOString();
     const usage = {
       plan: { id: "free", name: "Free" },
       limits: [
         { name: "active_apps", label: "Active apps", unit: "count", used: 10, max: 10, window: null, resets_at: null },
-        { name: "deploys_per_day", label: "Deploys in the last 24 hours", unit: "count", used: 3, max: 50, window: "rolling_24h", resets_at: "2026-12-11T09:30:00.000Z" },
-        { name: "build_minutes_per_month", label: "Build minutes this month", unit: "minutes", used: 7, max: 120, window: "calendar_month", resets_at: "2027-01-01T00:00:00.000Z" },
+        { name: "deploys_per_day", label: "Deploys in the last 24 hours", unit: "count", used: 50, max: 50, window: "rolling_24h", resets_at: at(40 * 60_000 - 1_000) },
+        { name: "build_minutes_per_month", label: "Build minutes this month", unit: "minutes", used: 7, max: 300, window: "calendar_month", resets_at: at(19 * 24 * 3600_000 + 60_000) },
         { name: "storage_bytes", label: "Storage", unit: "bytes", used: 3 * 1024 * 1024, max: 1024 ** 3, window: null, resets_at: null },
       ],
       upgrade_url: "https://www.easier.sh/billing",
@@ -452,8 +453,8 @@ describe("@easier/cli", () => {
       expect(printed.output.split("\n")).toEqual([
         "Plan: Free",
         "  Active apps                   10 of 10  (limit reached)",
-        "  Deploys in the last 24 hours  3 of 50",
-        "  Build minutes this month      7 min of 120 min  resets 2027-01-01",
+        "  Deploys in the last 24 hours  50 of 50  (limit reached)  you can deploy again in about 40 minutes",
+        "  Build minutes this month      7 min of 300 min  resets in 19 days",
         "  Storage                       3 MB of 1 GB",
         "Need more? https://www.easier.sh/billing",
       ]);

@@ -3,11 +3,11 @@ import { SQL } from "bun";
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import type { DbQueries, PostgresAdapter } from "./db/adapter.ts";
+import type { DbAdapter, DbQueries, PostgresAdapter } from "./db/adapter.ts";
 import { openReadOnly } from "./db/read-only.ts";
-import type { Email } from "./mailer.ts";
+import { EmailRejectedError, type Email } from "./mailer.ts";
 import { computeFunnel, durationStats, formatFunnel, percentile, weekStart, type FunnelReport, type Tally } from "./funnel.ts";
-import { WeeklyFunnelEmail, weeklyFunnelEmail } from "./funnel-email.ts";
+import { sendWeeklyFunnelEmailNow, WeeklyFunnelEmail, weeklyFunnelEmail } from "./funnel-email.ts";
 import { parseFunnelArgs } from "./ops/funnel.ts";
 import { createControlPlaneHandler } from "./server.ts";
 import { SMOKE_EMAIL } from "./smoke-account.ts";
@@ -100,6 +100,9 @@ async function seed(store: ControlPlaneStore): Promise<void> {
     );
   };
   const app = async (owner: UserRecord, slug: string) => (await store.apps.createOrGet(owner, slug)).app.id;
+  const visit = async (appId: string, at: string) => {
+    await db.run("INSERT INTO app_first_visits (app_id, at, kind) VALUES (?, ?, 'viewer')", appId, t(at));
+  };
   const SHARE = "app.share.updated";
 
   const alice = await user("alice@acme.com", "2026-11-09T10:00:00Z", t("2026-11-16T10:00:00Z"));
@@ -107,8 +110,7 @@ async function seed(store: ControlPlaneStore): Promise<void> {
   await release(a1, alice, "2026-11-09T10:10:00Z", "2026-11-09T10:10:20Z", "dashboard");
   await release(a1, alice, "2026-11-12T10:00:00Z", "2026-11-12T10:00:10Z", "cli"); // not the first: no effect
   await audit(a1, alice.email, SHARE, "2026-11-09T10:10:50Z", { visibility: "public" });
-  await audit(a1, "system", VIEWER_FIRST_VISIT, "2026-11-10T09:00:00Z");
-  await audit(a1, "system", VIEWER_FIRST_VISIT, "2026-11-10T09:00:01Z"); // a second task's duplicate
+  await visit(a1, "2026-11-10T09:00:00Z");
 
   const bob = await user("bob@acme.com", "2026-11-09T12:00:00Z");
   const b1 = await app(bob, "bob-one");
@@ -142,7 +144,7 @@ async function seed(store: ControlPlaneStore): Promise<void> {
     const id = await app(u, `x-${email.split("@")[0]}`);
     await release(id, u, "2026-11-09T11:00:00Z", "2026-11-09T11:00:01Z", "agent");
     await audit(id, u.email, SHARE, "2026-11-09T11:00:02Z", { visibility: "public" });
-    await audit(id, "system", VIEWER_FIRST_VISIT, "2026-11-09T12:00:00Z");
+    await visit(id, "2026-11-09T12:00:00Z");
   }
   await db.run(
     "INSERT INTO service_accounts (email, generation, enabled, updated_at) VALUES ('svc@svc.invalid', 1, 1, ?)",
@@ -175,6 +177,13 @@ function checkReport(report: FunnelReport): void {
   expect(report.weekly[2]!.byChannel.git).toMatchObject({ deployed: 1 });
   expect(report.weekly[0]!.byChannel).toMatchObject({ dashboard: { deployed: 1, shared: 1 }, cli: { deployed: 1, shared: 1 } });
 
+  // Step conversions: of the cohort's users who deployed, how many shared; of those who shared, how many got a viewer.
+  expect(report.cohorts.map((c) => [c.conversions.deployToShare, c.conversions.shareToView])).toEqual([
+    [{ n: 2, of: 2 }, { n: 1, of: 2 }],
+    [{ n: 0, of: 1 }, { n: 0, of: 0 }],
+    [{ n: 0, of: 0 }, { n: 0, of: 0 }],
+    [{ n: 1, of: 1 }, { n: 0, of: 1 }],
+  ]);
   expect(report.cohorts.map((c) => [c.week, ...steps(c), c.day7Pending])).toEqual([
     ["2026-11-09", 2, 2, 2, 1, 2, 1, 0],
     ["2026-11-16", 2, 1, 0, 0, 2, 1, 0],
@@ -218,7 +227,9 @@ describe("activation funnel", () => {
     ]);
     expect(formatFunnel(drill)).toContain("Drill-down (operators only)");
     const text = formatFunnel(report);
-    expect(text).toMatch(/2026-11-09\s+2\s+2 \(100%\)\s+2 \(100%\)\s+1 \(50%\)\s+1\/2 \(50%\)/);
+    expect(text).toMatch(
+      /2026-11-09\s+2\s+2 \(100%\)\s+2 \(100%\)\s+1 \(50%\)\s+2\/2 \(100%\)\s+1\/2 \(50%\)\s+1\/2 \(50%\)/,
+    );
     expect(text).not.toContain("@acme.com");
 
     // An earlier as-of: later events don't count (erin hasn't signed up; alice's day-7 window is still open).
@@ -231,7 +242,7 @@ describe("activation funnel", () => {
     await seed(store);
     const report = await computeFunnel(store.db, { asOf: AS_OF, weeks: 4, operators: OPERATORS });
     const excluded = `('${SMOKE_EMAIL}', '${OPERATOR}')`;
-    const count = async (sql: string, from: string, to: string) =>
+    const count = async (sql: string, from: string | number, to: string | number) =>
       Number((await store.db.get<{ n: number }>(sql, from, to))!.n);
     for (const w of report.weekly) {
       const from = `${w.week}T00:00:00.000Z`;
@@ -261,17 +272,96 @@ describe("activation funnel", () => {
       expect(
         await count(
           `SELECT COUNT(*) AS n FROM (
-             SELECT a.owner_user_id, MIN(e.created_at) AS first_visit
-             FROM audit_events e JOIN apps a ON a.id = e.app_id JOIN users u ON u.id = a.owner_user_id
-             WHERE e.event_type = 'app.viewer.first_visit'
-               AND u.email NOT IN ${excluded} AND u.email NOT IN (SELECT email FROM service_accounts)
+             SELECT a.owner_user_id, MIN(v.at) AS first_visit
+             FROM app_first_visits v JOIN apps a ON a.id = v.app_id JOIN users u ON u.id = a.owner_user_id
+             WHERE u.email NOT IN ${excluded} AND u.email NOT IN (SELECT email FROM service_accounts)
              GROUP BY a.owner_user_id
            ) f WHERE first_visit >= ? AND first_visit < ?`,
-          from,
-          to,
+          t(from),
+          t(to),
         ),
       ).toBe(w.viewerVisited);
     }
+  });
+
+  test("a shared URL needs the app live and shared at the same moment; git deploys aren't the owner's day-7 activity", async () => {
+    const store = await ControlPlaneStore.open({ dbPath: ":memory:", storageDir: tmp("easier-funnel-test-") });
+    const db = store.db;
+    let seq = 0;
+    const user = async (email: string, createdAt: string) => {
+      const u = await store.users.upsert(email);
+      await db.run("UPDATE users SET created_at = ? WHERE id = ?", new Date(t(createdAt)).toISOString(), u.id);
+      return u;
+    };
+    const release = async (appId: string, by: UserRecord, createdAt: string, activatedAt: string | null, actorType = "human") =>
+      db.run(
+        `INSERT INTO releases (id, app_id, seq_num, created_by, actor_type, source_hash, file_count, created_at, activated_at, channel)
+         VALUES (?, ?, ?, ?, ?, 'h', 1, ?, ?, '')`,
+        makeId("rel"),
+        appId,
+        ++seq,
+        by.id,
+        actorType,
+        new Date(t(createdAt)).toISOString(),
+        activatedAt === null ? null : new Date(t(activatedAt)).toISOString(),
+      );
+    const audit = (appId: string, actor: string, type: string, at: string, metadata: object = {}) =>
+      db.run(
+        `INSERT INTO audit_events (id, app_id, actor_email, actor_type, event_type, message, metadata_json, created_at)
+         VALUES (?, ?, ?, 'human', ?, '', ?, ?)`,
+        makeId("aud"),
+        appId,
+        actor,
+        type,
+        JSON.stringify(metadata),
+        new Date(t(at)).toISOString(),
+      );
+    const SHARE = "app.share.updated";
+
+    // Shared, unshared, then deployed: no shared URL until access is widened again.
+    const hana = await user("hana@acme.com", "2026-11-09T00:00:00Z");
+    const h1 = (await store.apps.createOrGet(hana, "hana-one")).app.id;
+    await audit(h1, hana.email, SHARE, "2026-11-10T00:00:00Z", { visibility: "public" });
+    await audit(h1, hana.email, SHARE, "2026-11-11T00:00:00Z", { visibility: "restricted" });
+    await release(h1, hana, "2026-11-12T00:00:00Z", "2026-11-12T00:00:10Z");
+    await audit(h1, hana.email, SHARE, "2026-11-13T00:00:00Z", { grant: { email: "x@acme.com", role: "user" } });
+    // A grant removed again ends sharing too.
+    const h2 = (await store.apps.createOrGet(hana, "hana-two")).app.id;
+    await audit(h2, hana.email, SHARE, "2026-11-10T00:00:00Z", { grant: { email: "y@acme.com", role: "user" } });
+    await audit(h2, hana.email, SHARE, "2026-11-10T01:00:00Z", { removed: "Y@acme.com" });
+    await release(h2, hana, "2026-11-11T00:00:00Z", "2026-11-11T00:00:05Z");
+
+    // Live, quarantined, shared while quarantined, active again: the URL is shared once it serves again. The deploy
+    // start is the live release's.
+    const ivan = await user("ivan@acme.com", "2026-11-09T00:00:00Z");
+    const i1 = (await store.apps.createOrGet(ivan, "ivan-one")).app.id;
+    await release(i1, ivan, "2026-11-10T00:00:00Z", "2026-11-10T00:00:05Z");
+    await audit(i1, ivan.email, "app.state.changed", "2026-11-11T00:00:00Z", { state: "quarantined" });
+    await audit(i1, ivan.email, SHARE, "2026-11-12T00:00:00Z", { visibility: "org" });
+    await audit(i1, ivan.email, "app.state.changed", "2026-11-14T00:00:00Z", { state: "active" });
+
+    // Deployed, deleted, then shared: never a shared URL.
+    const jane = await user("jane@acme.com", "2026-11-09T00:00:00Z");
+    const j1 = (await store.apps.createOrGet(jane, "jane-one")).app.id;
+    await release(j1, jane, "2026-11-10T00:00:00Z", "2026-11-10T00:00:05Z");
+    await audit(j1, jane.email, "app.deleted", "2026-11-11T00:00:00Z");
+    await audit(j1, jane.email, SHARE, "2026-11-12T00:00:00Z", { visibility: "public" });
+
+    // kim's only "activity" in her day-7 window [11-16, 11-23): a GitHub push's release and its activation's event.
+    const kim = await user("kim@acme.com", "2026-11-09T00:00:00Z");
+    const k1 = (await store.apps.createOrGet(kim, "kim-one")).app.id;
+    await release(k1, kim, "2026-11-17T00:00:00Z", "2026-11-17T00:01:00Z", "git");
+    await audit(k1, kim.email, "app.deployed", "2026-11-17T00:01:00Z");
+    await db.run("DELETE FROM audit_events WHERE event_type = 'app.created'");
+
+    const report = await computeFunnel(db, { asOf: AS_OF, weeks: 4, operators: new Set(), drilldown: true });
+    const facts = Object.fromEntries(report.drilldown!.map((d) => [d.email.split("@")[0], d]));
+    expect(facts["hana"]).toMatchObject({ firstShareAt: "2026-11-10T00:00:00.000Z", firstSharedUrlAt: "2026-11-13T00:00:00.000Z" });
+    expect(facts["ivan"]).toMatchObject({ firstShareAt: "2026-11-12T00:00:00.000Z", firstSharedUrlAt: "2026-11-14T00:00:00.000Z" });
+    expect(facts["jane"]).toMatchObject({ firstShareAt: "2026-11-12T00:00:00.000Z", firstSharedUrlAt: null });
+    expect(facts["kim"]).toMatchObject({ firstDeployAt: "2026-11-17T00:01:00.000Z", day7: "inactive" });
+    // hana: 1 d from her live release's start (11-12) to the grant; ivan: 4 d from his (11-10) to serving again.
+    expect(report.weekly[0]!.sharedUrl.fromDeployStart).toEqual({ n: 2, p50Ms: D, p90Ms: 4 * D });
   });
 
   test("percentiles are nearest-rank; weeks start on Monday (UTC)", () => {
@@ -340,16 +430,81 @@ describe("what the control plane records for the funnel", () => {
     expect((await store.db.get<{ channel: string }>("SELECT channel FROM releases WHERE id = ?", release.id))!.channel).toBe("");
   });
 
-  test("an app's first IAP sign-in by someone other than its owner is recorded once, without who it was", async () => {
+  const TASK_ARN = "arn:aws:ecs:eu-west-1:123456789012:task/easier-local/0123456789abcdef";
+
+  test("an app's first viewer visit comes from the IAP's activity reports: once per app, without who it was", async () => {
     const { store, handle } = await harness();
-    process.env["EASIER_OPERATOR_EMAILS"] = OPERATOR;
-    cleanups.push(() => delete process.env["EASIER_OPERATOR_EMAILS"]);
     const alice = await store.users.upsert("alice@acme.com");
     const { app } = await store.apps.createOrGet(alice, "visited");
+    const { app: elsewhere } = await store.apps.createOrGet(alice, "elsewhere");
+    await store.db.run("UPDATE apps SET env_id = 'other' WHERE id = ?", elsewhere.id);
+    let seq = 0;
+    const report = (visits: unknown) =>
+      handle(
+        new Request("http://localhost:4000/v1/dataplane/environments/local/activity", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ task_arn: TASK_ARN, seq: ++seq, apps: {}, visits }),
+        }),
+      );
+    const rows = () => store.db.all<{ app_id: string; at: number; kind: string }>("SELECT app_id, at, kind FROM app_first_visits");
+    const events = () =>
+      store.db.all<{ app_id: string; actor_email: string; metadata_json: string }>(
+        "SELECT app_id, actor_email, metadata_json FROM audit_events WHERE event_type = ?",
+        VIEWER_FIRST_VISIT,
+      );
+
+    expect((await report({ [app.id]: { viewer: 0, anonymous: 0 } })).status).toBe(204);
+    expect(await rows()).toEqual([]);
+    const before = Date.now();
+    // Anonymous visitors of a public app count; apps that don't exist or are in another environment don't.
+    const res = await report({
+      [app.id]: { anonymous: 3, first_ms_since: 30_000 },
+      app_doesnotexist: { viewer: 1 },
+      [elsewhere.id]: { viewer: 1 },
+    });
+    expect(res.status).toBe(204);
+    const [row, ...more] = await rows();
+    expect(more).toEqual([]);
+    expect(row).toMatchObject({ app_id: app.id, kind: "anonymous" });
+    expect(Number(row!.at)).toBeGreaterThanOrEqual(before - 30_000);
+    expect(Number(row!.at)).toBeLessThanOrEqual(Date.now() - 30_000);
+    // Again, at once, and by a signed-in viewer: still the one visit.
+    await Promise.all([report({ [app.id]: { viewer: 2 } }), report({ [app.id]: { viewer: 1, anonymous: 1 } })]);
+    expect((await rows()).map((r) => r.kind)).toEqual(["anonymous"]);
+    expect(await events()).toEqual([{ app_id: app.id, actor_email: "system", metadata_json: '{"kind":"anonymous"}' }]);
+    // Malformed visits refuse the report.
+    expect((await report({ [app.id]: { viewer: -1 } })).status).toBe(400);
+    expect((await report({ [app.id]: { viewer: 1, first_ms_since: "soon" } })).status).toBe(400);
+    expect((await report([app.id])).status).toBe(400);
+  });
+
+  test("two control-plane tasks record a first visit once; an app already recorded costs no query", async () => {
+    const dir = tmp("easier-funnel-test-");
+    const open = () => ControlPlaneStore.open({ dbPath: join(dir, "control-plane.db"), storageDir: join(dir, "storage") });
+    const [a, b] = [await open(), await open()];
+    await checkVisitsOnce(a, b);
+  });
+
+  test("an IAP sign-in is day-7 activity, checked without a write outside the window; it isn't a viewer visit", async () => {
+    const { store, handle } = await harness();
+    const alice = await store.users.upsert("alice@acme.com");
+    const { app } = await store.apps.createOrGet(alice, "signed-in");
     await store.apps.updateSharing(app.id, alice, { visibility: "public" });
-    const visit = async (email: string) => {
-      const user = await store.users.upsert(email);
-      const code = await store.sessions.createAuthCode(app.id, user.id, user.session_ver);
+    const now = Date.now();
+    const user = async (email: string, signedUpAgo: number) => {
+      const u = await store.users.upsert(email);
+      await store.db.run("UPDATE users SET created_at = ? WHERE id = ?", new Date(now - signedUpAgo).toISOString(), u.id);
+      return u;
+    };
+    const writes: string[] = [];
+    const run = store.db.run.bind(store.db);
+    store.db.run = (sql: string, ...params: unknown[]) => {
+      if (/UPDATE users SET active_d7_at/i.test(sql)) writes.push(sql);
+      return run(sql, ...params);
+    };
+    const signIn = async (u: UserRecord) => {
+      const code = await store.sessions.createAuthCode(app.id, u.id, u.session_ver);
       const res = await handle(
         new Request("http://localhost:4000/v1/auth/exchange", {
           method: "POST",
@@ -359,20 +514,19 @@ describe("what the control plane records for the funnel", () => {
       );
       expect(res.status).toBe(200);
     };
-    const events = () =>
-      store.db.all<{ actor_email: string; metadata_json: string }>(
-        "SELECT actor_email, metadata_json FROM audit_events WHERE event_type = ?",
-        VIEWER_FIRST_VISIT,
-      );
-    await visit("alice@acme.com"); // the owner
-    await visit(OPERATOR); // support
-    expect(await events()).toEqual([]);
-    await visit("bob@acme.com");
-    await visit("carol@acme.com");
-    expect(await events()).toEqual([{ actor_email: "system", metadata_json: "{}" }]);
+    await signIn(await user("new@acme.com", D));
+    await signIn(await user("old@acme.com", 20 * D));
+    expect(writes).toEqual([]);
+    const inside = await user("inside@acme.com", 8 * D);
+    await signIn(inside);
+    expect(writes).toHaveLength(1);
+    await signIn(inside); // already recorded: no write
+    expect(writes).toHaveLength(1);
+    expect(Number((await store.db.get<{ a: number }>("SELECT active_d7_at AS a FROM users WHERE id = ?", inside.id))!.a)).toBeGreaterThan(0);
+    expect(await store.db.all("SELECT * FROM app_first_visits")).toEqual([]);
   });
 
-  test("day-7 activity: an authenticated request or an app sign-in inside [sign-up + 7 d, sign-up + 14 d) only", async () => {
+  test("day-7 activity: an authenticated request inside [sign-up + 7 d, sign-up + 14 d) only", async () => {
     const { store, handle } = await harness();
     const now = Date.now();
     const user = async (email: string, signedUpAgo: number) => {
@@ -393,15 +547,53 @@ describe("what the control plane records for the funnel", () => {
       expect(res.status).toBe(200);
     }
     for (const [u, active] of cases) expect((await activeAt(u)) > 0).toBe(active);
-    const first = await activeAt(cases[1][0]);
-    await store.activation.noteAppVisit((await store.apps.createOrGet(cases[1][0], "x")).app, cases[1][0], { operator: false });
-    expect(await activeAt(cases[1][0])).toBe(first); // written once
+  });
 
-    const viewer = await user("viewer@acme.com", 10 * D);
-    await store.activation.noteAppVisit((await store.apps.createOrGet(cases[0][0], "y")).app, viewer, { operator: false });
-    expect(await activeAt(viewer)).toBeGreaterThan(0);
+  test("GET /v1/me says whether the user is an operator", async () => {
+    const { store, handle } = await harness();
+    process.env["EASIER_OPERATOR_EMAILS"] = OPERATOR;
+    cleanups.push(() => delete process.env["EASIER_OPERATOR_EMAILS"]);
+    const me = async (email: string) => {
+      const { token } = await store.sessions.createToken((await store.users.upsert(email)).id, "session");
+      const res = await handle(new Request("http://localhost:4000/v1/me", { headers: { Authorization: `Bearer ${token}` } }));
+      return ((await res.json()) as { is_operator: boolean }).is_operator;
+    };
+    expect(await me(OPERATOR)).toBe(true);
+    expect(await me("alice@acme.com")).toBe(false);
   });
 });
+
+/** Two tasks (stores) on one database note the same app's visits at once: one row and one event. */
+async function checkVisitsOnce(a: ControlPlaneStore, b: ControlPlaneStore): Promise<void> {
+  const alice = await a.users.upsert("alice@acme.com");
+  const { app } = await a.apps.createOrGet(alice, "raced");
+  const now = Date.now();
+  const recorded = await Promise.all([
+    a.activation.noteVisits(app.env_id, { [app.id]: { viewer: 1, anonymous: 0 } }, now),
+    b.activation.noteVisits(app.env_id, { [app.id]: { viewer: 0, anonymous: 2 } }, now),
+  ]);
+  expect(recorded.reduce((n, x) => n + x, 0)).toBe(1);
+  expect(await a.db.all("SELECT app_id FROM app_first_visits")).toEqual([{ app_id: app.id }]);
+  const events = await a.db.get<{ n: number | string }>(
+    "SELECT COUNT(*) AS n FROM audit_events WHERE event_type = ?",
+    VIEWER_FIRST_VISIT,
+  );
+  expect(Number(events!.n)).toBe(1);
+  // Known now (to both): later reports touch nothing.
+  for (const store of [a, b]) {
+    let queries = 0;
+    const db = store.db as unknown as Record<string, (...args: unknown[]) => unknown>;
+    for (const name of ["get", "all", "run", "transaction"]) {
+      const original = db[name]!.bind(store.db);
+      db[name] = (...args: unknown[]) => {
+        queries++;
+        return original(...args);
+      };
+    }
+    expect(await store.activation.noteVisits(app.env_id, { [app.id]: { viewer: 5, anonymous: 5 } }, now + 1)).toBe(0);
+    expect(queries).toBe(0);
+  }
+}
 
 describe("GET /v1/ops/funnel", () => {
   test("operators only: people, never agents; weeks validated; the drill-down only on request", async () => {
@@ -452,26 +644,54 @@ describe("GET /v1/ops/funnel", () => {
 describe("weekly funnel email", () => {
   const MONDAY_9 = t("2026-12-07T09:00:00Z");
 
+  type SendBehaviour = "ok" | "reject" | "hang" | "slow";
+
   async function twoTasks(open: () => Promise<ControlPlaneStore>) {
     const stores = [await open(), await open()];
     await seed(stores[0]!);
     const sent: Email[] = [];
     let clock = MONDAY_9;
-    let failNext = false;
+    const behaviours: SendBehaviour[] = [];
+    const flags = { failMarkSent: false };
+    let slowStarted: () => void = () => {};
+    let releaseSlow: () => void = () => {};
+    const send = async (email: Email) => {
+      const behaviour = behaviours.shift() ?? "ok";
+      if (behaviour === "reject") throw new EmailRejectedError("ses", 400, "Throttling: Maximum sending rate exceeded");
+      if (behaviour === "hang") return new Promise<never>(() => {});
+      if (behaviour === "slow") {
+        await new Promise<void>((resolve) => {
+          releaseSlow = resolve;
+          slowStarted();
+        });
+      }
+      sent.push(email);
+    };
+    // Task 0's database fails the write that records a sent email (when asked to).
+    const flaky = (db: DbAdapter): DbAdapter =>
+      new Proxy(db, {
+        get(target, prop) {
+          if (prop === "run") {
+            return async (sql: string, ...params: unknown[]) => {
+              if (flags.failMarkSent && /SET state = 'sent'/.test(sql)) {
+                flags.failMarkSent = false;
+                throw new Error("Connection terminated unexpectedly");
+              }
+              return target.run(sql, ...params);
+            };
+          }
+          const value = Reflect.get(target, prop, target) as unknown;
+          return typeof value === "function" ? (value as (...a: unknown[]) => unknown).bind(target) : value;
+        },
+      });
     const tasks = stores.map(
-      (s) =>
-        new WeeklyFunnelEmail(s.db, {
+      (s, i) =>
+        new WeeklyFunnelEmail(i === 0 ? flaky(s.db) : s.db, {
           now: () => clock,
           operators: () => OPERATORS,
           retryMs: H,
-          send: async (email) => {
-            if (failNext) {
-              failNext = false;
-              throw new Error("SES throttled");
-            }
-            await Bun.sleep(5);
-            sent.push(email);
-          },
+          sendTimeoutMs: 300,
+          send,
         }),
     );
     return {
@@ -479,12 +699,25 @@ describe("weekly funnel email", () => {
       sent,
       tasks,
       setClock: (at: number) => (clock = at),
-      failNextSend: () => (failNext = true),
+      nextSends: (...b: SendBehaviour[]) => behaviours.push(...b),
+      failMarkSent: () => (flags.failMarkSent = true),
+      slow: () => ({
+        started: new Promise<void>((resolve) => (slowStarted = resolve)),
+        release: () => releaseSlow(),
+      }),
     };
   }
 
+  const subject = (week: string) => `Easier activation funnel: week of ${week}`;
+  const status = async (db: DbQueries, period: string) =>
+    (await db.get<{ state: string; last_error: string }>(
+      "SELECT state, last_error FROM scheduled_reports WHERE kind = 'funnel_weekly' AND period = ?",
+      period,
+    ))!;
+
   async function checkSingleton(h: Awaited<ReturnType<typeof twoTasks>>) {
     const { tasks, sent, setClock } = h;
+    const db = h.stores[1]!.db;
     setClock(t("2026-12-07T06:59:59Z"));
     expect(await Promise.all(tasks.map((x) => x.tick()))).toEqual(["not_due", "not_due"]);
 
@@ -493,7 +726,7 @@ describe("weekly funnel email", () => {
     expect(outcomes.sort()).toEqual(["sent", "taken"]);
     expect(sent).toHaveLength(1);
     expect(sent[0]!.to).toEqual([OPERATOR]);
-    expect(sent[0]!.subject).toBe("Easier activation funnel: week of 2026-11-30");
+    expect(sent[0]!.subject).toBe(subject("2026-11-30"));
     expect(sent[0]!.text).toMatch(/Sign-ups\s+1\s+0\s+\+1/);
     expect(sent[0]!.text).toMatch(/Active on day 7\s+1\/2 \(50%\)\s+1\/2 \(50%\)/);
     expect(sent[0]!.text).not.toContain("@acme.com");
@@ -503,17 +736,55 @@ describe("weekly funnel email", () => {
     setClock(MONDAY_9 + 3 * D);
     expect(await Promise.all(tasks.map((x) => x.tick()))).toEqual(["taken", "taken"]);
 
-    // The next week: a failed send is retried after the delay, by whichever task comes first, once.
+    // Week 2: SES refused it (nothing was sent): retried after the delay, by whichever task comes first, once.
     setClock(MONDAY_9 + 7 * D);
-    h.failNextSend();
+    h.nextSends("reject");
     expect(await tasks[0]!.tick()).toBe("failed");
+    expect(await status(db, "2026-12-07")).toEqual({ state: "retry", last_error: expect.stringContaining("Throttling") });
     expect(await tasks[1]!.tick()).toBe("taken");
     setClock(MONDAY_9 + 7 * D + H);
     expect((await Promise.all(tasks.map((x) => x.tick()))).sort()).toEqual(["sent", "taken"]);
-    expect(sent.map((e) => e.subject)).toEqual([
-      "Easier activation funnel: week of 2026-11-30",
-      "Easier activation funnel: week of 2026-12-07",
-    ]);
+    expect(sent.map((e) => e.subject)).toEqual([subject("2026-11-30"), subject("2026-12-07")]);
+
+    // Week 3: sent, but recording it failed: never sent again automatically, however long it waits.
+    setClock(MONDAY_9 + 14 * D);
+    h.failMarkSent();
+    expect(await tasks[0]!.tick()).toBe("uncertain");
+    expect(await status(db, "2026-12-14")).toEqual({
+      state: "uncertain",
+      last_error: expect.stringContaining("Connection terminated unexpectedly"),
+    });
+    setClock(MONDAY_9 + 16 * D);
+    expect(await Promise.all(tasks.map((x) => x.tick()))).toEqual(["taken", "taken"]);
+    expect(sent).toHaveLength(3);
+
+    // Week 4: the send timed out (it may or may not have gone): not resent, left to an operator.
+    setClock(MONDAY_9 + 21 * D);
+    h.nextSends("hang");
+    expect(await tasks[0]!.tick()).toBe("uncertain");
+    expect(await status(db, "2026-12-21")).toEqual({ state: "uncertain", last_error: expect.stringContaining("timed out") });
+    setClock(MONDAY_9 + 23 * D);
+    expect(await Promise.all(tasks.map((x) => x.tick()))).toEqual(["taken", "taken"]);
+    expect(sent).toHaveLength(3);
+    // The operator resends it (scripts/ops/funnel.ts --send --force): refused without --force.
+    const resend = (force: boolean) =>
+      sendWeeklyFunnelEmailNow(db, { now: MONDAY_9 + 23 * D, operators: OPERATORS, force, send: async (e) => void sent.push(e) });
+    expect(await resend(false)).toMatchObject({ outcome: "refused", period: "2026-12-21", state: "uncertain" });
+    expect(await resend(true)).toMatchObject({ outcome: "sent", period: "2026-12-21" });
+    expect((await status(db, "2026-12-21")).state).toBe("sent");
+    expect(sent.map((e) => e.subject).at(-1)).toBe(subject("2026-12-21"));
+
+    // Week 5: a slow send outlives the claim: the other task still doesn't send.
+    setClock(MONDAY_9 + 28 * D);
+    h.nextSends("slow");
+    const slow = h.slow();
+    const first = tasks[0]!.tick();
+    await slow.started;
+    setClock(MONDAY_9 + 29 * D);
+    expect(await tasks[1]!.tick()).toBe("taken");
+    slow.release();
+    expect(await first).toBe("sent");
+    expect(sent.filter((e) => e.subject === subject("2026-12-28"))).toHaveLength(1);
   }
 
   test("SQLite: two control-plane tasks on one database send one email per week", async () => {
@@ -566,6 +837,19 @@ describe("weekly funnel email", () => {
     checkReport(await computeFunnel(h.stores[1]!.db, { asOf: AS_OF, weeks: 4, operators: OPERATORS }));
     await checkSingleton(h);
   });
+
+  test.skipIf(!databaseUrl)("Postgres: two control-plane tasks record a first visit once", async () => {
+    const admin = new SQL(databaseUrl!);
+    await admin.unsafe("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+    await admin.close();
+    const dir = tmp("easier-funnel-test-");
+    const open = async () => {
+      const s = await ControlPlaneStore.open({ dbPath: ":memory:", databaseUrl, storageDir: dir });
+      cleanups.push(() => (s.db as PostgresAdapter).close());
+      return s;
+    };
+    await checkVisitsOnce(await open(), await open());
+  });
 });
 
 describe("scripts/ops/funnel.ts", () => {
@@ -605,6 +889,7 @@ describe("scripts/ops/funnel.ts", () => {
     expect(preview.code).toBe(0);
     expect(preview.out).toContain(`To: ${OPERATOR}`);
     expect(preview.out).toContain("Subject: Easier activation funnel: week of 2026-11-30");
+    expect(preview.out).toContain("Week of 2026-11-30: not sent yet");
 
     const ro = openReadOnly({ dbPath: join(dir, "control-plane.db") });
     await expect(ro.read((q: DbQueries) => q.run("UPDATE users SET active_d7_at = 1"))).rejects.toThrow(/readonly|read-only/i);
@@ -631,17 +916,30 @@ describe("scripts/ops/funnel.ts", () => {
 
   test("arguments", () => {
     const now = t("2026-12-10T12:00:00Z");
-    expect(parseFunnelArgs([], now)).toEqual({ weeks: 8, asOf: now, json: false, drilldown: false, emailPreview: false });
+    const defaults = { weeks: 8, asOf: now, json: false, drilldown: false, emailPreview: false, send: false, force: false };
+    expect(parseFunnelArgs([], now)).toEqual(defaults);
     expect(parseFunnelArgs(["--weeks", "12", "--as-of", "2026-12-07T08:00:00Z", "--json", "--drilldown"], now)).toEqual({
       weeks: 12,
       asOf: AS_OF,
       json: true,
       drilldown: true,
       emailPreview: false,
+      send: false,
+      force: false,
     });
+    expect(parseFunnelArgs(["--send", "--force"], now)).toEqual({ ...defaults, send: true, force: true });
     expect(parseFunnelArgs(["--weeks", "0"], now)).toContain("--weeks must be 1 to 52");
     expect(parseFunnelArgs(["--weeks"], now)).toContain("--weeks must be");
     expect(parseFunnelArgs(["--as-of", "soon"], now)).toContain("--as-of must be");
-    expect(parseFunnelArgs(["--send"], now)).toContain("unknown option --send");
+    expect(parseFunnelArgs(["--mail"], now)).toContain("unknown option --mail");
+    expect(parseFunnelArgs(["--force"], now)).toContain("--force only goes with --send");
+    expect(parseFunnelArgs(["--send", "--email-preview"], now)).toContain("either --send or --email-preview");
+  });
+
+  test("--help prints the usage and succeeds", async () => {
+    const help = await run(["--help"], { DATABASE_URL: "", EASIER_DEV_DIR: tmp("easier-funnel-test-") });
+    expect([help.code, help.err]).toEqual([0, ""]);
+    expect(help.out).toContain("Usage: bun scripts/ops/funnel.ts");
+    expect(help.out).toContain("--send");
   });
 });

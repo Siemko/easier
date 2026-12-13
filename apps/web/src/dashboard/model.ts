@@ -176,7 +176,7 @@ export function landingRedirect(search: string): string {
   return "/apps";
 }
 
-export const DASHBOARD_PATHS = ["/apps", "/shared", "/approvals", "/connectors", "/environments", "/settings"] as const;
+export const DASHBOARD_PATHS = ["/apps", "/shared", "/approvals", "/connectors", "/environments", "/settings", "/ops"] as const;
 
 export function isDashboardPath(pathname: string): boolean {
   return DASHBOARD_PATHS.some((p) => pathname === p || pathname.startsWith(`${p}/`));
@@ -251,6 +251,8 @@ export function usageAdvice(limit: UsageLimit, locale?: string): string | null {
       return "Make an app private, or share it with your organization or specific people instead.";
     case "awake_containers":
       return "Let an app sleep, or pause one, before waking another.";
+    case "previews":
+      return "Close or merge a pull request (its preview goes with it) to get a new preview.";
     default:
       return "Limit reached.";
   }

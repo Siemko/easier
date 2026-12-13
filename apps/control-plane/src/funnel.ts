@@ -1,6 +1,5 @@
 import type { DbQueries } from "./db/adapter.ts";
 import { SMOKE_EMAIL } from "./smoke-account.ts";
-import { VIEWER_FIRST_VISIT } from "./store/activation.ts";
 import { DAY7_WINDOW } from "./store/users.ts";
 
 /**
@@ -53,9 +52,9 @@ export interface UserFacts {
   readonly channel: FunnelChannel;
   readonly firstDeployAt: number | null;
   readonly firstShareAt: number | null;
-  /** The first moment one of their apps was both live and shared. */
+  /** The first moment one of their apps was both live (serving a release) and shared. */
   readonly firstSharedUrlAt: number | null;
-  /** When the deploy that put that app live started (its release was created). */
+  /** When the deploy of the release that app was serving then started (the release was created). */
   readonly sharedUrlDeployStartAt: number | null;
   readonly firstViewerVisitAt: number | null;
   readonly day7: Day7;
@@ -77,9 +76,16 @@ export interface WeekRow extends Tally {
   readonly byChannel: Partial<Record<FunnelChannel, Tally>>;
 }
 
+export interface Conversion {
+  readonly n: number;
+  readonly of: number;
+}
+
 export interface CohortRow extends WeekRow {
   /** Users whose day-7 window hasn't closed yet. */
   readonly day7Pending: number;
+  /** Of the users who deployed, how many shared; of those who shared, how many got a viewer visit. */
+  readonly conversions: { readonly deployToShare: Conversion; readonly shareToView: Conversion };
 }
 
 export interface DrilldownRow {
@@ -136,18 +142,36 @@ function releaseChannel(channel: string, actorType: string): FunnelChannel {
   return "unknown";
 }
 
-/** A sharing change that widens access: a grant to someone else, or the visibility set to org or public. */
-function widens(metadataJson: string, ownerEmail: string): boolean {
-  let meta: { visibility?: unknown; grant?: { email?: unknown } | null };
+interface SharingChange {
+  readonly visibility?: unknown;
+  readonly grant?: { readonly email?: unknown } | null;
+  readonly removed?: unknown;
+}
+
+function parseSharing(metadataJson: string): SharingChange {
   try {
-    meta = JSON.parse(metadataJson) ?? {};
+    const meta = JSON.parse(metadataJson) as unknown;
+    return meta && typeof meta === "object" ? (meta as SharingChange) : {};
   } catch {
-    return false;
+    return {};
   }
-  if (meta.visibility === "org" || meta.visibility === "public") return true;
-  const grantee = typeof meta.grant?.email === "string" ? meta.grant.email.trim().toLowerCase() : "";
+}
+
+const lowerEmail = (v: unknown) => (typeof v === "string" ? v.trim().toLowerCase() : "");
+
+/** A sharing change that widens access: a grant to someone else, or the visibility set to org or public. */
+function widens(change: SharingChange, ownerEmail: string): boolean {
+  if (change.visibility === "org" || change.visibility === "public") return true;
+  const grantee = lowerEmail(change.grant?.email);
   return grantee !== "" && grantee !== ownerEmail.toLowerCase();
 }
+
+/** What happened to an app, in order: what it served, who it was shared with, whether it was up at all. */
+type AppEvent =
+  | { readonly at: number; readonly kind: "activated"; readonly startedAt: number }
+  | { readonly at: number; readonly kind: "sharing"; readonly change: SharingChange }
+  | { readonly at: number; readonly kind: "state"; readonly active: boolean }
+  | { readonly at: number; readonly kind: "deleted" };
 
 interface AppFacts {
   ownerUserId: string;
@@ -157,6 +181,45 @@ interface AppFacts {
   firstChannel: FunnelChannel;
   firstShareAt: number | null;
   firstViewerVisitAt: number | null;
+  events: AppEvent[];
+  /** The first moment it was live and shared, and when its live release's deploy started. */
+  sharedUrlAt: number | null;
+  sharedUrlDeployStartAt: number | null;
+}
+
+/**
+ * Replays an app's events: live from a release's activation while its state is active and it isn't deleted; shared
+ * while its visibility is org or public or someone other than the owner has a grant. Same-millisecond events apply in
+ * the order they were read.
+ */
+function findSharedUrl(app: AppFacts): void {
+  const events = [...app.events].sort((a, b) => a.at - b.at);
+  const owner = app.ownerEmail.toLowerCase();
+  let visibility: unknown = "restricted";
+  const grantees = new Set<string>();
+  let liveStart: number | null = null;
+  let active = true;
+  let deleted = false;
+  for (const ev of events) {
+    if (ev.kind === "activated") liveStart = ev.startedAt;
+    else if (ev.kind === "state") {
+      active = ev.active;
+      if (ev.active) deleted = false; // a reopened PR's preview comes back from deletion
+    } else if (ev.kind === "deleted") deleted = true;
+    else {
+      const { visibility: v, grant, removed } = ev.change;
+      if (v === "restricted" || v === "org" || v === "public") visibility = v;
+      const granted = lowerEmail(grant?.email);
+      if (granted && granted !== owner) grantees.add(granted);
+      if (lowerEmail(removed)) grantees.delete(lowerEmail(removed));
+    }
+    const shared = visibility === "org" || visibility === "public" || grantees.size > 0;
+    if (liveStart !== null && active && !deleted && shared) {
+      app.sharedUrlAt = ev.at;
+      app.sharedUrlDeployStartAt = liveStart;
+      return;
+    }
+  }
 }
 
 /** Every non-excluded user's milestones as of `asOf`, plus how many accounts were excluded. */
@@ -181,6 +244,9 @@ export async function loadUserFacts(
       firstChannel: "unknown",
       firstShareAt: null,
       firstViewerVisitAt: null,
+      events: [],
+      sharedUrlAt: null,
+      sharedUrlDeployStartAt: null,
     });
   }
 
@@ -193,6 +259,7 @@ export async function loadUserFacts(
     const activatedAt = ms(r["activated_at"]);
     if (!app || !before(activatedAt)) continue;
     const startedAt = ms(r["created_at"]) ?? activatedAt!;
+    app.events.push({ at: activatedAt!, kind: "activated", startedAt });
     if (
       app.firstActivationAt === null ||
       activatedAt! < app.firstActivationAt ||
@@ -204,28 +271,34 @@ export async function loadUserFacts(
     }
   }
 
-  const shares = await q.all<Record<string, unknown>>(
-    "SELECT app_id, metadata_json, created_at FROM audit_events WHERE event_type = 'app.share.updated'",
+  const changes = await q.all<Record<string, unknown>>(
+    `SELECT app_id, event_type, metadata_json, created_at FROM audit_events
+     WHERE event_type IN ('app.share.updated', 'app.state.changed', 'app.deleted') ORDER BY created_at, id`,
   );
-  for (const s of shares) {
-    const app = apps.get(String(s["app_id"]));
-    const at = ms(s["created_at"]);
-    if (!app || !before(at) || !widens(String(s["metadata_json"] ?? "{}"), app.ownerEmail)) continue;
-    app.firstShareAt = earliest(app.firstShareAt, at);
+  for (const c of changes) {
+    const app = apps.get(String(c["app_id"]));
+    const at = ms(c["created_at"]);
+    if (!app || !before(at)) continue;
+    const meta = parseSharing(String(c["metadata_json"] ?? "{}"));
+    if (c["event_type"] === "app.deleted") app.events.push({ at: at!, kind: "deleted" });
+    else if (c["event_type"] === "app.state.changed") {
+      app.events.push({ at: at!, kind: "state", active: (meta as { state?: unknown }).state === "active" });
+    } else {
+      app.events.push({ at: at!, kind: "sharing", change: meta });
+      if (widens(meta, app.ownerEmail)) app.firstShareAt = earliest(app.firstShareAt, at);
+    }
   }
+  for (const app of apps.values()) findSharedUrl(app);
 
-  const visits = await q.all<Record<string, unknown>>(
-    "SELECT app_id, MIN(created_at) AS at FROM audit_events WHERE event_type = ? GROUP BY app_id",
-    VIEWER_FIRST_VISIT,
-  );
-  for (const v of visits) {
+  for (const v of await q.all<Record<string, unknown>>("SELECT app_id, at FROM app_first_visits")) {
     const app = apps.get(String(v["app_id"]));
-    const at = ms(v["at"]);
+    const at = Number(v["at"]);
     if (app && before(at)) app.firstViewerVisitAt = at;
   }
 
-  // Day-7 activity of users whose window may fall in the report: their own deploys and audited actions (requests are
-  // in users.active_d7_at).
+  // Day-7 activity of users whose window may fall in the report: deploys they started and actions audited as theirs
+  // (requests and app sign-ins are in users.active_d7_at). Not theirs: GitHub's deploys (`git`), and activations a
+  // runtime records later on the deployer's behalf (the deploy's start counts, as a release).
   const sinceIso = new Date(options.activitySince).toISOString();
   const activity = new Map<string, number[]>();
   const noteActivity = (key: string, at: number | null) => {
@@ -235,13 +308,14 @@ export async function loadUserFacts(
     activity.set(key, list);
   };
   for (const r of await q.all<Record<string, unknown>>(
-    "SELECT created_by, created_at FROM releases WHERE created_at >= ?",
+    "SELECT created_by, created_at FROM releases WHERE created_at >= ? AND actor_type <> 'git'",
     sinceIso,
   )) {
     noteActivity(`id:${String(r["created_by"])}`, ms(r["created_at"]));
   }
   for (const e of await q.all<Record<string, unknown>>(
-    "SELECT actor_email, created_at FROM audit_events WHERE actor_type IN ('human', 'agent') AND created_at >= ?",
+    `SELECT actor_email, created_at FROM audit_events
+     WHERE actor_type IN ('human', 'agent') AND event_type NOT IN ('app.deployed', 'app.rolled_back') AND created_at >= ?`,
     sinceIso,
   )) {
     noteActivity(`email:${String(e["actor_email"]).toLowerCase()}`, ms(e["created_at"]));
@@ -278,12 +352,9 @@ export async function loadUserFacts(
       }
       firstShareAt = earliest(firstShareAt, app.firstShareAt);
       firstViewerVisitAt = earliest(firstViewerVisitAt, app.firstViewerVisitAt);
-      if (app.firstActivationAt !== null && app.firstShareAt !== null) {
-        const sharedUrlAt = Math.max(app.firstActivationAt, app.firstShareAt);
-        if (firstSharedUrlAt === null || sharedUrlAt < firstSharedUrlAt) {
-          firstSharedUrlAt = sharedUrlAt;
-          sharedUrlDeployStartAt = app.firstReleaseStartAt;
-        }
+      if (app.sharedUrlAt !== null && (firstSharedUrlAt === null || app.sharedUrlAt < firstSharedUrlAt)) {
+        firstSharedUrlAt = app.sharedUrlAt;
+        sharedUrlDeployStartAt = app.sharedUrlDeployStartAt;
       }
     }
     const windowStart = signedUpAt + DAY7_WINDOW.startMs;
@@ -349,6 +420,22 @@ function tallyCohort(members: readonly UserFacts[]): Tally {
   };
 }
 
+/** A cohort's row: how far its users got, by channel, and the step conversions. */
+function cohortRow(week: string, members: readonly UserFacts[]): CohortRow {
+  const deployed = members.filter((u) => u.firstDeployAt !== null);
+  const shared = members.filter((u) => u.firstShareAt !== null);
+  return {
+    week,
+    ...tallyCohort(members),
+    day7Pending: members.filter((u) => u.day7 === "pending").length,
+    conversions: {
+      deployToShare: { n: deployed.filter((u) => u.firstShareAt !== null).length, of: deployed.length },
+      shareToView: { n: shared.filter((u) => u.firstViewerVisitAt !== null).length, of: shared.length },
+    },
+    byChannel: byChannel(members, tallyCohort),
+  };
+}
+
 const isEmpty = (t: Tally) =>
   t.signups + t.deployed + t.shared + t.viewerVisited + t.day7.eligible + t.sharedUrl.fromSignup.n === 0;
 
@@ -389,12 +476,7 @@ export async function computeFunnel(q: DbQueries, options: FunnelOptions): Promi
       byChannel: byChannel(users, (us) => tallyWeek(us, start, end)),
     });
     const members = users.filter((u) => u.signedUpAt >= start && u.signedUpAt < end);
-    cohorts.push({
-      week: day(start),
-      ...tallyCohort(members),
-      day7Pending: members.filter((u) => u.day7 === "pending").length,
-      byChannel: byChannel(members, tallyCohort),
-    });
+    cohorts.push(cohortRow(day(start), members));
     if (options.drilldown) {
       for (const u of [...members].sort((a, b) => a.signedUpAt - b.signedUpAt)) {
         drilldown.push({
@@ -412,12 +494,7 @@ export async function computeFunnel(q: DbQueries, options: FunnelOptions): Promi
     }
   }
   const members = users.filter((u) => u.signedUpAt >= from && u.signedUpAt < to);
-  const totals: CohortRow = {
-    week: day(from),
-    ...tallyCohort(members),
-    day7Pending: members.filter((u) => u.day7 === "pending").length,
-    byChannel: byChannel(members, tallyCohort),
-  };
+  const totals = cohortRow(day(from), members);
   return {
     asOf: new Date(options.asOf).toISOString(),
     from: new Date(from).toISOString(),
@@ -444,6 +521,7 @@ export function formatDuration(msValue: number | null): string {
 const pct = (n: number, of: number) => (of === 0 ? "–" : `${Math.round((100 * n) / of)}%`);
 const withPct = (n: number, of: number) => `${n} (${pct(n, of)})`;
 const p50p90 = (s: DurationStats) => (s.n === 0 ? "–" : `${formatDuration(s.p50Ms)} / ${formatDuration(s.p90Ms)}`);
+export const conversionCell = (c: Conversion) => (c.of === 0 ? "–" : `${c.n}/${c.of} (${pct(c.n, c.of)})`);
 const day7Cell = (t: Tally) => (t.day7.eligible === 0 ? "–" : `${t.day7.active}/${t.day7.eligible} (${pct(t.day7.active, t.day7.eligible)})`);
 
 function table(header: readonly string[], rows: readonly (readonly string[])[]): string[] {
@@ -477,13 +555,15 @@ export function formatFunnel(report: FunnelReport): string {
     "",
     `By sign-up cohort: how far each week's sign-ups got by ${report.asOf.slice(0, 10)}`,
     ...table(
-      ["cohort", "sign-ups", "deployed", "shared", "viewer visit", "day-7 active", "pending", "sign-up→URL p50/p90", "deploy→URL p50/p90"],
+      ["cohort", "sign-ups", "deployed", "shared", "viewer visit", "deploy→share", "share→view", "day-7 active", "pending", "sign-up→URL p50/p90", "deploy→URL p50/p90"],
       report.cohorts.map((c) => [
         c.week,
         String(c.signups),
         withPct(c.deployed, c.signups),
         withPct(c.shared, c.signups),
         withPct(c.viewerVisited, c.signups),
+        conversionCell(c.conversions.deployToShare),
+        conversionCell(c.conversions.shareToView),
         day7Cell(c),
         String(c.day7Pending),
         p50p90(c.sharedUrl.fromSignup),

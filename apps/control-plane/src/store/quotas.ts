@@ -16,9 +16,21 @@ import {
 } from "../plans.ts";
 import type { AuditLog } from "./audit.ts";
 
-const DAY_MS = 24 * 60 * 60_000;
+const MINUTE_MS = 60_000;
+const DAY_MS = 24 * 60 * MINUTE_MS;
 /** A single build never counts for more than this (a row whose end was never recorded). */
-const MAX_BUILD_MS = 60 * 60_000;
+const MAX_BUILD_MS = 60 * MINUTE_MS;
+/**
+ * What a server build reserves when it is admitted, and counts at least until it ends: concurrent admissions see each
+ * other's reservations, so together they stay within the month's minutes unless a build runs longer than this.
+ */
+export const BUILD_RESERVATION_MINUTES = 10;
+const BUILD_RESERVATION_MS = BUILD_RESERVATION_MINUTES * MINUTE_MS;
+/** A server release whose build row doesn't exist yet (being started) holds its reservation this long at most. */
+const PENDING_BUILD_MS = 15 * MINUTE_MS;
+
+/** Where people ask for a higher limit: a public GitHub issue form (no email needed) until billing (issue #7). */
+export const DEFAULT_UPGRADE_URL = "https://github.com/Siemko/easier/issues/new?template=limit-increase.yml";
 
 export interface QuotaAccount {
   readonly userId: string;
@@ -49,9 +61,34 @@ export interface UsageReport {
   readonly upgrade_url?: string;
 }
 
-/** Where people raise their limits (billing, issue #7), when configured: `EASIER_UPGRADE_URL`. */
+/**
+ * Who is refused: the account itself (`self`), or someone acting on another account's app (an editor deploying, a
+ * teammate sharing): then the message speaks of "this app's owner".
+ */
+export interface Requester {
+  readonly self: boolean;
+}
+
+const SELF: Requester = { self: true };
+
+/**
+ * Where people raise their limits: `EASIER_UPGRADE_URL` (the control-plane stack's `UpgradeUrl`), by default the
+ * "Request a higher limit" issue form; set to an empty string for none.
+ */
 export function upgradeUrl(): string | undefined {
-  return process.env["EASIER_UPGRADE_URL"]?.trim() || undefined;
+  const configured = process.env["EASIER_UPGRADE_URL"];
+  if (configured === undefined) return DEFAULT_UPGRADE_URL;
+  return configured.trim() || undefined;
+}
+
+/** "in less than a minute", "in about 40 minutes", "in about 5 hours", "in 3 days". */
+export function humanizeIn(ms: number): string {
+  const minutes = Math.ceil(ms / MINUTE_MS);
+  if (minutes <= 1) return "in less than a minute";
+  if (minutes < 90) return `in about ${minutes} minutes`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 48) return `in about ${hours} hours`;
+  return `in ${Math.round(hours / 24)} days`;
 }
 
 /**
@@ -67,7 +104,7 @@ export function quotaExceeded(input: {
   readonly extra?: Record<string, unknown>;
 }): DomainError {
   const url = upgradeUrl();
-  const how = url ? ` To raise the limit, upgrade your plan: ${url}` : " To raise the limit, ask the Easier team.";
+  const how = url ? ` To raise the limit, request a higher one: ${url}` : " To raise the limit, ask the Easier team.";
   return new DomainError("quota_exceeded", LIMIT_INFO[input.limit].status, `${input.message}${how}`, {
     limit: input.limit,
     used: input.used,
@@ -82,14 +119,14 @@ export function isQuotaExceeded(err: unknown): err is DomainError {
   return err instanceof DomainError && err.code === "quota_exceeded";
 }
 
-/** The owner's awake apps with persistent storage are at their plan's cap (container wake, deploy, always on). */
-export function awakeContainersExceeded(used: number, max: number, plan: PlanId): DomainError {
+/** The owner's database apps awake at once are at their plan's cap (container wake, deploy, always on). */
+export function awakeContainersExceeded(used: number, max: number, plan: PlanId, who: Requester = SELF): DomainError {
   return quotaExceeded({
     limit: "awake_containers",
     used,
     max,
     plan,
-    message: `You already have ${used} of ${max} awake apps with persistent storage on the ${PLANS[plan].name} plan; let one sleep or stop it first.`,
+    message: `${who.self ? "You already have" : "This app's owner already has"} ${used} of ${max} database apps awake on the ${PLANS[plan].name} plan; let one sleep or pause it first.`,
     extra: { scope: "owner" },
   });
 }
@@ -108,10 +145,13 @@ function plural(n: number, one: string, many = `${one}s`): string {
   return `${n} ${n === 1 ? one : many}`;
 }
 
+/** Excludes PR previews (they have their own allowance). */
+const NOT_PREVIEW = "id NOT IN (SELECT preview_app_id FROM pr_previews)";
+
 /**
- * Per-account usage against the account's plan limits, and the checks that enforce them. Checks that must not let two
- * concurrent requests both pass at the boundary run inside the caller's transaction after `lock` (a row lock on the
- * account's user row on Postgres; SQLite transactions are serialized), and count what that transaction will add.
+ * Per-account usage against the account's plan limits, and the checks that enforce them. A check that must not let two
+ * concurrent requests both pass runs inside the transaction that commits what it allows, after `lock` (a row lock on
+ * the account's user row on Postgres; SQLite transactions are serialized), and reads the current state after locking.
  */
 export class Quotas {
   constructor(
@@ -154,19 +194,39 @@ export class Quotas {
     await tx.run("UPDATE users SET quota_seq = quota_seq + 1 WHERE id = ?", userId);
   }
 
+  /** `lock`, for callers that know the owner by email (apps record both). */
+  async lockByEmail(tx: DbQueries, email: string): Promise<void> {
+    await tx.run("UPDATE users SET quota_seq = quota_seq + 1 WHERE email = ?", email.trim().toLowerCase());
+  }
+
   // ---------------------------------------------------------------------------------------------------------------
   // Usage
 
+  /** The owner's apps that aren't deleted (paused ones too), PR previews excepted. */
   async activeApps(q: DbQueries, userId: string): Promise<number> {
     const row = await q.get<{ n: number | string }>(
-      "SELECT COUNT(*) AS n FROM apps WHERE owner_user_id = ? AND state != 'deleted'",
+      `SELECT COUNT(*) AS n FROM apps WHERE owner_user_id = ? AND state != 'deleted' AND ${NOT_PREVIEW}`,
+      userId,
+    );
+    return Number(row?.n ?? 0);
+  }
+
+  /** The owner's PR preview apps that aren't deleted (a closed PR's preview is deleted). */
+  async openPreviews(q: DbQueries, userId: string): Promise<number> {
+    const row = await q.get<{ n: number | string }>(
+      `SELECT COUNT(*) AS n FROM apps WHERE owner_user_id = ? AND state != 'deleted'
+         AND id IN (SELECT preview_app_id FROM pr_previews)`,
       userId,
     );
     return Number(row?.n ?? 0);
   }
 
   /** Releases created for the account's apps in the last 24 hours (every channel), and the oldest one's time. */
-  async recentDeploys(q: DbQueries, userId: string, now: number): Promise<{ readonly count: number; readonly oldest: number | null }> {
+  async recentDeploys(
+    q: DbQueries,
+    userId: string,
+    now: number,
+  ): Promise<{ readonly count: number; readonly oldest: number | null }> {
     const row = await q.get<{ n: number | string; oldest: string | null }>(
       `SELECT COUNT(*) AS n, MIN(r.created_at) AS oldest FROM releases r JOIN apps a ON a.id = r.app_id
        WHERE a.owner_user_id = ? AND r.created_at >= ?`,
@@ -178,57 +238,83 @@ export class Quotas {
   }
 
   /**
-   * Build minutes of the account's server releases this calendar month (UTC), rounded up: from the build's creation
-   * until its image was ready (`built_at`), else until it ended; a build still running counts until now.
+   * Build minutes of the account's server releases in the calendar month (UTC) of `now`, rounded up. Each build counts
+   * the part of [its creation, the moment its image was ready (else its end)] that falls in the month, so a build
+   * running over midnight on the 1st is split between both months. A build in progress, and a server release whose
+   * build is being started, count at least `BUILD_RESERVATION_MINUTES` (their reservation) until they end.
    */
   async buildMinutes(q: DbQueries, userId: string, now: number): Promise<number> {
+    const from = startOfMonth(now);
+    const to = startOfNextMonth(now);
     const rows = await q.all<{
-      status: string;
-      created_at: string;
+      release_at: string;
+      status: string | null;
+      created_at: string | null;
       built_at: string | null;
       finished_at: string | null;
-      updated_at: string;
+      updated_at: string | null;
     }>(
-      `SELECT b.status, b.created_at, b.built_at, b.finished_at, b.updated_at
-       FROM release_builds b JOIN apps a ON a.id = b.app_id
-       WHERE a.owner_user_id = ? AND b.created_at >= ?`,
+      `SELECT r.created_at AS release_at, b.status, b.created_at, b.built_at, b.finished_at, b.updated_at
+       FROM releases r JOIN apps a ON a.id = r.app_id LEFT JOIN release_builds b ON b.release_id = r.id
+       WHERE a.owner_user_id = ? AND r.runtime_tier IN ('serverless', 'container') AND r.created_at >= ?`,
       userId,
-      new Date(startOfMonth(now)).toISOString(),
+      new Date(from - MAX_BUILD_MS - PENDING_BUILD_MS).toISOString(),
     );
     let ms = 0;
-    for (const b of rows) {
-      const start = Date.parse(b.created_at);
-      const running = b.status === "queued" || b.status === "building";
-      const endIso = b.built_at || (running ? null : b.finished_at || b.updated_at);
-      const end = endIso ? Date.parse(endIso) : now;
-      if (Number.isFinite(start) && Number.isFinite(end) && end > start) ms += Math.min(end - start, MAX_BUILD_MS);
+    for (const r of rows) {
+      let start: number;
+      let end: number;
+      if (!r.status || !r.created_at) {
+        // Admitted, its build not created yet (or never: a control plane without a build runtime).
+        start = Date.parse(r.release_at);
+        if (!(now - start < PENDING_BUILD_MS)) continue;
+        end = start + BUILD_RESERVATION_MS;
+      } else {
+        start = Date.parse(r.created_at);
+        const running = r.status === "queued" || r.status === "building";
+        const endIso = r.built_at || (running ? null : r.finished_at || r.updated_at);
+        end = endIso ? Date.parse(endIso) : Math.max(now, start + BUILD_RESERVATION_MS);
+      }
+      if (!Number.isFinite(start) || !Number.isFinite(end)) continue;
+      end = Math.min(end, start + MAX_BUILD_MS);
+      ms += Math.max(0, Math.min(end, to) - Math.max(start, from));
     }
-    return Math.ceil(ms / 60_000);
+    return Math.ceil(ms / MINUTE_MS);
   }
 
-  /** Bytes of every release of the account's apps that aren't deleted (rollback targets are kept). */
+  /**
+   * Bytes of the account's releases whose artifacts are kept: every app's last 10 releases (release-pruning.ts); a
+   * deleted app's releases count until the pruner removed them. Releases of unknown size (from before sizes were
+   * recorded and not backfilled, `bytes` -1) count 0.
+   */
   async storageBytes(q: DbQueries, userId: string): Promise<number> {
     const row = await q.get<{ n: number | string | null }>(
-      `SELECT COALESCE(SUM(r.bytes), 0) AS n FROM releases r JOIN apps a ON a.id = r.app_id
-       WHERE a.owner_user_id = ? AND a.state != 'deleted'`,
+      `SELECT COALESCE(SUM(CASE WHEN r.bytes > 0 THEN r.bytes ELSE 0 END), 0) AS n
+       FROM releases r JOIN apps a ON a.id = r.app_id
+       WHERE a.owner_user_id = ? AND r.artifacts_removed_at = 0`,
       userId,
     );
     return Number(row?.n ?? 0);
   }
 
-  /** Public apps (not deleted); a PR preview mirrors its parent's visibility and doesn't count. */
+  /**
+   * Public apps (not deleted). A PR preview that mirrors a public parent doesn't count (the parent does); one made
+   * public on its own does.
+   */
   async publicApps(q: DbQueries, userId: string, exceptAppId = ""): Promise<number> {
     const row = await q.get<{ n: number | string }>(
       `SELECT COUNT(*) AS n FROM apps
        WHERE owner_user_id = ? AND state != 'deleted' AND visibility = 'public' AND id != ?
-         AND id NOT IN (SELECT preview_app_id FROM pr_previews)`,
+         AND NOT EXISTS (
+           SELECT 1 FROM pr_previews p JOIN apps parent ON parent.id = p.parent_app_id
+           WHERE p.preview_app_id = apps.id AND parent.visibility = 'public' AND parent.state != 'deleted')`,
       userId,
       exceptAppId,
     );
     return Number(row?.n ?? 0);
   }
 
-  /** Apps with persistent storage holding a capacity slot (awake, starting, or kept awake). */
+  /** Apps with persistent storage holding a capacity slot, in every environment (awake, starting, or kept awake). */
   async awakeContainers(q: DbQueries, ownerEmail: string): Promise<number> {
     const row = await q.get<{ n: number | string }>(
       `SELECT COUNT(*) AS n FROM container_services c JOIN apps a ON a.id = c.app_id
@@ -250,16 +336,20 @@ export class Quotas {
       storage_bytes: await this.storageBytes(this.db, userId),
       public_apps: await this.publicApps(this.db, userId),
       awake_containers: account.email ? await this.awakeContainers(this.db, account.email) : 0,
+      previews: await this.openPreviews(this.db, userId),
     };
     const resets: Partial<Record<QuotaLimit, string>> = {
       ...(deploys.oldest !== null ? { deploys_per_day: new Date(deploys.oldest + DAY_MS).toISOString() } : {}),
       build_minutes_per_month: new Date(startOfNextMonth(now)).toISOString(),
     };
     const notes: Partial<Record<QuotaLimit, string>> = {
-      storage_bytes: "Files of your apps' releases (kept for rollback). Data in apps' SQLite databases isn't counted yet.",
-      build_minutes_per_month: "Builds of server apps. Static deploys don't use build minutes.",
-      public_apps: "Apps anyone with the link can open. Pull request previews don't count.",
-      awake_containers: "Apps with persistent storage that are running now; sleeping apps don't count.",
+      active_apps: "Pull request previews don't count here; they have their own limit.",
+      storage_bytes:
+        "Files of your apps' releases. Each app keeps its last 10 releases; older ones are removed. Data in apps' databases isn't counted.",
+      build_minutes_per_month: `Builds of server apps. A build in progress counts at least ${BUILD_RESERVATION_MINUTES} minutes until it ends. Static deploys don't use build minutes.`,
+      public_apps: "Apps anyone with the link can open. A pull request preview of a public app doesn't count.",
+      awake_containers: "Apps with a database (persistent storage) that are running now; sleeping apps don't count.",
+      previews: "Preview apps of open pull requests; a preview is deleted when its pull request closes.",
     };
     const url = upgradeUrl();
     return {
@@ -282,9 +372,22 @@ export class Quotas {
   // ---------------------------------------------------------------------------------------------------------------
   // Checks (throw `quota_exceeded`). Inside a transaction after `lock` they are exact; elsewhere, an early refusal.
 
-  /** Before creating (or restoring) an app of the account. */
-  async assertCanAddApp(q: DbQueries, userId: string): Promise<void> {
+  /** Before creating (or restoring) an app of the account: a PR preview counts against `previews`, others `active_apps`. */
+  async assertCanAddApp(q: DbQueries, userId: string, options: { readonly preview?: boolean } = {}): Promise<void> {
     const account = await this.account(userId, q);
+    const planName = PLANS[account.plan].name;
+    if (options.preview) {
+      const used = await this.openPreviews(q, userId);
+      const max = account.limits.previews;
+      if (used < max) return;
+      throw quotaExceeded({
+        limit: "previews",
+        used,
+        max,
+        plan: account.plan,
+        message: `This app's owner has ${used} of ${plural(max, "open pull request preview")} on the ${planName} plan. Close or merge a pull request (its preview goes with it) first.`,
+      });
+    }
     const used = await this.activeApps(q, userId);
     const max = account.limits.active_apps;
     if (used < max) return;
@@ -293,15 +396,19 @@ export class Quotas {
       used,
       max,
       plan: account.plan,
-      message: `You have ${used} of ${plural(max, "active app")} on the ${PLANS[account.plan].name} plan. Delete an app you no longer need first.`,
+      message: `You have ${used} of ${plural(max, "active app")} on the ${planName} plan. Delete an app you no longer need first.`,
     });
   }
 
-  /** Before a release of `bytes` bytes is created for an app of the account (`needsBuild`: a server release). */
+  /**
+   * Before a release of `bytes` bytes is created for an app of the account (`needsBuild`: a server release, which
+   * reserves `BUILD_RESERVATION_MINUTES` of the month's build minutes).
+   */
   async assertCanDeploy(
     q: DbQueries,
     userId: string,
     release: { readonly bytes: number; readonly needsBuild: boolean },
+    who: Requester = SELF,
   ): Promise<void> {
     const now = this.clock();
     const account = await this.account(userId, q);
@@ -315,7 +422,7 @@ export class Quotas {
         used: deploys.count,
         max: maxDeploys,
         plan: account.plan,
-        message: `You deployed ${plural(deploys.count, "time")} in the last 24 hours, the most the ${planName} plan allows. You can deploy again after ${new Date(retryAt).toISOString()}.`,
+        message: `${who.self ? "You" : "This app's owner"} deployed ${plural(deploys.count, "time")} in the last 24 hours, the most the ${planName} plan allows. ${who.self ? "You can deploy" : "Deploys can resume"} again ${humanizeIn(retryAt - now)}.`,
         extra: { retry_after_s: Math.max(1, Math.ceil((retryAt - now) / 1000)), resets_at: new Date(retryAt).toISOString() },
       });
     }
@@ -327,31 +434,42 @@ export class Quotas {
         used: stored,
         max: maxBytes,
         plan: account.plan,
-        message: `This release (${formatQuantity("storage_bytes", release.bytes)}) would take your apps' storage to ${formatQuantity("storage_bytes", stored + release.bytes)}, over the ${formatQuantity("storage_bytes", maxBytes)} of the ${planName} plan. Delete apps you no longer need first.`,
+        message: `This release (${formatQuantity("storage_bytes", release.bytes)}) would take ${who.self ? "your" : "this app's owner's"} storage to ${formatQuantity("storage_bytes", stored + release.bytes)}, over the ${formatQuantity("storage_bytes", maxBytes)} of the ${planName} plan. Each app keeps its last 10 releases; delete apps you no longer need to free space.`,
         extra: { requested: release.bytes },
       });
     }
     if (release.needsBuild) {
       const minutes = await this.buildMinutes(q, userId, now);
       const maxMinutes = account.limits.build_minutes_per_month;
-      if (minutes >= maxMinutes) {
-        const resetsAt = new Date(startOfNextMonth(now)).toISOString();
+      if (minutes + BUILD_RESERVATION_MINUTES > maxMinutes) {
+        const resetsAt = startOfNextMonth(now);
         throw quotaExceeded({
           limit: "build_minutes_per_month",
           used: minutes,
           max: maxMinutes,
           plan: account.plan,
-          message: `Your server app builds used ${minutes} of ${maxMinutes} build minutes this month on the ${planName} plan. Static deploys still work; build minutes reset on ${resetsAt.slice(0, 10)}.`,
-          extra: { resets_at: resetsAt },
+          message: `${who.self ? "Your" : "This app's owner's"} server app builds used ${minutes} of ${maxMinutes} build minutes this month on the ${planName} plan, and a build needs ${BUILD_RESERVATION_MINUTES} free. Static deploys still work; build minutes reset ${humanizeIn(resetsAt - now)} (${new Date(resetsAt).toISOString().slice(0, 10)}).`,
+          extra: { resets_at: new Date(resetsAt).toISOString(), reservation: BUILD_RESERVATION_MINUTES },
         });
       }
     }
   }
 
-  /** Before `app` becomes public (not for a PR preview, which mirrors its parent). */
-  async assertCanMakePublic(q: DbQueries, app: { readonly id: string; readonly owner_user_id: string }): Promise<void> {
-    const preview = await q.get("SELECT 1 AS x FROM pr_previews WHERE preview_app_id = ?", app.id);
-    if (preview) return;
+  /**
+   * Before `app` becomes public. Read `app` after `lock`: a PR preview whose parent is public mirrors it and passes;
+   * any other app counts against `public_apps`.
+   */
+  async assertCanMakePublic(
+    q: DbQueries,
+    app: { readonly id: string; readonly owner_user_id: string },
+    who: Requester = SELF,
+  ): Promise<void> {
+    const mirrorsPublicParent = await q.get(
+      `SELECT 1 AS x FROM pr_previews p JOIN apps parent ON parent.id = p.parent_app_id
+       WHERE p.preview_app_id = ? AND parent.visibility = 'public' AND parent.state != 'deleted'`,
+      app.id,
+    );
+    if (mirrorsPublicParent) return;
     const account = await this.account(app.owner_user_id, q);
     const used = await this.publicApps(q, app.owner_user_id, app.id);
     const max = account.limits.public_apps;
@@ -361,11 +479,11 @@ export class Quotas {
       used,
       max,
       plan: account.plan,
-      message: `You have ${used} of ${plural(max, "public app")} on the ${PLANS[account.plan].name} plan. Make one of them private (or share it with your organization or specific people) first.`,
+      message: `${who.self ? "You have" : "This app's owner has"} ${used} of ${plural(max, "public app")} on the ${PLANS[account.plan].name} plan. Make one of them private (or share it with the organization or specific people) first.`,
     });
   }
 
-  /** The cap on the owner's awake apps with persistent storage (their plan's; an unknown owner: the default plan's). */
+  /** The cap on the owner's database apps awake at once (their plan's; an unknown owner: the default plan's). */
   async awakeContainerLimit(q: DbQueries, ownerEmail: string): Promise<{ readonly plan: PlanId; readonly max: number }> {
     const account = await this.accountByEmail(ownerEmail, q);
     const plan = account?.plan ?? DEFAULT_PLAN;

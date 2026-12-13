@@ -63,10 +63,10 @@ export const EASIER_MCP_TOOLS: readonly McpToolSpec[] = [
     name: "get_usage",
     description:
       "Return the account's plan and, for each limit (active apps, deploys in the last 24 hours, build minutes this " +
-      "month, storage, public apps, awake apps with persistent storage), how much is used and the maximum. A tool " +
-      "refused for a limit answers error 'quota_exceeded' with limit, used, max, plan and a message to relay to the " +
-      "user (and upgrade_url when there is one); don't retry until something was freed (or, for deploys_per_day, " +
-      "until retry_after_s passed).",
+      "month, storage, public apps, database apps awake at once, open pull request previews), how much is used and the " +
+      "maximum. A tool refused for a limit answers error 'quota_exceeded' with limit, used, max, plan and a message to " +
+      "relay to the user (with upgrade_url, where they can ask for a higher limit); don't retry until something was " +
+      "freed (or, for deploys_per_day, until retry_after_s passed).",
   },
 ] as const;
 

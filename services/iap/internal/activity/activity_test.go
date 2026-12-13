@@ -261,3 +261,69 @@ func TestTaskARNFromTheMetadataEndpoint(t *testing.T) {
 		t.Fatalf("outside ECS: arn=%q err=%v", arn, err)
 	}
 }
+
+func TestVisitsAreCountedPerPeriodWithTheFirstAndRequeuedWhenUndelivered(t *testing.T) {
+	tr, c := newTestTracker()
+	tr.Visit("app_a", Anonymous)
+	c.t = c.t.Add(10 * time.Second)
+	tr.Visit("app_a", Viewer)
+	tr.Visit("app_b", Viewer)
+	c.t = c.t.Add(20 * time.Second)
+	got := tr.SnapshotVisits()
+	if a := got["app_a"]; a.Viewer != 1 || a.Anonymous != 1 || a.FirstMsSince != 30_000 {
+		t.Fatalf("app_a: %+v", a)
+	}
+	if b := got["app_b"]; b.Viewer != 1 || b.Anonymous != 0 || b.FirstMsSince != 20_000 {
+		t.Fatalf("app_b: %+v", b)
+	}
+	// A new period: nothing until the next visit; an undelivered snapshot goes back, keeping its first visit.
+	if again := tr.SnapshotVisits(); len(again) != 0 {
+		t.Fatalf("visits counted twice: %+v", again)
+	}
+	c.t = c.t.Add(5 * time.Second)
+	tr.Visit("app_a", Viewer)
+	tr.RequeueVisits(got)
+	merged := tr.SnapshotVisits()["app_a"]
+	if merged.Viewer != 2 || merged.Anonymous != 1 || merged.FirstMsSince != 35_000 {
+		t.Fatalf("requeued: %+v", merged)
+	}
+	// Visits aren't requests: they don't list an app for sleep decisions.
+	if apps := tr.Snapshot(); len(apps) != 0 {
+		t.Fatalf("visits listed apps: %+v", apps)
+	}
+}
+
+func TestReportsCarryVisitsAndAnUndeliveredReportKeepsThem(t *testing.T) {
+	var got []map[string]any
+	status := http.StatusConflict
+	cp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		got = append(got, body)
+		w.WriteHeader(status)
+	}))
+	defer cp.Close()
+	tr := NewTracker()
+	tr.Visit("app_a", Viewer)
+	r := &Reporter{ControlPlaneURL: cp.URL, EnvID: "e", TaskARN: "arn", Tracker: tr}
+	if err := r.Send(context.Background(), false); err == nil {
+		t.Fatal("a 409 must be an error")
+	}
+	status = http.StatusNoContent
+	if err := r.Send(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Send(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []float64{1, 1} {
+		visits, _ := got[i]["visits"].(map[string]any)
+		a, _ := visits["app_a"].(map[string]any)
+		if a["viewer"] != want {
+			t.Fatalf("report %d: %+v", i, got[i])
+		}
+	}
+	if _, ok := got[2]["visits"]; ok {
+		t.Fatalf("delivered visits sent again: %+v", got[2])
+	}
+}

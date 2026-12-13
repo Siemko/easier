@@ -89,6 +89,12 @@ Parameters:
       Comma-separated emails of the deployment's operators: they may read GET /v1/ops/funnel and get the weekly
       activation-funnel email (SES), and are left out of the funnel. Empty: no operators, and no weekly email
       (docs/operations/funnel.md).
+  UpgradeUrl:
+    Type: String
+    Default: "https://github.com/Siemko/easier/issues/new?template=limit-increase.yml"
+    Description: >-
+      Where a refusal for a plan limit tells people to raise it (EASIER_UPGRADE_URL; docs/operations/quotas.md): the
+      public "Request a higher limit" issue form until billing exists. Empty: none (the message says to ask the team).
   RuntimeShimVersion:
     Type: String
     Default: ""
@@ -410,6 +416,8 @@ Resources:
                   - s3:PutObject
                   - s3:GetObject
                   - s3:ListBucket
+                  # Release pruning removes old releases' files (release-pruning.ts).
+                  - s3:DeleteObject
                 Resource:
                   - !Sub "arn:aws:s3:::easier-${EnvId}-${AWS::AccountId}-data"
                   - !Sub "arn:aws:s3:::easier-${EnvId}-${AWS::AccountId}-data/*"
@@ -486,6 +494,8 @@ Resources:
               Value: "ses"
             - Name: EASIER_FROM_EMAIL
               Value: "Easier <auth@easier.sh>"
+            - Name: EASIER_UPGRADE_URL
+              Value: !Ref UpgradeUrl
             # Operators (docs/operations/funnel.md): the ops report and the weekly funnel email; unset when empty.
             - !If
               - HasOperatorEmails

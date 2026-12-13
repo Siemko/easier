@@ -669,6 +669,27 @@ describe("ContainerRuntime", () => {
     expect((await h.app(apps[0])).state).toBe("quarantined");
   });
 
+  test("a deploy refused for a quota or for capacity leaves neither a reserved slot nor a release behind", async () => {
+    const h = await harness();
+    const alice = (await h.store.users.getByEmail("alice@acme.com"))!;
+    // Two container deploys at once with one deploy left today: one is admitted, the other refused before it reserves.
+    await h.store.quotas.setOverrides(alice.id, { deploys_per_day: 1 }, "ops@easier.test", "test");
+    const second = await h.createApp(h.api, "second");
+    const results = await Promise.all([h.deploy(undefined, h.appId), h.deploy(undefined, second)]);
+    expect(results.map((r) => r.res.status).sort()).toEqual([202, 429]);
+    const refusedId = results[0]!.res.status === 429 ? h.appId : second;
+    expect((await h.store.containerServices.get(refusedId))?.capacity_reserved ?? 0).toBe(0);
+    expect(await h.store.releases.list(refusedId)).toHaveLength(0);
+
+    // Refused for capacity (awake apps at the plan's cap): the release it created goes again.
+    await h.store.quotas.setOverrides(alice.id, { awake_containers: 1 }, "ops@easier.test", "test");
+    const third = await h.createApp(h.api, "third");
+    const full = await h.deploy(undefined, third);
+    expect(full.res.status).toBe(402);
+    expect(full.body).toMatchObject({ limit: "awake_containers" });
+    expect(await h.store.releases.list(third)).toHaveLength(0);
+  });
+
   test("the environment cap applies across owners", async () => {
     const h = await harness({ perEnvironment: 1 });
     await h.deployLive();

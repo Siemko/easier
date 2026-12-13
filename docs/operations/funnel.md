@@ -1,19 +1,22 @@
 # Activation funnel
 
 Do people get from signing up to a shared app that someone else opens? The activation funnel answers from what the
-control plane already records: users, releases and the audit log. There is no third-party tracking, and the report is
-aggregate (counts, percentages, durations). Emails appear only in the operator-only drill-down.
+control plane already records (users, releases, the audit log) and the IAPs' activity reports. There is no
+third-party tracking, and the report is aggregate (counts, percentages, durations). Emails appear only in the
+operator-only drill-down.
 
 Where to read it:
 
+- **The dashboard's Activation funnel page** (`/ops/funnel`, under "Operators" in the navigation, shown to operators
+  only): the week-by-week, cohort and channel tables for the last 4 to 26 weeks.
 - **`GET /v1/ops/funnel?weeks=8`**: operators only (see [Operators](#operators)). JSON by default;
   `&format=text` returns the table the script prints; `&drilldown=1` adds each cohort user's milestones, with emails.
 - **`scripts/ops/funnel.ts`**: the same report, run as a one-off task (see [The script](#the-script)).
 - **The weekly email**: last week against the week before, sent to the operators on Monday morning (see
   [Weekly email](#weekly-email)).
 
-The code is in `apps/control-plane/src/funnel.ts` (definitions and report), `funnel-email.ts` (the weekly email) and
-`routes/ops.ts`.
+The code is in `apps/control-plane/src/funnel.ts` (definitions and report), `funnel-email.ts` (the weekly email),
+`routes/ops.ts` and `apps/web/src/dashboard/OpsFunnelPage.tsx`.
 
 ## Definitions
 
@@ -31,16 +34,26 @@ Each user's milestones (all times are the first one, by "as of"):
 | **Sign-up** | The user's first sign-in: when their account was created. A magic link, including one to sign in to someone else's app, creates the account. | `users.created_at` |
 | **First deploy** | The first time a release of an app they own went live (whoever deployed it). | `releases.activated_at`, by `apps.owner_user_id` |
 | **First share** | The first sharing change on an app they own that widens access: visibility set to `org` or `public`, or a grant to someone other than the owner (including an approved access request or agent widening). Setting `restricted` or removing a grant doesn't count. | `app.share.updated` audit events |
-| **First shared URL** | The first moment one of their apps was both live and shared: for each app, the later of its first deploy and its first share; the earliest over their apps. | the two above |
-| **First viewer visit** | The first sign-in at the IAP to one of their apps by someone other than the owner (operators' visits don't count). | `app.viewer.first_visit` audit events |
-| **Active on day 7** | Any activity of their own in **[sign-up + 7 days, sign-up + 14 days)** (exact milliseconds: day 7's first millisecond counts, day 14's doesn't). Activity: an authenticated request to the API (dashboard, CLI or agent), a sign-in to an app at its IAP, a deploy started (a release created) or any audited action they took. | `users.active_d7_at`, `releases.created_at`, audit events by the user |
+| **First shared URL** | The first moment one of their apps was live and shared *at the same time* (see below); the earliest over their apps. | releases, `app.share.updated`, `app.state.changed`, `app.deleted` |
+| **First viewer visit** | The first visit to one of their apps by someone else: a request by a signed-in user other than the owner (with a new or an existing IAP session), or a page load by a visitor who isn't signed in (a public app). | `app_first_visits` (from the IAPs' activity reports) |
+| **Active on day 7** | Any activity of their own in **[sign-up + 7 days, sign-up + 14 days)** (exact milliseconds: day 7's first millisecond counts, day 14's doesn't). Activity: an authenticated request to the API (dashboard, CLI or agent), a sign-in to an app at its IAP, a deploy they started (a release created, not by GitHub) or any audited action they took. Not theirs: GitHub's deploys (`git`), and activations a runtime records later on the deployer's behalf (`app.deployed`, `app.rolled_back`; the deploy's start counts instead). | `users.active_d7_at`, `releases.created_at`, audit events by the user |
+
+**Live and shared.** Each app's history is replayed in time order. It is *live* from its first release's activation
+on, except while its state is anything but `active` (quarantined, suspended: `app.state.changed`) or it is deleted
+(`app.deleted`; a later `app.state.changed` to `active` brings it back). It is *shared* while its visibility is `org`
+or `public` or someone other than the owner has a grant: `app.share.updated` events set the visibility, add a grant
+(`grant`) or remove one (`removed`). An app shared, unshared, then deployed has no shared URL until it is shared again.
 
 **Time to the first shared URL** (target: under 30 s from deploy start), as the median (p50) and p90, nearest-rank
 (the smallest value with at least p% of the values at or below it):
 
 - **sign-up → URL**: first shared URL minus sign-up.
-- **deploy start → URL**: first shared URL minus the start of that app's first live deploy (when its release was
-  created). Sharing before deploying gives the deploy's own duration; sharing later gives the time until the share.
+- **deploy start → URL**: first shared URL minus the start of the deploy the app was serving at that moment (when its
+  release was created). Sharing before deploying gives the deploy's own duration; sharing later gives the time until
+  the share.
+
+**Step conversions** (cohort view): *deploy → share*, of the cohort's users who deployed, how many shared; *share →
+view*, of those who shared, how many got a viewer visit.
 
 **Channel**: how the user's first deploy came in, by the credential of the request that created its release:
 
@@ -58,9 +71,9 @@ Each user's milestones (all times are the first one, by "as of"):
 - **Week by week**: each user's milestone counted in the week it happened. Sign-ups, first deploys, first shares, first
   viewer visits and first shared URLs (with their durations) that week; "day-7 active" is the users whose day-7 window
   *closed* that week and how many of them were active in it.
-- **By sign-up cohort**: the users who signed up that week, and how many of them reached each milestone by "as of".
-  Day 7 counts only users whose window has closed ("pending": still open). Recent cohorts are still maturing: compare
-  cohorts of the same age.
+- **By sign-up cohort**: the users who signed up that week, how many of them reached each milestone by "as of", and
+  the step conversions. Day 7 counts only users whose window has closed ("pending": still open). Recent cohorts are
+  still maturing: compare cohorts of the same age.
 
 Both have the same rows split by channel in the JSON (`byChannel`); the text shows the channel split over all the
 report's cohorts (`totals`).
@@ -71,15 +84,23 @@ Everything above comes from existing records, except three small additions:
 
 - **`releases.channel`**: `dashboard`, `cli` or `agent` (or empty outside a request), from the request's credential
   (`request-channel.ts`).
-- **`app.viewer.first_visit`**: one audit event per app, at its first IAP sign-in (the code exchange,
-  `POST /v1/auth/exchange`) by a non-owner. It doesn't say who: the actor is `system`. It appears in the app's
-  activity log.
+- **`app_first_visits`**: one row per app (its primary key), at its first visit by someone other than the owner, with
+  its kind (`viewer` or `anonymous`), plus an `app.viewer.first_visit` audit event (actor `system`) in the app's
+  activity log. Never who. The IAP counts visits per app (`visits` in its activity report, every minute, for every
+  kind of app; docs/design/4b-ecs-efs.md §6.4): requests by signed-in users other than the owner (by the route's owner
+  grant and email), and page loads (`GET`/`HEAD` asking for HTML) by visitors who aren't signed in. `/__easier/*`
+  paths don't count. The control plane records an app's first one whatever the sleep mode; two tasks recording it at
+  once insert one row (`ON CONFLICT DO NOTHING`; only the winner writes the event), and an app already recorded costs
+  no query (each task remembers it). An IAP sign-in (the code exchange) is not a visit: the request that follows it
+  is, in the IAP's next report.
 - **`users.active_d7_at`**: one timestamp per user, the first authenticated request or app sign-in inside their day-7
-  window; written at most once, and never outside the window.
+  window; written at most once, and never outside the window (an app sign-in reads the user's row first and writes
+  only inside the window).
 
-Not covered: visitors of a public app who never sign in (the IAP doesn't tell the control plane about anonymous
-visitors), and API reads before these records existed (older day-7 activity comes from deploys and audited actions
-only).
+Not covered: an owner visiting their own public app while signed out counts as an anonymous visit (the IAP can't tell
+them apart), as does an operator signed in to someone's app as a viewer (support); IAPs report only on ECS (not in a
+local `bun run dev`); API reads before these records existed (older day-7 activity comes from deploys and audited
+actions only).
 
 ## Operators
 
@@ -99,12 +120,14 @@ AWS_PROFILE=private AWS_REGION=eu-west-1 bun scripts/deploy/cfn-update.ts --stac
   --set OperatorEmails=you@example.com,colleague@example.com
 ```
 
-An operator signs in to the dashboard as usual (a person's session or CLI token).
+An operator signs in to the dashboard as usual (a person's session or CLI token); `GET /v1/me` says `is_operator:
+true`, and the dashboard shows the Activation funnel page.
 
 ## The script
 
-`scripts/ops/funnel.ts` prints the report. It only reads: no migrations, and the database refuses writes (a `READ
-ONLY` transaction on Postgres; a SQLite file is opened read-only and never created). Run it as a one-off task of the
+`scripts/ops/funnel.ts` prints the report (`--help` for the options). It only reads, except `--send`: no migrations,
+and the database refuses writes (a `READ ONLY` transaction on Postgres; a SQLite file is opened read-only and never
+created). `--send` writes only the week's delivery record. Run it as a one-off task of the
 control plane's task definition like the other `scripts/ops` tools (it needs `DATABASE_URL` and reads
 `EASIER_OPERATOR_EMAILS` from the task definition; see the `ops` helper in [Data-plane tokens](dataplane-tokens.md)):
 
@@ -113,7 +136,9 @@ ops bun scripts/ops/funnel.ts                         # the last 8 complete week
 ops bun scripts/ops/funnel.ts --weeks 12 --json
 ops bun scripts/ops/funnel.ts --as-of 2026-12-07T08:00:00Z
 ops bun scripts/ops/funnel.ts --drilldown             # each cohort user's milestones, with emails (operators only)
-ops bun scripts/ops/funnel.ts --email-preview         # the weekly email as it would be sent now; nothing is sent
+ops bun scripts/ops/funnel.ts --email-preview         # the weekly email as it would be sent now, and its status
+ops bun scripts/ops/funnel.ts --send                  # send last week's email now (refused if sent or uncertain)
+ops bun scripts/ops/funnel.ts --send --force          # send it anyway: check the operators didn't get it first
 ```
 
 Locally it reads `.easier-dev/control-plane.db` (or `EASIER_DEV_DIR`).
@@ -125,14 +150,26 @@ before: sign-ups, first deploys, first shares, first viewer visits, day-7 active
 (median, p90), and last week's first deploys by channel. Plain text and simple HTML, through the magic-link mailer
 (SES), one email to all operators. It holds no emails or other per-user data.
 
-Every control-plane task runs the timer (a minute after start, then every 15 minutes); the week's row in
-`scheduled_reports` (`kind = 'funnel_weekly'`, `period` = the week's Monday) is claimed by one task for 10 minutes, so
-one task sends it. A failed send is retried an hour later, up to 5 attempts (`last_error` says why). A task that dies
-after sending but before recording it can cause a second email once its claim expires. A week the control plane missed
+Every control-plane task runs the timer (a minute after start, then every 15 minutes). Delivery is **at most once**:
+the week's row in `scheduled_reports` (`kind = 'funnel_weekly'`, `period` = the week's Monday) moves through these
+states (`state`, `claimed_by`):
+
+| State | Meaning | Next |
+| --- | --- | --- |
+| `''` | due | a task claims it: `sending`, *before* the email goes to SES |
+| `sending` | one task is sending it (or stopped while sending) | `sent`, `retry` or `uncertain`; no other task claims it, however long it takes |
+| `sent` | SES accepted it | done |
+| `retry` | SES refused it (a 4xx answer: throttling, a rejected address; nothing went out) | claimable again an hour later, up to 5 attempts |
+| `uncertain` | it may have gone: the send timed out (30 s), the connection dropped, SES answered 5xx, or it went out but recording that failed | never sent again automatically |
+
+The send makes one attempt (no SDK retry, which could deliver twice). An `uncertain` week (or one stuck in `sending`
+because its task died) is logged (`[funnel] WARNING: … may or may not have been sent`) and left to an operator: ask
+the operators whether it arrived, and if not, `scripts/ops/funnel.ts --send --force`. A week the control plane missed
 entirely (down from Monday to the next Monday) is not sent late. It is off while `EASIER_OPERATOR_EMAILS` is empty.
 
-To check: `SELECT * FROM scheduled_reports WHERE kind = 'funnel_weekly' ORDER BY period DESC`; the task logs
-`[funnel] weekly email for the week of … sent`.
+To check: `scripts/ops/funnel.ts --email-preview` prints the week's status, or
+`SELECT period, state, attempts, last_error, sent_at FROM scheduled_reports WHERE kind = 'funnel_weekly' ORDER BY
+period DESC`; the task logs `[funnel] weekly email for the week of …: sent to N operator(s)`.
 
 ## Checking the numbers by hand
 
@@ -156,8 +193,14 @@ SELECT COUNT(*) FROM (
   GROUP BY a.owner_user_id
 ) f WHERE first_deploy >= '2026-11-30T00:00:00.000Z' AND first_deploy < '2026-12-07T00:00:00.000Z';
 
--- First viewer visits in the week: the same with
---   FROM audit_events e … WHERE e.event_type = 'app.viewer.first_visit', MIN(e.created_at)
+-- First viewer visits in the week (app_first_visits.at is epoch milliseconds)
+SELECT COUNT(*) FROM (
+  SELECT a.owner_user_id, MIN(v.at) AS first_visit
+  FROM app_first_visits v JOIN apps a ON a.id = v.app_id JOIN users u ON u.id = a.owner_user_id
+  WHERE u.email NOT IN ('smoke@smoke.invalid', 'op@example.com')
+    AND u.email NOT IN (SELECT email FROM service_accounts)
+  GROUP BY a.owner_user_id
+) f WHERE first_visit >= 1795996800000 AND first_visit < 1796601600000;
 
 -- First shares in the week
 SELECT COUNT(*) FROM (

@@ -35,6 +35,17 @@ export function releaseDbEngine(app: Pick<AppRecord, "db_engine">, files: Deploy
   return usesSqlite ? "sqlite" : app.db_engine;
 }
 
+/** Releases each app keeps (the live one always among them); older ones are pruned (release-pruning.ts). */
+export const KEPT_RELEASES = 10;
+
+export function releasePruned(release: Pick<ReleaseRecord, "seq_num">): DomainError {
+  return new DomainError(
+    "release_pruned",
+    409,
+    `Release #${release.seq_num} was removed: each app keeps its last ${KEPT_RELEASES} releases. Deploy it again instead.`,
+  );
+}
+
 export class Releases {
   constructor(
     private readonly db: DbAdapter,
@@ -45,9 +56,10 @@ export class Releases {
     private readonly quotas?: Quotas,
   ) {}
 
+  /** The app's kept releases (pruned ones are gone: no rollback to them), newest first. */
   async list(appId: string): Promise<readonly ReleaseRecord[]> {
     return this.db.all<ReleaseRecord>(
-      "SELECT * FROM releases WHERE app_id = ? ORDER BY seq_num DESC LIMIT 20",
+      "SELECT * FROM releases WHERE app_id = ? AND pruned_at = 0 ORDER BY seq_num DESC LIMIT 20",
       appId,
     );
   }
@@ -114,7 +126,12 @@ export class Releases {
         // The owner's quotas (deploys per day, storage, build minutes) are checked under their account's lock and commit
         // with the release, so concurrent deploys can't both pass the limit.
         await this.quotas?.lock(tx, app.owner_user_id);
-        await this.quotas?.assertCanDeploy(tx, app.owner_user_id, { bytes, needsBuild: runtimeTier !== "static" });
+        await this.quotas?.assertCanDeploy(
+          tx,
+          app.owner_user_id,
+          { bytes, needsBuild: runtimeTier !== "static" },
+          { self: actor.id === app.owner_user_id },
+        );
         // Atomic per-app counter: the row update serializes concurrent deploys on both SQLite and Postgres.
         const seq = await tx.get<{ release_seq: number | string }>(
           "UPDATE apps SET release_seq = release_seq + 1 WHERE id = ? RETURNING release_seq",
@@ -146,6 +163,68 @@ export class Releases {
       throw err;
     }
     return (await this.get(app.id, releaseId))!;
+  }
+
+  /**
+   * Prunes the app's releases beyond the kept ones (`KEPT_RELEASES`: the live one and the most recent others; releases
+   * a build, the Lambda function or the ECS service still uses are kept too). A deleted app keeps none. Under the app's
+   * row lock, like activation (`markActive`), so a release never goes live while it's pruned. Returns the releases
+   * pruned now, and every pruned release whose artifacts aren't removed yet (these included).
+   */
+  async markPruned(
+    appId: string,
+    now = Date.now(),
+  ): Promise<{ readonly app: AppRecord; readonly pruned: readonly ReleaseRecord[]; readonly pending: readonly ReleaseRecord[] } | null> {
+    return this.db.transaction(async (tx) => {
+      await tx.run("UPDATE apps SET release_seq = release_seq WHERE id = ?", appId);
+      const app = await this.apps.getById(appId, tx);
+      if (!app) return null;
+      const kept = await tx.all<ReleaseRecord>(
+        "SELECT * FROM releases WHERE app_id = ? AND pruned_at = 0 ORDER BY seq_num DESC",
+        appId,
+      );
+      const keep = new Set<string>();
+      if (app.state !== "deleted") {
+        if (app.active_release_id) keep.add(app.active_release_id);
+        for (const r of kept) {
+          if (keep.size >= KEPT_RELEASES) break;
+          keep.add(r.id);
+        }
+        const inUse = await tx.all<{ id: string }>(
+          `SELECT release_id AS id FROM release_builds WHERE app_id = ? AND status IN ('queued', 'building', 'deploying')
+           UNION SELECT target_release_id FROM container_services WHERE app_id = ?
+           UNION SELECT serving_release_id FROM container_services WHERE app_id = ?
+           UNION SELECT next_release_id FROM container_services WHERE app_id = ?
+           UNION SELECT deployed_release_id FROM lambda_functions WHERE app_id = ?`,
+          appId,
+          appId,
+          appId,
+          appId,
+          appId,
+        );
+        for (const r of inUse) keep.add(r.id);
+      }
+      const pruned: ReleaseRecord[] = [];
+      for (const r of kept) {
+        if (keep.has(r.id)) continue;
+        const { changes } = await tx.run("UPDATE releases SET pruned_at = ? WHERE id = ? AND pruned_at = 0", now, r.id);
+        if (changes === 1) pruned.push(r);
+      }
+      const pending = await tx.all<ReleaseRecord>(
+        "SELECT * FROM releases WHERE app_id = ? AND pruned_at > 0 AND artifacts_removed_at = 0 ORDER BY seq_num",
+        appId,
+      );
+      return { app, pruned, pending };
+    });
+  }
+
+  /** A pruned release's artifacts are gone: it no longer counts as storage. */
+  async markArtifactsRemoved(releaseId: string, now = Date.now()): Promise<void> {
+    await this.db.run(
+      "UPDATE releases SET artifacts_removed_at = ? WHERE id = ? AND pruned_at > 0 AND artifacts_removed_at = 0",
+      now,
+      releaseId,
+    );
   }
 
   /** Removes a staged release that was never activated (e.g. its artifact upload failed). */
@@ -183,11 +262,15 @@ export class Releases {
   async markActive(q: DbQueries, app: AppRecord, release: ReleaseRecord): Promise<AppRecord> {
     // Only the active release is backfilled for legacy rows; it already matches the app's values.
     const legacy = release.runtime_tier === null;
-    await q.run(
-      "UPDATE releases SET activated_at = COALESCE(activated_at, ?) WHERE id = ?",
+    // The app's row first (like the pruner, which then reads the active release): a release is never pruned while it
+    // goes live, and a pruned one (its artifacts gone) never goes live.
+    await q.run("UPDATE apps SET release_seq = release_seq WHERE id = ?", app.id);
+    const marked = await q.run(
+      "UPDATE releases SET activated_at = COALESCE(activated_at, ?) WHERE id = ? AND pruned_at = 0",
       new Date().toISOString(),
       release.id,
     );
+    if (marked.changes !== 1) throw releasePruned(release);
     await q.run(
       `UPDATE apps SET active_release_id = ?, runtime_tier = ?, db_engine = ?, manifest_json = ?, env_schema_json = ?,
          state = CASE WHEN state = 'creating' THEN 'active' ELSE state END
@@ -254,10 +337,11 @@ export class Releases {
       if (target && target.activated_at === null) {
         throw new DomainError("release_not_published", 409, "That release was never successfully published");
       }
+      if (target && Number(target.pruned_at ?? 0) > 0) throw releasePruned(target);
     } else {
       const active = app.active_release_id ? await this.get(app.id, app.active_release_id) : null;
       target = await this.db.get<ReleaseRecord>(
-        "SELECT * FROM releases WHERE app_id = ? AND seq_num < ? AND activated_at IS NOT NULL ORDER BY seq_num DESC LIMIT 1",
+        "SELECT * FROM releases WHERE app_id = ? AND seq_num < ? AND activated_at IS NOT NULL AND pruned_at = 0 ORDER BY seq_num DESC LIMIT 1",
         app.id,
         active ? Number(active.seq_num) : Number.MAX_SAFE_INTEGER,
       );

@@ -149,7 +149,7 @@ export class ControlPlaneStore {
     this.appConfig = new AppConfig(db, this.apps, this.audit, documents, this.lambdaFunctions, this.containerServices);
     this.releases = new Releases(db, this.apps, this.appConfig, this.audit, storageDir, this.quotas);
     this.builds = new Builds(db);
-    this.approvals = new Approvals(db, this.apps, this.audit, this.quotas);
+    this.approvals = new Approvals(db, this.apps, this.audit);
     this.connectors = new Connectors(db, { documents, defaultEnvId });
     this.environments = new Environments(db);
     this.integrations = new IntegrationRequests(db);

@@ -10,6 +10,9 @@ import { jsonResponse } from "../http/respond.ts";
 import { LIMITS } from "../limits.ts";
 import type { AppRecord, UserRecord } from "../store/index.ts";
 import { isQuotaExceeded } from "../store/quotas.ts";
+import type { DbQueries } from "../db/adapter.ts";
+import { isDynamicRelease } from "../store/releases.ts";
+import type { DeployFiles } from "../files.ts";
 import {
   prRepoKey,
   type OnPreviewDeleted,
@@ -35,7 +38,10 @@ function previewSlug(prNumber: number, parent: AppRecord): string {
   return `pr-${prNumber}-${parent.slug}`;
 }
 
-export type PreviewDeps = Pick<AppContext, "store" | "sse" | "containerRuntime">;
+export type PreviewDeps = Pick<AppContext, "store" | "sse" | "containerRuntime"> & {
+  /** Removes a deleted preview's releases (release-pruning.ts); absent in tests. */
+  readonly deploys?: Pick<AppContext["deploys"], "pruner">;
+};
 
 function stopTask(deps: PreviewDeps, owner: UserRecord): OnPreviewDeleted {
   return async (tx, appId) => {
@@ -46,6 +52,7 @@ function stopTask(deps: PreviewDeps, owner: UserRecord): OnPreviewDeleted {
 function announceDeleted(deps: PreviewDeps, app: AppRecord): void {
   deps.containerRuntime?.kick();
   deps.sse.broadcast({ type: "route.delete", app_id: app.id, route_version: app.route_version }, app.env_id);
+  deps.deploys?.pruner.pruneLater(app.id);
 }
 
 /**
@@ -71,6 +78,10 @@ export async function recordPrEvent(
  * reuses the PR's preview of `parent` and publishes into it with `publish`, unless the PR closed or a newer event
  * was recorded since. `publish` calls `isCurrent()` right before it publishes (after the slow clone and build). A
  * close that lands during the publish wins: the preview is deleted again afterwards.
+ *
+ * With `release` (the files' size and whether they need a build), the deploy is admitted (the owner's quotas, and
+ * their `previews` allowance) before a preview is created or restored, in the same transaction; a preview this work
+ * added whose publish is then refused for a quota anyway (a concurrent deploy) is deleted again.
  */
 export async function deployPrPreview(
   deps: PreviewDeps,
@@ -78,10 +89,12 @@ export async function deployPrPreview(
   key: PrKey,
   generation: number,
   publish: (app: AppRecord, owner: UserRecord, isCurrent: () => Promise<boolean>) => Promise<void>,
+  release?: { readonly bytes: number; readonly needsBuild: boolean },
 ): Promise<Exclude<PreviewClaim["kind"], "ready"> | "published" | "retired"> {
   const owner = await deps.store.users.getById(parent.owner_user_id);
   if (!owner) return "deleted";
-  const claim = await deps.store.prPreviews.claim(key, owner, previewSlug(key.prNumber, parent), generation);
+  const admit = release && ((tx: DbQueries) => deps.store.quotas.assertCanDeploy(tx, owner.id, release));
+  const claim = await deps.store.prPreviews.claim(key, owner, previewSlug(key.prNumber, parent), generation, admit);
   if (claim.kind !== "ready") return claim.kind;
   let failure: { readonly error: unknown } | null = null;
   try {
@@ -97,7 +110,13 @@ export async function deployPrPreview(
     announceDeleted(deps, retired);
     return "retired";
   }
-  if (failure) throw failure.error;
+  if (failure) {
+    if (isQuotaExceeded(failure.error) && (claim.created || claim.restored)) {
+      const undone = await deps.store.prPreviews.undoClaim(key, owner, claim.app.id, stopTask(deps, owner));
+      if (undone) announceDeleted(deps, undone);
+    }
+    throw failure.error;
+  }
   return "published";
 }
 
@@ -166,20 +185,12 @@ export function registerGithubWebhookRoutes(router: AppRouter, ctx: AppContext):
       if (previewJobs.length === 0) return jsonResponse({ ok: true, event, queued: 0, ...ignoredStale });
     }
 
-    const cloneAndDeploy = async (
-      targetApp: AppRecord,
-      owner: UserRecord,
-      branch?: string,
-      isCurrent?: () => Promise<boolean>,
-    ) => {
+    const cloneFiles = async (branch?: string): Promise<DeployFiles> => {
       const tmpDir = mkdtempSync(join(tmpdir(), "easier-gh-hook-"));
       try {
         const repoDir = join(tmpDir, "repo");
         await cloneRepo(repoUrl, repoDir, branch);
-        const files = collectDirFiles(await buildProjectIfNeeded(repoDir));
-        if (Object.keys(files).length === 0) return;
-        if (isCurrent && !(await isCurrent())) return;
-        await deploys.publish(targetApp, owner, "git", files);
+        return collectDirFiles(await buildProjectIfNeeded(repoDir));
       } finally {
         rmSync(tmpDir, { recursive: true, force: true });
       }
@@ -190,8 +201,22 @@ export function registerGithubWebhookRoutes(router: AppRouter, ctx: AppContext):
       ? previewJobs.map(({ parent, generation }) => ({
           app: parent,
           run: async () => {
-            const result = await deployPrPreview(ctx, parent, keyFor(parent), generation, (app, owner, isCurrent) =>
-              cloneAndDeploy(app, owner, branch, isCurrent),
+            // Cloned first: the preview is only created (or restored) once its deploy is admitted.
+            const files = await cloneFiles(branch);
+            if (Object.keys(files).length === 0) return;
+            const release = {
+              bytes: Object.values(files).reduce((sum, content) => sum + content.byteLength, 0),
+              needsBuild: isDynamicRelease(files),
+            };
+            const result = await deployPrPreview(
+              ctx,
+              parent,
+              keyFor(parent),
+              generation,
+              async (app, owner, isCurrent) => {
+                if (await isCurrent()) await deploys.publish(app, owner, "git", files);
+              },
+              release,
             );
             if (result === "slug_taken") {
               console.warn(`[github-webhook] PR #${prNumber} preview of ${parent.slug}: its slug belongs to another app`);
@@ -202,7 +227,9 @@ export function registerGithubWebhookRoutes(router: AppRouter, ctx: AppContext):
           app: parent,
           run: async () => {
             const owner = await store.users.getById(parent.owner_user_id);
-            if (owner) await cloneAndDeploy(parent, owner);
+            if (!owner) return;
+            const files = await cloneFiles();
+            if (Object.keys(files).length > 0) await deploys.publish(parent, owner, "git", files);
           },
         }));
 

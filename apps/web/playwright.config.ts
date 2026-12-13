@@ -64,6 +64,8 @@ export default defineConfig({
         EASIER_DEV_AUTH: "true",
         EASIER_DEV_MODE: "true",
         EASIER_ALLOW_INPROCESS_BUILD: "true",
+        // The operator of e2e/ops-funnel.e2e.ts.
+        EASIER_OPERATOR_EMAILS: "e2e-operator@acme.com",
       },
     },
     {

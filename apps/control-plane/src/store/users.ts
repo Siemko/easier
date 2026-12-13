@@ -51,6 +51,16 @@ export class Users {
    * Records the user's first activity in their day-7 window (`active_d7_at`), if `now` is in it and none was recorded:
    * the activation funnel's only per-user activity record (one timestamp, written at most once).
    */
+  /** `noteActive` for callers without the user's row: reads it first, so it writes only inside the window, once. */
+  async noteActiveIfInWindow(userId: string, now: number): Promise<void> {
+    const row = await this.db.get<{ created_at: string; active_d7_at: number | string }>(
+      "SELECT created_at, active_d7_at FROM users WHERE id = ?",
+      userId,
+    );
+    if (!row || Number(row.active_d7_at) !== 0 || !inDay7Window(Date.parse(row.created_at), now)) return;
+    await this.noteActive(userId, now);
+  }
+
   async noteActive(userId: string, now: number): Promise<void> {
     await this.db.run(
       "UPDATE users SET active_d7_at = ? WHERE id = ? AND active_d7_at = 0 AND created_at <= ? AND created_at > ?",

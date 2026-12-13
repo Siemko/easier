@@ -12,65 +12,102 @@ operator can override single limits of one account (`users.quota_overrides_json`
 
 | Limit | What counts | Free | Internal | Refusal |
 | --- | --- | ---: | ---: | --- |
-| `active_apps` | The owner's apps that aren't deleted (paused ones too), PR previews included | 10 | 100 | 402 |
+| `active_apps` | The owner's apps that aren't deleted (paused ones too), PR previews excepted | 10 | 100 | 402 |
+| `previews` | The owner's open pull request previews (a PR's close deletes its preview) | 5 | 50 | 402 |
 | `deploys_per_day` | Releases created for the owner's apps in the last 24 hours (rolling), by anyone and any channel: dashboard, CLI, MCP, API, GitHub push, PR previews | 50 | 1,000 | 429 + `Retry-After` |
-| `build_minutes_per_month` | Builds of server releases (Lambda and ECS) of the owner's apps this calendar month (UTC): from the build's creation until its image was ready (`release_builds.built_at`), else until it ended; a running build counts until now; at most 60 minutes per build. Checked before a server release is created (static deploys don't need minutes). | 120 | 3,000 | 402 |
-| `storage_bytes` | Bytes of every release (all files, as uploaded) of the owner's apps that aren't deleted. Releases are kept for rollback, so this only goes down when an app is deleted. | 1 GiB | 50 GiB | 402 |
-| `public_apps` | The owner's apps with `visibility = public` (not deleted). PR previews mirror their parent and don't count. Organization-wide and per-person sharing don't count (wording for org sharing on consumer domains comes with issue #4). | 3 | 100 | 402 |
-| `awake_containers` | The owner's apps with persistent storage holding a capacity slot (running, starting, or always on; sleeping apps don't count) | 3 | 10 | 402 |
+| `build_minutes_per_month` | Builds of server releases (Lambda and ECS) of the owner's apps in the calendar month (UTC), see below | 300 | 3,000 | 402 |
+| `storage_bytes` | Bytes of the owner's releases whose files are kept (each app keeps its last 10 releases), see below | 1 GiB | 50 GiB | 402 |
+| `public_apps` | The owner's apps with `visibility = public` (not deleted); a PR preview mirroring a public parent doesn't count, one made public on its own does. Organization-wide and per-person sharing don't count (wording for org sharing on consumer domains comes with issue #4). | 3 | 100 | 402 |
+| `awake_containers` | "Database apps awake at once": the owner's apps with persistent storage holding a capacity slot (running, starting, or always on; sleeping apps don't count), across every environment | 3 | 10 | 402 |
 
-**Free-plan rationale** (costs on the hosted account, to be reviewed by the owner):
+**Free-plan rationale** (costs on the hosted account; reviewed by the owner):
 
 - `active_apps` 10: an idle app costs next to nothing (S3 objects, an idle Lambda function or ECS service at 0 tasks, a
   log group, a Cloud Map entry: well under $0.10/month each); the cap bounds clutter and abuse.
+- `previews` 5: previews are short-lived apps of the parent's owner; their own allowance keeps them from crowding out
+  real apps, and from piling up on a busy repository.
 - `deploys_per_day` 50: a static deploy is a few S3 PUTs; server deploys are also bounded by build minutes. 50 is far
   above a person's pace and stops an agent stuck in a deploy loop within the hour.
-- `build_minutes_per_month` 120: CodeBuild ARM small is about $0.0034/min, ~$0.40/month per account at the cap;
-  1–3 minutes per build is 40–100 server deploys a month.
-- `storage_bytes` 1 GiB: S3 at $0.023/GB-month (~$0.02 at the cap); ~20 releases at the 50 MB release cap, hundreds
-  of typical ones.
+- `build_minutes_per_month` 300 (the owner's decision; 120 was proposed): CodeBuild ARM small is about $0.0034/min,
+  ~$1/month per account at the cap; 1–3 minutes per build is 100–300 server deploys a month.
+- `storage_bytes` 1 GiB: S3 at $0.023/GB-month (~$0.02 at the cap); ~20 releases at the 50 MB release cap, hundreds of
+  typical ones.
 - `public_apps` 3: public apps are reachable by anyone (egress ~$0.09/GB, phishing and spam hosting risk).
 - `awake_containers` 3 (the cap that existed before plans): an awake container costs ~$0.36–1.07/day. Apps sleep after
   60 idle minutes, so the typical cost is far lower, but 3 always-on apps on the largest size is ~$3/day, the free
   plan's biggest exposure.
 
 `internal` is for service accounts (the production smoke test deploys every 30 minutes and is moved to it at control
-plane start, `smoke-account.ts`) and the operators' own accounts.
+plane start, `smoke-account.ts`) and the operators' own accounts: put yours on it once
+(`bun scripts/ops/quota.ts --account you@example.com --plan internal --operator you@example.com --reason "operator"`).
 
-**Not counted yet.** Data in apps' SQLite databases on EFS: EFS reports usage per file system, not per access point,
-and measuring an app's directory would mean running a task in its access point. Releases (the 50 MB release cap and
-`storage_bytes`) and `awake_containers` bound it meanwhile. Container images in ECR aren't counted either. Releases
-from before quotas have size 0 (`releases.bytes`) until their app is deleted.
+### Build minutes
+
+A build counts from its creation until its image was ready (`release_builds.built_at`), else until it ended; at most
+60 minutes per build. **Months:** a build counts in each calendar month (UTC) for the part of it that falls in that
+month (a build from 23:55 on the 31st to 00:02 counts 5 minutes in the old month and 2 in the new one); the check and
+the usage report count the same way. **Reservation:** admitting a server deploy reserves 10 minutes: it's refused unless
+the minutes used plus 10 fit in the month's, and a build that hasn't started yet or is still running counts at least
+its 10 minutes until it ends. So concurrent deploys see each other, and together they can only go over the month's
+minutes by what a build runs past its 10 minutes (builds take 1–3 minutes; 60 at most). Static deploys use none.
+
+### Storage and release pruning
+
+Each app keeps its **last 10 releases**: the live one always, and the 9 most recent others (plus any release a build,
+the Lambda function or the ECS service still uses). After every deploy, the control plane prunes the rest
+(`release-pruning.ts`, in the background): a pruned release leaves the app's release list (dashboard, CLI, API), can't
+be rolled back to (409 `release_pruned`), and its files are removed from the bucket (`apps/<app>/static|releases/
+<release>/`) and the control plane's storage. A deleted app keeps none: its releases are pruned when it's deleted.
+
+`storage_bytes` counts a release until its files are removed (`releases.artifacts_removed_at`), so deleting an app
+frees its storage once the pruner removed its files (seconds later), not before; a removal that failed (S3 down) is
+retried at the app's next deploy and by `scripts/ops/releases.ts --prune`, and the release counts until then.
+
+What isn't counted or removed: data in apps' SQLite databases on EFS (out of scope: storage is release bytes only;
+EFS reports usage per file system, not per access point), server releases' container images in ECR and their Lambda
+versions (ECR's lifecycle only expires untagged images), and build sources (the data bucket expires `_staging/` after
+a day). Releases from before sizes were recorded have `bytes = -1` and count 0 until
+`scripts/ops/releases.ts --backfill-bytes` measures them from the bucket (else from local files; ones found in neither
+stay unknown).
 
 ## Who counts as the account
 
-The **app's owner**. A deploy by an editor, an agent token or a GitHub push counts against the owner of the app, and
-a pull request's preview app is an app of its parent's owner (created and deployed under the owner's quotas). A
-preview refused for a quota isn't created or deployed; the webhook answers GitHub at once (202), so the refusal is
-recorded in the parent app's log (`quota.exceeded`, with the limit and usage) instead.
+The **app's owner**. A deploy by an editor, an agent token or a GitHub push counts against the owner of the app; the
+refusal then speaks of "this app's owner" instead of "you". A pull request's preview app is an app of its parent's
+owner, counted in `previews` (not `active_apps`) and in the owner's deploys, build minutes and storage. The webhook
+answers GitHub at once (202), so a preview or push refused for a quota is recorded in the parent app's log
+(`quota.exceeded`, with the limit and usage) instead.
 
 ## Where they're enforced
 
 Server-side, in the store, so every channel (dashboard, CLI, MCP and the API itself go through the same code):
 
-- **Creating an app** (`POST /v1/apps`, a PR preview's first deploy) and **restoring** a reopened PR's preview:
-  `active_apps`. Reusing an existing slug you can edit isn't a new app.
+- **Creating an app** (`POST /v1/apps`): `active_apps`. Reusing an existing slug you can edit isn't a new app.
 - **Every deploy** (files, zip, GitHub, GitHub push, PR previews): `deploys_per_day`, `storage_bytes`, and for server
-  releases `build_minutes_per_month`. Checked early in the deploy pipeline (a refused deploy reserves no container
-  slot) and again when the release row is created. Rollbacks and cron "Run now" create no release and count nothing.
+  releases `build_minutes_per_month`, when the release row is created. That comes first: a container app's capacity
+  slot is only reserved for an admitted deploy, and a deploy then refused for capacity discards its release.
+  Rollbacks and cron "Run now" create no release and count nothing.
+- **PR previews**: the push is cloned first; the preview is created (or a reopened PR's preview restored) only within
+  `previews` and once its deploy is admitted, in one transaction. A preview this work added whose publish is then
+  refused anyway (a concurrent deploy used the last of a quota) is deleted again, so the PR's next event can bring it
+  back.
+- **Pausing or resuming an app**: only from the state it was read in, under the owner's lock: an app deleted meanwhile
+  is never brought back (404).
 - **Making an app public** (`PUT /v1/apps/:id/shares`, an approved agent request): `public_apps`. An agent asking to
-  make an app public over the limit is refused at once (no approval is created); a human approving one over the limit
-  gets the refusal and the request stays pending.
-- **Waking or starting a container app** (deploy, rollback, resume, always on, a visitor's wake, `container-wake.ts`):
-  `awake_containers`, from the owner's plan. `EASIER_CONTAINER_CAP_PER_OWNER`, when set, is a ceiling on every plan's
-  cap (unset: the plan alone). The environment's own cap (`EASIER_CONTAINER_CAP_PER_ENV`, 25) still answers 409
-  `container_capacity_reached`.
+  make an app public over the limit is refused at once (no approval is created); an approval's decision and the change
+  commit together, so one refused for the limit stays pending.
+- **Waking or starting a database app** (deploy, rollback, resume, always on, a visitor's wake, `container-wake.ts`):
+  `awake_containers`, from the owner's plan, across environments. `EASIER_CONTAINER_CAP_PER_OWNER`, when set, is a
+  ceiling on every plan's cap (unset: the plan alone). The environment's own cap (`EASIER_CONTAINER_CAP_PER_ENV`, 25)
+  still answers 409 `container_capacity_reached`.
 
 **Concurrency.** Each check runs in the transaction that commits what it allows, after locking the account's user row
-(`UPDATE users SET quota_seq = quota_seq + 1`: a row lock on Postgres; SQLite serializes transactions), so two
-requests at the boundary can't both pass (tests: `store/quotas.cases.ts`, on SQLite and Postgres). The exception is
-`build_minutes_per_month`: minutes are only known once builds run, so builds started while under the limit may go over
-it (by at most their duration); the next server deploy is refused.
+(`UPDATE users SET quota_seq = quota_seq + 1`: a row lock on Postgres; SQLite serializes transactions), and reads the
+state it checks after taking the lock. Awake database apps take the environment's capacity lock, then the owner's.
+Tests: `store/quotas.cases.ts` and `release-pruning.cases.ts`, on SQLite and Postgres, including concurrent requests at
+each boundary. Lowering things (making an app private, deleting one) never takes the lock and never refuses; a
+parent made private turns its public previews into counted public apps, and new public apps are refused until the
+owner is under the limit again.
 
 ## The refusal
 
@@ -81,19 +118,23 @@ it (by at most their duration); the next server deploy is refused.
   "used": 50,
   "max": 50,
   "plan": "free",
-  "message": "You deployed 50 times in the last 24 hours, the most the Free plan allows. You can deploy again after 2026-12-11T09:30:00.000Z. To raise the limit, ask the Easier team.",
-  "retry_after_s": 3600,
+  "message": "You deployed 50 times in the last 24 hours, the most the Free plan allows. You can deploy again in about 40 minutes. To raise the limit, request a higher one: https://github.com/Siemko/easier/issues/new?template=limit-increase.yml",
+  "retry_after_s": 2400,
   "resets_at": "2026-12-11T09:30:00.000Z",
-  "upgrade_url": "https://…"
+  "upgrade_url": "https://github.com/Siemko/easier/issues/new?template=limit-increase.yml"
 }
 ```
 
-- **429** for `deploys_per_day` (rate-like: it frees up by itself; `Retry-After` and `retry_after_s` say when).
-- **402 Payment Required** for the plan caps: they only go away by freeing something or a higher plan (billing, issue
-  #7). Not 403: the caller is allowed to do this, just not this much.
-- `upgrade_url` is set when `EASIER_UPGRADE_URL` is configured on the control plane (until billing exists the message
-  says to ask the Easier team). `storage_bytes` adds `requested` (the release's bytes), `build_minutes_per_month`
-  `resets_at`, `awake_containers` `scope: "owner"`.
+- **429** for `deploys_per_day` (rate-like: it frees up by itself; `Retry-After` and `retry_after_s` say when, the
+  message says it in words).
+- **402 Payment Required** for the plan caps: they only go away by freeing something or a higher limit. Not 403: the
+  caller is allowed to do this, just not this much.
+- `upgrade_url` is `EASIER_UPGRADE_URL`, set from the control-plane stack's `UpgradeUrl` parameter. Its default (also
+  when the variable is unset) is the public **"Request a higher limit"** GitHub issue form,
+  [`.github/ISSUE_TEMPLATE/limit-increase.yml`](../../.github/ISSUE_TEMPLATE/limit-increase.yml): no email needed, and
+  it asks people not to post private details. An empty value means none (the message says to ask the Easier team).
+- Extras: `storage_bytes` adds `requested` (the release's bytes); `build_minutes_per_month` `resets_at` and
+  `reservation`; `awake_containers` `scope: "owner"`.
 
 ## Showing and changing an account
 
@@ -104,18 +145,23 @@ change is recorded in the audit log under `account:<user id>` (`account.plan.cha
 ```bash
 bun scripts/ops/quota.ts --plans                                     # every plan's limits
 bun scripts/ops/quota.ts --account alice@acme.com                    # plan, usage and overrides
-# Grant an exception (an override of single limits; the others keep the plan's value):
+# Grant an exception (an override of single limits; the others keep the plan's value), e.g. for a "Request a higher
+# limit" issue (find the account from the app named in it):
 bun scripts/ops/quota.ts --account alice@acme.com --set active_apps=25 --set deploys_per_day=200 \
-  --operator you@example.com --reason "workshop on 2026-12-15"
+  --operator you@example.com --reason "workshop on 2026-12-15 (issue #123)"
 # Remove it again (one limit, or all overrides):
 bun scripts/ops/quota.ts --account alice@acme.com --clear active_apps --operator you@example.com --reason "workshop over"
 bun scripts/ops/quota.ts --account alice@acme.com --clear-all --operator you@example.com --reason "workshop over"
-# Move an account to another plan:
+# Move an account to another plan (your own operator account: internal):
 bun scripts/ops/quota.ts --account ci@acme.com --plan internal --operator you@example.com --reason "CI service account"
 ```
 
-Locally it uses `EASIER_DEV_DIR` (default `.easier-dev`). In production, run it as a one-off task of the control
-plane's task definition (it has `DATABASE_URL`), e.g. with the `ops` helper from
+`scripts/ops/releases.ts` is the release maintenance: `--backfill-bytes` measures releases of unknown size, `--prune`
+prunes every app (the backlog from before pruning, and retries); both are idempotent and the pruning is audited per
+app (`app.releases.pruned`). Run `--backfill-bytes --prune` once after deploying this.
+
+Locally they use `EASIER_DEV_DIR` (default `.easier-dev`). In production, run them as one-off tasks of the control
+plane's task definition (it has `DATABASE_URL` and `EASIER_S3_BUCKET`), e.g. with the `ops` helper from
 [Data-plane tokens](dataplane-tokens.md): `ops bun scripts/ops/quota.ts --account alice@acme.com`. The audit trail:
 `ops bun -e 'const sql = new Bun.SQL(process.env.DATABASE_URL); console.log(await sql\`SELECT created_at, actor_email, event_type, message FROM audit_events WHERE app_id LIKE ${"account:%"} ORDER BY created_at DESC LIMIT 50\`); process.exit(0)'`.
 

@@ -5,6 +5,7 @@ import { DropdownMenu } from "@kobalte/core/dropdown-menu";
 import { A, Navigate, Route, Router, useLocation, useNavigate, type RouteSectionProps } from "@solidjs/router";
 import AppWindow from "lucide-solid/icons/app-window";
 import Bell from "lucide-solid/icons/bell";
+import ChartColumn from "lucide-solid/icons/chart-column";
 import ChevronsUpDown from "lucide-solid/icons/chevrons-up-down";
 import Cloud from "lucide-solid/icons/cloud";
 import LogOut from "lucide-solid/icons/log-out";
@@ -25,6 +26,7 @@ import "./dashboard.css";
 import { EnvironmentsPage } from "./EnvironmentsPage.tsx";
 import { landingRedirect } from "./model.ts";
 import { NewAppDialog } from "./NewAppDialog.tsx";
+import { createOperatorFlag, OpsFunnelPage } from "./OpsFunnelPage.tsx";
 import { SettingsPage } from "./SettingsPage.tsx";
 import { ShareDialog } from "./ShareDialog.tsx";
 import { createDashboardStore, StoreContext, useStore } from "./store.ts";
@@ -37,6 +39,8 @@ interface DashboardUi {
   readonly openShare: (app: AppSummary, from?: Event | HTMLElement) => void;
   /** Closes the app-wide dialogs (on navigation: a confirmation must not outlive the page it was asked on). */
   readonly closeDialogs: () => void;
+  /** Whether the operator pages are shown (`is_operator` of /v1/me). */
+  readonly isOperator: () => boolean;
 }
 
 const UiContext = createContext<DashboardUi>();
@@ -69,6 +73,7 @@ export function Dashboard(props: {
 
   const ui: DashboardUi = {
     confirm: confirm.confirm,
+    isOperator: createOperatorFlag(),
     openNewApp: (from) => {
       newAppOpener = openerOf(from);
       setNewAppOpen(true);
@@ -110,6 +115,7 @@ export function Dashboard(props: {
           <Route path="/connectors" component={ConnectorsPage} />
           <Route path="/environments" component={EnvironmentsPage} />
           <Route path="/settings" component={SettingsPage} />
+          <Route path="/ops/funnel" component={OpsFunnelPage} />
           <Route path="*" component={NotFound} />
         </Router>
       </UiContext.Provider>
@@ -267,6 +273,16 @@ function SideContent(props: { readonly onSwitchUser?: (email: string) => void })
             <NavLink href="/settings" icon={<Settings size={16} />} label="Settings" />
           </li>
         </ul>
+        <Show when={ui.isOperator()}>
+          <div class="dash-nav-group" id="nav-operators">
+            Operators
+          </div>
+          <ul aria-labelledby="nav-operators">
+            <li>
+              <NavLink href="/ops/funnel" icon={<ChartColumn size={16} />} label="Activation funnel" />
+            </li>
+          </ul>
+        </Show>
       </nav>
       <AccountMenu onSwitchUser={props.onSwitchUser} />
     </div>

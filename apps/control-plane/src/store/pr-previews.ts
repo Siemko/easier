@@ -35,7 +35,8 @@ export interface RecordedPrEvent {
 }
 
 export type PreviewClaim =
-  | { readonly kind: "ready"; readonly app: AppRecord; readonly created: boolean }
+  /** `created` or `restored`: this claim added the preview (undone by `undoClaim` if its deploy is refused). */
+  | { readonly kind: "ready"; readonly app: AppRecord; readonly created: boolean; readonly restored?: boolean }
   /** The pull request is closed: no preview is created or deployed. */
   | { readonly kind: "closed" }
   /** A newer event of the PR was recorded since this work was queued: it does nothing (the newer work runs). */
@@ -140,9 +141,17 @@ export class PrPreviews {
 
   /**
    * The preview to deploy into for the work queued at `generation`, created (and associated) on first use; a
-   * preview its PR's close deleted is restored (the PR was reopened since).
+   * preview its PR's close deleted is restored (the PR was reopened since). A preview is only added (created or
+   * restored) within the owner's `previews` allowance and once `admit` passed (the deploy's quotas), both under the
+   * owner's account lock in this transaction: a refused deploy adds nothing.
    */
-  async claim(key: PrKey, owner: UserRecord, slug: string, generation: number): Promise<PreviewClaim> {
+  async claim(
+    key: PrKey,
+    owner: UserRecord,
+    slug: string,
+    generation: number,
+    admit?: (tx: DbQueries) => Promise<void>,
+  ): Promise<PreviewClaim> {
     return this.db.transaction(async (tx) => {
       const row = await this.lock(tx, key);
       if (row.closed_at > 0) return { kind: "closed" };
@@ -153,18 +162,36 @@ export class PrPreviews {
         if (!app) return { kind: "deleted" };
         if (app.state !== "deleted") return { kind: "ready", app, created: false };
         if (!row.deleted_by_close) return { kind: "deleted" };
-        // Restored, the preview is an active app of the owner again.
+        // Restored, the preview is an open preview of the owner again.
         await this.quotas?.lock(tx, owner.id);
-        await this.quotas?.assertCanAddApp(tx, owner.id);
-        const restored = await this.apps.setState(app.id, "active", owner.email, "git", tx);
+        await this.quotas?.assertCanAddApp(tx, owner.id, { preview: true });
+        await admit?.(tx);
+        const restored = await this.apps.setState(app.id, "active", owner.email, "git", tx, ["deleted"]);
         await tx.run(`UPDATE pr_previews SET deleted_by_close = 0 ${this.where}`, ...this.keyArgs(key));
-        return { kind: "ready", app: restored, created: false };
+        return { kind: "ready", app: restored, created: false, restored: true };
       }
 
-      const { app, created } = await this.apps.createOrGet(owner, slug, tx);
+      const { app, created } = await this.apps.createOrGet(owner, slug, tx, { preview: true, admit });
       if (!created) return { kind: "slug_taken" };
       await tx.run(`UPDATE pr_previews SET preview_app_id = ? ${this.where}`, app.id, ...this.keyArgs(key));
       return { kind: "ready", app, created: true };
+    });
+  }
+
+  /**
+   * Takes back a preview this work just created or restored whose deploy was then refused (a concurrent deploy used
+   * the last of a quota): deleted again, as if by its PR's close, so the PR's next event can restore it.
+   */
+  async undoClaim(key: PrKey, owner: UserRecord, appId: string, onDeleted?: OnPreviewDeleted): Promise<AppRecord | null> {
+    return this.db.transaction(async (tx) => {
+      const row = await this.lock(tx, key);
+      if (row.preview_app_id !== appId) return null;
+      const app = await this.apps.getById(appId, tx);
+      if (!app || app.state === "deleted") return null;
+      const deleted = (await this.apps.delete(app.id, owner, tx, "git")) ?? app;
+      await onDeleted?.(tx, app.id);
+      await tx.run(`UPDATE pr_previews SET deleted_by_close = 1 ${this.where}`, ...this.keyArgs(key));
+      return deleted;
     });
   }
 

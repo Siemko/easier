@@ -56,8 +56,11 @@ export interface ReleaseRecord {
   readonly env_schema_json: string | null;
   /** Null until the release has been successfully published; unpublished releases are never rollback targets. */
   readonly activated_at: string | null;
-  /** Total size of the release's files (`storage_bytes` quota); 0 for releases from before it was recorded. */
+  /** Total size of the release's files (`storage_bytes` quota); -1 for releases from before it was recorded. */
   readonly bytes?: number | string;
+  /** When the release was pruned (0: kept; release-pruning.ts), and when its artifacts were removed. */
+  readonly pruned_at?: number | string;
+  readonly artifacts_removed_at?: number | string;
   readonly created_at: string;
 }
 

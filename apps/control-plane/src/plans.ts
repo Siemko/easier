@@ -4,7 +4,8 @@
  * single limits of one account (`users.quota_overrides_json`, set with scripts/ops/quota.ts).
  *
  * Limits are counted per account, i.e. per app owner: deploys by an editor or a GitHub push count against the app's
- * owner, and a pull request's preview app is an app of its parent's owner.
+ * owner. A pull request's preview app belongs to its parent's owner and has its own allowance (`previews`), apart from
+ * `active_apps`.
  */
 
 const GiB = 1024 * 1024 * 1024;
@@ -16,6 +17,7 @@ export const QUOTA_LIMITS = [
   "storage_bytes",
   "public_apps",
   "awake_containers",
+  "previews",
 ] as const;
 
 export type QuotaLimit = (typeof QUOTA_LIMITS)[number];
@@ -34,15 +36,16 @@ export interface PlanDefinition {
  *   a log group, a Cloud Map entry: well under $0.10/month each); the cap bounds per-account clutter and abuse.
  * - deploys_per_day 50 (rolling 24 h): a static deploy is a few S3 PUTs; a server deploy also starts a build (capped
  *   below). 50 is far above a person's pace and stops an agent stuck in a deploy loop within the hour.
- * - build_minutes_per_month 120: CodeBuild ARM small is about $0.0034/min, so ~$0.40/month per account at the cap;
- *   a typical server build takes 1-3 minutes, so ~40-100 server deploys a month.
- * - storage_bytes 1 GiB: release files on S3 ($0.023/GB-month, so ~$0.02 at the cap); releases are kept for rollback,
- *   so this is ~20 releases at the 50 MB release cap, or hundreds of typical small ones.
+ * - build_minutes_per_month 300 (the owner's decision; 120 was proposed): CodeBuild ARM small is about $0.0034/min, so
+ *   ~$1/month per account at the cap; a typical server build takes 1-3 minutes, so ~100-300 server deploys a month.
+ * - storage_bytes 1 GiB: release files on S3 ($0.023/GB-month, so ~$0.02 at the cap). Each app keeps its last 10
+ *   releases (release-pruning.ts), so 1 GiB is ~20 releases at the 50 MB release cap, or hundreds of typical ones.
  * - public_apps 3: public apps are reachable by anyone (egress at ~$0.09/GB, phishing/spam hosting risk); sharing
  *   with people or the organization stays unlimited.
  * - awake_containers 3: the existing per-owner cap. An awake container costs ~$0.36-1.07/day (0.25-1 vCPU Fargate
  *   ARM, EFS); apps sleep after 60 idle minutes, so the typical cost is far lower, but 3 always-on apps on the
  *   largest size is ~$3/day: the free plan's biggest exposure.
+ * - previews 5: open pull request previews (not counted as active apps); each is deleted when its PR closes.
  */
 export const PLANS = {
   free: {
@@ -50,10 +53,11 @@ export const PLANS = {
     limits: {
       active_apps: 10,
       deploys_per_day: 50,
-      build_minutes_per_month: 120,
+      build_minutes_per_month: 300,
       storage_bytes: 1 * GiB,
       public_apps: 3,
       awake_containers: 3,
+      previews: 5,
     },
   },
   /** Service accounts (the production smoke test deploys every 30 minutes) and the operators' own accounts. */
@@ -66,6 +70,7 @@ export const PLANS = {
       storage_bytes: 50 * GiB,
       public_apps: 100,
       awake_containers: 10,
+      previews: 50,
     },
   },
 } as const satisfies Record<string, PlanDefinition>;
@@ -97,7 +102,8 @@ export const LIMIT_INFO: {
   build_minutes_per_month: { label: "Build minutes this month", unit: "minutes", window: "calendar_month", status: 402 },
   storage_bytes: { label: "Storage", unit: "bytes", window: null, status: 402 },
   public_apps: { label: "Public apps", unit: "count", window: null, status: 402 },
-  awake_containers: { label: "Awake apps with persistent storage", unit: "count", window: null, status: 402 },
+  awake_containers: { label: "Database apps awake at once", unit: "count", window: null, status: 402 },
+  previews: { label: "Open pull request previews", unit: "count", window: null, status: 402 },
 };
 
 /** Validates operator overrides: known limits only, each a whole number ≥ 0. Returns an error message otherwise. */

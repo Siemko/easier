@@ -248,6 +248,7 @@ describe("plan usage", () => {
     expect(usageAdvice(limit({}))).toBeNull();
     expect(usageAdvice(limit({ used: 10 }))).toBe("Delete an app you no longer need to create another.");
     expect(usageAdvice(limit({ name: "public_apps", used: 10 }))).toContain("Make an app private");
+    expect(usageAdvice(limit({ name: "previews", used: 5, max: 5 }))).toContain("Close or merge a pull request");
     const deploys = limit({ name: "deploys_per_day", used: 50, max: 50, resets_at: "2026-12-11T09:30:00.000Z" });
     expect(usageAdvice(deploys, "en-GB")).toContain("You can deploy again at 11 Dec 2026");
     const minutes = limit({ name: "build_minutes_per_month", used: 120, max: 120, resets_at: "2027-01-01T00:00:00.000Z" });

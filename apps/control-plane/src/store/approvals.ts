@@ -3,7 +3,6 @@ import type { DbAdapter } from "../db/adapter.ts";
 import { DomainError } from "../errors.ts";
 import type { Apps } from "./apps.ts";
 import type { AuditLog } from "./audit.ts";
-import type { Quotas } from "./quotas.ts";
 import { makeId, parseJsonOr, type AppRecord, type ApprovalRecord, type UserRecord } from "./records.ts";
 
 export class Approvals {
@@ -11,7 +10,6 @@ export class Approvals {
     private readonly db: DbAdapter,
     private readonly apps: Apps,
     private readonly audit: AuditLog,
-    private readonly quotas?: Quotas,
   ) {}
 
   async createAccessRequest(app: AppRecord, requester: UserRecord): Promise<ApprovalRecord> {
@@ -144,59 +142,53 @@ export class Approvals {
       target_visibility?: Visibility;
       grant?: { email: string; role: "user" | "editor" };
     }>(req.payload_json, {});
-    // A widening to public that the owner's plan doesn't allow fails before the decision is recorded (it stays
-    // pending); updateSharing checks again under the account's lock.
-    if (
-      decision === "approved" &&
-      req.action_kind === "share_widen" &&
-      payload.target_visibility === "public" &&
-      app.visibility !== "public"
-    ) {
-      await this.quotas?.assertCanMakePublic(this.db, app);
-    }
-
-    // Conditional update: only one concurrent decision can win.
-    const decided = await this.db.run(
-      "UPDATE approval_requests SET status = ?, decided_by = ? WHERE id = ? AND status = 'pending'",
-      decision,
-      decider.id,
-      approvalId,
-    );
-    if (decided.changes !== 1) throw new DomainError("approval_already_decided", 409, "Approval request already decided");
-
-    let updatedApp: AppRecord | null = null;
-    if (decision === "approved") {
-      if (req.action_kind === "access_request") {
-        updatedApp = await this.apps.updateSharing(
-          app.id,
-          decider,
-          { upsertGrant: { email: req.requested_by_email, role: grantRole } },
-          "human",
-        );
-      } else if (req.action_kind === "share_widen") {
-        updatedApp = await this.apps.updateSharing(
-          app.id,
-          decider,
-          { visibility: payload.target_visibility, upsertGrant: payload.grant },
-          "human",
-        );
+    // The decision and the change it approves commit together: a change refused (e.g. the owner's public apps
+    // limit, checked under their account's lock) leaves the request pending.
+    return this.db.transaction(async (tx) => {
+      // Conditional update: only one concurrent decision can win.
+      const decided = await tx.run(
+        "UPDATE approval_requests SET status = ?, decided_by = ? WHERE id = ? AND status = 'pending'",
+        decision,
+        decider.id,
+        approvalId,
+      );
+      if (decided.changes !== 1) {
+        throw new DomainError("approval_already_decided", 409, "Approval request already decided");
       }
-    }
 
-    await this.audit.record(
-      app.id,
-      decider.email,
-      "human",
-      `approval.${decision}`,
-      `Human ${decision} ${req.action_kind} (${approvalId})`,
-      { approval_id: approvalId, action_kind: req.action_kind },
-    );
+      let updatedApp: AppRecord | null = null;
+      if (decision === "approved") {
+        if (req.action_kind === "access_request") {
+          updatedApp = await this.apps.updateSharing(
+            app.id,
+            decider,
+            { upsertGrant: { email: req.requested_by_email, role: grantRole } },
+            "human",
+            tx,
+          );
+        } else if (req.action_kind === "share_widen") {
+          updatedApp = await this.apps.updateSharing(
+            app.id,
+            decider,
+            { visibility: payload.target_visibility, upsertGrant: payload.grant },
+            "human",
+            tx,
+          );
+        }
+      }
 
-    const updatedApproval = (await this.db.get<ApprovalRecord>(
-      "SELECT * FROM approval_requests WHERE id = ?",
-      approvalId,
-    ))!;
+      await this.audit.record(
+        app.id,
+        decider.email,
+        "human",
+        `approval.${decision}`,
+        `Human ${decision} ${req.action_kind} (${approvalId})`,
+        { approval_id: approvalId, action_kind: req.action_kind },
+        tx,
+      );
 
-    return { approval: updatedApproval, updatedApp };
+      const updatedApproval = (await tx.get<ApprovalRecord>("SELECT * FROM approval_requests WHERE id = ?", approvalId))!;
+      return { approval: updatedApproval, updatedApp };
+    });
   }
 }

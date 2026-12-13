@@ -47,7 +47,7 @@ export function registerSharingRoutes(router: AppRouter, ctx: AppContext): void 
 
     // Over the owner's public apps limit, an agent learns it now rather than after a human approved.
     if (session.actorType === "agent" && body.visibility === "public" && app.visibility !== "public") {
-      await store.quotas.assertCanMakePublic(store.db, app);
+      await store.quotas.assertCanMakePublic(store.db, app, { self: session.user.id === app.owner_user_id });
     }
 
     if (session.actorType === "agent" && (isWidening || isNewGrant)) {

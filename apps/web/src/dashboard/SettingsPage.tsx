@@ -100,7 +100,7 @@ export function SettingsPage() {
               <Show when={report().upgrade_url}>
                 {(url) => (
                   <p class="ui-muted">
-                    Need more? <a href={url()}>Upgrade your plan</a>.
+                    Need more? <a href={url()}>Request a higher limit</a> (a public GitHub issue: no email needed).
                   </p>
                 )}
               </Show>

@@ -305,6 +305,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// The activation funnel's first viewer visit (docs/operations/funnel.md): a request by a signed-in user other than
+	// the owner, or a page load by an anonymous visitor of a public app. Counted, never who.
+	if s.cfg.Activity != nil && !strings.HasPrefix(path.Clean("/"+r.URL.Path), "/__easier/") {
+		if authedValid && userRole != "owner" && !strings.EqualFold(userEmail, route.OwnerEmail) {
+			s.cfg.Activity.Visit(route.AppID, activity.Viewer)
+		} else if !authedValid && activity.ClassOf(r) == activity.Browser {
+			s.cfg.Activity.Visit(route.AppID, activity.Anonymous)
+		}
+	}
+
 	// Inject trusted X-Easier-* identity headers & Ed25519 assertion JWT
 	r.Header.Set("X-Easier-App-Id", route.AppID)
 	r.Header.Set("X-Easier-User-Role", userRole)

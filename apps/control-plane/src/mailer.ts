@@ -12,6 +12,23 @@ export interface MailSendResult {
 }
 
 let sesClient: SESv2Client | null = null;
+/** For sends that must not be repeated: one attempt (the SDK retries timeouts, which can deliver twice). */
+let sesOnceClient: SESv2Client | null = null;
+
+/**
+ * The provider answered and refused the email (throttling, a rejected address, a bad request) or none is configured:
+ * nothing was sent, so sending again is safe. Any other error (a timeout, a dropped connection) leaves it unknown.
+ */
+export class EmailRejectedError extends Error {
+  constructor(
+    readonly provider: "ses" | "resend" | "none",
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = "EmailRejectedError";
+  }
+}
 
 export const escapeHtml = (s: string) =>
   s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
@@ -27,28 +44,46 @@ export interface Email {
  * Sends through the configured provider: SES (`EASIER_EMAIL_PROVIDER=ses`, production) or Resend (`RESEND_API_KEY`).
  * Null when neither is configured outside production (callers print instead); throws in production.
  */
-export async function sendEmail(msg: Email): Promise<"ses" | "resend" | null> {
+export async function sendEmail(
+  msg: Email,
+  options: { readonly once?: boolean } = {},
+): Promise<"ses" | "resend" | null> {
   const provider = process.env["EASIER_EMAIL_PROVIDER"];
   const resendKey = process.env["RESEND_API_KEY"];
   const fromEmail = process.env["EASIER_FROM_EMAIL"] ?? "Easier <auth@easier.sh>";
 
   if (provider === "ses") {
-    sesClient ??= new SESv2Client({ region: process.env["AWS_REGION"] ?? "eu-west-1" });
-    await sesClient.send(
-      new SendEmailCommand({
-        FromEmailAddress: fromEmail,
-        Destination: { ToAddresses: [...msg.to] },
-        Content: {
-          Simple: {
-            Subject: { Data: msg.subject, Charset: "UTF-8" },
-            Body: {
-              Html: { Data: msg.html, Charset: "UTF-8" },
-              Text: { Data: msg.text, Charset: "UTF-8" },
-            },
+    const region = process.env["AWS_REGION"] ?? "eu-west-1";
+    const client = options.once
+      ? (sesOnceClient ??= new SESv2Client({
+          region,
+          maxAttempts: 1,
+          requestHandler: { connectionTimeout: 3_000, requestTimeout: 15_000 },
+        }))
+      : (sesClient ??= new SESv2Client({ region }));
+    const command = new SendEmailCommand({
+      FromEmailAddress: fromEmail,
+      Destination: { ToAddresses: [...msg.to] },
+      Content: {
+        Simple: {
+          Subject: { Data: msg.subject, Charset: "UTF-8" },
+          Body: {
+            Html: { Data: msg.html, Charset: "UTF-8" },
+            Text: { Data: msg.text, Charset: "UTF-8" },
           },
         },
-      }),
-    );
+      },
+    });
+    try {
+      await client.send(command);
+    } catch (err) {
+      // A 4xx answer is SES refusing the email; anything else (5xx, no answer) may or may not have sent it.
+      const status = (err as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode ?? 0;
+      if (status >= 400 && status < 500) {
+        throw new EmailRejectedError("ses", status, `${(err as Error).name}: ${(err as Error).message}`);
+      }
+      throw err;
+    }
     return "ses";
   }
 
@@ -62,13 +97,15 @@ export async function sendEmail(msg: Email): Promise<"ses" | "resend" | null> {
       body: JSON.stringify({ from: fromEmail, to: msg.to, subject: msg.subject, html: msg.html, text: msg.text }),
     });
     if (!res.ok) {
-      throw new Error(`Resend API error (${res.status}): ${await res.text()}`);
+      const message = `Resend API error (${res.status}): ${await res.text()}`;
+      if (res.status >= 400 && res.status < 500) throw new EmailRejectedError("resend", res.status, message);
+      throw new Error(message);
     }
     return "resend";
   }
 
   if (process.env["NODE_ENV"] === "production") {
-    throw new Error("No email provider configured (set EASIER_EMAIL_PROVIDER=ses or RESEND_API_KEY)");
+    throw new EmailRejectedError("none", 0, "No email provider configured (set EASIER_EMAIL_PROVIDER=ses or RESEND_API_KEY)");
   }
   return null;
 }

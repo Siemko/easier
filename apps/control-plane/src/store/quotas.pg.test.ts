@@ -5,12 +5,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PostgresAdapter } from "../db/adapter.ts";
 import { ControlPlaneStore } from "./index.ts";
+import { releasePruningCases } from "../release-pruning.cases.ts";
 import { quotaCases } from "./quotas.cases.ts";
 
 // Opt-in, like store.pg.test.ts: EASIER_TEST_DATABASE_URL=postgres://postgres:test@localhost:55432/easier bun test
 const databaseUrl = process.env["EASIER_TEST_DATABASE_URL"];
 
-describe.skipIf(!databaseUrl)("quotas on Postgres", () => {
+describe.skipIf(!databaseUrl)("quotas and release pruning on Postgres", () => {
   let dir: string;
   let stores: [ControlPlaneStore, ControlPlaneStore];
   beforeAll(async () => {
@@ -28,4 +29,5 @@ describe.skipIf(!databaseUrl)("quotas on Postgres", () => {
   });
 
   quotaCases("pg", () => ({ stores }));
+  releasePruningCases("pg", () => stores[0]);
 });

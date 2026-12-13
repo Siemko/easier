@@ -1,0 +1,45 @@
+name: Request a higher limit
+description: Ask for more apps, deploys, build minutes, storage, public apps, previews or awake database apps on easier.sh.
+title: "Limit increase: "
+labels: ["limit-increase"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Each account on easier.sh has a plan with limits (see **Settings → Plan and usage**, or run `easier usage`).
+        This issue is **public**: don't include your email address, secrets or anything private. We'll reply here
+        and may ask you to confirm the request from your account.
+  - type: dropdown
+    id: limit
+    attributes:
+      label: Which limit?
+      multiple: true
+      options:
+        - Active apps
+        - Deploys in the last 24 hours
+        - Build minutes this month
+        - Storage
+        - Public apps
+        - Database apps awake at once
+        - Open pull request previews
+    validations:
+      required: true
+  - type: input
+    id: amount
+    attributes:
+      label: How much do you need?
+      description: For example "25 apps" or "600 build minutes a month".
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: What are you building?
+      description: A sentence or two about your use, and for how long you need the higher limit.
+    validations:
+      required: true
+  - type: input
+    id: app
+    attributes:
+      label: An app of yours (optional)
+      description: The slug or address of one of your apps, so we can find your account without your email.

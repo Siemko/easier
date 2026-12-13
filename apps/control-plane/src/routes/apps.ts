@@ -161,6 +161,8 @@ export function registerAppRoutes(router: AppRouter, ctx: AppContext): void {
       { type: "route.delete", app_id: app.id, route_version: (deleted ?? app).route_version },
       app.env_id,
     );
+    // A deleted app keeps no releases: its files go, and with them its storage.
+    ctx.deploys.pruner.pruneLater(app.id);
     return jsonResponse({ ok: true, deleted_app_id: app.id });
   });
 
@@ -173,11 +175,16 @@ export function registerAppRoutes(router: AppRouter, ctx: AppContext): void {
       if (app instanceof Response) return app;
       const nextState = action === "quarantine" ? "quarantined" : "active";
       const containers = ctx.containerRuntime;
-      // A container app needs its capacity slot back before it may run again (409 otherwise).
-      const restart = action === "resume" && app.state === "quarantined" && (await containers?.prepareResume(app));
-      // The app's state and its task's stop (or restart) commit together.
+      // A container app needs its capacity slot back before it may run again (refused otherwise).
+      const restart =
+        action === "resume" && app.state === "quarantined" && (await containers?.prepareResume(app, session.user));
+      // The app's state and its task's stop (or restart) commit together, under the owner's account lock, and only from
+      // the state read above: an app deleted meanwhile (its slot maybe taken since) is never brought back.
       const updated = await store.db.transaction(async (tx) => {
-        const next = await store.apps.setState(app.id, nextState, session.user.email, session.actorType, tx);
+        await store.quotas.lock(tx, app.owner_user_id);
+        const next = await store.apps.setState(app.id, nextState, session.user.email, session.actorType, tx, [
+          app.state,
+        ]);
         if (action === "quarantine") await containers?.stopAppInTx(tx, app.id, session.user);
         if (restart) await containers!.resumeInTx(tx, next, session.user);
         return next;

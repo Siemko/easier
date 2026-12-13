@@ -6,7 +6,9 @@
 import { expect, test } from "bun:test";
 import type { DomainError } from "../errors.ts";
 import { PLANS, type QuotaLimit, type QuotaOverrides } from "../plans.ts";
-import type { ControlPlaneStore, UserRecord } from "./index.ts";
+import { deployPrPreview } from "../routes/github-webhook.ts";
+import { IapSseHub } from "../sse.ts";
+import type { AppRecord, ControlPlaneStore, UserRecord } from "./index.ts";
 import { isQuotaExceeded } from "./quotas.ts";
 
 export interface QuotaBackend {
@@ -43,6 +45,16 @@ export function quotaCases(label: string, backend: () => QuotaBackend): void {
     return user;
   };
   const slug = (name: string) => `${name}-${label}-${++n}-${Math.random().toString(36).slice(2, 6)}`;
+  let repo = 1000;
+  /** A PR's preview of `parent`, opened and published (a release of `size` bytes). */
+  const openPreview = async (store: ControlPlaneStore, owner: UserRecord, parent: AppRecord, size = 10) => {
+    const key = { parentAppId: parent.id, repo: `github:${++repo}`, prNumber: 1 };
+    const { generation } = await store.prPreviews.record(key, owner, { action: "opened", at: 1_000 });
+    const claim = await store.prPreviews.claim(key, owner, slug("pr"), generation);
+    if (claim.kind !== "ready") throw new Error(claim.kind);
+    await store.releases.create(claim.app, owner, staticFiles(size), { actorType: "git" });
+    return { key, app: claim.app };
+  };
 
   test("new accounts are on the free plan; overrides replace single limits", async () => {
     const [store] = backend().stores;
@@ -50,6 +62,8 @@ export function quotaCases(label: string, backend: () => QuotaBackend): void {
     const free = await store.quotas.account(user.id);
     expect(free.plan).toBe("free");
     expect(free.limits).toEqual(PLANS.free.limits);
+    expect(free.limits.build_minutes_per_month).toBe(300);
+    expect(free.limits.previews).toBe(5);
     await store.quotas.setOverrides(user.id, { active_apps: 25 }, "ops@easier.test", "workshop");
     const raised = await store.quotas.account(user.id);
     expect(raised.limits.active_apps).toBe(25);
@@ -84,7 +98,26 @@ export function quotaCases(label: string, backend: () => QuotaBackend): void {
     expect(await stores[0].quotas.activeApps(stores[0].db, user.id)).toBe(3);
   });
 
-  test("deploys per day: 429 with retry_after_s at the limit; releases older than 24 hours don't count", async () => {
+  test("active apps: a state change read before a delete never brings the app back (its slot may be reused)", async () => {
+    const [store] = backend().stores;
+    const user = await account({ active_apps: 1 });
+    const { app } = await store.apps.createOrGet(user, slug("paused"));
+    await store.apps.setState(app.id, "quarantined", user.email, "human");
+    // A resume read the app (quarantined), then the owner deleted it and created another app in its slot.
+    await store.apps.delete(app.id, user);
+    await store.apps.createOrGet(user, slug("reused"));
+    const resumed = await store.db
+      .transaction((tx) => store.apps.setState(app.id, "active", user.email, "human", tx, ["quarantined"]))
+      .then(
+        () => null,
+        (e: DomainError) => e,
+      );
+    expect(resumed?.code).toBe("app_not_found");
+    expect((await store.apps.getById(app.id))!.state).toBe("deleted");
+    expect(await store.quotas.activeApps(store.db, user.id)).toBe(1);
+  });
+
+  test("deploys per day: 429 with retry_after_s and a humanized time; releases older than 24 hours don't count", async () => {
     const [store] = backend().stores;
     const user = await account({ deploys_per_day: 2 });
     const { app } = await store.apps.createOrGet(user, slug("deploys"));
@@ -93,6 +126,8 @@ export function quotaCases(label: string, backend: () => QuotaBackend): void {
     const err = await refusal(store.releases.create(app, user, staticFiles(), { actorType: "git" }));
     expectRefusal(err, "deploys_per_day", 429, 2, 2);
     expect(Number(err.details?.["retry_after_s"])).toBeGreaterThan(23 * 3600);
+    expect(err.message).toContain("You can deploy again in about 24 hours.");
+    expect(err.message).not.toMatch(/\d{4}-\d{2}-\d{2}T/);
     // The refused release left nothing behind.
     expect(await store.releases.list(app.id)).toHaveLength(2);
     await store.db.run(
@@ -101,6 +136,16 @@ export function quotaCases(label: string, backend: () => QuotaBackend): void {
       first.id,
     );
     await store.releases.create(app, user, staticFiles(), { actorType: "human" });
+  });
+
+  test("an editor deploying to someone else's app hears about the app's owner, not 'you'", async () => {
+    const [store] = backend().stores;
+    const owner = await account({ deploys_per_day: 0 });
+    const editor = await account();
+    const { app } = await store.apps.createOrGet(owner, slug("shared"));
+    const err = await refusal(store.releases.create(app, editor, staticFiles(), { actorType: "human" }));
+    expect(err.message).toStartWith("This app's owner deployed 0 times in the last 24 hours");
+    expect(err.message).toContain("Deploys can resume again");
   });
 
   test("deploys per day: concurrent deploys of one account (several apps) never exceed the limit", async () => {
@@ -119,7 +164,7 @@ export function quotaCases(label: string, backend: () => QuotaBackend): void {
     for (const r of results) if (r.status === "rejected") expect(isQuotaExceeded(r.reason)).toBe(true);
   });
 
-  test("storage: a release that would go over is refused; deleting an app frees its releases", async () => {
+  test("storage: a release that would go over is refused; a deleted app's releases count until they're removed", async () => {
     const [store] = backend().stores;
     const user = await account({ storage_bytes: 250 });
     const { app } = await store.apps.createOrGet(user, slug("storage"));
@@ -129,9 +174,20 @@ export function quotaCases(label: string, backend: () => QuotaBackend): void {
     const err = await refusal(store.releases.create(app, user, staticFiles(100), { actorType: "human" }));
     expectRefusal(err, "storage_bytes", 402, 200, 250);
     expect(err.details?.["requested"]).toBe(100);
+    // Deleting the app doesn't free its storage by itself: its files are still there until the pruner removes them.
     await store.apps.delete(app.id, user);
+    expect(await store.quotas.storageBytes(store.db, user.id)).toBe(200);
     const other = (await store.apps.createOrGet(user, slug("storage2"))).app;
-    await store.releases.create(other, user, staticFiles(200), { actorType: "human" });
+    await refusal(store.releases.create(other, user, staticFiles(100), { actorType: "human" }));
+  });
+
+  test("storage: releases of unknown size (from before sizes were recorded) count 0", async () => {
+    const [store] = backend().stores;
+    const user = await account();
+    const { app } = await store.apps.createOrGet(user, slug("legacy"));
+    const release = await store.releases.create(app, user, staticFiles(100), { actorType: "human" });
+    await store.db.run("UPDATE releases SET bytes = -1 WHERE id = ?", release.id);
+    expect(await store.quotas.storageBytes(store.db, user.id)).toBe(0);
   });
 
   test("storage: concurrent releases at the boundary never exceed the limit", async () => {
@@ -145,13 +201,13 @@ export function quotaCases(label: string, backend: () => QuotaBackend): void {
     expect(await stores[0].quotas.storageBytes(stores[0].db, user.id)).toBe(200);
   });
 
-  test("build minutes: server releases are refused once the month's minutes are used; static deploys still work", async () => {
+  test("build minutes: a finished build counts its build time, a running one at least its 10-minute reservation", async () => {
     const [store] = backend().stores;
-    const user = await account({ build_minutes_per_month: 5 });
+    const user = await account({ build_minutes_per_month: 25 });
     const { app } = await store.apps.createOrGet(user, slug("builds"));
     const now = Date.now();
     const iso = (msAgo: number) => new Date(now - msAgo).toISOString();
-    // A finished build of 3 minutes (image ready, then deployed), and one still building for 2 minutes.
+    // A finished build of 3 minutes (image ready, then deployed).
     const done = await store.releases.create(app, user, serverFiles(), { actorType: "human" });
     await store.builds.create(app.id, done.id);
     await store.db.run(
@@ -162,27 +218,55 @@ export function quotaCases(label: string, backend: () => QuotaBackend): void {
       done.id,
     );
     expect(await store.quotas.buildMinutes(store.db, user.id, now)).toBe(3);
+    // Building for 2 minutes: counts its 10-minute reservation.
     const running = await store.releases.create(app, user, serverFiles(), { actorType: "human" });
     await store.builds.create(app.id, running.id);
     await store.db.run("UPDATE release_builds SET status = 'building', created_at = ? WHERE release_id = ?", iso(2 * 60_000), running.id);
-    expect(await store.quotas.buildMinutes(store.db, user.id, now)).toBeGreaterThanOrEqual(5);
+    expect(await store.quotas.buildMinutes(store.db, user.id, now)).toBe(13);
 
+    // 13 used + 10 reserved for the next build ≤ 25: admitted; then 23 + 10 > 25: refused.
+    await store.releases.create(app, user, serverFiles(), { actorType: "human" });
     const err = await refusal(store.releases.create(app, user, serverFiles(), { actorType: "human" }));
-    expect(err.details).toMatchObject({ limit: "build_minutes_per_month", max: 5, plan: "free" });
+    expect(err.details).toMatchObject({ limit: "build_minutes_per_month", used: 23, max: 25, plan: "free", reservation: 10 });
     expect(err.status).toBe(402);
-    expect(typeof err.details?.["resets_at"]).toBe("string");
+    expect(err.message).toContain("build minutes reset in");
+    // Static deploys need no build minutes.
     await store.releases.create(app, user, staticFiles(), { actorType: "human" });
-    // Builds of earlier months don't count.
-    await store.db.run(
-      "UPDATE release_builds SET created_at = ?, built_at = NULL, finished_at = ?, status = 'failed' WHERE app_id = ?",
-      "2000-01-01T00:00:00.000Z",
-      "2000-01-01T00:10:00.000Z",
-      app.id,
-    );
-    expect(await store.quotas.buildMinutes(store.db, user.id, now)).toBe(0);
   });
 
-  test("public apps: making one more public is refused; PR previews and other visibilities don't count", async () => {
+  test("build minutes: concurrent server deploys reserve minutes, so together they stay within the month's", async () => {
+    const { stores } = backend();
+    const user = await account({ build_minutes_per_month: 25 });
+    const { app } = await stores[0].apps.createOrGet(user, slug("builds-race"));
+    const results = await Promise.allSettled(
+      Array.from({ length: 5 }, (_, i) => stores[i % 2]!.releases.create(app, user, serverFiles(), { actorType: "human" })),
+    );
+    // Each admitted one reserves 10 of the 25 minutes.
+    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(2);
+    for (const r of results) if (r.status === "rejected") expect(isQuotaExceeded(r.reason)).toBe(true);
+  });
+
+  test("build minutes: a build running over midnight UTC on the 1st counts in each month for its part", async () => {
+    const [store] = backend().stores;
+    const user = await account();
+    const { app } = await store.apps.createOrGet(user, slug("midnight"));
+    const release = await store.releases.create(app, user, serverFiles(), { actorType: "human" });
+    await store.builds.create(app.id, release.id);
+    const start = Date.UTC(2026, 11, 31, 23, 55);
+    await store.db.run("UPDATE releases SET created_at = ? WHERE id = ?", new Date(start).toISOString(), release.id);
+    await store.db.run(
+      "UPDATE release_builds SET status = 'succeeded', created_at = ?, built_at = ?, finished_at = ? WHERE release_id = ?",
+      new Date(start).toISOString(),
+      new Date(start + 7 * 60_000).toISOString(),
+      new Date(start + 9 * 60_000).toISOString(),
+      release.id,
+    );
+    expect(await store.quotas.buildMinutes(store.db, user.id, Date.UTC(2026, 11, 31, 23, 59, 59))).toBe(5);
+    expect(await store.quotas.buildMinutes(store.db, user.id, Date.UTC(2027, 0, 1, 0, 30))).toBe(2);
+    expect(await store.quotas.buildMinutes(store.db, user.id, Date.UTC(2027, 1, 1, 0, 30))).toBe(0);
+  });
+
+  test("public apps: making one more public is refused; other visibilities don't count", async () => {
     const [store] = backend().stores;
     const user = await account({ public_apps: 1 });
     const a = (await store.apps.createOrGet(user, slug("pub-a"))).app;
@@ -193,18 +277,25 @@ export function quotaCases(label: string, backend: () => QuotaBackend): void {
     await store.apps.updateSharing(b.id, user, { visibility: "org" });
     expectRefusal(await refusal(store.apps.updateSharing(b.id, user, { visibility: "public" })), "public_apps", 402, 1, 1);
     expect((await store.apps.getById(b.id))!.visibility).toBe("org");
-
-    // A preview of the public parent mirrors it without counting.
-    const key = { parentAppId: a.id, repo: "github:1", prNumber: 7 };
-    const { generation } = await store.prPreviews.record(key, user, { action: "opened", at: 1_000 });
-    const claim = await store.prPreviews.claim(key, user, slug("pr-7"), generation);
-    if (claim.kind !== "ready") throw new Error(claim.kind);
-    await store.apps.copyAclToPreview(a.id, claim.app.id);
-    await store.apps.updateSharing(claim.app.id, user, { visibility: "public" });
-    expect(await store.quotas.publicApps(store.db, user.id)).toBe(1);
-
     await store.apps.updateSharing(a.id, user, { visibility: "restricted" });
     await store.apps.updateSharing(b.id, user, { visibility: "public" });
+  });
+
+  test("public apps: a preview mirroring its public parent is free; one made public on its own counts", async () => {
+    const [store] = backend().stores;
+    const user = await account({ public_apps: 1 });
+    const pub = (await store.apps.createOrGet(user, slug("pub-parent"))).app;
+    await store.apps.updateSharing(pub.id, user, { visibility: "public" });
+    const mirrored = await openPreview(store, user, pub);
+    await store.apps.copyAclToPreview(pub.id, mirrored.app.id);
+    expect((await store.apps.getById(mirrored.app.id))!.visibility).toBe("public");
+    await store.apps.updateSharing(mirrored.app.id, user, { visibility: "public" });
+    expect(await store.quotas.publicApps(store.db, user.id)).toBe(1);
+
+    // A private parent's preview made public is a public app like any other.
+    const priv = (await store.apps.createOrGet(user, slug("priv-parent"))).app;
+    const own = await openPreview(store, user, priv);
+    expectRefusal(await refusal(store.apps.updateSharing(own.app.id, user, { visibility: "public" })), "public_apps", 402, 1, 1);
   });
 
   test("public apps: concurrent changes at the boundary never exceed the limit", async () => {
@@ -219,17 +310,46 @@ export function quotaCases(label: string, backend: () => QuotaBackend): void {
     expect(await stores[0].quotas.publicApps(stores[0].db, user.id)).toBe(2);
   });
 
-  test("public apps: an agent's approved widening over the limit is refused and stays pending", async () => {
-    const [store] = backend().stores;
-    const user = await account({ public_apps: 0 });
-    const { app } = await store.apps.createOrGet(user, slug("approval"));
-    const approval = await store.approvals.createShareWiden(app, user, "public");
-    await refusal(store.approvals.decide(approval.id, user, "approved"));
-    const row = await store.db.get<{ status: string }>("SELECT status FROM approval_requests WHERE id = ?", approval.id);
-    expect(row?.status).toBe("pending");
+  test("public apps: re-making an already public app public can't race a slot freed and reused meanwhile", async () => {
+    const { stores } = backend();
+    const user = await account({ public_apps: 1 });
+    const a = (await stores[0].apps.createOrGet(user, slug("race-a"))).app;
+    const b = (await stores[0].apps.createOrGet(user, slug("race-b"))).app;
+    for (let round = 0; round < 15; round++) {
+      await stores[0].apps.updateSharing(b.id, user, { visibility: "restricted" });
+      await stores[0].apps.updateSharing(a.id, user, { visibility: "public" });
+      // "a" made public again (it already is), made private, and "b" made public: at most one may end up public.
+      await Promise.allSettled([
+        stores[0].apps.updateSharing(a.id, user, { visibility: "public" }),
+        stores[1].apps.updateSharing(a.id, user, { visibility: "restricted" }),
+        stores[round % 2]!.apps.updateSharing(b.id, user, { visibility: "public" }),
+      ]);
+      expect(await stores[0].quotas.publicApps(stores[0].db, user.id)).toBeLessThanOrEqual(1);
+    }
   });
 
-  test("awake containers: the owner's cap comes from their plan, under the deployment's optional ceiling", async () => {
+  test("public apps: an approval refused for the limit stays pending, atomically with the check", async () => {
+    const { stores } = backend();
+    const user = await account({ public_apps: 1 });
+    const apps = [
+      (await stores[0].apps.createOrGet(user, slug("apr-a"))).app,
+      (await stores[0].apps.createOrGet(user, slug("apr-b"))).app,
+    ];
+    const approvals = await Promise.all(apps.map((app) => stores[0].approvals.createShareWiden(app, user, "public")));
+    const results = await Promise.allSettled(
+      approvals.map((apr, i) => stores[i % 2]!.approvals.decide(apr.id, user, "approved")),
+    );
+    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+    const statuses = await Promise.all(
+      approvals.map((apr) =>
+        stores[0].db.get<{ status: string }>("SELECT status FROM approval_requests WHERE id = ?", apr.id),
+      ),
+    );
+    expect(statuses.map((s) => s?.status).sort()).toEqual(["approved", "pending"]);
+    expect(await stores[0].quotas.publicApps(stores[0].db, user.id)).toBe(1);
+  });
+
+  test("awake database apps: the owner's cap comes from their plan, under the deployment's optional ceiling", async () => {
     const { stores } = backend();
     const [store] = stores;
     const user = await account({ awake_containers: 2 });
@@ -250,18 +370,85 @@ export function quotaCases(label: string, backend: () => QuotaBackend): void {
     expect(await store.containerServices.reserveCapacity(second.id, second.env_id, ceiling.email, { perEnvironment: 25, perOwner: 1 }, Date.now())).toMatchObject({ reserved: false, reason: "owner", max: 1 });
   });
 
-  test("a closed PR's preview restored by a reopen counts as an app again", async () => {
+  test("awake database apps: the owner's cap spans environments", async () => {
+    const { stores } = backend();
+    const user = await account({ awake_containers: 1 });
+    const apps = [];
+    for (const env of ["env-a", "env-b"]) {
+      const { app } = await stores[0].apps.createOrGet(user, slug(env));
+      await stores[0].db.run("UPDATE apps SET env_id = ? WHERE id = ?", `${env}-${label}-${n}`, app.id);
+      apps.push((await stores[0].apps.getById(app.id))!);
+    }
+    const results = await Promise.all(
+      apps.map((app, i) =>
+        stores[i]!.containerServices.reserveCapacity(app.id, app.env_id, app.owner_email, { perEnvironment: 25 }, Date.now()),
+      ),
+    );
+    expect(results.filter((r) => r.reserved)).toHaveLength(1);
+    expect(await stores[0].quotas.awakeContainers(stores[0].db, user.email)).toBe(1);
+  });
+
+  test("previews: their own allowance, not active apps; a reopen restores one only within it", async () => {
     const [store] = backend().stores;
-    const user = await account({ active_apps: 2 });
+    const user = await account({ active_apps: 1, previews: 1 });
     const parent = (await store.apps.createOrGet(user, slug("parent"))).app;
-    const key = { parentAppId: parent.id, repo: "github:2", prNumber: 1 };
     let at = 1_000;
-    const opened = await store.prPreviews.record(key, user, { action: "opened", at: (at += 1000) });
-    expect((await store.prPreviews.claim(key, user, slug("pr-1"), opened.generation)).kind).toBe("ready");
-    await store.prPreviews.record(key, user, { action: "closed", at: (at += 1000) });
-    await store.apps.createOrGet(user, slug("filler"));
-    const reopened = await store.prPreviews.record(key, user, { action: "reopened", at: (at += 1000) });
-    expectRefusal(await refusal(store.prPreviews.claim(key, user, "unused", reopened.generation)), "active_apps", 402, 2, 2);
+    const key = (prNumber: number) => ({ parentAppId: parent.id, repo: `github:${++repo}`, prNumber });
+    const k1 = key(1);
+    const opened = await store.prPreviews.record(k1, user, { action: "opened", at: (at += 1000) });
+    // The owner's only active app is the parent: a preview still fits (it isn't an active app).
+    expect((await store.prPreviews.claim(k1, user, slug("pr-1"), opened.generation)).kind).toBe("ready");
+    expect(await store.quotas.activeApps(store.db, user.id)).toBe(1);
+    expect(await store.quotas.openPreviews(store.db, user.id)).toBe(1);
+    const k2 = key(2);
+    const second = await store.prPreviews.record(k2, user, { action: "opened", at: (at += 1000) });
+    expectRefusal(await refusal(store.prPreviews.claim(k2, user, slug("pr-2"), second.generation)), "previews", 402, 1, 1);
+
+    // PR 1 closes (its preview goes), PR 2's preview takes the slot, and PR 1 reopens: not restored.
+    await store.prPreviews.record(k1, user, { action: "closed", at: (at += 1000) });
+    const retry = await store.prPreviews.record(k2, user, { action: "synchronize", at: (at += 1000) });
+    expect((await store.prPreviews.claim(k2, user, slug("pr-2"), retry.generation)).kind).toBe("ready");
+    const reopened = await store.prPreviews.record(k1, user, { action: "reopened", at: (at += 1000) });
+    expectRefusal(await refusal(store.prPreviews.claim(k1, user, "unused", reopened.generation)), "previews", 402, 1, 1);
+  });
+
+  test("previews: a deploy that isn't admitted never creates or restores the preview", async () => {
+    const [store] = backend().stores;
+    const sse = new IapSseHub(store.db);
+    const user = await account({ deploys_per_day: 1 });
+    const parent = (await store.apps.createOrGet(user, slug("hook-parent"))).app;
+    await store.releases.create(parent, user, staticFiles(), { actorType: "human" });
+    const key = { parentAppId: parent.id, repo: `github:${++repo}`, prNumber: 3 };
+    const { generation } = await store.prPreviews.record(key, user, { action: "opened", at: 1_000 });
+    const publish = async (app: AppRecord, owner: UserRecord) => {
+      await store.releases.create(app, owner, staticFiles(), { actorType: "git" });
+    };
+    const before = (await store.apps.listForUser(user)).length;
+    await refusal(deployPrPreview({ store, sse }, parent, key, generation, publish, { bytes: 10, needsBuild: false }));
+    expect((await store.apps.listForUser(user)).length).toBe(before);
+    expect(await store.quotas.openPreviews(store.db, user.id)).toBe(0);
+  });
+
+  test("previews: a preview added for a deploy that is then refused anyway is deleted again, and can come back", async () => {
+    const [store] = backend().stores;
+    const sse = new IapSseHub(store.db);
+    const user = await account({ deploys_per_day: 1 });
+    const parent = (await store.apps.createOrGet(user, slug("undo-parent"))).app;
+    const key = { parentAppId: parent.id, repo: `github:${++repo}`, prNumber: 4 };
+    const { generation } = await store.prPreviews.record(key, user, { action: "opened", at: 1_000 });
+    // Admitted, but a concurrent deploy takes the last daily deploy before this one publishes.
+    const publish = async (app: AppRecord, owner: UserRecord) => {
+      await store.releases.create(parent, owner, staticFiles(), { actorType: "human" });
+      await store.releases.create(app, owner, staticFiles(), { actorType: "git" });
+    };
+    await refusal(deployPrPreview({ store, sse }, parent, key, generation, publish, { bytes: 10, needsBuild: false }));
+    expect(await store.quotas.openPreviews(store.db, user.id)).toBe(0);
+    const row = await store.db.get<{ deleted_by_close: number | string }>(
+      "SELECT deleted_by_close FROM pr_previews WHERE parent_app_id = ? AND repo = ?",
+      key.parentAppId,
+      key.repo,
+    );
+    expect(Number(row?.deleted_by_close)).toBe(1);
   });
 
   test("the usage report has every limit's used and max", async () => {
@@ -280,13 +467,16 @@ export function quotaCases(label: string, backend: () => QuotaBackend): void {
       "storage_bytes",
       "public_apps",
       "awake_containers",
+      "previews",
     ]);
     expect(by["active_apps"]).toMatchObject({ used: 1, max: 10, overridden: false });
     expect(by["deploys_per_day"]).toMatchObject({ used: 1, max: 7, overridden: true, window: "rolling_24h" });
     expect(typeof by["deploys_per_day"]!.resets_at).toBe("string");
     expect(by["storage_bytes"]).toMatchObject({ used: 1234, unit: "bytes" });
     expect(by["public_apps"]).toMatchObject({ used: 1, max: 3 });
-    expect(by["build_minutes_per_month"]).toMatchObject({ used: 0, window: "calendar_month" });
-    expect(by["awake_containers"]).toMatchObject({ used: 0, max: 3 });
+    expect(by["build_minutes_per_month"]).toMatchObject({ used: 0, max: 300, window: "calendar_month" });
+    expect(by["awake_containers"]).toMatchObject({ used: 0, max: 3, label: "Database apps awake at once" });
+    expect(by["previews"]).toMatchObject({ used: 0, max: 5 });
+    expect(usage.upgrade_url).toBe("https://github.com/Siemko/easier/issues/new?template=limit-increase.yml");
   });
 }

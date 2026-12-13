@@ -26,6 +26,16 @@ afterEach(() => {
   delete process.env["EASIER_UPGRADE_URL"];
 });
 
+describe("EASIER_UPGRADE_URL", () => {
+  test("empty: no upgrade_url, and the message says to ask the team", async () => {
+    process.env["EASIER_UPGRADE_URL"] = "";
+    const { call } = await signIn({ active_apps: 0 });
+    const { body } = await call("POST", "/v1/apps", { name: `none-${n}` });
+    expect(body["upgrade_url"]).toBeUndefined();
+    expect(String(body["message"])).toEndWith("To raise the limit, ask the Easier team.");
+  });
+});
+
 type Body = Record<string, unknown>;
 
 /** A signed-in account (human, or agent) with `overrides` of its free plan. */
@@ -66,7 +76,7 @@ describe("quota refusals over the API", () => {
       plan: "free",
       upgrade_url: "https://www.easier.sh/billing",
       message:
-        "You have 1 of 1 active app on the Free plan. Delete an app you no longer need first. To raise the limit, upgrade your plan: https://www.easier.sh/billing",
+        "You have 1 of 1 active app on the Free plan. Delete an app you no longer need first. To raise the limit, request a higher one: https://www.easier.sh/billing",
     });
   });
 
@@ -80,8 +90,9 @@ describe("quota refusals over the API", () => {
       expect(res.status).toBe(429);
       expect(body).toMatchObject({ error: "quota_exceeded", limit: "deploys_per_day", used: 1, max: 1, plan: "free" });
       expect(Number(res.headers.get("Retry-After"))).toBeGreaterThan(23 * 3600);
-      expect(body["upgrade_url"]).toBeUndefined();
-      expect(String(body["message"])).toContain("To raise the limit, ask the Easier team.");
+      // By default, the public "Request a higher limit" issue form.
+      expect(body["upgrade_url"]).toBe("https://github.com/Siemko/easier/issues/new?template=limit-increase.yml");
+      expect(String(body["message"])).toContain("You can deploy again in about 24 hours.");
     }
   });
 
@@ -124,6 +135,33 @@ describe("quota refusals over the API", () => {
     expect((await owner.call("GET", "/v1/approvals")).body["approvals"]).toEqual([]);
   });
 
+  test("each app keeps its last 10 releases: older ones leave the list and can't be rolled back to", async () => {
+    const { call } = await signIn();
+    const { body: created } = await call("POST", "/v1/apps", { name: `kept-${n}` });
+    const id = (created["app"] as { id: string }).id;
+    const ids: string[] = [];
+    for (let i = 0; i < 12; i++) {
+      const { body } = await call("POST", `/v1/apps/${id}/deploy`, { files: { "index.html": `<h1>${i}</h1>` } });
+      ids.push((body["release"] as { id: string }).id);
+    }
+    // Pruning runs in the background after each deploy.
+    let seqs: number[] = [];
+    for (let i = 0; i < 100; i++) {
+      const { body } = await call("GET", `/v1/apps/${id}/status`);
+      seqs = (body["releases"] as Array<{ seq_num: number }>).map((r) => Number(r.seq_num));
+      if (seqs.length === 10) break;
+      await Bun.sleep(10);
+    }
+    expect(seqs).toEqual([12, 11, 10, 9, 8, 7, 6, 5, 4, 3]);
+    const { res, body } = await call("POST", `/v1/apps/${id}/rollback`, { release_id: ids[0] });
+    expect(res.status).toBe(409);
+    expect(body).toMatchObject({ error: "release_pruned" });
+    const usage = await call("GET", "/v1/me/usage");
+    const storage = (usage.body["limits"] as Array<Body>).find((l) => l["name"] === "storage_bytes")!;
+    // The 10 kept releases: "<h1>2</h1>" … "<h1>9</h1>" (10 bytes) and "<h1>10</h1>", "<h1>11</h1>" (11 bytes).
+    expect(storage["used"]).toBe(8 * 10 + 2 * 11);
+  });
+
   test("GET /v1/me/usage reports every limit's used and max", async () => {
     const { call } = await signIn({ active_apps: 4 });
     const { body: created } = await call("POST", "/v1/apps", { name: `usage-${n}` });
@@ -135,10 +173,11 @@ describe("quota refusals over the API", () => {
     expect(limits.map((l) => [l["name"], l["used"], l["max"]])).toEqual([
       ["active_apps", 1, 4],
       ["deploys_per_day", 1, 50],
-      ["build_minutes_per_month", 0, 120],
+      ["build_minutes_per_month", 0, 300],
       ["storage_bytes", 11, 1024 ** 3],
       ["public_apps", 0, 3],
       ["awake_containers", 0, 3],
+      ["previews", 0, 5],
     ]);
     expect(limits[0]).toMatchObject({ label: "Active apps", unit: "count", overridden: true, window: null });
     expect((await handle(new Request(`${BASE}/v1/me/usage`))).status).toBe(401);

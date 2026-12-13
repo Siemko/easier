@@ -154,12 +154,16 @@ export function loadContainerRuntimeConfig(
 }
 
 /** Why a capacity slot was refused: the owner's plan cap (a quota), or a full environment. */
-function capacityRefusal(res: Exclude<CapacityReservation, { reserved: true }>, capacity: CapacityLimits): DomainError {
-  if (res.reason === "owner") return awakeContainersExceeded(res.used, res.max, res.plan);
+function capacityRefusal(
+  res: Exclude<CapacityReservation, { reserved: true }>,
+  capacity: CapacityLimits,
+  who: { readonly self: boolean } = { self: true },
+): DomainError {
+  if (res.reason === "owner") return awakeContainersExceeded(res.used, res.max, res.plan, who);
   return new DomainError(
     "container_capacity_reached",
     409,
-    `This environment already has ${capacity.perEnvironment} awake apps with persistent storage; try again later.`,
+    `This environment already has ${capacity.perEnvironment} database apps awake (its limit); try again later.`,
     { limit: capacity.perEnvironment, scope: "environment" },
   );
 }
@@ -591,7 +595,7 @@ export class ContainerRuntime {
    * Reserves the app's capacity slot (kept when it holds one), or refuses: 402 `quota_exceeded` (`awake_containers`)
    * at the owner's plan cap, 409 `container_capacity_reached` when the environment is full.
    */
-  async reserveCapacity(app: AppRecord): Promise<void> {
+  async reserveCapacity(app: AppRecord, actor?: Pick<UserRecord, "id">): Promise<void> {
     const { capacity } = this.config;
     const res = await this.store.containerServices.reserveCapacity(
       app.id,
@@ -601,7 +605,7 @@ export class ContainerRuntime {
       this.now(),
     );
     if (res.reserved) return;
-    throw capacityRefusal(res, capacity);
+    throw capacityRefusal(res, capacity, { self: !actor || actor.id === app.owner_user_id });
   }
 
   /** Refuses a container release whose build can't run here; null when it can. */
@@ -634,7 +638,7 @@ export class ContainerRuntime {
     const refused =
       build?.status === "succeeded" ? this.refusal(build) : "That release has no container image; redeploy it.";
     if (refused) throw new DomainError("release_not_runnable", 409, refused);
-    await this.reserveCapacity(app);
+    await this.reserveCapacity(app, actor);
     await this.supersedeBuilds(app.id, `Superseded by rollback to release #${target.seq_num}`);
     await this.store.containerServices.queue(this.store.db, app.id, {
       kind: "rollback",
@@ -678,9 +682,9 @@ export class ContainerRuntime {
   }
 
   /** Before a quarantined container app resumes: its capacity slot (409 when none is left). */
-  async prepareResume(app: AppRecord): Promise<boolean> {
+  async prepareResume(app: AppRecord, actor?: Pick<UserRecord, "id">): Promise<boolean> {
     if (app.runtime_tier !== "container" || !(await this.store.containerServices.get(app.id))) return false;
-    await this.reserveCapacity(app);
+    await this.reserveCapacity(app, actor);
     return true;
   }
 

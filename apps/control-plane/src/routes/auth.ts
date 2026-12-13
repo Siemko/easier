@@ -9,6 +9,7 @@ import { optionalString, readForm, readJson } from "../http/body.ts";
 import type { AppContext, AppRouter } from "../http/context.ts";
 import { htmlCsp, htmlResponse, jsonResponse } from "../http/respond.ts";
 import { sendMagicLinkEmail } from "../mailer.ts";
+import { canReadOps } from "../operators.ts";
 import type { AppRecord, UserRecord } from "../store/index.ts";
 import type { IssuedToken } from "../store/sessions.ts";
 import { AGENT_TOKEN_MAX_DAYS, agentTokenDays, hashSecret } from "../store/tokens.ts";
@@ -230,8 +231,14 @@ export function registerAuthRoutes(router: AppRouter, ctx: AppContext): void {
     return jsonResponse({ ...tokenPayload(issued), user }, 200, { "Set-Cookie": ctx.sessionCookie(issued.token) });
   });
 
+  // `is_operator`: whether the operator-only reports (/v1/ops/*) answer this session (people only, never agents).
   router.get("/v1/me", "session", ({ session }) =>
-    jsonResponse({ user: session.user, actor_type: session.actorType, token_kind: session.tokenKind }),
+    jsonResponse({
+      user: session.user,
+      actor_type: session.actorType,
+      token_kind: session.tokenKind,
+      is_operator: canReadOps(session),
+    }),
   );
 
   // Human-only: mint a human-typed token for the CLI (human-only actions such as `easier env set` need it)

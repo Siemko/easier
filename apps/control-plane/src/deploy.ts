@@ -10,6 +10,7 @@ import { fileText, mimeFor, type DeployFiles } from "./files.ts";
 import type { ContainerRuntime } from "./container-runtime.ts";
 import type { LambdaRuntime } from "./lambda-runtime.ts";
 import { runCommand } from "./process.ts";
+import { ReleasePruner, s3ReleaseArtifacts } from "./release-pruning.ts";
 import type { IapSseHub } from "./sse.ts";
 import {
   isDynamicRelease,
@@ -141,6 +142,8 @@ export interface DeployPipeline {
     actorType: "human" | "agent" | "git",
     files: DeployFiles,
   ): Promise<PublishResult>;
+  /** Keeps each app's last releases (release-pruning.ts); also run after an app is deleted. */
+  readonly pruner: ReleasePruner;
 }
 
 /** Comma-separated owner emails; `*` is everyone, empty or unset is nobody. */
@@ -171,6 +174,7 @@ export function createDeployPipeline(
   // App owners allowed to deploy server releases, and (among them) SQLite apps on ECS.
   const lambdaAllowed = ownerAllowlist(process.env["EASIER_DYNAMIC_RUNTIME_ALLOWLIST"]);
   const containerAllowed = ownerAllowlist(process.env["EASIER_CONTAINER_RUNTIME_ALLOWLIST"]);
+  const pruner = new ReleasePruner(store, s3 ? s3ReleaseArtifacts(s3, s3Bucket) : null);
 
   const uploadRelease = async (appId: string, release: ReleaseRecord, files: DeployFiles) => {
     if (!s3) return;
@@ -188,6 +192,7 @@ export function createDeployPipeline(
   };
 
   return {
+    pruner,
     async publish(app, actor, actorType, files) {
       scanFilesForSecrets(files);
       const manifest = parseManifest(files);
@@ -219,20 +224,27 @@ export function createDeployPipeline(
       const envSchemaText = envSchemaFile ? fileText(envSchemaFile) : null;
       const parsedEnvSchema = envSchemaText ? parseEnvSchema(envSchemaText) : undefined;
 
-      // The owner's quotas, early: a refused deploy reserves nothing. Releases.create checks again under the lock.
-      const bytes = Object.values(files).reduce((sum, content) => sum + content.byteLength, 0);
-      await store.quotas.assertCanDeploy(store.db, app.owner_user_id, { bytes, needsBuild: dynamic });
-
-      // A container app holds a capacity slot from its first deploy on (refused when none is left).
-      if (container) await containerRuntime!.reserveCapacity(app);
-
-      // Stage → upload → activate: the app never points at a release whose artifacts are missing.
+      // Stage → upload → activate: the app never points at a release whose artifacts are missing. Creating the release
+      // admits the deploy (the owner's quotas, under their account's lock); a refused one changes nothing.
       const release = await store.releases.create(app, actor, files, {
         actorType,
         parsedEnvSchema,
         manifest,
         ...(container ? { serverTier: "container" as const } : {}),
       });
+      pruner.pruneLater(app.id);
+      if (container) {
+        // A container app holds a capacity slot from its first deploy on: refused when none is left, and then the
+        // release goes too (it was never published).
+        try {
+          await containerRuntime!.reserveCapacity(app, actor);
+        } catch (err) {
+          await store.releases
+            .discard(release)
+            .catch((cleanupErr) => console.error("[deploy] discard failed:", cleanupErr));
+          throw err;
+        }
+      }
       if (dynamic && lambdaRuntime) {
         try {
           // The app keeps serving its current release until the build is deployed (see LambdaRuntime and

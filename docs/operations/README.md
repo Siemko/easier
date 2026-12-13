@@ -16,7 +16,7 @@ profiles are that deployment's; adapt them for your own.
 | [SQLite apps on ECS Fargate + EFS](containers.md) | `ContainerRuntime=ecs`: the reconciler, sleep and wake, kill switches, maintenance hold, restoring data, DNS check. |
 | [Wake alarms](wake-alarms.md) | The failed-wake and slow-wake alarms and first steps when they fire. |
 | [Activation funnel](funnel.md) | Sign-up → deploy → share → viewer → day 7, `GET /v1/ops/funnel`, `scripts/ops/funnel.ts`, the weekly email, operators. |
-| [Quotas and plans](quotas.md) | Per-account limits (apps, deploys, build minutes, storage, public and awake apps), the refusal, `scripts/ops/quota.ts` for exceptions and plans. |
+| [Quotas and plans](quotas.md) | Per-account limits (apps, previews, deploys, build minutes, storage, public and awake apps), release pruning, the refusal, `scripts/ops/quota.ts` for exceptions and plans, `scripts/ops/releases.ts`. |
 | [Costs](costs.md) | The monthly budget, cost allocation tags per app and account, and `scripts/ops/usage-estimate.ts`. |
 | [Releasing the CLI and MCP server](releasing-cli-and-mcp.md) | npm trusted publishing of `easier-sh` and `easier-sh-mcp`, and the CLI's standalone binaries. |
 | [Going public](going-public.md) | Repository, environment, Actions, security and npm settings for the public repository. |

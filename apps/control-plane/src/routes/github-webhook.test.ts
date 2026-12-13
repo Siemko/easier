@@ -40,6 +40,8 @@ beforeAll(async () => {
   handle = createControlPlaneHandler(store, sse, { iapPort: 8080, webOrigin: "http://localhost:3000" });
   deps = { store, sse };
   alice = await store.users.upsert("alice@acme.com");
+  // More open PR previews than the free plan allows (quotas are tested in quotas.cases.ts).
+  await store.quotas.setPlan(alice.id, "internal", "ops@easier.test", "test");
   parent = (await store.apps.createOrGet(alice, "tool")).app;
   await store.apps.setGitRepo(parent.id, REPO_URL);
 });

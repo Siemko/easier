@@ -2,7 +2,7 @@ import { readJson } from "../http/body.ts";
 import type { AppContext, AppRouter } from "../http/context.ts";
 import { wakeStatus, type WakeTrigger } from "../container-wake.ts";
 import { jsonResponse } from "../http/respond.ts";
-import { isOperator } from "../operators.ts";
+import type { VisitLine } from "../store/activation.ts";
 import { REQUEST_CLASSES, type ActivityLine, type ActivityReport, type RequestClass } from "../store/index.ts";
 
 const TASK_ARN = /^arn:aws[a-z-]*:ecs:[a-z0-9-]+:\d{12}:task\/[A-Za-z0-9_-]{1,255}\/[A-Za-z0-9]{1,64}$/;
@@ -41,6 +41,26 @@ function parseLine(raw: unknown): ActivityLine | null {
       ? { first_request: { class: first["class"] as RequestClass, ms_since: first["ms_since"] as number } }
       : {}),
   };
+}
+
+/**
+ * A report's `visits` (the activation funnel's first viewer visits, docs/operations/funnel.md): per app, requests by
+ * signed-in non-owners and anonymous page loads since the IAP's previous report. Empty when absent; null when malformed.
+ */
+function parseVisits(raw: unknown): Record<string, VisitLine> | null {
+  if (raw === undefined || raw === null) return {};
+  if (typeof raw !== "object" || Array.isArray(raw)) return null;
+  const entries = Object.entries(raw as Record<string, unknown>);
+  if (entries.length > MAX_REPORTED_APPS) return null;
+  const out: Record<string, VisitLine> = {};
+  for (const [appId, value] of entries) {
+    const v = value as Record<string, unknown> | null;
+    if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+    const [viewer, anonymous, first] = [v["viewer"] ?? 0, v["anonymous"] ?? 0, v["first_ms_since"]];
+    if (!isCount(viewer) || !isCount(anonymous) || (first !== undefined && !isCount(first))) return null;
+    out[appId] = { viewer, anonymous, ...(first !== undefined ? { firstMsSince: first as number } : {}) };
+  }
+  return out;
 }
 
 /** A report as the IAP sends it (see services/iap/internal/activity), or null when malformed. */
@@ -123,12 +143,19 @@ export function registerDataPlaneRoutes(
   });
 
   // Activity reports of the environment's IAPs (docs/design/4b-ecs-efs.md §6.4): a cumulative snapshot every minute,
-  // and a last one with `bye` on graceful shutdown. Acknowledged but dropped while sleep is disabled (no membership).
+  // and a last one with `bye` on graceful shutdown. Its first visits are recorded in every mode; the rest is
+  // acknowledged but dropped while sleep is disabled (no membership).
   router.post("/v1/dataplane/environments/:envId/activity", "dataplane", async ({ req, params }) => {
-    const report = parseReport(await readJson<Record<string, unknown>>(req, 2 * 1024 * 1024));
-    if (!report) return jsonResponse({ error: "invalid_report" }, 400);
-    if (!membership()) return new Response(null, { status: 204 });
+    const body = await readJson<Record<string, unknown>>(req, 2 * 1024 * 1024);
+    const report = parseReport(body);
+    const visits = parseVisits(body?.["visits"]);
+    if (!report || !visits) return jsonResponse({ error: "invalid_report" }, 400);
     const envId = params["envId"]!;
+    // Never fails the report: a first visit lost here is recorded at the app's next reported visit.
+    await store.activation
+      .noteVisits(envId, visits, now())
+      .catch((err) => console.error("[funnel] recording first visits failed:", err));
+    if (!membership()) return new Response(null, { status: 204 });
     const outcome = await store.iapActivity.report(envId, report, now());
     if (outcome === "retired") {
       // A live IAP outside the membership: its traffic doesn't count for sleep decisions.
@@ -188,10 +215,11 @@ export function registerDataPlaneRoutes(
     if (!user) return jsonResponse({ error: "invalid_or_expired_code" }, 401);
     const role = await store.apps.roleOf(app, user);
     if (!role) return jsonResponse({ error: "access_denied" }, 403);
-    // The activation funnel's viewer visit (docs/operations/funnel.md); never fails the sign-in.
+    // The visitor's own day-7 activity (docs/operations/funnel.md); never fails the sign-in. Their visit itself comes
+    // with the IAP's next activity report.
     await store.activation
-      .noteAppVisit(app, user, { operator: isOperator(user.email) })
-      .catch((err) => console.error("[funnel] recording an app visit failed:", err));
+      .noteSignIn(user)
+      .catch((err) => console.error("[funnel] recording an app sign-in failed:", err));
     return jsonResponse({
       user_id: user.id,
       email: user.email,

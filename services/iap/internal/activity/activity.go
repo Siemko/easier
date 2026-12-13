@@ -65,13 +65,84 @@ type appActivity struct {
 type Tracker struct {
 	mu       sync.Mutex
 	apps     map[string]*appActivity
+	visits   map[string]*Visits
 	inFlight int
 	idle     chan struct{}
 	now      func() time.Time
 }
 
 func NewTracker() *Tracker {
-	return &Tracker{apps: map[string]*appActivity{}, now: time.Now}
+	return &Tracker{apps: map[string]*appActivity{}, visits: map[string]*Visits{}, now: time.Now}
+}
+
+// VisitKind is who visited an app, for the activation funnel's first viewer visit (docs/operations/funnel.md): never
+// who exactly.
+type VisitKind string
+
+const (
+	// Viewer: a request by a signed-in user other than the app's owner.
+	Viewer VisitKind = "viewer"
+	// Anonymous: a page load (Browser class) by a visitor who isn't signed in (public apps).
+	Anonymous VisitKind = "anonymous"
+)
+
+// Visits counts an app's visits since the previous report.
+type Visits struct {
+	Viewer    int `json:"viewer,omitempty"`
+	Anonymous int `json:"anonymous,omitempty"`
+	// How long before the report the first of them came.
+	FirstMsSince int64 `json:"first_ms_since"`
+	firstAt      time.Time
+}
+
+// Visit counts a visit to any app (static, server or container): reported with the next snapshot, never used for
+// sleep decisions.
+func (t *Tracker) Visit(appID string, kind VisitKind) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	v := t.visits[appID]
+	if v == nil {
+		v = &Visits{firstAt: t.now()}
+		t.visits[appID] = v
+	}
+	if kind == Viewer {
+		v.Viewer++
+	} else {
+		v.Anonymous++
+	}
+}
+
+// SnapshotVisits returns the visits since the previous snapshot and starts a new period.
+func (t *Tracker) SnapshotVisits() map[string]Visits {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	now := t.now()
+	out := make(map[string]Visits, len(t.visits))
+	for id, v := range t.visits {
+		snap := *v
+		snap.FirstMsSince = max(0, now.Sub(v.firstAt).Milliseconds())
+		out[id] = snap
+	}
+	t.visits = map[string]*Visits{}
+	return out
+}
+
+// RequeueVisits adds the visits of an undelivered snapshot back into the current period.
+func (t *Tracker) RequeueVisits(visits map[string]Visits) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for id, r := range visits {
+		v := t.visits[id]
+		if v == nil {
+			v = &Visits{firstAt: r.firstAt}
+			t.visits[id] = v
+		}
+		v.Viewer += r.Viewer
+		v.Anonymous += r.Anonymous
+		if r.firstAt.Before(v.firstAt) {
+			v.firstAt = r.firstAt
+		}
+	}
 }
 
 // Begin records a request to appID and returns the function to call once it ended. Authenticated requests are those
@@ -222,6 +293,8 @@ type Report struct {
 	Bye     bool                 `json:"bye"`
 	Wake    int                  `json:"wake"`
 	Apps    map[string]AppReport `json:"apps"`
+	// Visits since the previous report, of every kind of app (a control plane that doesn't know them ignores them).
+	Visits map[string]Visits `json:"visits,omitempty"`
 }
 
 // RejectedError is the control plane refusing a report (e.g. 409 not_registered).
@@ -317,12 +390,14 @@ func (r *Reporter) sendLogged(ctx context.Context) {
 	r.failed = err != nil
 }
 
-// Send posts one report; an undelivered one's per-class counts go back into the tracker.
+// Send posts one report; an undelivered one's per-class counts and visits go back into the tracker.
 func (r *Reporter) Send(ctx context.Context, bye bool) error {
 	apps := r.Tracker.Snapshot()
-	err := r.post(ctx, Report{TaskARN: r.TaskARN, Seq: r.nextSeq(), Bye: bye, Wake: WakeVersion, Apps: apps})
+	visits := r.Tracker.SnapshotVisits()
+	err := r.post(ctx, Report{TaskARN: r.TaskARN, Seq: r.nextSeq(), Bye: bye, Wake: WakeVersion, Apps: apps, Visits: visits})
 	if err != nil {
 		r.Tracker.Requeue(apps)
+		r.Tracker.RequeueVisits(visits)
 	}
 	return err
 }

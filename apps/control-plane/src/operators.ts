@@ -15,3 +15,12 @@ export function operatorEmails(env: Readonly<Record<string, string | undefined>>
 export function isOperator(email: string, env?: Readonly<Record<string, string | undefined>>): boolean {
   return operatorEmails(env).has(email.trim().toLowerCase());
 }
+
+/** Whether a session may read the operator-only reports: an operator's own session or CLI token, never an agent's. */
+export function canReadOps(session: {
+  readonly user: { readonly email: string };
+  readonly actorType: "human" | "agent";
+  readonly tokenKind: string;
+}): boolean {
+  return session.actorType !== "agent" && session.tokenKind !== "service" && isOperator(session.user.email);
+}

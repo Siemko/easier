@@ -496,6 +496,10 @@ then every 60 s, and once more with `bye: true` on graceful shutdown. While slee
   that ends a would-be sleep gets its class recorded (`woke_class`).
 - `seq` is monotonic per IAP; the CP rejects a report with `seq` ≤ the stored one.
 - `/__easier/*` paths (the status polls of §6.7 included) are not activity.
+- `visits` (optional, every kind of app, not only container apps; processed whatever the sleep mode): per app, since
+  the previous report, `viewer` requests by signed-in users other than the owner, `anonymous` page loads by visitors
+  who aren't signed in, and `first_ms_since`. Never who. They feed the activation funnel's first viewer visit
+  (`app_first_visits`, docs/operations/funnel.md), not sleep; undelivered ones are carried into the next report.
 - Storage, both carrying `env_id`: `iap_members` (registration, `last_seq`, `last_report_at`, `bye_at`, retirement,
   reports after retirement) and `iap_activity`. `iap_activity` keeps one row per app of the member's latest report:
   last request times, in flight, requests by class, first request. Reports live in the database, so a CP restart

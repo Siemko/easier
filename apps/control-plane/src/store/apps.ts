@@ -370,9 +370,14 @@ export class Apps {
     owner: UserRecord,
     slugInput: string,
     q: DbQueries = this.db,
+    /**
+     * `preview`: a PR's preview app (counts against the owner's `previews`, not `active_apps`). `admit`: more checks
+     * that must pass before the app is created, under the owner's account lock (a preview's deploy quotas).
+     */
+    options: { readonly preview?: boolean; readonly admit?: (tx: DbQueries) => Promise<void> } = {},
   ): Promise<{ readonly app: AppRecord; readonly created: boolean }> {
     // In a transaction: the hostname is written under the app domain's lock (see lockAppDomain).
-    if (q === this.db) return this.db.transaction((tx) => this.createOrGet(owner, slugInput, tx));
+    if (q === this.db) return this.db.transaction((tx) => this.createOrGet(owner, slugInput, tx, options));
     const slug = slugify(slugInput);
     const existing = await this.getBySlug(slug, q);
     if (existing) {
@@ -384,7 +389,8 @@ export class Apps {
     const hostname = appHostname(slug, await this.lockAppDomain(q, this.options.defaultEnvId));
     // The owner's active apps, counted under their account's lock: concurrent creates can't both pass the limit.
     await this.quotas?.lock(q, owner.id);
-    await this.quotas?.assertCanAddApp(q, owner.id);
+    await this.quotas?.assertCanAddApp(q, owner.id, { preview: options.preview });
+    await options.admit?.(q);
     const now = new Date().toISOString();
 
     await q.run(
@@ -503,17 +509,22 @@ export class Apps {
       readonly removeEmail?: string;
     },
     actorType: "human" | "agent" = "human",
+    /** Through `q` when it must commit with other changes (an approval's decision). */
+    q?: DbQueries,
   ): Promise<AppRecord> {
-    return this.db.transaction(async (tx) => {
-      const app = await this.getById(appId, tx);
-      if (!app) throw new DomainError("app_not_found", 404);
-      // Becoming public counts against the owner's public apps, under their account's lock.
-      if (patch.visibility === "public" && app.visibility !== "public" && app.state !== "deleted" && this.quotas) {
-        await this.quotas.lock(tx, app.owner_user_id);
-        await this.quotas.assertCanMakePublic(tx, app);
+    if (!q) return this.db.transaction((tx) => this.updateSharing(appId, actor, patch, actorType, tx));
+    let app = await this.getById(appId, q);
+    if (!app) throw new DomainError("app_not_found", 404);
+    // Becoming public counts against the owner's public apps: under their account's lock, the app read again (another
+    // request may have changed it meanwhile), whatever it was before.
+    if (patch.visibility === "public" && this.quotas) {
+      await this.quotas.lock(q, app.owner_user_id);
+      app = (await this.getById(appId, q))!;
+      if (app.visibility !== "public" && app.state !== "deleted") {
+        await this.quotas.assertCanMakePublic(q, app, { self: actor.id === app.owner_user_id });
       }
-      return this.applySharing(tx, app, actor, patch, actorType);
-    });
+    }
+    return this.applySharing(q, app, actor, patch, actorType);
   }
 
   private async applySharing(
@@ -579,16 +590,27 @@ export class Apps {
     actorEmail = "system",
     actorType = "admin",
     q: DbQueries = this.db,
+    /**
+     * Only from these states (checked by the update itself, so a change committed meanwhile, e.g. a delete, wins):
+     * otherwise refused (404 when the app is deleted, else 409).
+     */
+    from?: readonly AppState[],
   ): Promise<AppRecord> {
     // Leaving `deleted` (a reopened PR's preview) is a new route version, like deleting.
-    await q.run(
+    const { changes } = await q.run(
       `UPDATE apps SET state = ?, acl_epoch = acl_epoch + 1,
          route_version = route_version + CASE WHEN state = 'deleted' AND CAST(? AS TEXT) != 'deleted' THEN 1 ELSE 0 END
-       WHERE id = ?`,
+       WHERE id = ?${from ? ` AND state IN (${from.map(() => "?").join(", ")})` : ""}`,
       state,
       state,
       appId,
+      ...(from ?? []),
     );
+    if (changes !== 1) {
+      const current = await this.getById(appId, q);
+      if (!current || current.state === "deleted") throw new DomainError("app_not_found", 404);
+      throw new DomainError("app_state_changed", 409, `The app is ${current.state} now; reload and try again.`);
+    }
     await this.audit.record(
       appId,
       actorEmail,

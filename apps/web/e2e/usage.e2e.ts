@@ -8,7 +8,13 @@ test("Settings shows the plan and each limit's usage in plain language", async (
   await expect(card).toContainText("You're on the Free plan.");
   await expect(card.getByRole("meter", { name: "Active apps" })).toHaveAttribute("aria-valuetext", "1 of 10");
   await expect(card.getByRole("meter", { name: "Deploys in the last 24 hours" })).toHaveAttribute("aria-valuetext", "1 of 50");
-  await expect(card.getByRole("meter", { name: "Build minutes this month" })).toHaveAttribute("aria-valuetext", "0 min of 120 min");
+  await expect(card.getByRole("meter", { name: "Build minutes this month" })).toHaveAttribute("aria-valuetext", "0 min of 300 min");
+  await expect(card.getByRole("meter", { name: "Database apps awake at once" })).toHaveAttribute("aria-valuetext", "0 of 3");
+  await expect(card.getByRole("meter", { name: "Open pull request previews" })).toHaveAttribute("aria-valuetext", "0 of 5");
+  await expect(card.getByRole("link", { name: "Request a higher limit" })).toHaveAttribute(
+    "href",
+    "https://github.com/Siemko/easier/issues/new?template=limit-increase.yml",
+  );
   await expect(card.getByRole("meter", { name: "Storage", exact: true })).toHaveAttribute("aria-valuetext", /KB of 1 GB$/);
   await expect(card.getByText("Limit reached.")).toHaveCount(0);
   await expectAccessible(page);
