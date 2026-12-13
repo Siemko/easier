@@ -9,9 +9,8 @@
 // Env: DATABASE_URL and EASIER_S3_BUCKET (production: run it as a one-off task of the control plane's task
 // definition, which has both), or EASIER_DEV_DIR for a local SQLite control plane (default .easier-dev).
 import { join, resolve } from "node:path";
-import { S3Client } from "@aws-sdk/client-s3";
 import { parseReleasesArgs, releasesMaintenance } from "../../apps/control-plane/src/ops/releases.ts";
-import { ReleasePruner, s3ReleaseArtifacts } from "../../apps/control-plane/src/release-pruning.ts";
+import { bucketReleaseArtifacts, ReleasePruner } from "../../apps/control-plane/src/release-pruning.ts";
 import { ControlPlaneStore } from "../../apps/control-plane/src/store/index.ts";
 
 const args = parseReleasesArgs(process.argv.slice(2));
@@ -28,7 +27,7 @@ const store = await ControlPlaneStore.open({
 });
 const bucket = process.env["EASIER_S3_BUCKET"] ?? "";
 const artifacts = bucket
-  ? s3ReleaseArtifacts(new S3Client({ region: process.env["AWS_REGION"] ?? "eu-west-1" }), bucket)
+  ? bucketReleaseArtifacts(bucket)
   : null;
 console.log(await releasesMaintenance(new ReleasePruner(store, artifacts, (line) => console.warn(line)), args));
 process.exit(0);

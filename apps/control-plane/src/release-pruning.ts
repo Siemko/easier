@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { DeleteObjectsCommand, ListObjectsV2Command, type S3Client } from "@aws-sdk/client-s3";
+import { DeleteObjectsCommand, ListObjectsV2Command, S3Client } from "@aws-sdk/client-s3";
 import { KEPT_RELEASES, UNPUBLISHED_GRACE_MS } from "./store/releases.ts";
 import type { ControlPlaneStore, ReleaseRecord } from "./store/index.ts";
 
@@ -13,6 +13,14 @@ export interface ReleaseArtifacts {
   removePrefix(prefix: string): Promise<void>;
   /** Total size of the objects under `prefix`. */
   prefixBytes(prefix: string): Promise<number>;
+}
+
+/**
+ * The data bucket's release artifacts with a client of their own. For scripts outside the control-plane package
+ * (scripts/ops), which can't resolve its dependencies in the production image.
+ */
+export function bucketReleaseArtifacts(bucket: string, region = process.env["AWS_REGION"] ?? "eu-west-1"): ReleaseArtifacts {
+  return s3ReleaseArtifacts(new S3Client({ region }), bucket);
 }
 
 export function s3ReleaseArtifacts(s3: Pick<S3Client, "send">, bucket: string): ReleaseArtifacts {
