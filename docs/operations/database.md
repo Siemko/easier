@@ -58,6 +58,10 @@ its `DATABASE_URL`; Aurora is going away):
   ```bash
   aws=(aws --profile private --region eu-west-1)
   new=$(openssl rand -hex 20)
+  # 0. Note the current version: the undo below needs it (AWSPREVIOUS moves if the secret is updated more than once).
+  old_version=$("${aws[@]}" secretsmanager get-secret-value --secret-id easier/hosted-dev/cp-db-master \
+    --query VersionId --output text)
+  echo "$old_version"     # keep it until the rotation is checked
   # 1. The secret, then the instance (RDS applies it asynchronously, even with --apply-immediately).
   "${aws[@]}" secretsmanager put-secret-value --secret-id easier/hosted-dev/cp-db-master \
     --secret-string "$(jq -nc --arg p "$new" '{username: "easier_admin", password: $p}')"
@@ -86,7 +90,7 @@ its `DATABASE_URL`; Aurora is going away):
 
   ```bash
   old=$("${aws[@]}" secretsmanager get-secret-value --secret-id easier/hosted-dev/cp-db-master \
-    --version-stage AWSPREVIOUS --query SecretString --output text | jq -r .password)
+    --version-id "$old_version" --query SecretString --output text | jq -r .password)
   "${aws[@]}" secretsmanager put-secret-value --secret-id easier/hosted-dev/cp-db-master \
     --secret-string "$(jq -nc --arg p "$old" '{username: "easier_admin", password: $p}')"
   "${aws[@]}" rds modify-db-instance --db-instance-identifier easier-hosted-dev-cp-db --master-user-password "$old" --apply-immediately
