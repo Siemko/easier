@@ -103,9 +103,12 @@ export interface AppContext {
   issueCallbackRedirect(appHostname: string, code: string, returnTo: string, cpToken?: string): Response;
   /** Resolves an app by id or slug and checks the session's access; returns an error Response otherwise. */
   loadApp(appKey: string, session: Session, need: "view" | "edit"): Promise<AppRecord | Response>;
-  /** Every app the API returns goes through this (`preview_of` is looked up unless `app` carries it). */
-  appView<T extends AppRecord>(app: T & { readonly preview_of?: PreviewOf | null }): Promise<AppView<T>>;
-  appPayload(app: AppRecord): Promise<AppPayload>;
+  /**
+   * Every app the API returns, as `viewer` sees it, goes through this (`preview_of` is looked up for them unless `app`
+   * carries it, as `listForUser`'s apps do).
+   */
+  appView<T extends AppRecord>(app: T & { readonly preview_of?: PreviewOf | null }, viewer: UserRecord): Promise<AppView<T>>;
+  appPayload(app: AppRecord, viewer: UserRecord): Promise<AppPayload>;
   /** Bearer token first, then the session cookie. `null`: no credentials; a failure says why they were rejected. */
   authenticate(req: Request): Promise<{ readonly session: Session } | { readonly failure: AuthFailure } | null>;
   /** `authenticate`, for callers that only need the session. */
@@ -217,20 +220,19 @@ export function createAppContext(
       return allowed ? app : jsonResponse({ error: "forbidden" }, 403);
     },
 
-    appView: async <T extends AppRecord>({
-      container_token: _,
-      preview_of,
-      ...app
-    }: T & { readonly preview_of?: PreviewOf | null }): Promise<AppView<T>> =>
+    appView: async <T extends AppRecord>(
+      { container_token: _, preview_of, ...app }: T & { readonly preview_of?: PreviewOf | null },
+      viewer: UserRecord,
+    ): Promise<AppView<T>> =>
       ({
         ...app,
         url: appUrl(app.hostname),
-        preview_of: preview_of !== undefined ? preview_of : await store.apps.previewOf(app.id),
+        preview_of: preview_of !== undefined ? preview_of : await store.apps.previewOfFor(app.id, viewer),
       }) as AppView<T>,
-    appPayload: async ({ container_token: _, ...app }) => ({
+    appPayload: async ({ container_token: _, ...app }, viewer) => ({
       ...app,
       url: appUrl(app.hostname),
-      preview_of: await store.apps.previewOf(app.id),
+      preview_of: await store.apps.previewOfFor(app.id, viewer),
       grants: await store.apps.grants(app.id),
     }),
 

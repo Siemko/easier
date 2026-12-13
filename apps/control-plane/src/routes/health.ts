@@ -107,7 +107,9 @@ export class StalledReaderCheck {
         (err: unknown) => String((err as Error)?.message ?? err),
       )
       .then((failure) => {
-        this.lastProbe = { failure, at: this.now() };
+        // Kept for later checks of this stall only: a probe finishing after the reader recovered says nothing about
+        // the next one.
+        if (this.options.isStalled()) this.lastProbe = { failure, at: this.now() };
         return failure;
       })
       .finally(() => {

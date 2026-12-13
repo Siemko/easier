@@ -17,9 +17,10 @@ export class Approvals {
    * that is where the access can be granted (and approving it opens the preview too).
    */
   async createAccessRequest(requested: AppRecord, requester: UserRecord): Promise<ApprovalRecord> {
+    // previewOf skips a deleted parent: its preview no longer follows it and takes requests itself.
     const parentOf = await this.apps.previewOf(requested.id);
     const parent = parentOf ? await this.apps.getById(parentOf.id) : null;
-    const app = parent && parent.state !== "deleted" ? parent : requested;
+    const app = parent ?? requested;
     const viaPreview = app === requested ? undefined : { id: requested.id, slug: requested.slug };
     const existing = await this.db.get<ApprovalRecord>(
       "SELECT * FROM approval_requests WHERE app_id = ? AND requested_by = ? AND action_kind = 'access_request' AND status = 'pending'",
@@ -157,9 +158,15 @@ export class Approvals {
     const result = await this.db.transaction(async (tx) => {
       // The decider's permission again, under the owner's account lock (every sharing change and delete takes it): an
       // editor removed since the check above can't decide. An app deleted since can't have the request approved: it
-      // expires (denying it is still recorded).
+      // expires (denying it is still recorded). So does a sharing change on a PR preview (filed before previews were
+      // refused one, issue #24): it can't apply, and would otherwise stay pending until it expires on its own.
       const locked = await this.apps.lockSharing(tx, app.id, decider, { allowDeleted: true });
-      if (locked.state === "deleted" && decision === "approved") {
+      const changesSharing = req.action_kind === "access_request" || req.action_kind === "share_widen";
+      const parent =
+        decision === "approved" && changesSharing && locked.state !== "deleted"
+          ? await this.apps.previewOf(app.id, tx)
+          : null;
+      if ((locked.state === "deleted" || parent) && decision === "approved") {
         const expired = await tx.run(
           "UPDATE approval_requests SET status = 'expired' WHERE id = ? AND status = 'pending'",
           approvalId,
@@ -172,11 +179,15 @@ export class Approvals {
           decider.email,
           "human",
           "approval.expired",
-          `Approval of ${req.action_kind} (${approvalId}) refused: the app was deleted`,
+          `Approval of ${req.action_kind} (${approvalId}) refused: ${
+            parent ? `the app is a preview of ${parent.slug} and follows its sharing` : "the app was deleted"
+          }`,
           { approval_id: approvalId, action_kind: req.action_kind },
           tx,
         );
-        return null;
+        if (!parent) return null;
+        const canSeeParent = (await this.apps.previewOfFor(app.id, decider, tx)) !== null;
+        return { expired: "preview" as const, parent, canSeeParent };
       }
       // Conditional update: only one concurrent decision can win.
       const decided = await tx.run(
@@ -225,6 +236,13 @@ export class Approvals {
     });
     if (!result) {
       throw new DomainError("app_not_found", 404, "The app was deleted; the approval request has expired");
+    }
+    if ("expired" in result) {
+      throw this.apps.previewFollowsParent(
+        app,
+        result.canSeeParent ? result.parent : null,
+        "This request was made before that, and has expired.",
+      );
     }
     return result;
   }

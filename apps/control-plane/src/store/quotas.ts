@@ -302,7 +302,7 @@ export class Quotas {
 
   /**
    * Public apps (not deleted). A PR preview that mirrors a public parent doesn't count (the parent does); one made
-   * public on its own does.
+   * public on its own (possible before #24 refused sharing changes on previews) does.
    */
   async publicApps(q: DbQueries, userId: string, exceptAppId = ""): Promise<number> {
     const row = await q.get<{ n: number | string }>(

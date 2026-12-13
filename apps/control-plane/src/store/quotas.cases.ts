@@ -318,7 +318,7 @@ export function quotaCases(label: string, backend: () => QuotaBackend): void {
     await store.apps.updateSharing(b.id, user, { visibility: "public" });
   });
 
-  test("public apps: a preview mirroring its public parent is free; one made public on its own counts", async () => {
+  test("public apps: a preview mirroring its public parent is free; one made public on its own before #24 counts", async () => {
     const [store] = backend().stores;
     const user = await account({ public_apps: 2 });
     const pub = (await store.apps.createOrGet(user, slug("pub-parent"))).app;

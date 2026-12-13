@@ -17,7 +17,7 @@ operator can override single limits of one account (`users.quota_overrides_json`
 | `deploys_per_day` | Releases created for the owner's apps in the last 24 hours (rolling), by anyone and any channel: dashboard, CLI, MCP, API, GitHub push, PR previews | 50 | 1,000 | 429 + `Retry-After` |
 | `build_minutes_per_month` | Builds of server releases (Lambda and ECS) of the owner's apps in the calendar month (UTC), see below | 300 | 3,000 | 402 |
 | `storage_bytes` | Bytes of the owner's releases whose files are kept (each app keeps its last 10 releases), see below | 1 GiB | 50 GiB | 402 |
-| `public_apps` | The owner's apps with `visibility = public` (not deleted); a PR preview mirroring a public parent doesn't count, one made public on its own does. Previews mirror their parent: narrowing or deleting the parent narrows them with it. Organization-wide and per-person sharing don't count (wording for org sharing on consumer domains comes with issue #4). | 3 | 100 | 402 |
+| `public_apps` | The owner's apps with `visibility = public` (not deleted); a PR preview mirroring a public parent doesn't count; one made public on its own (only possible before [#24](https://github.com/Siemko/easier/issues/24) refused sharing changes on previews) does. Previews mirror their parent: narrowing or deleting the parent narrows them with it. Organization-wide and per-person sharing don't count (wording for org sharing on consumer domains comes with issue #4). | 3 | 100 | 402 |
 | `awake_containers` | "Database apps awake at once": the owner's apps with persistent storage holding a capacity slot (running, starting, or always on; sleeping apps don't count), across every environment | 3 | 10 | 402 |
 
 **Free-plan rationale** (costs on the hosted account; reviewed by the owner):

@@ -42,7 +42,7 @@ export function registerDeployRoutes(router: AppRouter, ctx: AppContext): void {
       const envSchema = build ? { ...updated, env_schema_json: release.env_schema_json } : updated;
       return jsonResponse(
         {
-          app: await ctx.appPayload(updated),
+          app: await ctx.appPayload(updated, session.user),
           release,
           ...(build ? { build: buildPayload(build) } : {}),
           missing_required_env: store.appConfig.envSchemaSummary(envSchema).missing_required,
@@ -62,7 +62,7 @@ export function registerDeployRoutes(router: AppRouter, ctx: AppContext): void {
     if (Object.keys(files).length === 0) return jsonResponse({ error: "no_deployable_files_in_zip" }, 400);
     const { app: updated, release, build } = await deploys.publish(app, session.user, session.actorType, files);
     return jsonResponse(
-      { app: await ctx.appPayload(updated), release, ...(build ? { build: buildPayload(build) } : {}) },
+      { app: await ctx.appPayload(updated, session.user), release, ...(build ? { build: buildPayload(build) } : {}) },
       build ? 202 : 200,
     );
   });
@@ -90,7 +90,7 @@ export function registerDeployRoutes(router: AppRouter, ctx: AppContext): void {
       const { app: updated, release, build } = await deploys.publish(app, session.user, "git", files);
       await store.apps.setGitRepo(app.id, repoUrl);
       return jsonResponse(
-        { app: await ctx.appPayload(updated), release, ...(build ? { build: buildPayload(build) } : {}) },
+        { app: await ctx.appPayload(updated, session.user), release, ...(build ? { build: buildPayload(build) } : {}) },
         build ? 202 : 200,
       );
     } finally {
@@ -140,7 +140,7 @@ export function registerDeployRoutes(router: AppRouter, ctx: AppContext): void {
     // Without a Lambda version for that release, the reconcile loop republishes it from its image.
     runtime?.kick();
     containers?.kick();
-    const payload = { app: await ctx.appView(rolled.app), release: rolled.release };
+    const payload = { app: await ctx.appView(rolled.app, session.user), release: rolled.release };
     return rolled.deferred ? jsonResponse({ ...payload, rollback: { status: "pending" } }, 202) : jsonResponse(payload);
   });
 

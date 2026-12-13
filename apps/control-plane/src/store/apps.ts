@@ -24,7 +24,7 @@ export interface PreviewOf {
 export type AppWithRole = AppRecord & {
   readonly role: AppRole;
   readonly grants: readonly AclGrant[];
-  /** Null unless the app is a PR preview. */
+  /** The app this PR preview follows, when the user can see it (`previewOfFor`); else null. */
   readonly preview_of: PreviewOf | null;
 };
 
@@ -496,41 +496,69 @@ export class Apps {
     const grantsByApp = groupGrantsByApp(grantRows);
     const previewRows = await this.db.all<{ preview_app_id: string; id: string; slug: string }>(
       `SELECT p.preview_app_id, parent.id, parent.slug FROM pr_previews p JOIN apps parent ON parent.id = p.parent_app_id
-       WHERE p.preview_app_id IN (${visibleApps})`,
+       WHERE parent.state != 'deleted' AND p.preview_app_id IN (${visibleApps})`,
       ...visibleParams,
     );
     const parentOf = new Map(previewRows.map((r) => [r.preview_app_id, { id: r.id, slug: r.slug }]));
-    const result: AppWithRole[] = [];
+    const result: Omit<AppWithRole, "preview_of">[] = [];
     for (const app of apps) {
       const grants = grantsByApp.get(app.id) ?? [];
       const role = roleFromGrants(app, user, grants);
-      if (role) result.push({ ...app, role, grants, preview_of: parentOf.get(app.id) ?? null });
+      if (role) result.push({ ...app, role, grants });
     }
-    return result;
+    // A parent is named only to someone who can see it (it is in this list too).
+    const listed = new Set(result.map((a) => a.id));
+    return result.map((app) => {
+      const parent = parentOf.get(app.id);
+      return { ...app, preview_of: parent && listed.has(parent.id) ? parent : null };
+    });
   }
 
   /**
-   * Refuses a sharing change on a PR preview (`409 preview_follows_parent`, with the parent's id and slug): its sharing
-   * is its parent's, copied again at every deploy, so a change made here would be lost then.
+   * Refuses a sharing change on a PR preview (`409 preview_follows_parent`): its sharing is its parent's, copied again
+   * at every deploy, so a change made here would be lost then. The parent (`details.parent`, and in the message) is
+   * named only to someone who can see it.
    */
-  async assertNotPreview(app: AppRecord, q: DbQueries = this.db): Promise<void> {
+  async assertNotPreview(app: AppRecord, actor: UserRecord, q: DbQueries = this.db): Promise<void> {
     const parent = await this.previewOf(app.id, q);
     if (!parent) return;
-    throw new DomainError(
+    throw this.previewFollowsParent(app, (await this.canSee(parent, actor, q)) ? parent : null);
+  }
+
+  previewFollowsParent(app: AppRecord, parent: PreviewOf | null, why?: string): DomainError {
+    const follows = parent
+      ? `'${app.slug}' is a preview of '${parent.slug}' and follows its sharing`
+      : `'${app.slug}' is a pull request's preview and follows the sharing of the app it previews`;
+    const instead = parent ? `Change the sharing of '${parent.slug}' instead.` : "Change that app's sharing instead.";
+    return new DomainError(
       "preview_follows_parent",
       409,
-      `'${app.slug}' is a preview of '${parent.slug}' and follows its sharing, so changes here would be undone at its next deploy. Change the sharing of '${parent.slug}' instead.`,
+      `${follows}, so changes here would be undone at its next deploy. ${why ? `${why} ` : ""}${instead}`,
       { parent },
     );
   }
 
-  /** The app `appId` is a PR preview of (`pr_previews`), or null. */
+  /**
+   * The app `appId` is a PR preview of (`pr_previews`), or null; also null once that app is deleted: the preview no
+   * longer follows anything (its sharing was narrowed with the delete) and is shared like any other app.
+   */
   async previewOf(appId: string, q: DbQueries = this.db): Promise<PreviewOf | null> {
     return q.get<PreviewOf>(
       `SELECT parent.id, parent.slug FROM pr_previews p JOIN apps parent ON parent.id = p.parent_app_id
-       WHERE p.preview_app_id = ?`,
+       WHERE p.preview_app_id = ? AND parent.state != 'deleted'`,
       appId,
     );
+  }
+
+  /** `previewOf`, for `viewer`: null unless they can see the parent (never names an app they can't open). */
+  async previewOfFor(appId: string, viewer: UserRecord, q: DbQueries = this.db): Promise<PreviewOf | null> {
+    const parent = await this.previewOf(appId, q);
+    return parent && (await this.canSee(parent, viewer, q)) ? parent : null;
+  }
+
+  private async canSee(ref: PreviewOf, user: UserRecord, q: DbQueries): Promise<boolean> {
+    const app = await this.getById(ref.id, q);
+    return !!app && app.state !== "deleted" && (await this.roleOf(app, user, q)) !== null;
   }
 
   async grants(appId: string, q: DbQueries = this.db): Promise<readonly AclGrant[]> {
@@ -592,7 +620,7 @@ export class Apps {
     // public apps, and the app's PR previews (which mirror it) follow the change, never racing a preview copying the
     // parent's sharing (`copyAclToPreview`).
     const app = await this.lockSharing(q, appId, actor);
-    await this.assertNotPreview(app, q);
+    await this.assertNotPreview(app, actor, q);
     if (actorType === "agent") {
       // Agents widen only through a human's approval: the caller decided none was needed from the app as it was then.
       const rank: Record<Visibility, number> = { restricted: 0, org: 1, public: 2 };

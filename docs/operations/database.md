@@ -195,7 +195,8 @@ A migration waiting longer (behind an admin's open transaction in `psql`, say, o
 task) fails with `PostgresError: canceling statement due to lock timeout`, `errno: "55P03"`, instead of hanging. The
 task then exits and ECS starts another, which tries again; close the blocking session (`pg_blocking_pids`, above) to
 let it through. A rolling deploy's old task only holds table locks for its own short queries, so a 5 s wait there is
-rare, and its retry goes through.
+rare, and its retry goes through. Each such exit is a failed task for the deployment circuit breaker, though: if
+something holds a table for minutes, close it before the breaker rolls the deploy back.
 
 ## Migration
 

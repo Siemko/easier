@@ -41,13 +41,18 @@ A preview follows its parent's sharing. Share the parent app, not the preview.
   change. A copy that changes nothing records and sends nothing.
 - **Changing a preview's own sharing is refused** ([#24](https://github.com/Siemko/easier/issues/24)): every sync
   would undo it, so `PUT /v1/apps/<preview>/shares` answers `409 {"error":"preview_follows_parent","parent":{"id",
-  "slug"},"message"}` for people and agents alike (before an agent's approval is asked for), and so does approving
-  a change filed before this. To give a reviewer a preview, add them to the parent. App payloads (`GET /v1/apps`, an
-  app's status, its shares, deploys) carry `preview_of: {id, slug}` (null for other apps); the dashboard shows
-  "Preview of <parent>" and a read-only Share dialog pointing at the parent's.
+  "slug"},"message"}` for people and agents alike (before an agent's approval is asked for). To give a reviewer a
+  preview, add them to the parent. A sharing change filed on a preview before #24 (an access request, an agent's
+  request) expires when approved, with the same 409 and an `approval.expired` audit event.
+- **`preview_of`.** App payloads (`GET /v1/apps`, an app's status, its shares, deploys) carry `preview_of: {id,
+  slug}`; the dashboard shows "Preview of <parent>" and a read-only Share dialog pointing at the parent's. It is null
+  for other apps, and for a viewer who can't open the parent (a preview widened or shared on its own before #24):
+  the parent is never named to them, in the 409 either (`parent: null`).
 - **Access requests.** Someone without access who asks for it on a preview's sign-in page files the request against
   the parent (its payload's `via_preview` names the preview; the approvals list says "asked from its preview").
   Approving it adds them to the parent, and so to its previews.
+- **A deleted parent.** Its previews stay (narrowed to private) but follow nothing: `preview_of` is null, and their
+  sharing and access requests work as for any other app.
 
 Previews made before grants were synced this way are synced once when the control plane starts (each preview once,
 audited as `system`, with an ACL event only when something changed).

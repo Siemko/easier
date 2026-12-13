@@ -66,6 +66,18 @@ describe("sharing a PR preview (issue #24)", () => {
     expect((await human("GET", `/v1/apps/${parent.id}/shares`)).body["preview_of"]).toBeNull();
   });
 
+  test("someone who can't see the parent isn't told which app it is", async () => {
+    const { parent, preview } = await withPreview();
+    // A preview made public on its own before #24, its parent still restricted.
+    await store.db.run("UPDATE apps SET visibility = 'public' WHERE id = ?", preview.id);
+    const stranger = await login(`stranger-${++n}@elsewhere.org`, "human");
+    const apps = (await stranger("GET", "/v1/apps")).body["apps"] as { id: string; preview_of: unknown }[];
+    expect(apps.find((a) => a.id === preview.id)?.preview_of).toBeNull();
+    const status = await stranger("GET", `/v1/apps/${preview.id}/status`);
+    expect(status.body["app"]).toMatchObject({ preview_of: null });
+    expect(JSON.stringify([apps, status.body])).not.toContain(parent.id);
+  });
+
   test("a sharing change on a preview: 409 preview_follows_parent, and an agent gets no approval request", async () => {
     const { human, agent, parent, preview } = await withPreview();
     for (const call of [human, agent]) {
