@@ -128,10 +128,10 @@ revoked person still getting in, a new share not working yet, a quarantined app 
    SELECT seq, env_id, created_at, left(event_json, 120) FROM iap_events ORDER BY seq DESC LIMIT 20;
    ```
 
-   If rows older than an hour pile up, look for a session in `pg_stat_activity` that has been `idle in transaction`
-   (or in one transaction) since before the last control-plane start: until it ends, the start's outbox gaps stay
-   tracked and pruning waits ([design](../design/iap-outbox.md)). Rows are deleted an hour after they were written; a change with no row here was not committed (or published
-   nothing: see the table above). To push an app's route and ACL again, deploy it (or roll back to its live release).
+   Rows are deleted an hour after they were written; a change with no row here was not committed (or published
+   nothing: see the table above). If rows older than an hour pile up, look for a session in `pg_stat_activity` that
+   has been `idle in transaction` (or in one transaction) since before the last control-plane start: until it ends,
+   the start's outbox gaps stay tracked and pruning waits ([design](../design/iap-outbox.md)). To push an app's route and ACL again, deploy it (or roll back to its live release).
 
 There is no operator command that makes the control plane resync the IAPs: a resync happens only on a reconnect, a
 data-plane token revoke, an app domain move or a control-plane restart. Rolling the IAP service (remedy 2) is the way
@@ -158,7 +158,8 @@ against the database:
   (task <id>) (port 4000) is unhealthy in (target-group …) due to (reason Health checks failed with these codes:
   [503])`, then `has stopped 1 running tasks: (task <id>)`, and `aws elbv2 describe-target-health` shows
   `Target.ResponseCodeMismatch` meanwhile. The API keeps answering: ECS starts the replacement before stopping the old
-  task (maximum 200%), and the load balancer keeps routing to a sole unhealthy target; the IAP streams reconnect.
+  task (ECS's default maximum of 200%; the template doesn't set it), and the load balancer keeps routing to a sole
+  unhealthy target; the IAP streams reconnect.
 - The probe can't connect, fails or doesn't answer in time: the database is the problem (an outage, a lock on
   `iap_events`). `/healthz` stays 200 and the log says `[health] outbox reader stalled, but the database doesn't
   answer a fresh connection (<why>): healthy`, since replacing tasks wouldn't help and would only loop. The 3 minutes
