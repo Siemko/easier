@@ -3,6 +3,8 @@
  * Postgres (pr-preview-grants.pg.test.ts) suites; on Postgres the races run through two stores (two connection pools).
  */
 import { expect, test } from "bun:test";
+import { deployPrPreview } from "../routes/github-webhook.ts";
+import { IapSseHub } from "../sse.ts";
 import { pauseBefore, within } from "../testing/pause.ts";
 import type { AppRecord, ControlPlaneStore, UserRecord } from "./index.ts";
 
@@ -18,13 +20,12 @@ export function previewGrantCases(label: string, backend: () => PreviewGrantsBac
   const email = (name: string) => `${unique(name)}@acme.com`;
   const owner = (store: ControlPlaneStore): Promise<UserRecord> => store.users.upsert(email("owner"));
 
-  /** A PR's preview of `parent`, created and given its parent's sharing like a deploy does. */
+  /** A PR's preview of `parent`, created and given its parent's sharing by its claim, as a deploy does. */
   const openPreview = async (store: ControlPlaneStore, user: UserRecord, parent: AppRecord, at = 1_000) => {
     const key = { parentAppId: parent.id, repo: `github:${++repo}`, prNumber: 1 };
     const { generation } = await store.prPreviews.record(key, user, { action: "opened", at });
     const claim = await store.prPreviews.claim(key, user, unique("pr"), generation);
     if (claim.kind !== "ready") throw new Error(claim.kind);
-    await store.apps.copyAclToPreview(parent.id, claim.app.id);
     return { key, app: claim.app };
   };
 
@@ -186,16 +187,17 @@ export function previewGrantCases(label: string, backend: () => PreviewGrantsBac
     const bob = email("bob");
     const parent = (await stores[0].apps.createOrGet(user, unique("race"))).app;
     await stores[0].apps.updateSharing(parent.id, user, { upsertGrant: { email: bob, role: "user" } });
-    // Created, not yet given its parent's sharing (the deploy's copy).
     const key = { parentAppId: parent.id, repo: `github:${++repo}`, prNumber: 1 };
     const { generation } = await stores[0].prPreviews.record(key, user, { action: "opened", at: 1_000 });
-    const claim = await stores[0].prPreviews.claim(key, user, unique("pr"), generation);
-    if (claim.kind !== "ready") throw new Error(claim.kind);
-    // Forced order: the copy read the parent's grants (bob's included) and stops right before writing bob's to the
-    // preview; meanwhile bob is removed from the parent; then the copy writes.
-    const pause = pauseBefore(stores[0], (sql) => sql.trimStart().startsWith("INSERT INTO app_acl_grants"));
+    // Forced order: the deploy's claim created the preview, its copy read the parent's grants (bob's included) and
+    // stops right before writing bob's to the preview; meanwhile bob is removed from the parent; then the copy writes.
+    const pause = pauseBefore(
+      stores[0],
+      (sql) => sql.trimStart().startsWith("INSERT INTO app_acl_grants") && sql.includes("VALUES (?, ?, ?, ?, ?, ?)"),
+    );
+    const slug = unique("pr");
     try {
-      const copy = stores[0].apps.copyAclToPreview(parent.id, claim.app.id);
+      const copy = stores[0].prPreviews.claim(key, user, slug, generation);
       await pause.reached;
       const revoke = stores[1].apps.updateSharing(parent.id, user, { removeEmail: bob });
       // It waits for the copy (the owner's account lock on Postgres; SQLite serializes transactions).
@@ -205,9 +207,10 @@ export function previewGrantCases(label: string, backend: () => PreviewGrantsBac
     } finally {
       pause.restore();
     }
+    const preview = (await stores[0].apps.getBySlug(slug))!;
     expect(await grantsOf(stores[0], parent.id)).toEqual([`${user.email}:owner`]);
-    expect(await grantsOf(stores[0], claim.app.id)).toEqual([`${user.email}:owner`]);
-    expect(await lastAclEvent(stores[0], claim.app.id)).toEqual([`${user.email}:owner`]);
+    expect(await grantsOf(stores[0], preview.id)).toEqual([`${user.email}:owner`]);
+    expect(await lastAclEvent(stores[0], preview.id)).toEqual([`${user.email}:owner`]);
   });
 
   test("the deploy-time copy queues exactly one ACL event for a real change, and none (no epoch bump) otherwise", async () => {
@@ -479,5 +482,109 @@ export function previewGrantCases(label: string, backend: () => PreviewGrantsBac
       message: `Visibility set to org from its parent app ${parent.slug}`,
     });
     expect(JSON.parse(audit!.metadata_json)).toMatchObject({ visibility: "org", parent_app_id: parent.id });
+  });
+
+  /** The owner's account lock: a deploy's ACL copy takes it first (an existing preview's claim takes no other). */
+  const ownerLock = (sql: string) => /^\s*UPDATE users SET quota_seq/.test(sql);
+
+  /** A PR of `parent` opened and deployed once (its preview created). */
+  const deployedPr = async (store: ControlPlaneStore, user: UserRecord, parent: AppRecord) => {
+    const key = { parentAppId: parent.id, repo: `github:${++repo}`, prNumber: 7 };
+    let at = 1_000;
+    const job = (s: ControlPlaneStore, generation: number) =>
+      deployPrPreview({ store: s, sse: new IapSseHub(s.db) }, parent, key, generation, async () => {});
+    const event = (s: ControlPlaneStore, action: "opened" | "synchronize" | "reopened" | "closed") =>
+      s.prPreviews.record(key, user, { action, at: (at += 1000) });
+    const opened = await event(store, "opened");
+    expect(await job(store, opened.generation)).toBe("published");
+    const preview = (await store.apps.getBySlug(`pr-${key.prNumber}-${parent.slug}`))!;
+    return { key, preview, job, event };
+  };
+
+  test("a deploy job whose PR closes while it copies the ACL never touches the deleted preview", async () => {
+    const { stores } = backend();
+    const user = await owner(stores[0]);
+    const parent = (await stores[0].apps.createOrGet(user, unique("stale-close"))).app;
+    const pr = await deployedPr(stores[0], user, parent);
+    // The parent widens (reaching the preview at its next deploy), and the PR is pushed to.
+    await stores[0].apps.updateSharing(parent.id, user, { visibility: "org" });
+    const pushed = await pr.event(stores[0], "synchronize");
+    // Forced order: the push's job stops at its ACL copy's first write; meanwhile the PR closes; then the job goes on.
+    const pause = pauseBefore(stores[0], ownerLock);
+    let epochAtClose = -1;
+    try {
+      const job = pr.job(stores[0], pushed.generation);
+      await pause.reached;
+      const close = pr.event(stores[1], "closed").then(async (r) => {
+        epochAtClose = (await stores[1].apps.getById(pr.preview.id))!.acl_epoch;
+        return r;
+      });
+      // The copy runs under the PR's row lock with the generation check: the close waits for it (SQLite serializes).
+      expect(await within(close)).toBe("waiting");
+      pause.release();
+      await Promise.all([job, close]);
+    } finally {
+      pause.restore();
+    }
+    const after = (await stores[0].apps.getById(pr.preview.id))!;
+    expect(after.state).toBe("deleted");
+    // Nothing changed the deleted preview after its close: no ACL epoch bump, no audit.
+    expect(after.acl_epoch).toBe(epochAtClose);
+    const logs = await stores[0].audit.listAppLogs(pr.preview.id, 200);
+    const deletedAt = logs.find((e) => e.event_type === "app.deleted")!.created_at;
+    expect(logs.filter((e) => e.event_type === "app.share.updated" && e.created_at > deletedAt)).toEqual([]);
+  });
+
+  test("a stale deploy job never changes the ACL of the preview a newer event restored", async () => {
+    const { stores } = backend();
+    const user = await owner(stores[0]);
+    const parent = (await stores[0].apps.createOrGet(user, unique("stale-reopen"))).app;
+    const pr = await deployedPr(stores[0], user, parent);
+    const pushed = await pr.event(stores[0], "synchronize");
+    // Forced order: the push's job stops at its ACL copy; meanwhile the PR closes and reopens, the reopen's job
+    // restores and publishes the preview, and the parent widens (reaching the preview at its next deploy); then the
+    // push's job goes on.
+    const pause = pauseBefore(stores[0], ownerLock);
+    try {
+      const stale = pr.job(stores[0], pushed.generation);
+      await pause.reached;
+      const others = (async () => {
+        await pr.event(stores[1], "closed");
+        const reopened = await pr.event(stores[1], "reopened");
+        expect(await pr.job(stores[1], reopened.generation)).toBe("published");
+        await stores[1].apps.updateSharing(parent.id, user, { visibility: "org" });
+      })();
+      expect(await within(others)).toBe("waiting");
+      pause.release();
+      await Promise.all([stale, others]);
+    } finally {
+      pause.restore();
+    }
+    const after = (await stores[0].apps.getById(pr.preview.id))!;
+    expect(after.state).toBe("active");
+    // Still its parent's visibility as the reopen's deploy copied it: the stale job widened nothing.
+    expect(after.visibility).toBe("restricted");
+    const events = (await stores[0].db.all<{ event_json: string }>("SELECT event_json FROM iap_events ORDER BY seq DESC"))
+      .map((r) => JSON.parse(r.event_json) as { type: string; acl?: { app_id: string; visibility: string } })
+      .filter((e) => e.type === "acl.upsert" && e.acl?.app_id === pr.preview.id);
+    expect(events.filter((e) => e.acl?.visibility !== "restricted")).toEqual([]);
+  });
+
+  test("a copy into a deleted preview writes nothing", async () => {
+    const [store] = backend().stores;
+    const user = await owner(store);
+    const parent = (await store.apps.createOrGet(user, unique("copy-deleted"))).app;
+    await store.apps.updateSharing(parent.id, user, { upsertGrant: { email: email("bob"), role: "user" } });
+    const preview = await openPreview(store, user, parent);
+    await store.prPreviews.record(preview.key, user, { action: "closed", at: 9_000 });
+    await store.apps.updateSharing(parent.id, user, { visibility: "org", upsertGrant: { email: email("carol"), role: "user" } });
+    const before = (await store.apps.getById(preview.app.id))!;
+    const grants = await grantsOf(store, preview.app.id);
+    const audits = (await store.audit.listAppLogs(preview.app.id, 200)).length;
+    expect(await store.apps.copyAclToPreview(parent.id, preview.app.id)).toBe(false);
+    const after = (await store.apps.getById(preview.app.id))!;
+    expect([after.visibility, after.acl_epoch]).toEqual([before.visibility, before.acl_epoch]);
+    expect(await grantsOf(store, preview.app.id)).toEqual(grants);
+    expect((await store.audit.listAppLogs(preview.app.id, 200)).length).toBe(audits);
   });
 }

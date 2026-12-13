@@ -144,6 +144,10 @@ export class PrPreviews {
    * preview its PR's close deleted is restored (the PR was reopened since). A preview is only added (created or
    * restored) within the owner's `previews` allowance and once `admit` passed (the deploy's quotas), both under the
    * owner's account lock in this transaction: a refused deploy adds nothing.
+   *
+   * The preview gets its parent's sharing here (`copyAclToPreview`), under the PR's row lock with the same check as
+   * the publish (the PR is open and `generation` is its latest event): a stale job (its PR closed, or a newer event
+   * recorded since) never touches the preview's ACL.
    */
   async claim(
     key: PrKey,
@@ -160,7 +164,10 @@ export class PrPreviews {
       if (row.preview_app_id) {
         const app = await this.apps.getById(row.preview_app_id, tx);
         if (!app) return { kind: "deleted" };
-        if (app.state !== "deleted") return { kind: "ready", app, created: false };
+        if (app.state !== "deleted") {
+          await this.apps.copyAclToPreview(key.parentAppId, app.id, tx);
+          return { kind: "ready", app: (await this.apps.getById(app.id, tx))!, created: false };
+        }
         if (!row.deleted_by_close) return { kind: "deleted" };
         // Restored, the preview is an open preview of the owner again.
         await this.quotas?.lock(tx, owner.id);
@@ -181,7 +188,8 @@ export class PrPreviews {
       if (!created) return { kind: "slug_taken" };
       // Made by this release: its deploy's copy is a full sync, so the one-time reconcile can skip it.
       await tx.run(`UPDATE pr_previews SET preview_app_id = ?, grants_synced = 1 ${this.where}`, app.id, ...this.keyArgs(key));
-      return { kind: "ready", app, created: true };
+      await this.apps.copyAclToPreview(key.parentAppId, app.id, tx);
+      return { kind: "ready", app: (await this.apps.getById(app.id, tx))!, created: true };
     });
   }
 

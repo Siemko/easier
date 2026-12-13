@@ -98,9 +98,8 @@ export async function deployPrPreview(
   if (claim.kind !== "ready") return claim.kind;
   let failure: { readonly error: unknown } | null = null;
   try {
-    await deps.store.apps.copyAclToPreview(parent.id, claim.app.id);
-    const app = (await deps.store.apps.getById(claim.app.id))!;
-    await publish(app, owner, () => deps.store.prPreviews.isCurrent(key, generation));
+    // The claim gave the preview its parent's sharing, while this job's generation was current.
+    await publish(claim.app, owner, () => deps.store.prPreviews.isCurrent(key, generation));
   } catch (error) {
     failure = { error };
   }

@@ -23,7 +23,10 @@ A preview follows its parent's sharing. Share the parent app, not the preview.
 
 - **What is copied, and when.** Each deploy into a preview, and its restore when its pull request reopens, copies
   the parent's visibility (private while the parent is deleted) and makes the preview's grants exactly the parent's:
-  grants the parent doesn't have are removed, the parent's are added with the parent's role.
+  grants the parent doesn't have are removed, the parent's are added with the parent's role. The copy runs when the
+  deploy's job takes the preview, under the pull request's lock and only while the pull request is open and the
+  job's event is its latest (the check the publish makes): a job overtaken by a close, reopen or newer push never
+  touches the preview's sharing, and a deleted preview is never changed.
 - **Visibility.** Narrowing the parent (or deleting it) narrows its live previews at once; widening it reaches them
   at their next deploy.
 - **Grants.** Every change of the parent's grants (a person added or removed, a role changed) reaches its live

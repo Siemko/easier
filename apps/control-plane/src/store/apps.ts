@@ -875,9 +875,10 @@ export class Apps {
    * The preview mirrors its parent: its visibility and grants (a full sync, `syncGrantsFromParent`: grants revoked on
    * the parent since are removed). Under the owner's account lock, the parent read after taking it, so a change of
    * the parent's sharing (which its previews follow) can't commit between the read and the copy. A deleted parent's
-   * preview stays private. Only a real change bumps the preview's ACL epoch and, for a live preview, commits one ACL
-   * event with the copy (a restored preview is restored before its copy, so it gets its event too). Returns whether
-   * anything changed.
+   * preview stays private. A deleted preview is left as it is. Only a real change bumps the preview's ACL epoch, is
+   * audited and commits one ACL event with the copy (a restored preview is restored before its copy, so it gets its
+   * event too). Returns whether anything changed. Deploys copy in their claim (`PrPreviews.claim`), under the PR's row
+   * lock and generation check.
    */
   async copyAclToPreview(sourceAppId: string, previewAppId: string, q?: DbQueries): Promise<boolean> {
     if (!q) return this.db.transaction((tx) => this.copyAclToPreview(sourceAppId, previewAppId, tx));
@@ -888,7 +889,8 @@ export class Apps {
       src = (await this.getById(sourceAppId, q))!;
     }
     const preview = await this.getById(previewAppId, q);
-    if (!preview) return false;
+    // A deleted preview keeps the ACL it had (a restore copies again once it's live).
+    if (!preview || preview.state === "deleted") return false;
     const visibility = src.state === "deleted" ? "restricted" : src.visibility;
     const synced = await this.syncGrantsFromParent(q, src, previewAppId);
     const grantsChanged = synced.removed.length > 0 || synced.upserted.length > 0;
@@ -907,7 +909,7 @@ export class Apps {
       { ...(visibilityChanged ? { visibility } : {}), ...(grantsChanged ? synced : {}), parent_app_id: src.id },
       q,
     );
-    if (preview.state !== "deleted") await this.publishAclInTx?.(q, previewAppId);
+    await this.publishAclInTx?.(q, previewAppId);
     return true;
   }
 

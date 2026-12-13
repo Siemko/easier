@@ -436,8 +436,9 @@ export function quotaCases(label: string, backend: () => QuotaBackend): void {
     const { stores } = backend();
     const user = await account({ public_apps: 1 });
     const parent = (await stores[0].apps.createOrGet(user, slug("copy-parent"))).app;
-    await stores[0].apps.updateSharing(parent.id, user, { visibility: "public" });
+    // The preview predates the parent going public (a widening reaches it at its next deploy's copy).
     const preview = await openPreview(stores[0], user, parent);
+    await stores[0].apps.updateSharing(parent.id, user, { visibility: "public" });
     const other = (await stores[0].apps.createOrGet(user, slug("copy-other"))).app;
     // Forced order: the copy read the parent (public) and stops right before writing the preview's visibility;
     // meanwhile the parent goes private and another app public; then the copy writes.
