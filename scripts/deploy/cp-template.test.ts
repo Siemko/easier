@@ -19,6 +19,12 @@ describe("control-plane template: one load balancer (docs/operations/load-balanc
     expect(template).toContain('  SharedAlbListenerArn:\n    Type: String\n    Default: ""\n');
     expect(template).toContain('  SharedAlbSecurityGroupId:\n    Type: String\n    Default: ""\n');
     expect(template).toContain("  ApiHostname:\n    Type: String\n    Default: api.easier.sh\n");
+    // A host name with at least one dot, lowercase labels.
+    const pattern = new RegExp(block(template, "ApiHostname").match(/AllowedPattern: '(.+)'/)![1]!);
+    for (const ok of ["api.easier.sh", "a.b", "api-2.example.co.uk"]) expect(pattern.test(ok)).toBe(true);
+    for (const bad of ["localhost", "api", "API.easier.sh", "https://api.easier.sh", "api..sh", "-a.sh", "a-.sh", "a.sh."]) {
+      expect(pattern.test(bad)).toBe(false);
+    }
     expect(template).toContain('              Value: !Sub "https://${ApiHostname}"\n');
   });
 
@@ -45,6 +51,13 @@ describe("control-plane template: one load balancer (docs/operations/load-balanc
     expect(sg).toContain("          - UseSharedAlb\n          - IpProtocol: tcp\n            FromPort: 4000\n            ToPort: 4000\n            SourceSecurityGroupId: !Ref SharedAlbSecurityGroupId\n");
     const service = block(template, "CpService");
     expect(service).toContain("    DependsOn: CpServiceDependencies\n");
+    // The service waits for the listener that forwards to its target group: with a certificate HTTP only redirects.
+    const deps = block(template, "CpServiceDependencies");
+    expect(deps).toContain(
+      '      DedicatedListener: !If [CreateDedicatedAlb, !If [HasHttpsCert, !Ref CpHttpsListener, !Ref CpHttpListener], ""]\n',
+    );
+    expect(block(template, "CpHttpsListener")).toContain("          TargetGroupArn: !Ref CpTargetGroup");
+    expect(block(template, "CpHttpListener")).toContain("          - Type: redirect\n");
     expect(service).toContain("            TargetGroupArn: !Ref CpTargetGroup\n");
     expect(service).toContain("            TargetGroupArn: !Ref CpApiTargetGroup\n");
   });
@@ -115,7 +128,10 @@ describe("control-plane template: Aurora to RDS (docs/operations/database.md)", 
 
   test("the copy task exists only while both databases do, and the CI role may manage what the migration adds", () => {
     const copy = block(template, "DbCopyTaskDefinition");
-    expect(copy).toContain("    Condition: HasBothDatabases\n");
+    // Never while the control plane writes to RDS: the task definition is gone once DatabaseEngine=rds.
+    expect(copy).toContain("    Condition: DbCopyAvailable\n");
+    expect(template).toContain("  DbCopyAvailable: !And [!Condition HasBothDatabases, !Not [!Condition UseRds]]\n");
+    expect(template).toContain("  DbCopyTaskDefinitionArn:\n    Condition: DbCopyAvailable\n");
     expect(copy).toContain('      Family: !Sub "easier-${EnvId}-cp-dbcopy"\n');
     expect(copy).toContain("          Image: public.ecr.aws/docker/library/postgres:16\n");
     expect(ops).toContain('"arn:aws:rds:${AWS::Region}:${AWS::AccountId}:db:easier-${EnvId}-cp-db"');

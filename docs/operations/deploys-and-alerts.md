@@ -16,8 +16,8 @@ both:
    (`scripts/deploy/cfn-update.ts`): every parameter keeps its previous value (`UsePreviousValue`, so CI never sees
    the database password, data-plane token or ExternalId) except the image and shim parameters. It refuses change
    sets that touch IAM at all (see "Which service role"), that would remove or replace the database, a bucket, EFS,
-   the KMS key, an ECR repository, a secret, the Cloud Map namespace, the VPC or a load balancer, and any change it
-   can't classify;
+   the KMS key, an ECR repository, a secret, the Cloud Map namespace, the VPC, a load balancer or a listener (the API
+   may be a rule on the IAP's; [One load balancer](load-balancer.md)), and any change it can't classify;
 5. checks that each service runs the new image (`scripts/deploy/ecs-verify.ts`; a service that settles on another
    image, i.e. ECS rolled back, fails within a minute), then runs the smoke test, which alerts on failure.
 

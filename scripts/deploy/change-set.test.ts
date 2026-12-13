@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { IAM_REFUSAL, buildParameters, isEmptyChangeSet, reviewChanges } from "./change-set.ts";
+import { IAM_REFUSAL, LISTENER_REFUSAL, buildParameters, isEmptyChangeSet, reviewChanges } from "./change-set.ts";
 
 const change = (rc: Record<string, unknown>) => ({ Type: "Resource", ResourceChange: rc });
 const modify = (logicalId: string, type: string, replacement = "False") =>
@@ -53,6 +53,20 @@ describe("reviewChanges", () => {
       }
     },
   );
+
+  // A hosted control plane may serve its API through a rule on the IAP's HTTPS listener (SharedAlbListenerArn):
+  // replacing or removing a listener would take the API down with it (docs/operations/load-balancer.md).
+  test("refuses removing or replacing a load balancer listener; changing one in place passes", () => {
+    const type = "AWS::ElasticLoadBalancingV2::Listener";
+    expect(reviewChanges([change({ Action: "Remove", LogicalResourceId: "IapHttpsListener", ResourceType: type })]).refusals)
+      .toEqual([`IapHttpsListener (${type}) would be removed: ${LISTENER_REFUSAL}`]);
+    expect(reviewChanges([modify("IapHttpsListener", type, "True")]).refusals)
+      .toEqual([`IapHttpsListener (${type}) would be replaced (Replacement=True): ${LISTENER_REFUSAL}`]);
+    expect(reviewChanges([modify("IapHttpsListener", type, "Conditional")]).refusals).toHaveLength(1);
+    expect(reviewChanges([modify("IapHttpsListener", type, "False")]).refusals).toEqual([]);
+    expect(reviewChanges([change({ Action: "Add", LogicalResourceId: "L", ResourceType: type })]).refusals).toEqual([]);
+    expect(LISTENER_REFUSAL).toContain("SharedAlbListenerArn");
+  });
 
   test("a stateful modification without a Replacement value is refused", () => {
     expect(reviewChanges([change({ Action: "Modify", LogicalResourceId: "Db", ResourceType: "AWS::RDS::DBCluster" })]).refusals)

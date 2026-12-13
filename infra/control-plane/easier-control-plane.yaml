@@ -63,8 +63,8 @@ Parameters:
   ApiHostname:
     Type: String
     Default: api.easier.sh
-    AllowedPattern: "^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$"
-    ConstraintDescription: must be a lowercase DNS name, without a scheme
+    AllowedPattern: '^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$'
+    ConstraintDescription: must be a lowercase DNS name with at least one dot, without a scheme or trailing dot
     Description: >-
       The API's public host name: PUBLIC_CP_ORIGIN is https://<it>, and the shared ALB's listener rule matches it.
   DedicatedAlb:
@@ -308,6 +308,7 @@ Conditions:
   HasRds: !Equals [!Ref RdsDatabase, "enabled"]
   HasBothDatabases: !And [!Condition HasAurora, !Condition HasRds]
   UseRds: !Equals [!Ref DatabaseEngine, "rds"]
+  DbCopyAvailable: !And [!Condition HasBothDatabases, !Not [!Condition UseRds]]
 
 Resources:
   CpLogGroup:
@@ -440,16 +441,20 @@ Resources:
       EnablePerformanceInsights: false
       MonitoringInterval: 0
 
-  # One-off copy of the Aurora database into the RDS instance while both exist (docs/operations/database.md), run by
-  # an admin with `aws ecs run-task` in the control plane's subnets and security group. The stock postgres image has
-  # pg_dump, pg_restore and psql (the control-plane image has none). MODE (a container override):
+  # One-off copy of the Aurora database into the RDS instance (docs/operations/database.md), run by an admin with
+  # `aws ecs run-task` in the control plane's subnets and security group. The stock postgres image has pg_dump,
+  # pg_restore and psql (the control-plane image has none). It exists only while both databases do and DATABASE_URL
+  # still points at Aurora: once the control plane writes to RDS, nothing here can overwrite or empty it. MODE (a
+  # container override):
   #   copy   refuses while anything else is connected to the source (unless ALLOW_LIVE_SOURCE=1, for a rehearsal) or
-  #          the target has tables; dumps (one consistent snapshot), restores in one transaction, ANALYZEs, verifies;
-  #   verify row counts of every table and every sequence's value, on both sides; exits 1 on a difference;
-  #   reset  empties the target (only with RESET_CONFIRM set to the target's host name).
+  #          the target, or while the target has any object (schema, extension but plpgsql, anything in public);
+  #          dumps (one consistent snapshot), restores in one transaction, ANALYZEs, verifies;
+  #   verify row counts of every table, and last_value/is_called of every sequence, on both sides; exits 1 on a
+  #          difference;
+  #   reset  empties the target: only with RESET_CONFIRM set to its host name and nothing else connected to it.
   DbCopyTaskDefinition:
     Type: AWS::ECS::TaskDefinition
-    Condition: HasBothDatabases
+    Condition: DbCopyAvailable
     Properties:
       Family: !Sub "easier-${EnvId}-cp-dbcopy"
       NetworkMode: awsvpc
@@ -481,27 +486,38 @@ Resources:
               src="host=$SOURCE_HOST port=5432 dbname=easier user=easier_admin sslmode=require connect_timeout=60"
               dst="host=$TARGET_HOST port=5432 dbname=easier user=easier_admin sslmode=require connect_timeout=60"
               q() { psql "$1" -XAtq -v ON_ERROR_STOP=1 -c "$2"; }
+              sessions() { q "$1" "SELECT count(*) FROM pg_stat_activity WHERE datname = 'easier' AND pid <> pg_backend_pid() AND usename <> 'rdsadmin'"; }
+              # Everything a restore could have left: schemas, extensions but plpgsql, and anything in public.
+              objects() {
+                q "$1" "SELECT 'schema ' || nspname FROM pg_namespace WHERE nspname NOT IN ('public', 'information_schema') AND nspname NOT LIKE 'pg\_%' UNION ALL SELECT 'extension ' || extname FROM pg_extension WHERE extname <> 'plpgsql' UNION ALL SELECT 'relation ' || relname FROM pg_class WHERE relnamespace = 'public'::regnamespace UNION ALL SELECT 'function ' || proname FROM pg_proc WHERE pronamespace = 'public'::regnamespace UNION ALL SELECT 'type ' || typname FROM pg_type WHERE typnamespace = 'public'::regnamespace UNION ALL SELECT 'operator ' || oprname FROM pg_operator WHERE oprnamespace = 'public'::regnamespace UNION ALL SELECT 'collation ' || collname FROM pg_collation WHERE collnamespace = 'public'::regnamespace UNION ALL SELECT 'event trigger ' || evtname FROM pg_event_trigger"
+              }
+              # Row counts of every table; each sequence's last_value and is_called, read from the sequence itself.
               snapshot() {
                 q "$1" "SELECT 'table ' || format('%I.%I', table_schema, table_name) || ' ' || (xpath('/row/c/text()', query_to_xml(format('SELECT count(*) AS c FROM %I.%I', table_schema, table_name), false, true, '')))[1]::text FROM information_schema.tables WHERE table_type = 'BASE TABLE' AND table_schema NOT IN ('pg_catalog', 'information_schema') ORDER BY 1"
-                q "$1" "SELECT 'sequence ' || format('%I.%I', schemaname, sequencename) || ' ' || coalesce(last_value::text, 'unset') FROM pg_sequences ORDER BY 1"
+                q "$1" "SELECT 'sequence ' || format('%I.%I', n.nspname, c.relname) || ' ' || (xpath('/row/v/text()', query_to_xml(format('SELECT last_value::text || '' '' || is_called::text AS v FROM %I.%I', n.nspname, c.relname), false, true, '')))[1]::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'S' AND n.nspname NOT IN ('pg_catalog', 'information_schema') ORDER BY 1"
               }
               verify() {
                 snapshot "$src" > /tmp/source.txt
                 snapshot "$dst" > /tmp/target.txt
                 cat /tmp/source.txt
                 if diff /tmp/source.txt /tmp/target.txt; then
-                  echo "dbcopy: verify OK, $(grep -c '^table ' /tmp/source.txt) tables match"
+                  echo "dbcopy: verify OK, $(grep -c '^table ' /tmp/source.txt) tables and $(grep -c '^sequence ' /tmp/source.txt) sequences match"
                 else
                   echo "dbcopy: verify FAILED (< source, > target)"; exit 1
                 fi
               }
+              target_idle() {
+                n=$(sessions "$dst")
+                [ "$n" = 0 ] || { echo "dbcopy: $n other connection(s) to the target: it may be live, refusing"; exit 1; }
+              }
               echo "dbcopy: MODE=$MODE source=$SOURCE_HOST target=$TARGET_HOST"
               case "$MODE" in
                 copy)
-                  others=$(q "$src" "SELECT count(*) FROM pg_stat_activity WHERE datname = 'easier' AND pid <> pg_backend_pid() AND usename <> 'rdsadmin'")
-                  [ "$others" = 0 ] || [ "${ALLOW_LIVE_SOURCE:-}" = 1 ] || { echo "dbcopy: $others other connection(s) to the source: scale the control plane to 0 first"; exit 1; }
-                  tables=$(q "$dst" "SELECT count(*) FROM information_schema.tables WHERE table_schema NOT IN ('pg_catalog', 'information_schema')")
-                  [ "$tables" = 0 ] || { echo "dbcopy: the target already has $tables table(s); MODE=reset empties it"; exit 1; }
+                  n=$(sessions "$src")
+                  [ "$n" = 0 ] || [ "${ALLOW_LIVE_SOURCE:-}" = 1 ] || { echo "dbcopy: $n other connection(s) to the source: scale the control plane to 0 first"; exit 1; }
+                  target_idle
+                  found=$(objects "$dst")
+                  [ -z "$found" ] || { echo "dbcopy: the target isn't empty; MODE=reset empties it:"; echo "$found" | head -20; exit 1; }
                   q "$src" "SELECT 'dbcopy: source size ' || pg_size_pretty(pg_database_size('easier'))"
                   pg_dump --format=custom --no-owner --no-privileges --file=/tmp/easier.dump "$src"
                   pg_restore --no-owner --no-privileges --exit-on-error --single-transaction --dbname="$dst" /tmp/easier.dump
@@ -510,7 +526,14 @@ Resources:
                 verify) verify ;;
                 reset)
                   [ "${RESET_CONFIRM:-}" = "$TARGET_HOST" ] || { echo "dbcopy: reset empties the target; set RESET_CONFIRM=$TARGET_HOST"; exit 1; }
-                  q "$dst" "DROP SCHEMA public CASCADE; CREATE SCHEMA public"
+                  target_idle
+                  q "$dst" "SELECT format('DROP EXTENSION IF EXISTS %I CASCADE;', extname) FROM pg_extension WHERE extname <> 'plpgsql'" > /tmp/reset.sql
+                  q "$dst" "SELECT format('DROP SCHEMA %I CASCADE;', nspname) FROM pg_namespace WHERE nspname NOT IN ('public', 'information_schema') AND nspname NOT LIKE 'pg\_%'" >> /tmp/reset.sql
+                  q "$dst" "SELECT format('DROP EVENT TRIGGER %I;', evtname) FROM pg_event_trigger" >> /tmp/reset.sql
+                  echo "DROP SCHEMA public CASCADE; CREATE SCHEMA public;" >> /tmp/reset.sql
+                  psql "$dst" -Xq -v ON_ERROR_STOP=1 --single-transaction -f /tmp/reset.sql
+                  found=$(objects "$dst")
+                  [ -z "$found" ] || { echo "dbcopy: reset left objects behind:"; echo "$found" | head -20; exit 1; }
                   echo "dbcopy: target emptied" ;;
                 *) echo "dbcopy: unknown MODE $MODE"; exit 1 ;;
               esac
@@ -619,11 +642,11 @@ Resources:
 
   # ECS refuses a target group that no listener or rule uses yet, and the service needs its database. DependsOn can't
   # name a resource whose condition is false, so the service depends on this handle, whose metadata references
-  # whichever exist.
+  # whichever exist: on the dedicated ALB the listener that forwards (HTTPS with a certificate; HTTP then redirects).
   CpServiceDependencies:
     Type: AWS::CloudFormation::WaitConditionHandle
     Metadata:
-      DedicatedListener: !If [CreateDedicatedAlb, !Ref CpHttpListener, ""]
+      DedicatedListener: !If [CreateDedicatedAlb, !If [HasHttpsCert, !Ref CpHttpsListener, !Ref CpHttpListener], ""]
       SharedListenerRule: !If [UseSharedAlb, !Ref CpApiListenerRule, ""]
       Database: !If [UseRds, !Ref ControlPlaneRdsInstance, !Ref ControlPlaneDbInstance]
 
@@ -943,5 +966,5 @@ Outputs:
     Condition: HasRds
     Value: !GetAtt ControlPlaneRdsInstance.Endpoint.Address
   DbCopyTaskDefinitionArn:
-    Condition: HasBothDatabases
+    Condition: DbCopyAvailable
     Value: !Ref DbCopyTaskDefinition

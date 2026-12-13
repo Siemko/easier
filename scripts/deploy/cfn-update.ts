@@ -2,7 +2,7 @@
 // Updates a stack through a change set, as the Deploy workflow does. Every parameter the template shares with the
 // stack keeps its previous value (UsePreviousValue, so no secret parameter is ever needed or printed) unless --set
 // overrides it; parameters new to the template take their defaults. Refuses change sets that touch IAM, remove or
-// replace a stateful resource, or that it can't classify (scripts/deploy/change-set.ts): those are an admin's call.
+// replace a stateful resource or a load balancer listener, or that it can't classify (scripts/deploy/change-set.ts): those are an admin's call.
 //
 // Usage: bun scripts/deploy/cfn-update.ts --stack <name> --role-arn <arn> --template-url <https url>
 //          [--set Key=Value]... [--timeout-minutes 60]

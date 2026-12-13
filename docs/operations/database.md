@@ -26,15 +26,23 @@ definition). The default parameter group (`default.postgres16`) fits 1 GB: `max_
 of memory, `rds.force_ssl=1` (`DATABASE_URL` has `sslmode=require`). T4g instances run in unlimited mode: sustained
 CPU above the baseline costs extra rather than throttling.
 
-While both databases exist, the stack also has the task definition `easier-hosted-dev-cp-dbcopy`: the stock
-`postgres:16` image (the control-plane image has no `pg_dump`), with both host names and the password, run by an
-admin in the control plane's subnets and security group. Its `MODE` (a container override) is:
+While both databases exist **and `DatabaseEngine=aurora`**, the stack also has the task definition
+`easier-hosted-dev-cp-dbcopy`: the stock `postgres:16` image (the control-plane image has no `pg_dump`), with both
+host names and the password, run by an admin in the control plane's subnets and security group. The switch to RDS
+deregisters it, so nothing can copy over or empty the database the control plane writes to; switching back to Aurora
+brings it back. Its `MODE` (a container override) is:
 
 - `copy`: refuses while anything else is connected to the Aurora database (`ALLOW_LIVE_SOURCE=1` skips that, for a
-  rehearsal) or while the RDS database has tables; `pg_dump` (custom format, one consistent snapshot) and `pg_restore`
-  in one transaction (`--no-owner --no-privileges --exit-on-error`), `ANALYZE`, then `verify`;
-- `verify`: the row count of every table and the value of every sequence, on both sides; exits 1 on any difference;
-- `reset`: drops and recreates the RDS database's `public` schema, only with `RESET_CONFIRM` set to its host name.
+  rehearsal), while anything is connected to the RDS database, or while the RDS database holds any object (another
+  schema, an extension other than `plpgsql`, any relation, function, type, operator or collation in `public`, an
+  event trigger; it lists them); then `pg_dump` (custom format, one consistent snapshot) and `pg_restore` in one
+  transaction (`--no-owner --no-privileges --exit-on-error`), `ANALYZE`, then `verify`;
+- `verify`: the row count of every table, and `last_value` and `is_called` of every sequence read from the sequence
+  itself, on both sides; exits 1 on any difference;
+- `reset`: drops those objects and recreates `public` on the RDS database, only with `RESET_CONFIRM` set to its host
+  name and nothing else connected to it.
+
+The task's exit code is the outcome; the wrapper below returns it.
 
 Permissions: the CI service role may create and change the instance and the task definition once the ops stack has
 this change (`db:easier-hosted-dev-cp-db`, family `easier-hosted-dev-cp-dbcopy`). Deleting either database needs the
@@ -64,15 +72,44 @@ Expect tens of MB, only `plpgsql`, and a non-zero count (December 2026: 16.15 an
    ```
 
    Expect `ControlPlaneRdsInstance` and `DbCopyTaskDefinition` added and nothing else (about 10 minutes); the
-   instance `available`. It costs from now on. To back out: leave it empty, or remove it as in step 6 (deletion
-   protection off first: `aws rds modify-db-instance … --no-deletion-protection --apply-immediately`).
+   instance `available`. It costs from now on. Note its host name; steps 2 and 3 use it as `$rds_host`:
 
-2. **Rehearse** (optional, recommended): copies a consistent snapshot while the control plane runs, to time it and
-   catch restore errors. This helper runs the task and prints its log (`dbcopy/dbcopy/<task id>`):
+   ```bash
+   rds_host=$(aws cloudformation describe-stacks --profile private --region eu-west-1 --stack-name easier-hosted-dev-cp \
+     --query "Stacks[0].Outputs[?OutputKey=='RdsEndpoint'].OutputValue | [0]" --output text)
+   echo "$rds_host"     # easier-hosted-dev-cp-db.<id>.eu-west-1.rds.amazonaws.com
+   ```
+
+   To back out later: leave it empty, or remove it as in step 6 with `RdsDatabase=disabled` (deletion protection off
+   first: `aws rds modify-db-instance --db-instance-identifier easier-hosted-dev-cp-db --no-deletion-protection
+   --apply-immediately`).
+
+   **If the update fails and rolls back** after the instance was created, the rollback has to delete it and can't:
+   deletion protection and the stateful guard both refuse, and the CI service role may not write its final snapshot.
+   The stack ends in `UPDATE_ROLLBACK_FAILED`. Recover as an admin:
+
+   ```bash
+   aws=(aws --profile private --region eu-west-1)
+   "${aws[@]}" rds modify-db-instance --db-instance-identifier easier-hosted-dev-cp-db --no-deletion-protection --apply-immediately
+   scripts/deploy/ops-stack.sh ProtectStatefulResources=false
+   "${aws[@]}" cloudformation continue-update-rollback --stack-name easier-hosted-dev-cp \
+     --role-arn arn:aws:iam::378529104742:role/easier-hosted-dev-cfn-admin
+   "${aws[@]}" cloudformation wait stack-rollback-complete --stack-name easier-hosted-dev-cp   # UPDATE_ROLLBACK_COMPLETE
+   scripts/deploy/ops-stack.sh ProtectStatefulResources=true
+   ```
+
+   The rollback leaves a final snapshot of the empty instance (delete it). If the instance is in a state where
+   `modify-db-instance` is refused (`failed`, `incompatible-…`), add `--resources-to-skip ControlPlaneRdsInstance` to
+   `continue-update-rollback` instead and delete the instance by hand once it allows it: until then a new
+   `RdsDatabase=enabled` fails on the name. Then fix the cause and run step 1 again.
+
+2. **Rehearse** (required): copies a consistent snapshot while the control plane runs, to time the copy and catch
+   restore errors before the window. This helper runs the task, prints its log (`dbcopy/dbcopy/<task id>`) and
+   returns the container's exit code (non-zero, or no exit code because the task never ran, is a failure: stop):
 
    ```bash
    dbcopy() {  # dbcopy KEY=VALUE…   (environment overrides)
-     local aws=(aws --profile private --region eu-west-1) sg env task
+     local aws=(aws --profile private --region eu-west-1) sg env task code
      sg=$("${aws[@]}" cloudformation describe-stacks --stack-name easier-hosted-dev-cp \
        --query "Stacks[0].Outputs[?OutputKey=='CpTaskSecurityGroupId'].OutputValue | [0]" --output text)
      env=$(jq -nc '$ARGS.positional | map(split("=") | {name: .[0], value: (.[1:] | join("="))})' --args -- "$@")
@@ -82,17 +119,22 @@ Expect tens of MB, only `plpgsql`, and a non-zero count (December 2026: 16.15 an
        --overrides "$(jq -nc --argjson env "$env" '{containerOverrides:[{name:"dbcopy",environment:$env}]}')" \
        --query 'tasks[0].taskArn' --output text) || return
      echo "task ${task##*/}: waiting for it to stop…"
-     "${aws[@]}" ecs wait tasks-stopped --cluster easier-hosted-dev --tasks "$task"
-     "${aws[@]}" ecs describe-tasks --cluster easier-hosted-dev --tasks "$task" \
-       --query 'tasks[0].[containers[0].exitCode, stoppedReason]' --output text | sed 's/^/exit code, stop reason: /'
+     "${aws[@]}" ecs wait tasks-stopped --cluster easier-hosted-dev --tasks "$task" || return
      "${aws[@]}" logs get-log-events --log-group-name /easier/hosted-dev/control-plane \
        --log-stream-name "dbcopy/dbcopy/${task##*/}" --limit 300 --query 'events[].message' --output text | tr '\t' '\n'
+     "${aws[@]}" ecs describe-tasks --cluster easier-hosted-dev --tasks "$task" \
+       --query 'tasks[0].[containers[0].exitCode, stoppedReason]' --output text | sed 's/^/exit code, stop reason: /'
+     code=$("${aws[@]}" ecs describe-tasks --cluster easier-hosted-dev --tasks "$task" \
+       --query 'tasks[0].containers[0].exitCode' --output text)
+     [ "$code" = 0 ]
    }
-   dbcopy MODE=copy ALLOW_LIVE_SOURCE=1     # its verify may differ on busy tables (iap_events…): writes went on
-   dbcopy MODE=reset RESET_CONFIRM="$(aws cloudformation describe-stacks --profile private --region eu-west-1 --stack-name easier-hosted-dev-cp --query "Stacks[0].Outputs[?OutputKey=='RdsEndpoint'].OutputValue | [0]" --output text)"
+   dbcopy MODE=copy ALLOW_LIVE_SOURCE=1 || echo "FAILED"   # its verify may differ on busy tables (iap_events…)
+   dbcopy MODE=reset RESET_CONFIRM="$rds_host" || echo "FAILED"
    ```
 
-   The reset is required: `copy` refuses a target with tables.
+   Go on only when the copy restored without errors (any verify difference is on tables written meanwhile, such as
+   `iap_events`, `audit_events` or sessions) and the reset ended with `dbcopy: target emptied`: `copy` refuses a
+   target that isn't empty.
 
 3. **Maintenance window.** Announce it. Don't run the Deploy workflow during it. While the control plane is down the
    API, dashboard, CLI and MCP fail (503); apps keep serving from the IAP's last snapshot and signed-in app sessions
@@ -108,9 +150,10 @@ Expect tens of MB, only `plpgsql`, and a non-zero count (December 2026: 16.15 an
       aws ecs list-tasks --profile private --region eu-west-1 --cluster easier-hosted-dev --family easier-hosted-dev-cp   # none
       ```
 
-   2. Copy: `dbcopy MODE=copy`. Expect exit code 0, the source size, every table with its count, and
-      `dbcopy: verify OK, N tables match`. If it fails, read why, then `dbcopy MODE=reset RESET_CONFIRM=…` and retry,
-      or abort: scale back to 1 (still on Aurora, nothing lost).
+   2. Copy: `dbcopy MODE=copy`. Expect success (exit code 0), the source size, every table with its count, every
+      sequence with its value, and `dbcopy: verify OK, N tables and M sequences match`. If it fails, read why, then
+      `dbcopy MODE=reset RESET_CONFIRM="$rds_host"` (step 1) and retry, or abort: scale back to 1 (still on Aurora,
+      nothing lost).
    3. Switch `DATABASE_URL`:
 
       ```bash
@@ -118,8 +161,12 @@ Expect tens of MB, only `plpgsql`, and a non-zero count (December 2026: 16.15 an
         --role-arn arn:aws:iam::378529104742:role/easier-hosted-dev-cfn --use-previous-template --set DatabaseEngine=rds
       ```
 
-      Expect `CpTaskDefinition` replaced (a new revision), `CpService` modified, possibly `CpServiceDependencies`.
-      CloudFormation may start the task itself (the template's `DesiredCount` is 1); only the new revision runs.
+      Expect `CpTaskDefinition` replaced (a new revision), `CpService` modified, `DbCopyTaskDefinition` removed,
+      possibly `CpServiceDependencies`. CloudFormation may start the task itself (the template's `DesiredCount` is 1);
+      only the new revision runs. If this update fails and rolls back, the service is back on Aurora and may be
+      running and writing to it, while RDS may hold writes of the failed task: scale to 0 again (3.1), then
+      `dbcopy MODE=reset RESET_CONFIRM="$rds_host"` and `dbcopy MODE=copy` (the rollback brought the task definition
+      back) before trying again.
    4. Scale up and wait: `aws ecs update-service … --desired-count 1`, then `aws ecs wait services-stable …`. The
       task's log shows `easier control-plane listening … (db=postgres, …)` and no migration error.
    5. Smoke: `curl -sS https://api.easier.sh/healthz` (`iap_subscribers` back to at least 1 within a minute),
@@ -145,12 +192,14 @@ Expect tens of MB, only `plpgsql`, and a non-zero count (December 2026: 16.15 an
    `FreeStorageSpace`, `ReadLatency`/`WriteLatency` (`AWS/RDS`, `DBInstanceIdentifier=easier-hosted-dev-cp-db`), plus the
    control plane's 5xx alarm and the smoke test. Aurora still runs and costs meanwhile.
 
-5. **Rollback** (while Aurora exists): `--set DatabaseEngine=aurora` (step 3.3's command), which points the control
-   plane back at Aurora **as it was at the copy: everything written since the switch is lost** (sign-ins and tokens,
-   deploys and releases recorded, sharing changes, audit events, the IAP sync outbox). Apps whose releases were
-   deployed meanwhile fall back to their earlier releases at the IAP's next snapshot. To keep that data instead, copy
-   it back by hand in another window (`pg_dump` from RDS, `pg_restore` into an emptied Aurora): the task definition
-   copies only Aurora → RDS.
+5. **Rollback** (while Aurora exists) points the control plane back at Aurora **as it was at the copy: everything
+   written since the switch is lost** (sign-ins and tokens, deploys and releases recorded, sharing changes, audit
+   events, the IAP sync outbox). Apps whose releases were deployed meanwhile fall back to their earlier releases at
+   the IAP's next snapshot. Scale to 0 first (step 3.1's commands), so no rolling deployment has an old task writing
+   to RDS while a new one writes to Aurora; then step 3.3's command with `--set DatabaseEngine=aurora`; then scale up
+   and smoke as in 3.4 and 3.5. To keep the data written since instead, copy it back by hand in another window
+   (`pg_dump` from RDS, `pg_restore` into an emptied Aurora): the task definition copies only Aurora → RDS (and
+   returns with `DatabaseEngine=aurora`).
 
 6. **Remove Aurora** (admin, after a week on RDS). The final snapshot needs the admin service role, and the deletion
    the guard off:
@@ -173,8 +222,7 @@ Expect tens of MB, only `plpgsql`, and a non-zero count (December 2026: 16.15 an
      --query 'DBClusterSnapshots[].[DBClusterSnapshotIdentifier,Status,SnapshotCreateTime]' --output text
    ```
 
-   Expect exactly `ControlPlaneDbCluster`, `ControlPlaneDbInstance` and `DbCopyTaskDefinition` removed; anything else:
-   stop. The stack keeps the admin service role until the next CI deploy passes its own. The final snapshot stays
+   Expect exactly `ControlPlaneDbCluster` and `ControlPlaneDbInstance` removed; anything else: stop. The stack keeps the admin service role until the next CI deploy passes its own. The final snapshot stays
    (cents a month); restoring it (`restore-db-cluster-from-snapshot`, outside the stack) is the last resort.
 
 Afterwards: the pre-release snapshot in [Roll-forward-only releases](releases.md) is an instance snapshot, and the

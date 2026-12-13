@@ -18,6 +18,12 @@ export const STATEFUL_TYPES: ReadonlySet<string> = new Set([
 export const IAM_REFUSAL =
   "IAM changes need an admin deploy with the admin service role (--role-arn …/easier-hosted-dev-cfn-admin)";
 
+// A hosted control plane may serve its API through a rule on the IAP's HTTPS listener (SharedAlbListenerArn): a new
+// listener wouldn't have the rule, so replacing or removing one would take the API down (docs/operations/load-balancer.md).
+export const LISTENER_REFUSAL =
+  "a control plane may serve its API through a rule on it (SharedAlbListenerArn); an admin has to move the API first";
+const LISTENER_TYPE = "AWS::ElasticLoadBalancingV2::Listener";
+
 const KNOWN_ACTIONS = new Set(["Add", "Modify", "Remove"]);
 const KNOWN_REPLACEMENTS = new Set(["True", "False", "Conditional"]);
 
@@ -79,6 +85,10 @@ export function reviewChanges(changes: unknown): Review {
       refusals.push(`${name} (${row.type}) would be removed`);
     } else if (STATEFUL_TYPES.has(row.type) && row.action === "Modify" && row.replacement !== "False") {
       refusals.push(`${name} (${row.type}) would be replaced (Replacement=${row.replacement})`);
+    } else if (row.type === LISTENER_TYPE && row.action === "Remove") {
+      refusals.push(`${name} (${row.type}) would be removed: ${LISTENER_REFUSAL}`);
+    } else if (row.type === LISTENER_TYPE && row.action === "Modify" && row.replacement !== "False") {
+      refusals.push(`${name} (${row.type}) would be replaced (Replacement=${row.replacement}): ${LISTENER_REFUSAL}`);
     }
   });
   return { rows, refusals };
