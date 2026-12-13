@@ -174,9 +174,15 @@ Expect tens of MB, only `plpgsql`, and a non-zero count (December 2026: 16.15 an
    | Add | `ControlPlaneRdsInstance` | `AWS::RDS::DBInstance` | |
    | Add | `DbCopyTaskDefinition` | `AWS::ECS::TaskDefinition` | |
    | Modify | `CpExecutionRole` | `AWS::IAM::Role` | False (its `EasierCpTaskSecrets` policy gains the secret) |
+   | Modify | `CpTaskDefinition` | `AWS::ECS::TaskDefinition` | Conditional |
+   | Modify | `CpService` | `AWS::ECS::Service` | False |
 
-   Nothing else: the control plane's task definition and service don't change (`DATABASE_URL` still points at
-   Aurora); anything more is another pending change: delete the change set and stop. It takes about 10 minutes; the
+   The last two are CloudFormation listing what refers to the modified role (`ExecutionRoleArn`, evaluation
+   `Dynamic`): the role isn't replaced, so its ARN doesn't change and neither does the task definition (December 2026:
+   the service stayed on its revision). Check with `describe-change-set … --query
+   'Changes[].ResourceChange.[LogicalResourceId, Details[].[Target.Name, CausingEntity, Evaluation]]'` that their only
+   cause is `CpExecutionRole.Arn`. Nothing else: `DATABASE_URL` still points at Aurora; anything more is another
+   pending change: delete the change set and stop. It takes about 10 minutes; the
    instance is `available` and costs from now on. The stack keeps the admin service role until a CI deploy (or a
    `cfn-update.ts` run) passes `easier-hosted-dev-cfn` again; step 3.3 does. Note the host name; steps 2 and 3 use it
    as `$rds_host`:
@@ -300,7 +306,8 @@ Expect tens of MB, only `plpgsql`, and a non-zero count (December 2026: 16.15 an
 
    **Downtime:** about 10–15 minutes of API: scaling to 0 about 1 minute (30 s deregistration); the copy task 2–3
    minutes (image pull, Aurora resuming if it paused, seconds for ~55 MB, the verify); the switch and scale-up 4–8
-   minutes (a new task definition, task start, two health checks).
+   minutes (a new task definition, task start, two health checks). The December 2026 switch took 7 minutes (10 MB:
+   scale to 0 in 30 s, the copy task 75 s, the switch with the task's start 5 minutes).
 
 4. **Watch** for a few days: `CPUUtilization` and `CPUCreditBalance` (a burstable instance; a balance falling
    steadily means it's too small: `DbInstanceClass=db.t4g.small`, a restart), `FreeableMemory`, `DatabaseConnections`,
