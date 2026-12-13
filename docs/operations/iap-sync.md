@@ -130,21 +130,20 @@ to force one.
 
 Its log says `[sse] outbox rows arrived without a notification` or `[sse] can't listen for outbox notifications`, with
 no `[sse] outbox notifications arrive again` or `resubscribed` since. Events still arrive, in order, within 300 ms;
-the cost is database load. Run the queries below as one-off tasks: the `ops` helper and its `bun -e` audit-trail
-example in [Data-plane tokens](dataplane-tokens.md), with these queries instead.
+the cost is database load. The queries below run as one-off tasks with the `ops` helper from
+[Data-plane tokens](dataplane-tokens.md); their values are passed as parameters, so they paste as they are.
 
 1. **The trigger exists and is enabled** (`tgenabled` is `O`; `D` is disabled, and no row means it is missing: the
    next control-plane start creates it again, `ALTER TABLE iap_events ENABLE TRIGGER iap_events_notify` re-enables it):
 
-   ```sql
-   SELECT tgname, tgenabled FROM pg_trigger WHERE tgrelid = 'iap_events'::regclass AND tgname = 'iap_events_notify';
+   ```bash
+   ops bun -e 'const sql = new Bun.SQL(process.env.DATABASE_URL); console.log(await sql`SELECT tgname, tgenabled FROM pg_trigger WHERE tgrelid = ${"iap_events"}::regclass AND tgname = ${"iap_events_notify"}`); process.exit(0)'
    ```
 
 2. **Each task has one listener.** `client_addr` is the task's private IP:
 
-   ```sql
-   SELECT pid, client_addr, backend_start, state FROM pg_stat_activity
-   WHERE application_name = 'easier-control-plane' AND query ILIKE 'LISTEN%';
+   ```bash
+   ops bun -e 'const sql = new Bun.SQL(process.env.DATABASE_URL); console.log(await sql`SELECT pid, client_addr, backend_start, state FROM pg_stat_activity WHERE application_name = ${"easier-control-plane"} AND query ILIKE ${"LISTEN%"}`); process.exit(0)'
    ```
 
    ```sh

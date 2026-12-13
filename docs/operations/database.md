@@ -157,9 +157,11 @@ Expect tens of MB, only `plpgsql`, and a non-zero count (December 2026: 16.15 an
       sequence with its value, and `dbcopy: verify OK, N tables and M sequences match`. If it fails, read why, then
       `dbcopy MODE=reset RESET_CONFIRM="$rds_host"` (step 1) and retry, or abort: scale back to 1 (still on Aurora,
       nothing lost).
-   3. Switch `DATABASE_URL`:
+   3. Switch `DATABASE_URL`. Removing the copy task's definition doesn't stop a copy task that is still running, so
+      first check that none is (expect no output):
 
       ```bash
+      aws ecs list-tasks --profile private --region eu-west-1 --cluster easier-hosted-dev --family easier-hosted-dev-cp-dbcopy
       AWS_PROFILE=private AWS_REGION=eu-west-1 bun scripts/deploy/cfn-update.ts --stack easier-hosted-dev-cp \
         --role-arn arn:aws:iam::378529104742:role/easier-hosted-dev-cfn --use-previous-template --set DatabaseEngine=rds
       ```
