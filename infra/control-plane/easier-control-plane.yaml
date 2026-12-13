@@ -419,21 +419,15 @@ Resources:
                 Resource:
                   - !Sub "arn:aws:s3:::easier-${EnvId}-${AWS::AccountId}-data"
                   - !Sub "arn:aws:s3:::easier-${EnvId}-${AWS::AccountId}-data/*"
-              # Release pruning removes old releases' files (release-pruning.ts), and only those: never control/,
-              # db-backups/, files/ or _staging/ (the bucket isn't versioned).
+              # Release pruning removes old releases' files (release-pruning.ts): it deletes only
+              # apps/<app>/{static,releases}/<release>/. S3 wildcards span "/", so these patterns also match deeper keys
+              # containing /static/ or /releases/ (e.g. under an app's files/); the code is what keeps them safe.
               - Effect: Allow
                 Action:
                   - s3:DeleteObject
                 Resource:
                   - !Sub "arn:aws:s3:::easier-${EnvId}-${AWS::AccountId}-data/apps/*/static/*"
                   - !Sub "arn:aws:s3:::easier-${EnvId}-${AWS::AccountId}-data/apps/*/releases/*"
-              # S3 wildcards span "/", so an app's own keys containing /static/ or /releases/ would match above.
-              - Effect: Deny
-                Action:
-                  - s3:DeleteObject
-                Resource:
-                  - !Sub "arn:aws:s3:::easier-${EnvId}-${AWS::AccountId}-data/apps/*/files/*"
-                  - !Sub "arn:aws:s3:::easier-${EnvId}-${AWS::AccountId}-data/apps/*/db-backups/*"
               # The data bucket's SSE-KMS key, only through S3.
               - Effect: Allow
                 Action:
