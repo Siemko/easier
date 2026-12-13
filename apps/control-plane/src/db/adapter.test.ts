@@ -1,5 +1,4 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { SQL } from "bun";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -105,8 +104,8 @@ const databaseUrl = process.env["EASIER_TEST_DATABASE_URL"];
 
 describe.skipIf(!databaseUrl)("PostgresAdapter.transaction", () => {
   test("rolls back on throw and serializes concurrent transactions on the same row", async () => {
-    const admin = new SQL(databaseUrl!);
-    cleanups.push(() => admin.close());
-    await transactionContract(new PostgresAdapter(databaseUrl!));
+    const db = new PostgresAdapter(databaseUrl!);
+    cleanups.push(() => db.close());
+    await transactionContract(db);
   });
 });

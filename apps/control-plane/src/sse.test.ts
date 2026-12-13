@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { IapSnapshot, IapSyncEvent } from "@easier/schema";
-import type { DbAdapter } from "./db/adapter.ts";
+import type { DbAdapter, PostgresAdapter } from "./db/adapter.ts";
 import { appendResyncMarker, IapSseHub, OutboxCursor, type OutboxRow } from "./sse.ts";
 import { ControlPlaneStore } from "./store/index.ts";
 
@@ -78,7 +78,10 @@ afterEach(async () => {
 });
 
 async function openStore(dir: string, databaseUrl?: string): Promise<ControlPlaneStore> {
-  return ControlPlaneStore.open({ dbPath: join(dir, "cp.db"), databaseUrl, storageDir: join(dir, "storage") });
+  const store = await ControlPlaneStore.open({ dbPath: join(dir, "cp.db"), databaseUrl, storageDir: join(dir, "storage") });
+  // A Postgres pool left open holds its connections for the rest of the run (the suites share one server).
+  if (databaseUrl) cleanups.push(() => (store.db as PostgresAdapter).close());
+  return store;
 }
 
 function tempDir(): string {

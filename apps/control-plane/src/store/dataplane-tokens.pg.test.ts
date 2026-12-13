@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { beforeEach, describe, expect, setSystemTime, test } from "bun:test";
 import { SQL } from "bun";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -12,6 +12,8 @@ import { hashSecret } from "./tokens.ts";
 const databaseUrl = process.env["EASIER_TEST_DATABASE_URL"];
 const OPERATOR = { operator: "oncall@easier.sh", reason: "pg test" };
 const OPS = ["--operator", "oncall@easier.sh", "--reason", "pg test"];
+// Opening a store on a fresh schema takes seconds on a loaded machine; the tests open two or three.
+const SLOW_MS = 30_000;
 
 function args(...argv: string[]): DataPlaneTokenArgs {
   const parsed = parseDataPlaneTokenArgs(argv);
@@ -25,11 +27,22 @@ function deferred() {
   return { promise, resolve };
 }
 
+/** Freezes `Date.now()` (the leases' clock) at the current time; `advance` moves it on. Restore with `setSystemTime()`. */
+function frozenClock() {
+  let now = Date.now();
+  setSystemTime(new Date(now));
+  return { advance: (ms: number) => setSystemTime(new Date((now += ms))) };
+}
+
 describe.skipIf(!databaseUrl)("data-plane tokens on Postgres", () => {
-  test("token lifecycle operations are serialized per environment across processes, the secret write included", async () => {
+  // Each test starts from an empty schema: the other Postgres suites share the database.
+  beforeEach(async () => {
     const admin = new SQL(databaseUrl!);
     await admin.unsafe("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
     await admin.close();
+  });
+
+  test("token lifecycle operations are serialized per environment across processes, the secret write included", async () => {
     const dir = mkdtempSync(join(tmpdir(), "easier-pg-dp-tokens-"));
     const stores: ControlPlaneStore[] = [];
     try {
@@ -51,7 +64,12 @@ describe.skipIf(!databaseUrl)("data-plane tokens on Postgres", () => {
       const racing = [a, b, c, a, b, c].map((s, i) =>
         dataPlaneToken(s, rotate, { production: true, writeSecret: slowWrite, holder: `op-${i}` }),
       );
-      await Bun.sleep(200);
+      // The gate opens once the other five have their answer (the lock is held until then, however slow they are).
+      const fiveDone = deferred();
+      let done = 0;
+      const settled = () => ++done === 5 && fiveDone.resolve();
+      for (const r of racing) r.then(settled, settled);
+      await fiveDone.promise;
       gate.resolve();
       const results = await Promise.all(racing);
       expect(results.filter((r) => r.ok)).toHaveLength(1);
@@ -79,8 +97,12 @@ describe.skipIf(!databaseUrl)("data-plane tokens on Postgres", () => {
 
       // While another operation holds the environment's lock, a finish and a revoke are refused, not interleaved.
       const hold = deferred();
-      const holding = a.dataplaneTokens.withEnvLock("hosted-dev", "someone-else", () => hold.promise);
-      await Bun.sleep(50);
+      const acquired = deferred();
+      const holding = a.dataplaneTokens.withEnvLock("hosted-dev", "someone-else", () => {
+        acquired.resolve();
+        return hold.promise;
+      });
+      await acquired.promise;
       const finish = args("--env", "hosted-dev", "--finish", "--force", ...OPS);
       const revoke = args("--env", "hosted-dev", "--revoke", written[1]!.slice(0, 12), ...OPS);
       for (const [store, action] of [
@@ -117,18 +139,20 @@ describe.skipIf(!databaseUrl)("data-plane tokens on Postgres", () => {
       for (const s of stores) await (s.db as PostgresAdapter).close();
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, SLOW_MS);
 
   test("an expired lease fences its holder: its changes are refused once another operation took the lock", async () => {
     const dir = mkdtempSync(join(tmpdir(), "easier-pg-dp-lease-"));
     const a = await ControlPlaneStore.open({ dbPath: ":memory:", databaseUrl, storageDir: dir });
     const b = await ControlPlaneStore.open({ dbPath: ":memory:", databaseUrl, storageDir: dir });
+    // The leases' clock is controlled: how long the queries take (a loaded machine, a busy database) doesn't matter.
+    const clock = frozenClock();
     try {
       const outcome = await a.dataplaneTokens.withEnvLock(
         "lease-env",
         "slow",
         async (lock) => {
-          await Bun.sleep(30);
+          clock.advance(30);
           // Another operation takes the expired lock meanwhile.
           const other = await b.dataplaneTokens.withEnvLock("lease-env", "fast", (fast) =>
             b.dataplaneTokens.issue(fast, OPERATOR),
@@ -146,22 +170,28 @@ describe.skipIf(!databaseUrl)("data-plane tokens on Postgres", () => {
         "lease-env",
         "renewer",
         async (lock) => {
-          await Bun.sleep(120);
+          clock.advance(120);
           const kept = await b.dataplaneTokens.renew(lock); // before it expired
-          await Bun.sleep(120); // past the original lease
+          clock.advance(120); // past the original lease
           const busy = await b.dataplaneTokens.withEnvLock("lease-env", "intruder", async () => "ran");
           const stolen = await a.dataplaneTokens.renew({ ...lock, holder: "intruder" });
-          return { kept, busy: busy.ok, stolen, still: await a.dataplaneTokens.holds(lock) };
+          const still = await a.dataplaneTokens.holds(lock);
+          clock.advance(81); // past the renewed lease too
+          return { kept, busy: busy.ok, stolen, still, expired: !(await a.dataplaneTokens.holds(lock)) };
         },
         200,
       );
-      expect(renewed).toEqual({ ok: true, value: { kept: true, busy: false, stolen: false, still: true } });
+      expect(renewed).toEqual({
+        ok: true,
+        value: { kept: true, busy: false, stolen: false, still: true, expired: true },
+      });
       expect((await a.dataplaneTokens.list("lease-env")).length).toBe(1);
     } finally {
+      setSystemTime();
       for (const s of [a, b]) await (s.db as PostgresAdapter).close();
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, SLOW_MS);
 
   test("issue order decides the newest token on Postgres too: same-millisecond issues, and the migration's numbering", async () => {
     const dir = mkdtempSync(join(tmpdir(), "easier-pg-dp-seq-"));
@@ -217,5 +247,5 @@ describe.skipIf(!databaseUrl)("data-plane tokens on Postgres", () => {
       await (a.db as PostgresAdapter).close();
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, SLOW_MS);
 });

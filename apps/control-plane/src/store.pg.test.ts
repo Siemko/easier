@@ -22,8 +22,13 @@ describe.skipIf(!databaseUrl)("ControlPlaneStore on Postgres", () => {
     await admin.close();
 
     const dir = mkdtempSync(join(tmpdir(), "easier-pg-test-"));
+    const opened: ControlPlaneStore[] = [];
     try {
-      const open = () => ControlPlaneStore.open({ dbPath: ":memory:", databaseUrl, storageDir: dir, defaultEnvId: "pg-env" });
+      const open = async () => {
+        const s = await ControlPlaneStore.open({ dbPath: ":memory:", databaseUrl, storageDir: dir, defaultEnvId: "pg-env" });
+        opened.push(s);
+        return s;
+      };
       const store = await open();
       await open(); // re-running migrations must be a no-op
 
@@ -94,6 +99,7 @@ describe.skipIf(!databaseUrl)("ControlPlaneStore on Postgres", () => {
         for (const a of listed) expect(a.grants).toEqual(await store.apps.grants(a.id));
       }
     } finally {
+      await Promise.all(opened.map((s) => (s.db as PostgresAdapter).close()));
       rmSync(dir, { recursive: true, force: true });
     }
   });
@@ -104,11 +110,13 @@ describe.skipIf(!databaseUrl)("ControlPlaneStore on Postgres", () => {
     await admin.close();
 
     const dir = mkdtempSync(join(tmpdir(), "easier-pg-test-"));
+    const opened: ControlPlaneStore[] = [];
     try {
       // Two stores = two connection pools, like two ECS tasks.
       const open = () =>
         ControlPlaneStore.open({ dbPath: ":memory:", databaseUrl, storageDir: dir, defaultEnvId: "pg-env" });
       const [a, b] = [await open(), await open()];
+      opened.push(a, b);
       const deploys: FunctionSpec[] = [];
       const aws: RuntimeAws = {
         uploadBuildSource: async () => {},
@@ -177,6 +185,7 @@ describe.skipIf(!databaseUrl)("ControlPlaneStore on Postgres", () => {
         status: "succeeded",
       });
     } finally {
+      await Promise.all(opened.map((s) => (s.db as PostgresAdapter).close()));
       rmSync(dir, { recursive: true, force: true });
     }
   });
