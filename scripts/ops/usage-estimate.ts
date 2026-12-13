@@ -13,6 +13,7 @@ import { join, resolve } from "node:path";
 import { openReadOnly } from "../../apps/control-plane/src/db/read-only.ts";
 import { formatUsageEstimate, parseUsageEstimateArgs } from "../../apps/control-plane/src/ops/usage-estimate.ts";
 import { estimateMonthlyUsage } from "../../apps/control-plane/src/usage-estimate.ts";
+import { databaseUrlFromEnv } from "../../apps/control-plane/src/db/database-url.ts";
 
 const now = Date.now();
 const args = parseUsageEstimateArgs(process.argv.slice(2), now);
@@ -23,7 +24,7 @@ if (typeof args === "string") {
 let code = 0;
 try {
   const db = openReadOnly({
-    databaseUrl: process.env["DATABASE_URL"] || undefined,
+    databaseUrl: databaseUrlFromEnv(),
     dbPath: join(resolve(process.env["EASIER_DEV_DIR"] ?? ".easier-dev"), "control-plane.db"),
   });
   try {

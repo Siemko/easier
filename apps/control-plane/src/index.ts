@@ -12,6 +12,7 @@ import { parseSmokeCredential, SMOKE_EMAIL, syncSmokeAccount } from "./smoke-acc
 import { IapSseHub } from "./sse.ts";
 import { isValidAppDomain } from "./store/apps.ts";
 import { ControlPlaneStore } from "./store/index.ts";
+import { databaseUrlFromEnv } from "./db/database-url.ts";
 
 export { createControlPlaneHandler } from "./server.ts";
 export { ContainerRuntime } from "./container-runtime.ts";
@@ -42,7 +43,7 @@ if (import.meta.main) {
 
   const store = await ControlPlaneStore.open({
     dbPath: join(devDir, "control-plane.db"),
-    databaseUrl: process.env["DATABASE_URL"],
+    databaseUrl: databaseUrlFromEnv(),
     storageDir: join(devDir, "storage"),
     appDomain,
     defaultEnvId: process.env["EASIER_DEFAULT_ENV_ID"] ?? "local",

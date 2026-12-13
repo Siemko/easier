@@ -12,6 +12,14 @@ function block(text: string, name: string): string {
   return text.slice(start, end === -1 ? undefined : end);
 }
 
+/** A top-level resource's whole text, blank lines included (up to the next top-level key). */
+function resource(text: string, name: string): string {
+  const start = text.indexOf(`\n  ${name}:\n`);
+  expect(start).toBeGreaterThan(-1);
+  const next = text.slice(start + 1).search(/\n  [A-Za-z0-9]+:\n|\n[A-Za-z]+:\n/);
+  return next === -1 ? text.slice(start) : text.slice(start, start + 1 + next);
+}
+
 describe("control-plane template: one load balancer (docs/operations/load-balancer.md)", () => {
   // A CI change set that introduces a parameter leaves it out, so the defaults must be today's setup.
   test("defaults keep the control plane's own ALB and no shared one", () => {
@@ -86,15 +94,80 @@ describe("control-plane template: Aurora to RDS (docs/operations/database.md)", 
     expect(block(template, "RdsEngineNeedsRds")).toContain('- Assert: !Equals [!Ref RdsDatabase, "enabled"]');
   });
 
-  test("DATABASE_URL follows DatabaseEngine", () => {
+  test("DATABASE_URL follows DatabaseEngine; on RDS it carries no password", () => {
     expect(template).toContain(
       "            - Name: DATABASE_URL\n              Value: !If\n                - UseRds\n" +
-        '                - !Sub "postgresql://easier_admin:${DbMasterPassword}@${ControlPlaneRdsInstance.Endpoint.Address}:5432/easier?sslmode=require"\n' +
+        '                - !Sub "postgresql://easier_admin@${ControlPlaneRdsInstance.Endpoint.Address}:5432/easier?sslmode=require"\n' +
         '                - !Sub "postgresql://easier_admin:${DbMasterPassword}@${ControlPlaneDbCluster.Endpoint.Address}:5432/easier?sslmode=require"\n',
     );
     expect(block(template, "CpServiceDependencies")).toContain(
       "      Database: !If [UseRds, !Ref ControlPlaneRdsInstance, !Ref ControlPlaneDbInstance]",
     );
+  });
+
+  test("the RDS password lives only in Secrets Manager: generated, resolved by the instance, injected by ECS", () => {
+    const secret = resource(template, "CpDbMasterSecret");
+    for (const line of [
+      "    Type: AWS::SecretsManager::Secret\n",
+      "    Condition: HasRds\n",
+      // Inside the CloudFormation service role's easier/<env>/* scope; the GitHub deploy role can't read secrets.
+      '      Name: !Sub "easier/${EnvId}/cp-db-master"\n',
+      "        SecretStringTemplate: '{\"username\":\"easier_admin\"}'\n",
+      "        GenerateStringKey: password\n",
+      "        ExcludePunctuation: true\n",
+    ]) {
+      expect(secret).toContain(line);
+    }
+    // The AWS-managed key (no KMS permission needed) and no rotation (tasks read the password at start).
+    expect(secret).not.toContain("KmsKeyId");
+    expect(template).not.toContain("AWS::SecretsManager::RotationSchedule");
+    expect(template).not.toContain("ManageMasterUserPassword");
+
+    const rds = resource(template, "ControlPlaneRdsInstance");
+    expect(rds).toContain(
+      '      MasterUserPassword: !Sub "{{resolve:secretsmanager:${CpDbMasterSecret}:SecretString:password}}"\n',
+    );
+    // DbMasterPassword is Aurora's only: no line puts it next to the RDS instance.
+    for (const line of template.split("\n")) {
+      expect({ line, both: line.includes("DbMasterPassword") && line.includes("ControlPlaneRdsInstance") }).toEqual({
+        line,
+        both: false,
+      });
+    }
+    expect(rds).not.toContain("DbMasterPassword");
+
+    const task = resource(template, "CpTaskDefinition");
+    expect(task).toContain(
+      "                - UseRds\n                - Name: PGPASSWORD\n                  ValueFrom: !Sub \"${CpDbMasterSecret}:password::\"\n",
+    );
+    expect(task.slice(0, task.indexOf("          Secrets:"))).not.toContain("Name: PGPASSWORD");
+    expect(template).toContain(
+      "  HasContainerSecrets: !Or [!Condition HasSmokeToken, !Condition EnableLambdaRuntime, !Condition UseRds]\n",
+    );
+    expect(task).toContain("          Secrets: !If\n            - HasContainerSecrets\n");
+  });
+
+  test("the execution role may read exactly that secret, from the instance's creation on", () => {
+    expect(template).toContain(
+      "  HasTaskSecrets: !Or [!Condition HasSmokeToken, !Condition EnableLambdaRuntime, !Condition HasRds]\n",
+    );
+    const role = resource(template, "CpExecutionRole");
+    const statement = role.slice(role.indexOf("Action: secretsmanager:GetSecretValue"));
+    expect(statement).toContain("                    - !If [HasRds, !Ref CpDbMasterSecret, !Ref AWS::NoValue]\n");
+    expect(role.match(/Action:/g)).toHaveLength(2); // sts:AssumeRole (trust) and secretsmanager:GetSecretValue
+    expect(role).not.toContain('Resource: "*"');
+    expect(role).not.toContain("kms:");
+    // The deploy role GitHub Actions assumes reads no secret.
+    expect(resource(ops, "GitHubDeployRole")).not.toContain("secretsmanager");
+  });
+
+  test("the copy task gets the RDS password from the secret and Aurora's as before", () => {
+    const copy = resource(template, "DbCopyTaskDefinition");
+    expect(copy).toContain("            - Name: SOURCE_PASSWORD\n              Value: !Ref DbMasterPassword\n");
+    expect(copy).toContain(
+      "          Secrets:\n            - Name: TARGET_PASSWORD\n              ValueFrom: !Sub \"${CpDbMasterSecret}:password::\"\n",
+    );
+    expect(copy).not.toContain("- Name: PGPASSWORD\n              Value:");
   });
 
   test("both databases keep a snapshot when deleted or replaced; the instance is protected and sized as decided", () => {

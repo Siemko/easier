@@ -30,7 +30,9 @@ Parameters:
     Type: String
     NoEcho: true
     MinLength: 16
-    Description: Master password of the Aurora cluster and the RDS instance (both use easier_admin).
+    Description: >-
+      Master password (user easier_admin) of the Aurora cluster. The RDS instance's is generated in Secrets Manager
+      (CpDbMasterSecret, easier/<EnvId>/cp-db-master) and never passes through a parameter.
   AuroraDatabase:
     Type: String
     Default: enabled
@@ -298,7 +300,10 @@ Conditions:
   WakeFastPathDisabled: !Equals [!Ref WakeFastPath, "disabled"]
   CloudMapOnlyInstanceDisabled: !Equals [!Ref CloudMapOnlyInstance, "disabled"]
   HasRuntimeShimVersion: !Not [!Equals [!Ref RuntimeShimVersion, ""]]
-  HasTaskSecrets: !Or [!Condition HasSmokeToken, !Condition EnableLambdaRuntime]
+  # The execution role reads the RDS password from the instance's creation on (the copy task needs it before the
+  # switch); the control-plane container gets it once DATABASE_URL points at RDS.
+  HasTaskSecrets: !Or [!Condition HasSmokeToken, !Condition EnableLambdaRuntime, !Condition HasRds]
+  HasContainerSecrets: !Or [!Condition HasSmokeToken, !Condition EnableLambdaRuntime, !Condition UseRds]
   HasLegacyDataPlaneToken: !Not [!Equals [!Ref DataPlaneToken, ""]]
   HasOperatorEmails: !Not [!Equals [!Ref OperatorEmails, ""]]
   CreateDedicatedAlb: !Equals [!Ref DedicatedAlb, "enabled"]
@@ -408,6 +413,23 @@ Resources:
       Engine: aurora-postgresql
       DBInstanceClass: db.serverless
 
+  # The RDS instance's master password (docs/operations/database.md). CloudFormation generates it (letters and
+  # digits: nothing to escape anywhere), the instance takes it by dynamic reference, and ECS injects it into tasks as
+  # PGPASSWORD / TARGET_PASSWORD: it is in no parameter, template or task definition. The AWS-managed key
+  # (aws/secretsmanager), so the execution role needs no KMS permission. No rotation: tasks read it at start. Never
+  # change GenerateSecretString: an update regenerates the value, which the instance wouldn't get.
+  CpDbMasterSecret:
+    Type: AWS::SecretsManager::Secret
+    Condition: HasRds
+    Properties:
+      Name: !Sub "easier/${EnvId}/cp-db-master"
+      Description: !Sub "Master user of the easier-${EnvId}-cp-db RDS instance (control-plane database)"
+      GenerateSecretString:
+        SecretStringTemplate: '{"username":"easier_admin"}'
+        GenerateStringKey: password
+        PasswordLength: 40
+        ExcludePunctuation: true
+
   # RDS PostgreSQL, single-AZ, the same subnets and security group as Aurora, encrypted with the account's RDS key
   # (aws/rds, as Aurora). The default parameter group (default.postgres16) sizes itself from the instance's memory:
   # on db.t4g.micro (1 GiB) max_connections = DBInstanceClassMemory/9531392, about 80-100, against one task's pool of
@@ -425,7 +447,7 @@ Resources:
       DBInstanceClass: !Ref DbInstanceClass
       DBName: easier
       MasterUsername: easier_admin
-      MasterUserPassword: !Ref DbMasterPassword
+      MasterUserPassword: !Sub "{{resolve:secretsmanager:${CpDbMasterSecret}:SecretString:password}}"
       DBSubnetGroupName: !Ref DbSubnetGroup
       VPCSecurityGroups:
         - !Ref DbSecurityGroup
@@ -477,15 +499,21 @@ Resources:
               Value: !GetAtt ControlPlaneDbCluster.Endpoint.Address
             - Name: TARGET_HOST
               Value: !GetAtt ControlPlaneRdsInstance.Endpoint.Address
-            - Name: PGPASSWORD
+            # Aurora's password, as the control plane's Aurora DATABASE_URL has it (Aurora is going away).
+            - Name: SOURCE_PASSWORD
               Value: !Ref DbMasterPassword
+          Secrets:
+            - Name: TARGET_PASSWORD
+              ValueFrom: !Sub "${CpDbMasterSecret}:password::"
           EntryPoint: ["sh", "-c"]
           Command:
             - |
               set -eu
               src="host=$SOURCE_HOST port=5432 dbname=easier user=easier_admin sslmode=require connect_timeout=60"
               dst="host=$TARGET_HOST port=5432 dbname=easier user=easier_admin sslmode=require connect_timeout=60"
-              q() { psql "$1" -XAtq -v ON_ERROR_STOP=1 -c "$2"; }
+              # Each side's password, by connection string.
+              pw() { if [ "$1" = "$src" ]; then printf '%s' "$SOURCE_PASSWORD"; else printf '%s' "$TARGET_PASSWORD"; fi; }
+              q() { PGPASSWORD=$(pw "$1") psql "$1" -XAtq -v ON_ERROR_STOP=1 -c "$2"; }
               sessions() { q "$1" "SELECT count(*) FROM pg_stat_activity WHERE datname = 'easier' AND pid <> pg_backend_pid() AND usename <> 'rdsadmin'"; }
               # Everything a restore could have left: schemas, extensions but plpgsql, and anything in public.
               objects() {
@@ -519,8 +547,8 @@ Resources:
                   found=$(objects "$dst")
                   [ -z "$found" ] || { echo "dbcopy: the target isn't empty; MODE=reset empties it:"; echo "$found" | head -20; exit 1; }
                   q "$src" "SELECT 'dbcopy: source size ' || pg_size_pretty(pg_database_size('easier'))"
-                  pg_dump --format=custom --no-owner --no-privileges --file=/tmp/easier.dump "$src"
-                  pg_restore --no-owner --no-privileges --exit-on-error --single-transaction --dbname="$dst" /tmp/easier.dump
+                  PGPASSWORD="$SOURCE_PASSWORD" pg_dump --format=custom --no-owner --no-privileges --file=/tmp/easier.dump "$src"
+                  PGPASSWORD="$TARGET_PASSWORD" pg_restore --no-owner --no-privileges --exit-on-error --single-transaction --dbname="$dst" /tmp/easier.dump
                   q "$dst" "ANALYZE"
                   verify ;;
                 verify) verify ;;
@@ -531,7 +559,7 @@ Resources:
                   q "$dst" "SELECT format('DROP SCHEMA %I CASCADE;', nspname) FROM pg_namespace WHERE nspname NOT IN ('public', 'information_schema') AND nspname NOT LIKE 'pg\_%'" >> /tmp/reset.sql
                   q "$dst" "SELECT format('DROP EVENT TRIGGER %I;', evtname) FROM pg_event_trigger" >> /tmp/reset.sql
                   echo "DROP SCHEMA public CASCADE; CREATE SCHEMA public;" >> /tmp/reset.sql
-                  psql "$dst" -Xq -v ON_ERROR_STOP=1 --single-transaction -f /tmp/reset.sql
+                  PGPASSWORD="$TARGET_PASSWORD" psql "$dst" -Xq -v ON_ERROR_STOP=1 --single-transaction -f /tmp/reset.sql
                   found=$(objects "$dst")
                   [ -z "$found" ] || { echo "dbcopy: reset left objects behind:"; echo "$found" | head -20; exit 1; }
                   echo "dbcopy: target emptied" ;;
@@ -674,6 +702,7 @@ Resources:
                   Resource:
                     - !If [HasSmokeToken, !Ref SmokeTokenSecretArn, !Ref AWS::NoValue]
                     - !If [EnableLambdaRuntime, !Ref EnvExternalIdSecretArn, !Ref AWS::NoValue]
+                    - !If [HasRds, !Ref CpDbMasterSecret, !Ref AWS::NoValue]
         - !Ref AWS::NoValue
 
   CpTaskRole:
@@ -775,10 +804,12 @@ Resources:
               - !Ref AWS::NoValue
             - Name: AWS_REGION
               Value: !Ref AWS::Region
+            # On RDS without the password: ECS injects PGPASSWORD (Secrets below) and databaseUrlFromEnv
+            # (db/database-url.ts) puts it in; Bun.SQL and psql also fall back to PGPASSWORD by themselves.
             - Name: DATABASE_URL
               Value: !If
                 - UseRds
-                - !Sub "postgresql://easier_admin:${DbMasterPassword}@${ControlPlaneRdsInstance.Endpoint.Address}:5432/easier?sslmode=require"
+                - !Sub "postgresql://easier_admin@${ControlPlaneRdsInstance.Endpoint.Address}:5432/easier?sslmode=require"
                 - !Sub "postgresql://easier_admin:${DbMasterPassword}@${ControlPlaneDbCluster.Endpoint.Address}:5432/easier?sslmode=require"
             - Name: EASIER_DEV_DIR
               Value: "/tmp/easier-dev"
@@ -895,7 +926,7 @@ Resources:
                 Value: !If [CloudMapOnlyInstanceDisabled, "0", "1"]
               - !Ref AWS::NoValue
           Secrets: !If
-            - HasTaskSecrets
+            - HasContainerSecrets
             - - !If
                 - HasSmokeToken
                 # The whole JSON secret as ONE value: token and generation always come from the same secret version.
@@ -906,6 +937,12 @@ Resources:
                 - EnableLambdaRuntime
                 - Name: EASIER_ENV_EXTERNAL_ID
                   ValueFrom: !Ref EnvExternalIdSecretArn
+                - !Ref AWS::NoValue
+              # The RDS password (CpDbMasterSecret's JSON key), resolved by ECS at every task start.
+              - !If
+                - UseRds
+                - Name: PGPASSWORD
+                  ValueFrom: !Sub "${CpDbMasterSecret}:password::"
                 - !Ref AWS::NoValue
             - !Ref AWS::NoValue
           LogConfiguration:

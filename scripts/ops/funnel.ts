@@ -26,6 +26,7 @@ import {
 } from "../../apps/control-plane/src/funnel-email.ts";
 import { FUNNEL_USAGE, parseFunnelArgs } from "../../apps/control-plane/src/ops/funnel.ts";
 import { operatorEmails } from "../../apps/control-plane/src/operators.ts";
+import { databaseUrlFromEnv } from "../../apps/control-plane/src/db/database-url.ts";
 
 const argv = process.argv.slice(2);
 if (argv.includes("--help") || argv.includes("-h")) {
@@ -37,7 +38,7 @@ if (typeof args === "string") {
   console.error(args);
   process.exit(2);
 }
-const databaseUrl = process.env["DATABASE_URL"] || undefined;
+const databaseUrl = databaseUrlFromEnv();
 const dbPath = join(resolve(process.env["EASIER_DEV_DIR"] ?? ".easier-dev"), "control-plane.db");
 const operators = operatorEmails();
 let code = 0;

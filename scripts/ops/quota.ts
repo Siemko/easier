@@ -14,6 +14,7 @@
 import { join, resolve } from "node:path";
 import { parseQuotaArgs, quota } from "../../apps/control-plane/src/ops/quota.ts";
 import { ControlPlaneStore } from "../../apps/control-plane/src/store/index.ts";
+import { databaseUrlFromEnv } from "../../apps/control-plane/src/db/database-url.ts";
 
 const args = parseQuotaArgs(process.argv.slice(2));
 if (typeof args === "string") {
@@ -23,7 +24,7 @@ if (typeof args === "string") {
 const devDir = resolve(process.env["EASIER_DEV_DIR"] ?? ".easier-dev");
 const store = await ControlPlaneStore.open({
   dbPath: join(devDir, "control-plane.db"),
-  databaseUrl: process.env["DATABASE_URL"],
+  databaseUrl: databaseUrlFromEnv(),
   storageDir: join(devDir, "storage"),
   defaultEnvId: process.env["EASIER_DEFAULT_ENV_ID"] ?? "local",
 });

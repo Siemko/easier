@@ -19,6 +19,7 @@ import {
   type AppDomainResult,
 } from "../../apps/control-plane/src/ops/app-domain.ts";
 import { ControlPlaneStore } from "../../apps/control-plane/src/store/index.ts";
+import { databaseUrlFromEnv } from "../../apps/control-plane/src/db/database-url.ts";
 
 const args = parseAppDomainArgs(process.argv.slice(2));
 if (typeof args === "string") {
@@ -27,7 +28,7 @@ if (typeof args === "string") {
 }
 const devDir = resolve(process.env["EASIER_DEV_DIR"] ?? ".easier-dev");
 const dbPath = join(devDir, "control-plane.db");
-const databaseUrl = process.env["DATABASE_URL"] || undefined;
+const databaseUrl = databaseUrlFromEnv();
 const defaultEnvId = process.env["EASIER_DEFAULT_ENV_ID"] ?? "local";
 let result: AppDomainResult;
 if (args.apply) {
