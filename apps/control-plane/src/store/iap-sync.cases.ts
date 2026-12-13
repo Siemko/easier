@@ -4,7 +4,9 @@
  */
 import { expect, test } from "bun:test";
 import type { IapSyncEvent } from "@easier/schema";
-import { failInTransactions, outboxInsert, pauseBefore, within } from "../testing/pause.ts";
+import { syncSmokeAccount, SMOKE_APP_SLUG } from "../smoke-account.ts";
+import { appendOutboxEvent, IapSseHub } from "../sse.ts";
+import { failInTransactions, outboxEvent, outboxInsert, pauseBefore, within } from "../testing/pause.ts";
 import type { ControlPlaneStore, UserRecord } from "./index.ts";
 
 export interface IapSyncBackend {
@@ -106,5 +108,94 @@ export function iapSyncCases(label: string, backend: () => IapSyncBackend): void
     expect(epochs).toEqual(people.map((_, i) => app.acl_epoch + i + 1));
     const last = (await aclEvents(stores[0], app.id)).at(-1)!;
     expect(last.grants.map((g) => g.principal_id).sort()).toEqual([user.email, ...people].sort());
+  });
+
+  /** The outbox's events about `appId`, in seq order (the order IAPs apply them). */
+  const appEvents = async (store: ControlPlaneStore, appId: string) =>
+    (await store.db.all<{ event_json: string }>("SELECT event_json FROM iap_events ORDER BY seq"))
+      .map((r) => JSON.parse(r.event_json) as IapSyncEvent)
+      .filter((e) => ("app_id" in e ? e.app_id : "route" in e ? e.route.app_id : "acl" in e ? e.acl.app_id : "") === appId);
+
+  const smoke = { token: `eas_${"ef".repeat(24)}`, generation: 1 };
+
+  test("smoke provisioning commits the app, its public ACL and its route together (ACL first)", async () => {
+    const [store] = backend().stores;
+    const sse = new IapSseHub(store.db);
+    const failing = failInTransactions(store, outboxEvent("route.upsert"));
+    try {
+      await expect(syncSmokeAccount(store, sse, smoke)).rejects.toThrow("forced failure");
+    } finally {
+      failing.restore();
+    }
+    expect(await store.apps.getBySlug(SMOKE_APP_SLUG)).toBeNull();
+
+    expect(await syncSmokeAccount(store, sse, smoke)).toEqual({ enabled: true, appReady: true });
+    const app = (await store.apps.getBySlug(SMOKE_APP_SLUG))!;
+    expect(app.visibility).toBe("public");
+    const events = await appEvents(store, app.id);
+    expect(events.map((e) => e.type)).toEqual(["acl.upsert", "route.upsert"]);
+    expect(events[0]).toEqual({ type: "acl.upsert", acl: await store.dataplane.aclRecord(app) });
+    expect(events[1]).toEqual({ type: "route.upsert", route: store.dataplane.routeRecord(app) });
+  });
+
+  test("a smoke republish is serialized with app writes: a quarantine committing meanwhile is never overtaken", async () => {
+    const { stores } = backend();
+    const sse = new IapSseHub(stores[0].db);
+    await syncSmokeAccount(stores[0], sse, smoke);
+    const app = (await stores[0].apps.getBySlug(SMOKE_APP_SLUG))!;
+    expect([app.state, app.active_release_id]).toEqual(["active", ""]); // republished at each sync until deployed
+    // Forced order: the republish stops right before queuing the route; meanwhile the app is quarantined (as the API
+    // does it); then the republish goes on.
+    const pause = pauseBefore(stores[0], outboxEvent("route.upsert", app.id));
+    try {
+      const republish = syncSmokeAccount(stores[0], sse, smoke);
+      await pause.reached;
+      const quarantine = stores[1].db.transaction(async (tx) => {
+        await stores[1].quotas.lock(tx, app.owner_user_id);
+        const next = await stores[1].apps.setState(app.id, "quarantined", "ops@acme.com", "human", tx, ["active"]);
+        await appendOutboxEvent(tx, { type: "app.state", app_id: next.id, state: next.state }, next.env_id);
+      });
+      // The republish holds the app's row: the quarantine waits for it (SQLite serializes them anyway).
+      expect(await within(quarantine)).toBe("waiting");
+      pause.release();
+      await Promise.all([republish, quarantine]);
+    } finally {
+      pause.restore();
+    }
+    // Applied in seq order, as an IAP does: the app ends quarantined.
+    const states = (await appEvents(stores[0], app.id)).flatMap((e) =>
+      e.type === "route.upsert" ? [e.route.state] : e.type === "app.state" ? [e.state] : [],
+    );
+    expect(states.at(-1)).toBe("quarantined");
+    await stores[0].apps.setState(app.id, "active", "ops@acme.com", "human", undefined, ["quarantined"]);
+  });
+
+  test("a preview's claim (created, or restored by a reopen) commits its ACL, then its route", async () => {
+    const [store] = backend().stores;
+    const user = await owner(store);
+    const parent = (await store.apps.createOrGet(user, unique("claim"))).app;
+    const key = { parentAppId: parent.id, repo: `github:${unique("repo")}`, prNumber: 3 };
+    const claim = async (action: "opened" | "reopened", at: number) => {
+      const { generation } = await store.prPreviews.record(key, user, { action, at });
+      const claimed = await store.prPreviews.claim(key, user, unique("pr"), generation);
+      if (claimed.kind !== "ready") throw new Error(claimed.kind);
+      return claimed.app;
+    };
+    const created = await claim("opened", 1_000);
+    let events = await appEvents(store, created.id);
+    expect(events.slice(-2)).toEqual([
+      { type: "acl.upsert", acl: await store.dataplane.aclRecord(created) },
+      { type: "route.upsert", route: store.dataplane.routeRecord(created) },
+    ]);
+
+    await store.prPreviews.record(key, user, { action: "closed", at: 2_000 });
+    const restored = await claim("reopened", 3_000);
+    expect(restored.id).toBe(created.id);
+    events = await appEvents(store, created.id);
+    expect(events.slice(-2)).toEqual([
+      { type: "acl.upsert", acl: await store.dataplane.aclRecord(restored) },
+      { type: "route.upsert", route: store.dataplane.routeRecord(restored) },
+    ]);
+    expect(restored.route_version).toBeGreaterThan(created.route_version);
   });
 }

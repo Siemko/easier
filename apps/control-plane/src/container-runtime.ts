@@ -2523,10 +2523,13 @@ export class ContainerRuntime {
         );
         if (!written) throw new Overtaken();
         await tx.run("UPDATE apps SET container_state = 'asleep' WHERE id = ?", row.app_id);
+        // Read again under the row lock that update took: an app change committed since the read above (e.g. a
+        // quarantine) is in the route, never overtaken by the state read before it.
+        const asleep = (await this.store.apps.getById(row.app_id, tx))!;
         await this.sse.publishInTx(
           tx,
-          { type: "route.upsert", route: this.store.dataplane.routeRecord({ ...app, container_state: "asleep" }) },
-          app.env_id,
+          { type: "route.upsert", route: this.store.dataplane.routeRecord(asleep) },
+          asleep.env_id,
         );
         await tx.run(
           "INSERT INTO container_sleep_shadow (id, app_id, env_id, slept_at, idle_window_ms) VALUES (?, ?, ?, ?, ?)",

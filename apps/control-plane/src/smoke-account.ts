@@ -1,4 +1,4 @@
-import { publishAppChangeInTx } from "./app-events.ts";
+import { republishAppInTx } from "./app-events.ts";
 import type { IapSseHub } from "./sse.ts";
 import type { AppRecord, ControlPlaneStore } from "./store/index.ts";
 
@@ -65,29 +65,34 @@ export async function syncSmokeAccount(
   if ((await store.quotas.account(user.id)).plan !== "internal") {
     await store.quotas.setPlan(user.id, "internal", "system", "the production smoke test's service account");
   }
+  // The app, its public sharing and the IAPs' events commit together: a failure leaves nothing half-provisioned (a
+  // public app the IAPs never heard of).
+  const provision = () =>
+    store.db.transaction(async (tx): Promise<AppRecord> => {
+      const { app, created } = await store.apps.createOrGet(user, SMOKE_APP_SLUG, tx);
+      if (app.owner_user_id !== user.id) return app;
+      // Under the owner's account lock, then the app's row lock (the order every sharing change takes them in).
+      const shared =
+        app.visibility === "public" ? null : await store.apps.updateSharing(app.id, user, { visibility: "public" }, "human", tx);
+      // Republished until it's deployed (its route then comes with the deploy), read under the app's row lock: never
+      // a state from before a change committing meanwhile (e.g. a quarantine).
+      if (created || shared || !app.active_release_id) {
+        await republishAppInTx(store, sse, tx, app.id, { acl: !shared });
+      }
+      return (await store.apps.getById(app.id, tx))!;
+    });
   let app: AppRecord;
   try {
-    app = (await store.apps.createOrGet(user, SMOKE_APP_SLUG)).app;
+    app = await provision();
   } catch (err) {
-    // Another task created it at the same moment (unique slug/hostname): use the winner's row.
-    const existing = await store.apps.getBySlug(SMOKE_APP_SLUG);
-    if (!existing) throw err;
-    app = existing;
+    // Another task created it at the same moment (unique slug/hostname): provision the winner's row.
+    if (!(await store.apps.getBySlug(SMOKE_APP_SLUG))) throw err;
+    app = await provision();
   }
   if (app.owner_user_id !== user.id) {
     // Never block startup on tenant-controlled state: the smoke test fails (and alerts) instead.
     console.warn(`[smoke] app slug '${SMOKE_APP_SLUG}' is owned by another user; smoke deploys will fail`);
     return { enabled: true, appReady: false };
-  }
-  let changed = false;
-  if (app.visibility !== "public") {
-    app = await store.apps.updateSharing(app.id, user, { visibility: "public" }, "human");
-    changed = true;
-  }
-  if (changed || !app.active_release_id) {
-    // Its route and ACL as they are, read and published in one transaction (with the ACL's epoch).
-    const appId = app.id;
-    await store.db.transaction((tx) => publishAppChangeInTx(store, sse, tx, appId, { acl: true, secrets: false }));
   }
   return { enabled: true, appReady: true };
 }

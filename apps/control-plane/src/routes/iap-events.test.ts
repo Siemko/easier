@@ -87,7 +87,8 @@ describe("route changes and deletes commit their IAP events", () => {
   test("creating an app commits its route and ACL; with the outbox down nothing is created", async () => {
     const app = await createApp();
     const types = (await eventsOf(app.id)).map((e) => e.type);
-    expect(types).toEqual(["route.upsert", "acl.upsert"]);
+    // The ACL first: a route is never served with an ACL older than it.
+    expect(types).toEqual(["acl.upsert", "route.upsert"]);
 
     const res = await withOutboxDown(() => handle(api("POST", "/v1/apps", { name: "never-created" })));
     expect(res.status).toBeGreaterThanOrEqual(500);
@@ -182,8 +183,8 @@ describe("route changes and deletes commit their IAP events", () => {
     const live = (await store.apps.getById(app.id))!;
     expect(live.active_release_id).not.toBe("");
     expect(await eventsOf(app.id, seq)).toEqual([
-      { type: "route.upsert", route: store.dataplane.routeRecord(live) },
       { type: "acl.upsert", acl: await store.dataplane.aclRecord(live) },
+      { type: "route.upsert", route: store.dataplane.routeRecord(live) },
     ]);
   });
 });

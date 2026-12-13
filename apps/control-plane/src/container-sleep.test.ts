@@ -42,7 +42,9 @@ async function stream(h: Harness, arn: string | null, env = "test-env", headers:
     }),
   );
   const error = res.status === 200 ? null : ((await res.json()) as { error: string }).error;
-  if (res.status === 200) await res.body?.cancel();
+  // Read to its end (a one-shot stream closes after its snapshot): the snapshot's transaction is over before the test
+  // goes on (a next harness drops the schema, which would deadlock with it on Postgres).
+  if (res.status === 200) await res.text();
   return { status: res.status, error, retryAfter: res.headers.get("Retry-After") };
 }
 

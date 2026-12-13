@@ -2,6 +2,7 @@ import { mkdirSync } from "node:fs";
 import { S3Client } from "@aws-sdk/client-s3";
 import { PostgresAdapter, retryWhileSqliteBusy, SqliteAdapter, type DbAdapter } from "../db/adapter.ts";
 import { migrate } from "../db/migrate.ts";
+import { publishAppChangeInTx } from "../app-events.ts";
 import { appendOutboxEvent } from "../sse.ts";
 import { Activation } from "./activation.ts";
 import { AppConfig } from "./app-config.ts";
@@ -161,6 +162,8 @@ export class ControlPlaneStore {
       const app = await this.apps.getById(appId, tx);
       if (app) await appendOutboxEvent(tx, { type: "acl.upsert", acl: await this.dataplane.aclRecord(app, tx) }, app.env_id);
     };
+    this.apps.publishAppInTx = (tx, appId, { acl }) =>
+      publishAppChangeInTx(this, { publishInTx: appendOutboxEvent }, tx, appId, { acl, secrets: false });
     this.dataplaneTokens = new DataPlaneTokens(db, this.audit);
     this.iapActivity = new IapActivity(db);
     this.prPreviews = new PrPreviews(db, this.apps, this.quotas);

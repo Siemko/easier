@@ -442,3 +442,23 @@ func TestStaleACLUpsertIsDropped(t *testing.T) {
 		}
 	})
 }
+
+// The control plane publishes an app's ACL before its route: after a delete, the restore's ACL arrives while the app
+// has no route (kept), and its route then serves with it, never with an ACL from before the delete.
+func TestACLBeforeRouteOnRestore(t *testing.T) {
+	s := NewStore()
+	mustApply(t, s, "snapshot", `{"env_id":"e","routes":[{"app_id":"app_1","slug":"one","hostname":"one.easierapps.online","route_version":1,"state":"active"}],
+		"acls":[{"app_id":"app_1","visibility":"public","acl_epoch":2,"grants":[]}],"revoked_users":{}}`)
+	mustApply(t, s, "route.delete", `{"type":"route.delete","app_id":"app_1","route_version":2}`)
+	mustApply(t, s, "acl.upsert", `{"type":"acl.upsert","acl":{"app_id":"app_1","visibility":"restricted","acl_epoch":4,"grants":[]}}`)
+	if a, ok := s.ACLForApp("app_1"); !ok || a.ACLEpoch != 4 {
+		t.Fatalf("an ACL for an app without a route must be kept, got %+v ok=%v", a, ok)
+	}
+	mustApply(t, s, "route.upsert", `{"type":"route.upsert","route":{"app_id":"app_1","slug":"one","hostname":"one.easierapps.online","route_version":3,"state":"active"}}`)
+	if _, ok := s.RouteForHost("one.easierapps.online"); !ok {
+		t.Fatal("the restore must apply")
+	}
+	if got := s.EvaluateRole("app_1", "", "anyone@else.com", ""); got != "" {
+		t.Fatalf("the restored route served with the ACL from before its delete: role %q", got)
+	}
+}

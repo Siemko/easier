@@ -178,7 +178,10 @@ export class PrPreviews {
         // nobody counted, and a person removed from the parent would still have it. Copied once it's live again (in
         // this transaction), so a change of its ACL is published with it.
         await this.apps.setState(app.id, "active", owner.email, "git", tx, ["deleted"]);
-        await this.apps.copyAclToPreview(key.parentAppId, app.id, tx);
+        const copied = await this.apps.copyAclToPreview(key.parentAppId, app.id, tx);
+        // Live again from this commit (snapshots serve its last release): streams get its ACL (once: the copy's, if it
+        // changed it) and route with it.
+        await this.apps.publishAppInTx?.(tx, app.id, { acl: !copied });
         const restored = (await this.apps.getById(app.id, tx))!;
         await tx.run(`UPDATE pr_previews SET deleted_by_close = 0, grants_synced = 1 ${this.where}`, ...this.keyArgs(key));
         return { kind: "ready", app: restored, created: false, restored: true };
@@ -188,7 +191,8 @@ export class PrPreviews {
       if (!created) return { kind: "slug_taken" };
       // Made by this release: its deploy's copy is a full sync, so the one-time reconcile can skip it.
       await tx.run(`UPDATE pr_previews SET preview_app_id = ?, grants_synced = 1 ${this.where}`, app.id, ...this.keyArgs(key));
-      await this.apps.copyAclToPreview(key.parentAppId, app.id, tx);
+      const copied = await this.apps.copyAclToPreview(key.parentAppId, app.id, tx);
+      await this.apps.publishAppInTx?.(tx, app.id, { acl: !copied });
       return { kind: "ready", app: (await this.apps.getById(app.id, tx))!, created: true };
     });
   }

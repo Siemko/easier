@@ -1,0 +1,107 @@
+# IAP sync
+
+How the IAPs (the data plane's identity-aware proxies, `services/iap`) learn about apps, sharing and revocations from
+the control plane, and what to do when an IAP seems to serve an out-of-date view: a deleted app still answering, a
+revoked person still getting in, a new share not working yet, a quarantined app still serving.
+
+## How it works
+
+- **The outbox.** Every change that the IAPs must know about writes its events to the `iap_events` table in the
+  change's own database transaction: route changes (`route.upsert`, `route.delete`, `app.state`), ACL changes
+  (`acl.upsert`), session revocations (`user.revoked`). An event can't be lost to a crash after the commit, and a
+  failed outbox write rolls the change back (the API answers 500, nothing changed). Exceptions: `app.secrets` and
+  `connector.upsert` are still published right after their commit (on failure the environment's IAPs are made to
+  resync; a crash in between leaves the IAP's cached secrets until their 30-second cache expires or the next resync).
+- **Delivery.** Every control-plane task polls the outbox (every 300 ms) and forwards new rows to the IAP streams it
+  holds, in commit order, whichever task wrote them. Rows are kept for an hour.
+- **The stream.** An IAP holds one stream (`GET /v1/dataplane/environments/<env>/stream`) to one control-plane task.
+  On connect it gets a **snapshot** (every live route and ACL, revoked users, connectors, the tombstones of apps
+  deleted in the last 24 hours), read in one transaction (read-only `REPEATABLE READ` on Postgres), then the events.
+  Events committed while the snapshot was read are replayed after it; the IAP applies them idempotently.
+- **Stale events are harmless.** Each route carries `route_version` (bumped when an app's hostname changes, and when
+  it is deleted or restored) and each ACL `acl_epoch` (bumped by every change of its visibility or grants). An IAP
+  drops a `route.upsert` older than the route it has (or, for a deleted app, at or below its tombstone), a
+  `route.delete` older than the live route, and an `acl.upsert` at or below the ACL's epoch it holds. A snapshot
+  replaces everything. The ACL is published before the route, so a restored route never meets an older ACL. Details:
+  [App domain](app-domain.md) (stale route and ACL events).
+- **When unsure, resync.** Whenever a control-plane task can't be sure a stream saw every event in order, it closes the
+  stream (`[sse] resyncing …`) and the IAP reconnects (after 0.5 s, backing off to 5 s) and loads a fresh snapshot:
+  an outbox row that committed after a newer one was delivered (`an older event committed late`), a missing row that
+  never showed up (`outbox gap(s) expired`), too many missing rows (`too many outbox gaps`), a poller that couldn't
+  read for 30 s (`outbox poller stalled`), a publish that failed (`lost …`), a data-plane token revoked, the app domain
+  moved, or the control-plane task stopping (a deploy).
+- **No periodic full resync.** Nothing reloads a snapshot on a timer: a healthy stream stays open indefinitely (a
+  keepalive every 15 s) and the IAP's view is only rebuilt when it (re)connects. That happens on the cases above, on
+  network drops, on IAP or control-plane restarts and deploys, and when an IAP's activity report is refused as not
+  registered (the IAP reconnects to register again).
+
+## What publishes what
+
+| Change | Events, in its transaction |
+| --- | --- |
+| App created (`POST /v1/apps`) | `acl.upsert`, `route.upsert`. Repeating the create of an existing slug publishes nothing any more. |
+| Deploy, rollback, Lambda or container activation | `acl.upsert` (deploys and rollbacks), `route.upsert`, `app.secrets`. A deploy is the way to republish an app's route and ACL. |
+| Sharing change, approved request, previews following their parent | `acl.upsert` per app changed. |
+| Rename | `route.upsert` (new hostname, new route version). |
+| Quarantine, resume | `app.state`. |
+| Delete (API), PR preview close / retire / undone claim | `route.delete` with the tombstone's route version. |
+| PR preview claim (created, or restored by a reopen) | `acl.upsert`, `route.upsert`: it is live (in snapshots, serving its last release) from that commit, so streams get it too. |
+| Smoke account at control-plane start | The smoke app's creation and public sharing with its `acl.upsert` and `route.upsert`; republished (read under the app's row lock) at each start until it is deployed. |
+| Container state changes (asleep, waking, running, failed …) | `route.upsert`. |
+
+## Signs of an out-of-date IAP
+
+- The API shows one thing and the app behaves otherwise: `GET /v1/apps/<id>/shares` lists the person (or `org` /
+  `public`) but they get "Request access", or the reverse; the app is deleted or quarantined in the API but still
+  serves; a renamed app answers only on its old hostname.
+- It happens only some of the time: the ALB spreads requests over the IAP tasks (two in `hosted-dev`), each with its
+  own stream, possibly to different control-plane tasks. One stale IAP of two is the common case, and looks like an
+  intermittent problem.
+
+## What to check
+
+1. **The control plane's log** (`/easier/hosted-dev/control-plane`): `[sse] resyncing N IAP stream(s): <reason>` (the
+   reason says why), `[sse] failed to publish …` and `[sse] outbox poll failed` (database trouble), `[dataplane] refused
+   the stream of …` (an IAP task the control plane doesn't accept).
+
+   ```sh
+   aws logs filter-log-events --profile private --region eu-west-1 --log-group-name /easier/hosted-dev/control-plane \
+     --start-time $(( ($(date +%s) - 3600) * 1000 )) --filter-pattern '"[sse]"' --query 'events[].message' --output text
+   ```
+
+2. **Each IAP task's log** (`/easier/hosted-dev/iap`): `[iap-sse] connected to …` at each (re)connect (each comes with
+   a fresh snapshot), `[iap-sse] stream disconnected (…), reconnecting in …` and `unexpected status 401/403 …` (the
+   data-plane token or the task was refused: see [Data-plane tokens](dataplane-tokens.md)), `[iap-sse] failed to apply
+   event …`. A task whose last `connected to` is older than the change, with no disconnect since, holds a live stream
+   and should have received it.
+
+   ```sh
+   aws logs filter-log-events --profile private --region eu-west-1 --log-group-name /easier/hosted-dev/iap \
+     --start-time $(( ($(date +%s) - 3600) * 1000 )) --filter-pattern '"[iap-sse]"' \
+     --query 'events[].[logStreamName,message]' --output text
+   ```
+
+3. **The API's view** of the app (`GET /v1/apps/<id>/status`, `GET /v1/apps/<id>/shares`, its `acl_epoch`): what
+   the IAPs should converge to.
+
+## Remedies, in order
+
+1. **Wait a few seconds.** Events arrive within about a second; a resync reconnects within 0.5–5 s.
+2. **Roll the IAP service:** every task starts over with a fresh snapshot.
+
+   ```sh
+   aws ecs update-service --profile private --region eu-west-1 --cluster easier-hosted-dev \
+     --service easier-hosted-dev-iap --force-new-deployment
+   ```
+
+   A new task reports healthy (`/healthz`) only after its first snapshot, so the rollout never puts an IAP that has
+   no routes in service; a refused data-plane token makes the deployment fail its health checks instead.
+3. **Look at the control plane** if a fresh snapshot is also wrong (the database itself says so: fix the data, the
+   events follow), or if new events stop arriving everywhere: its `[sse]` lines, its database, the outbox:
+
+   ```sql
+   SELECT seq, env_id, created_at, left(event_json, 120) FROM iap_events ORDER BY seq DESC LIMIT 20;
+   ```
+
+   Rows are deleted an hour after they were written; a change with no row here was not committed (or published
+   nothing: see the table above). To push an app's route and ACL again, deploy it (or roll back to its live release).

@@ -428,6 +428,15 @@ export class Apps {
     return { app: (await this.getById(id, q))!, created: true };
   }
 
+  /**
+   * In a transaction: takes the app's row lock (which every write of the app takes; held until commit) and reads the
+   * app under it, so what's read is the latest committed state and no write of the app commits until this does.
+   */
+  async lockRow(q: DbQueries, appId: string): Promise<AppRecord | null> {
+    await q.run("UPDATE apps SET route_version = route_version WHERE id = ?", appId);
+    return this.getById(appId, q);
+  }
+
   async getById(id: string, q: DbQueries = this.db): Promise<AppRecord | null> {
     const row = await q.get<Record<string, unknown>>("SELECT * FROM apps WHERE id = ?", id);
     return row ? mapAppRow(row) : null;
@@ -696,6 +705,13 @@ export class Apps {
    * publishes through it: the app's own, and its previews following it.
    */
   publishAclInTx?: (q: DbQueries, appId: string) => Promise<void>;
+
+  /**
+   * Appends an app's ACL (unless `acl` is false: already published in this transaction), then its route, to the IAPs'
+   * outbox in a transaction that wrote the app's row (set by the store). Used when a PR preview's claim creates or
+   * restores it: it is live (in snapshots) from that commit on, so streams get it with that commit too.
+   */
+  publishAppInTx?: (q: DbQueries, appId: string, options: { readonly acl: boolean }) => Promise<void>;
 
   private async applySharing(
     q: DbQueries,

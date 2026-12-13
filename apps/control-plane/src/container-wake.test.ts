@@ -40,7 +40,9 @@ async function registerIap(h: Harness, arn = IAP) {
   h.ecs.iapTasks.set(arn, "RUNNING");
   const res = await h.handle(new Request(`${DATAPLANE}/stream?oneshot=1`, { headers: { "X-Easier-Iap-Task": arn } }));
   expect(res.status).toBe(200);
-  await res.body?.cancel();
+  // Read to its end (a one-shot stream closes after its snapshot): its snapshot transaction is over before the test
+  // goes on (a schema reset would deadlock with it on Postgres).
+  await res.text();
 }
 
 /** An activity report: `apps` maps app id → ms since its last request. */

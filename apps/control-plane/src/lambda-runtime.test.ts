@@ -824,8 +824,9 @@ describe("LambdaRuntime", () => {
     const res = await h.api("POST", `/v1/apps/${h.appId}/rollback`, { release_id: v1 });
     expect(res.status).toBe(200);
     const events = (await h.outbox()).slice(before);
-    expect(events.map((e) => e["type"])).toEqual(["route.upsert", "acl.upsert", "app.secrets"]);
-    expect(events[0]!["route"]).toMatchObject({ active_release_id: v1, lambda_arn: v1Arn });
+    // The ACL first: a route is never served with an ACL older than it.
+    expect(events.map((e) => e["type"])).toEqual(["acl.upsert", "route.upsert", "app.secrets"]);
+    expect(events[1]!["route"]).toMatchObject({ active_release_id: v1, lambda_arn: v1Arn });
   });
 
   test("a static release stops routing to the function", async () => {
