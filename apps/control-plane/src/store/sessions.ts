@@ -18,7 +18,7 @@ import {
   AGENT_TOKEN_DEFAULT_DAYS,
   type TokenKind,
 } from "./tokens.ts";
-import type { Users } from "./users.ts";
+import { inDay7Window, type Users } from "./users.ts";
 
 export interface MagicLinkTarget {
   readonly email: string;
@@ -296,6 +296,12 @@ export class Sessions {
           lastUsed,
         );
       }
+    }
+    // The activation funnel's day-7 activity: written once, only when the request falls in the user's window.
+    if (Number(row["active_d7_at"] ?? 0) === 0 && inDay7Window(Date.parse(String(row["created_at"])), now)) {
+      await this.users
+        .noteActive(user.id, now)
+        .catch((err) => console.error("[funnel] recording day-7 activity failed:", err));
     }
     return {
       ok: true,

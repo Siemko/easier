@@ -1,5 +1,7 @@
 import { randomBytes } from "node:crypto";
 import type { DbAdapter, DbQueries } from "../db/adapter.ts";
+import { DEFAULT_PLAN, PLANS, type PlanId } from "../plans.ts";
+import type { Quotas } from "./quotas.ts";
 import { makeId } from "./records.ts";
 
 /** Where the convergent rollout of an app's ECS service stands (see container-runtime.ts). */
@@ -217,11 +219,24 @@ export interface ContainerWriteGuard {
 
 export interface CapacityLimits {
   readonly perEnvironment: number;
-  readonly perOwner: number;
+  /**
+   * EASIER_CONTAINER_CAP_PER_OWNER: an optional ceiling on every owner's cap, which comes from their plan
+   * (`awake_containers`, plans.ts). Unset: the plan's cap alone.
+   */
+  readonly perOwner?: number;
 }
 
+/** A refused reservation says which cap; for the owner's, how many slots they hold and their plan's cap. */
+export type CapacityReservation =
+  | { readonly reserved: true }
+  | { readonly reserved: false; readonly reason: "environment" }
+  | { readonly reserved: false; readonly reason: "owner"; readonly used: number; readonly max: number; readonly plan: PlanId };
+
 export class ContainerServices {
-  constructor(private readonly db: DbAdapter) {}
+  constructor(
+    private readonly db: DbAdapter,
+    private readonly quotas?: Quotas,
+  ) {}
 
   async ensure(appId: string, q: DbQueries = this.db): Promise<void> {
     await q.run("INSERT INTO container_services (app_id) VALUES (?) ON CONFLICT (app_id) DO NOTHING", appId);
@@ -439,7 +454,7 @@ export class ContainerServices {
     ownerEmail: string,
     limits: CapacityLimits,
     now: number,
-  ): Promise<{ readonly reserved: boolean; readonly reason?: "environment" | "owner" }> {
+  ): Promise<CapacityReservation> {
     await this.prepareReservation(appId, envId);
     return this.db.transaction((tx) => this.reserveInTx(tx, appId, envId, ownerEmail, limits, now));
   }
@@ -458,7 +473,7 @@ export class ContainerServices {
     ownerEmail: string,
     limits: CapacityLimits,
     now: number,
-  ): Promise<{ readonly reserved: boolean; readonly reason?: "environment" | "owner" }> {
+  ): Promise<CapacityReservation> {
     {
       // Serializes reservations in this environment (a row lock on Postgres, the write lock on SQLite).
       await tx.run("UPDATE runtime_capacity SET version = version + 1 WHERE env_id = ?", envId);
@@ -480,7 +495,15 @@ export class ContainerServices {
         envId,
       );
       if (Number(counts?.env_count ?? 0) >= limits.perEnvironment) return { reserved: false, reason: "environment" };
-      if (Number(counts?.owner_count ?? 0) >= limits.perOwner) return { reserved: false, reason: "owner" };
+      // The owner's cap is their plan's awake_containers (under the optional deployment-wide ceiling).
+      const plan = this.quotas
+        ? await this.quotas.awakeContainerLimit(tx, ownerEmail)
+        : { plan: DEFAULT_PLAN, max: PLANS[DEFAULT_PLAN].limits.awake_containers };
+      const ownerMax = Math.min(plan.max, limits.perOwner ?? Number.POSITIVE_INFINITY);
+      const ownerCount = Number(counts?.owner_count ?? 0);
+      if (ownerCount >= ownerMax) {
+        return { reserved: false, reason: "owner", used: ownerCount, max: ownerMax, plan: plan.plan };
+      }
       await tx.run(
         "UPDATE container_services SET capacity_reserved = 1, capacity_reserved_at = ?, updated_at = ? WHERE app_id = ?",
         now,

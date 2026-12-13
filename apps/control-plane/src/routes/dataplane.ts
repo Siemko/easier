@@ -2,6 +2,7 @@ import { readJson } from "../http/body.ts";
 import type { AppContext, AppRouter } from "../http/context.ts";
 import { wakeStatus, type WakeTrigger } from "../container-wake.ts";
 import { jsonResponse } from "../http/respond.ts";
+import { isOperator } from "../operators.ts";
 import { REQUEST_CLASSES, type ActivityLine, type ActivityReport, type RequestClass } from "../store/index.ts";
 
 const TASK_ARN = /^arn:aws[a-z-]*:ecs:[a-z0-9-]+:\d{12}:task\/[A-Za-z0-9_-]{1,255}\/[A-Za-z0-9]{1,64}$/;
@@ -187,6 +188,10 @@ export function registerDataPlaneRoutes(
     if (!user) return jsonResponse({ error: "invalid_or_expired_code" }, 401);
     const role = await store.apps.roleOf(app, user);
     if (!role) return jsonResponse({ error: "access_denied" }, 403);
+    // The activation funnel's viewer visit (docs/operations/funnel.md); never fails the sign-in.
+    await store.activation
+      .noteAppVisit(app, user, { operator: isOperator(user.email) })
+      .catch((err) => console.error("[funnel] recording an app visit failed:", err));
     return jsonResponse({
       user_id: user.id,
       email: user.email,

@@ -194,3 +194,64 @@ export function signedOutReturnPath(pathname: string, search: string): string | 
   }
   return isDashboardPath(pathname) ? `${pathname}${search}` : null;
 }
+
+/** One limit of the account's plan, from `GET /v1/me/usage`. */
+export interface UsageLimit {
+  readonly name: string;
+  readonly label: string;
+  readonly unit: "count" | "bytes" | "minutes";
+  readonly used: number;
+  readonly max: number;
+  readonly window: "rolling_24h" | "calendar_month" | null;
+  readonly resets_at: string | null;
+  readonly note?: string;
+}
+
+export interface UsageReport {
+  readonly plan: { readonly id: string; readonly name: string };
+  readonly limits: readonly UsageLimit[];
+  readonly upgrade_url?: string;
+}
+
+function amount(unit: UsageLimit["unit"], value: number): string {
+  if (unit === "minutes") return `${value} min`;
+  if (unit !== "bytes") return String(value);
+  if (value >= 1024 ** 3) return `${Number((value / 1024 ** 3).toFixed(2))} GB`;
+  if (value >= 1024 ** 2) return `${Number((value / 1024 ** 2).toFixed(1))} MB`;
+  return `${Math.ceil(value / 1024)} KB`;
+}
+
+/** "3 of 10", "12 min of 120 min", "1.5 MB of 1 GB". */
+export function usageAmount(limit: Pick<UsageLimit, "unit" | "used" | "max">): string {
+  return `${amount(limit.unit, limit.used)} of ${amount(limit.unit, limit.max)}`;
+}
+
+/** Ok below 80%, warn from 80%, err once the limit is reached. */
+export function usageTone(limit: Pick<UsageLimit, "used" | "max">): "ok" | "warn" | "err" {
+  if (limit.used >= limit.max) return "err";
+  return limit.used >= limit.max * 0.8 ? "warn" : "ok";
+}
+
+/** What to do once a limit is reached, in plain words (null while it isn't). */
+export function usageAdvice(limit: UsageLimit, locale?: string): string | null {
+  if (limit.used < limit.max) return null;
+  const at = limit.resets_at ? new Date(limit.resets_at) : null;
+  switch (limit.name) {
+    case "active_apps":
+      return "Delete an app you no longer need to create another.";
+    case "deploys_per_day":
+      return at
+        ? `You can deploy again at ${at.toLocaleString(locale, { dateStyle: "medium", timeStyle: "short" })}.`
+        : "You can deploy again within 24 hours.";
+    case "build_minutes_per_month":
+      return `Server apps can't be built until ${at ? at.toLocaleDateString(locale, { dateStyle: "medium" }) : "next month"}; static deploys still work.`;
+    case "storage_bytes":
+      return "Delete apps you no longer need to free space.";
+    case "public_apps":
+      return "Make an app private, or share it with your organization or specific people instead.";
+    case "awake_containers":
+      return "Let an app sleep, or pause one, before waking another.";
+    default:
+      return "Limit reached.";
+  }
+}

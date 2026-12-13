@@ -78,6 +78,7 @@ tool used by 12 people.
 | **Jobs and webhooks** | `[[crons]]` and `[[webhooks]]` in `easier.toml`. Webhook signatures are verified at the proxy before the app wakes; jobs can be run on demand from the dashboard ("Run now"). |
 | **GitHub** | Deploy on push and a preview app per pull request, with the parent app's sharing. Needs the control plane's GitHub webhook secret; not yet enabled on the hosted service. |
 | **Operations** | Release history and rollbacks, redacted runtime and audit logs, and a kill switch (`easier quarantine`). |
+| **Plans and limits** | Each account has a plan; the free one allows 10 apps, 50 deploys a day, 120 build minutes a month, 1 GB of releases, 3 public apps and 3 awake SQLite apps. See your usage in Settings, with `easier usage`, or the MCP tool `get_usage` ([docs/operations/quotas.md](docs/operations/quotas.md)). |
 | **Your own AWS account** | A CloudFormation template ([`infra/byoc`](infra/byoc/cloudformation)) runs the data plane in your account; the hosted control plane manages it through a role with an ExternalId. Early. |
 
 ## How it works

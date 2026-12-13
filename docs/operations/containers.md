@@ -21,7 +21,8 @@ checks once, or exits twice, while starting fails the deploy.
   heartbeats stall for `EASIER_CONTAINER_WRITER_LOCK_STALL`, default 30 s);
 - one op at a time per app: ops arriving meanwhile queue (the latest deploy/rollback/resume wins; a config change only
   fills an empty slot); quarantine, delete and a static deploy stop the task at once;
-- caps: 25 apps with persistent storage per environment and 3 per owner (409 `container_capacity_reached`); a slot is
+- caps: 25 apps with persistent storage per environment (409 `container_capacity_reached`) and the owner's plan's
+  `awake_containers` (3 on the free plan; 402 `quota_exceeded`, see [quotas.md](quotas.md)); a slot is
   reserved before the first boot and released once the task is confirmed STOPPED at desired 0 (and the reservation
   is at least 2 minutes old);
 - a wake right after a sleep (the same revision; the service's deployment the only one, at 0, every task STOPPED)

@@ -137,7 +137,7 @@ test("AWS environments and the connect dialog are accessible", async ({ page }) 
 
 test("tokens: a new agent token is shown once, and revoking everything asks first", async ({ page }) => {
   await page.goto("/settings");
-  await expect(page.getByRole("heading", { level: 1, name: "Tokens & sessions" })).toBeVisible();
+  await expect(page.getByRole("heading", { level: 1, name: "Settings" })).toBeVisible();
   await expectAccessible(page);
 
   await page.getByRole("button", { name: "Create agent token" }).click();
@@ -154,7 +154,7 @@ test("tokens: a new agent token is shown once, and revoking everything asks firs
   await confirm.getByRole("button", { name: "Cancel" }).click();
   await expect(confirm).toBeHidden();
   await expect(page.getByRole("button", { name: "Revoke everything…" })).toBeFocused();
-  await expect(page.getByRole("heading", { level: 1, name: "Tokens & sessions" })).toBeVisible();
+  await expect(page.getByRole("heading", { level: 1, name: "Settings" })).toBeVisible();
 });
 
 test("shared-with-me lists a teammate's app", async ({ page, browser, user }) => {
@@ -188,7 +188,7 @@ test("signing out returns to the landing page; a deep link opened signed out sur
   await api(page, "/v1/auth/login", { method: "POST", body: { email: user.email } });
   // The magic link returns to `/`; the dashboard continues to where the user was going.
   await page.goto("/");
-  await expect(page.getByRole("heading", { level: 1, name: "Tokens & sessions" })).toBeVisible();
+  await expect(page.getByRole("heading", { level: 1, name: "Settings" })).toBeVisible();
 });
 
 test("an approval email link opened signed out opens that request after sign-in", async ({ page, request, user }) => {

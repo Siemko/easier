@@ -37,6 +37,7 @@ built in the cloud; `deploy` waits for the build and prints its log tail if it f
 | `easier tokens list` / `easier tokens revoke <prefix>` | List your sessions and tokens, revoke one by its prefix |
 | `easier deploy [dir\|file] [--name <slug>]` | Secret scan and deploy (static or server app), private by default |
 | `easier apps` | Your apps and the apps shared with you |
+| `easier whoami` / `easier usage` | Who you're signed in as; your plan's limits and how much of each you use |
 | `easier share <app> <email> [--role user\|editor]` | Share with a colleague |
 | `easier share <app> --org\|--public\|--private` | Change general access |
 | `easier unshare <app> <email>` | Revoke a colleague's access |

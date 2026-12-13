@@ -60,6 +60,10 @@ export async function syncSmokeAccount(
     );
     return { enabled: true, appReady: false };
   }
+  // It deploys every 30 minutes and at every Deploy run: more than the free plan's daily deploys.
+  if ((await store.quotas.account(user.id)).plan !== "internal") {
+    await store.quotas.setPlan(user.id, "internal", "system", "the production smoke test's service account");
+  }
   let app: AppRecord;
   try {
     app = (await store.apps.createOrGet(user, SMOKE_APP_SLUG)).app;

@@ -166,10 +166,12 @@ export class Builds {
 
   /** building → deploying. Only the caller whose UPDATE matched owns the transition. */
   async markImageReady(releaseId: string, imageUri: string): Promise<boolean> {
+    const now = new Date().toISOString();
     const { changes } = await this.db.run(
-      "UPDATE release_builds SET status = 'deploying', image_uri = ?, updated_at = ? WHERE release_id = ? AND status = 'building'",
+      "UPDATE release_builds SET status = 'deploying', image_uri = ?, updated_at = ?, built_at = ? WHERE release_id = ? AND status = 'building'",
       imageUri,
-      new Date().toISOString(),
+      now,
+      now,
       releaseId,
     );
     return changes === 1;

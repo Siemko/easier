@@ -567,6 +567,34 @@ export async function migrate(db: DbAdapter, options: { readonly defaultEnvId: s
     );
   `);
 
+  // Activation funnel (funnel.ts, docs/operations/funnel.md): how a deploy came in (dashboard, cli, agent; '' when
+  // unrecorded), when a user was first active in the day-7 window after signing up (0: not yet), and the claim of
+  // each weekly report so that one control-plane task sends it.
+  await ensureColumn(db, "releases", "channel", "TEXT NOT NULL DEFAULT ''");
+  await ensureColumn(db, "users", "active_d7_at", "BIGINT NOT NULL DEFAULT 0");
+  await db.exec(`
+    CREATE INDEX IF NOT EXISTS audit_events_type_idx ON audit_events (event_type, created_at);
+
+    CREATE TABLE IF NOT EXISTS scheduled_reports (
+      kind TEXT NOT NULL,
+      period TEXT NOT NULL,
+      claimed_until BIGINT NOT NULL DEFAULT 0,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      last_error TEXT NOT NULL DEFAULT '',
+      sent_at BIGINT NOT NULL DEFAULT 0,
+      PRIMARY KEY (kind, period)
+    );
+  `);
+
+  // Per-account quotas (plans.ts, store/quotas.ts): the account's plan, an operator's overrides of single limits, and
+  // a counter bumped to lock the account's row while a quota check and what it allows commit together. Each release's
+  // size (0: from before it was recorded), and when a build's image was ready (the end of its build minutes).
+  await ensureColumn(db, "users", "plan", "TEXT NOT NULL DEFAULT 'free'");
+  await ensureColumn(db, "users", "quota_overrides_json", "TEXT NOT NULL DEFAULT '{}'");
+  await ensureColumn(db, "users", "quota_seq", "BIGINT NOT NULL DEFAULT 0");
+  await ensureColumn(db, "releases", "bytes", "BIGINT NOT NULL DEFAULT 0");
+  await ensureColumn(db, "release_builds", "built_at", "TEXT");
+
   // Rows created before env scoping defaulted to 'local'; adopt them into this deployment's environment.
   if (options.defaultEnvId !== "local") {
     await db.run("UPDATE apps SET env_id = ? WHERE env_id = 'local'", options.defaultEnvId);

@@ -45,6 +45,11 @@ export function registerSharingRoutes(router: AppRouter, ctx: AppContext): void 
       (body.visibility === "org" || body.visibility === "public");
     const isNewGrant = body.grant !== undefined;
 
+    // Over the owner's public apps limit, an agent learns it now rather than after a human approved.
+    if (session.actorType === "agent" && body.visibility === "public" && app.visibility !== "public") {
+      await store.quotas.assertCanMakePublic(store.db, app);
+    }
+
     if (session.actorType === "agent" && (isWidening || isNewGrant)) {
       const approval = await store.approvals.createShareWiden(
         app,

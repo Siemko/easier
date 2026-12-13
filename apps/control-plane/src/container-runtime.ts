@@ -26,6 +26,7 @@ import {
   makeId,
   type AppRecord,
   type CapacityLimits,
+  type CapacityReservation,
   type ContainerServicePatch,
   type ContainerServiceRecord,
   type ContainerSleepFields,
@@ -38,6 +39,7 @@ import {
   type ReleaseRecord,
   type UserRecord,
 } from "./store/index.ts";
+import { awakeContainersExceeded } from "./store/quotas.ts";
 
 /** The oldest runtime shim with the proxy sidecar, the health check and the writer lock. */
 export const MIN_CONTAINER_SHIM = "0.2.0";
@@ -137,7 +139,8 @@ export function loadContainerRuntimeConfig(
     shimVersion,
     capacity: {
       perEnvironment: positiveInt(env, "EASIER_CONTAINER_CAP_PER_ENV", 25)!,
-      perOwner: positiveInt(env, "EASIER_CONTAINER_CAP_PER_OWNER", 3)!,
+      // Owners' caps come from their plans (plans.ts); this optional ceiling applies on top.
+      perOwner: positiveInt(env, "EASIER_CONTAINER_CAP_PER_OWNER"),
     },
     writerLock: {
       stallSeconds: positiveInt(env, "EASIER_CONTAINER_WRITER_LOCK_STALL"),
@@ -148,6 +151,17 @@ export function loadContainerRuntimeConfig(
     wakeFastPath: loadSwitch(env, "EASIER_WAKE_FAST_PATH"),
     cloudMapOnlyInstance: loadSwitch(env, "EASIER_CLOUDMAP_ONLY_INSTANCE"),
   };
+}
+
+/** Why a capacity slot was refused: the owner's plan cap (a quota), or a full environment. */
+function capacityRefusal(res: Exclude<CapacityReservation, { reserved: true }>, capacity: CapacityLimits): DomainError {
+  if (res.reason === "owner") return awakeContainersExceeded(res.used, res.max, res.plan);
+  return new DomainError(
+    "container_capacity_reached",
+    409,
+    `This environment already has ${capacity.perEnvironment} awake apps with persistent storage; try again later.`,
+    { limit: capacity.perEnvironment, scope: "environment" },
+  );
 }
 
 /** A kill switch: `1` (the default) or `0`. */
@@ -573,7 +587,10 @@ export class ContainerRuntime {
   // ---------------------------------------------------------------------------------------------------------------
   // Requests (API paths). They only write the database; the loop does the AWS work.
 
-  /** Reserves the app's capacity slot (kept when it holds one), or refuses with 409 `container_capacity_reached`. */
+  /**
+   * Reserves the app's capacity slot (kept when it holds one), or refuses: 402 `quota_exceeded` (`awake_containers`)
+   * at the owner's plan cap, 409 `container_capacity_reached` when the environment is full.
+   */
   async reserveCapacity(app: AppRecord): Promise<void> {
     const { capacity } = this.config;
     const res = await this.store.containerServices.reserveCapacity(
@@ -584,14 +601,7 @@ export class ContainerRuntime {
       this.now(),
     );
     if (res.reserved) return;
-    throw new DomainError(
-      "container_capacity_reached",
-      409,
-      res.reason === "owner"
-        ? `You already run ${capacity.perOwner} apps with persistent storage; stop or delete one first.`
-        : `This environment already runs ${capacity.perEnvironment} apps with persistent storage.`,
-      { limit: res.reason === "owner" ? capacity.perOwner : capacity.perEnvironment, scope: res.reason },
-    );
+    throw capacityRefusal(res, capacity);
   }
 
   /** Refuses a container release whose build can't run here; null when it can. */
@@ -748,16 +758,7 @@ export class ContainerRuntime {
         capacity,
         this.now(),
       );
-      if (!res.reserved) {
-        return new DomainError(
-          "container_capacity_reached",
-          409,
-          res.reason === "owner"
-            ? `You already have ${capacity.perOwner} awake apps with persistent storage; let one sleep or stop it first.`
-            : `This environment already has ${capacity.perEnvironment} awake apps with persistent storage.`,
-          { limit: res.reason === "owner" ? capacity.perOwner : capacity.perEnvironment, scope: res.reason },
-        );
-      }
+      if (!res.reserved) return capacityRefusal(res, capacity);
       await tx.run("UPDATE apps SET always_on = 1 WHERE id = ?", app.id);
       if (row.state === "asleep") {
         await tx.run(

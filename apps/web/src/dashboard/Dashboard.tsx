@@ -7,12 +7,12 @@ import AppWindow from "lucide-solid/icons/app-window";
 import Bell from "lucide-solid/icons/bell";
 import ChevronsUpDown from "lucide-solid/icons/chevrons-up-down";
 import Cloud from "lucide-solid/icons/cloud";
-import KeyRound from "lucide-solid/icons/key-round";
 import LogOut from "lucide-solid/icons/log-out";
 import Menu from "lucide-solid/icons/menu";
 import Plug from "lucide-solid/icons/plug";
 import Plus from "lucide-solid/icons/plus";
 import Repeat from "lucide-solid/icons/repeat";
+import Settings from "lucide-solid/icons/settings";
 import Users from "lucide-solid/icons/users";
 import X from "lucide-solid/icons/x";
 import { createContext, createEffect, createSignal, type JSX, on, Show, useContext } from "solid-js";
@@ -264,7 +264,7 @@ function SideContent(props: { readonly onSwitchUser?: (email: string) => void })
             <NavLink href="/environments" icon={<Cloud size={16} />} label="AWS environments" />
           </li>
           <li>
-            <NavLink href="/settings" icon={<KeyRound size={16} />} label="Tokens & sessions" />
+            <NavLink href="/settings" icon={<Settings size={16} />} label="Settings" />
           </li>
         </ul>
       </nav>
@@ -292,7 +292,7 @@ function AccountMenu(props: { readonly onSwitchUser?: (email: string) => void })
       <DropdownMenu.Portal>
         <DropdownMenu.Content class="ui-menu">
           <DropdownMenu.Item class="ui-menu-item" onSelect={() => navigate("/settings")}>
-            <KeyRound size={15} aria-hidden="true" /> Tokens &amp; sessions
+            <Settings size={15} aria-hidden="true" /> Settings
           </DropdownMenu.Item>
           <Show when={props.onSwitchUser}>
             <DropdownMenu.Item class="ui-menu-item" onSelect={() => props.onSwitchUser?.(other())}>
@@ -311,7 +311,7 @@ function AccountMenu(props: { readonly onSwitchUser?: (email: string) => void })
                 body: (
                   <p>
                     Ends every browser and app session and revokes every CLI token. Agent tokens keep working; revoke
-                    them in <strong>Tokens &amp; sessions</strong>.
+                    them in <strong>Settings</strong>.
                   </p>
                 ),
                 confirmLabel: "Sign out everywhere",

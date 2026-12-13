@@ -13,6 +13,10 @@ import {
   signedOutReturnPath,
   slugFromRepoUrl,
   slugify,
+  type UsageLimit,
+  usageAdvice,
+  usageAmount,
+  usageTone,
   withGrantKeys,
 } from "./model.ts";
 
@@ -211,5 +215,42 @@ describe("upload planning", () => {
     const many = Array.from({ length: UPLOAD_LIMITS.files + 1 }, (_, i) => ({ name: `f${i}.txt`, relativePath: `site/f${i}.txt`, size: 1 }));
     expect(uploadBudgetError(planUpload(many))).toMatch(/at most 5000/);
     expect(deployBodyBytes({ "index.html": "<h1>é</h1>" })).toBe(JSON.stringify({ files: { "index.html": "<h1>é</h1>" } }).length + 1);
+  });
+});
+
+describe("plan usage", () => {
+  const limit = (over: Partial<UsageLimit>): UsageLimit => ({
+    name: "active_apps",
+    label: "Active apps",
+    unit: "count",
+    used: 3,
+    max: 10,
+    window: null,
+    resets_at: null,
+    ...over,
+  });
+
+  test("amounts in plain units", () => {
+    expect(usageAmount(limit({}))).toBe("3 of 10");
+    expect(usageAmount(limit({ unit: "minutes", used: 12, max: 120 }))).toBe("12 min of 120 min");
+    expect(usageAmount(limit({ unit: "bytes", used: 1.5 * 1024 ** 2, max: 1024 ** 3 }))).toBe("1.5 MB of 1 GB");
+    expect(usageAmount(limit({ unit: "bytes", used: 100, max: 1024 ** 3 }))).toBe("1 KB of 1 GB");
+  });
+
+  test("tone: ok, warn from 80%, err at the limit", () => {
+    expect(usageTone(limit({ used: 7 }))).toBe("ok");
+    expect(usageTone(limit({ used: 8 }))).toBe("warn");
+    expect(usageTone(limit({ used: 10 }))).toBe("err");
+    expect(usageTone(limit({ used: 0, max: 0 }))).toBe("err");
+  });
+
+  test("advice only once a limit is reached, saying what to do", () => {
+    expect(usageAdvice(limit({}))).toBeNull();
+    expect(usageAdvice(limit({ used: 10 }))).toBe("Delete an app you no longer need to create another.");
+    expect(usageAdvice(limit({ name: "public_apps", used: 10 }))).toContain("Make an app private");
+    const deploys = limit({ name: "deploys_per_day", used: 50, max: 50, resets_at: "2026-12-11T09:30:00.000Z" });
+    expect(usageAdvice(deploys, "en-GB")).toContain("You can deploy again at 11 Dec 2026");
+    const minutes = limit({ name: "build_minutes_per_month", used: 120, max: 120, resets_at: "2027-01-01T00:00:00.000Z" });
+    expect(usageAdvice(minutes, "en-GB")).toContain("static deploys still work");
   });
 });

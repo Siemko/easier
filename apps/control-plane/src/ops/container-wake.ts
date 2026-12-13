@@ -11,7 +11,8 @@ export interface ContainerWakeArgs {
 const USAGE =
   "Usage: bun scripts/ops/container-wake.ts (--all | --app <id|slug>) --operator <email>\n" +
   "Env: DATABASE_URL (the control plane's database), or EASIER_DEV_DIR for a local SQLite control plane;\n" +
-  "EASIER_CONTAINER_CAP_PER_ENV / EASIER_CONTAINER_CAP_PER_OWNER (the caps still apply; default 25 / 3).";
+  "EASIER_CONTAINER_CAP_PER_ENV / EASIER_CONTAINER_CAP_PER_OWNER (the caps still apply; default 25 / the owner's\n" +
+  "plan, see docs/operations/quotas.md).";
 
 export function parseContainerWakeArgs(argv: readonly string[]): ContainerWakeArgs | string {
   const value = (flag: string) => {
@@ -31,7 +32,8 @@ export function capacityFromEnv(env: Record<string, string | undefined>): Capaci
     const v = Number(env[name]);
     return Number.isInteger(v) && v > 0 ? v : fallback;
   };
-  return { perEnvironment: n("EASIER_CONTAINER_CAP_PER_ENV", 25), perOwner: n("EASIER_CONTAINER_CAP_PER_OWNER", 3) };
+  const perOwner = n("EASIER_CONTAINER_CAP_PER_OWNER", 0);
+  return { perEnvironment: n("EASIER_CONTAINER_CAP_PER_ENV", 25), ...(perOwner > 0 ? { perOwner } : {}) };
 }
 
 function describe(app: AppRecord, answer: WakeAnswer): string {

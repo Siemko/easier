@@ -379,6 +379,8 @@ describe("moving an environment to another app domain", () => {
   test("--rename-invalid never gives two apps one slug or hostname; with none free it's a problem, not a failed apply", async () => {
     const store = await sqliteTasks()(OLD);
     const alice = await store.users.upsert("alice@acme.com");
+    // More apps than the free plan allows.
+    await store.quotas.setPlan(alice.id, "internal", "ops@easier.test", "test");
     const legacyApp = async (name: string) => {
       const { app } = await store.apps.createOrGet(alice, name);
       await store.db.run("UPDATE apps SET slug = ?, hostname = ? WHERE id = ?", `${name}-`, `${name}-.${OLD}`, app.id);
@@ -622,6 +624,8 @@ describe.skipIf(!databaseUrl)("app domain on Postgres", () => {
     const writer = await open(OLD);
     const operator = await open(undefined);
     const alice = await writer.users.upsert("alice@acme.com");
+    // More apps than the free plan allows.
+    await writer.quotas.setPlan(alice.id, "internal", "ops@easier.test", "test");
     const { app: tool } = await writer.apps.createOrGet(alice, "tool");
 
     const writes: Promise<unknown>[] = [];

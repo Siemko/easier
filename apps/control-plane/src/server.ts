@@ -20,7 +20,10 @@ import { registerHealthRoutes } from "./routes/health.ts";
 import { registerIntegrationRoutes } from "./routes/integrations.ts";
 import type { ContainerRuntime } from "./container-runtime.ts";
 import type { LambdaRuntime } from "./lambda-runtime.ts";
+import { registerOpsRoutes } from "./routes/ops.ts";
 import { registerSharingRoutes } from "./routes/sharing.ts";
+import { registerUsageRoutes } from "./routes/usage.ts";
+import { withRequestChannel } from "./request-channel.ts";
 import type { IapSseHub } from "./sse.ts";
 import type { ControlPlaneStore } from "./store/index.ts";
 
@@ -38,11 +41,18 @@ const ROUTE_MODULES: ReadonlyArray<(router: AppRouter, ctx: AppContext) => void>
   registerDeployRoutes,
   registerAppDataRoutes,
   registerSharingRoutes,
+  registerUsageRoutes,
+  registerOpsRoutes,
 ];
 
 function errorResponse(err: unknown): Response {
   if (err instanceof DomainError) {
-    return jsonResponse({ error: err.code, message: err.message, ...err.details }, err.status);
+    const retryAfter = err.details?.["retry_after_s"];
+    return jsonResponse(
+      { error: err.code, message: err.message, ...err.details },
+      err.status,
+      typeof retryAfter === "number" ? { "Retry-After": String(retryAfter) } : undefined,
+    );
   }
   console.error("[control-plane] unhandled error:", err);
   return jsonResponse({ error: "internal_error" }, 500);
@@ -98,7 +108,9 @@ export function createControlPlaneHandler(
         return jsonResponse({ error: "csrf_origin_mismatch" }, 403);
       }
     }
-    const res = await handler({ req, url, params, session, dataplane });
+    const res = session
+      ? await withRequestChannel(session.tokenKind, () => handler({ req, url, params, session, dataplane }))
+      : await handler({ req, url, params, session, dataplane });
     // A renewed cookie session slides the cookie too, unless the handler set (or cleared) it itself.
     if (session?.refreshCookie && !res.headers.has("set-cookie")) {
       const headers = new Headers(res.headers);

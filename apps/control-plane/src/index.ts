@@ -3,6 +3,7 @@ import { ContainerRuntime, loadContainerRuntimeConfig } from "./container-runtim
 import { LambdaRuntime, loadLambdaRuntimeConfig } from "./lambda-runtime.ts";
 import { LIMITS } from "./limits.ts";
 import { CostTagger } from "./cost-tagger.ts";
+import { WeeklyFunnelEmail } from "./funnel-email.ts";
 import { createContainerAws, createCostTagAws, createRuntimeAws } from "./runtime-aws.ts";
 import { createControlPlaneHandler } from "./server.ts";
 import { parseSmokeCredential, SMOKE_EMAIL, syncSmokeAccount } from "./smoke-account.ts";
@@ -83,6 +84,9 @@ if (import.meta.main) {
       )
     : undefined;
   costTagger?.start();
+  // The weekly activation-funnel email to the operators, sent by one task (docs/operations/funnel.md).
+  const funnelEmail = new WeeklyFunnelEmail(store.db);
+  funnelEmail.start();
   const handler = createControlPlaneHandler(store, sse, { iapPort, webOrigin }, lambdaRuntime, containerRuntime);
 
   // Expired tokens, magic links and auth codes are deleted hourly (every task runs it; the deletes are idempotent).
@@ -113,7 +117,12 @@ if (import.meta.main) {
       // 1. Close IAP streams first so they reconnect right away, to a task that is not draining.
       await sse.stop(2_000);
       // Stop starting build/function work; leases of work cut short expire and another task resumes it.
-      await Promise.all([lambdaRuntime?.stop(3_000), containerRuntime?.stop(3_000), costTagger?.stop(3_000)]);
+      await Promise.all([
+        lambdaRuntime?.stop(3_000),
+        containerRuntime?.stop(3_000),
+        costTagger?.stop(3_000),
+        funnelEmail.stop(3_000),
+      ]);
       // 2. Let in-flight requests finish.
       const drained = await Promise.race([server.stop().then(() => true), Bun.sleep(10_000).then(() => false)]);
       if (!drained) await server.stop(true);

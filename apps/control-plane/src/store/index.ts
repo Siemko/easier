@@ -2,6 +2,7 @@ import { mkdirSync } from "node:fs";
 import { S3Client } from "@aws-sdk/client-s3";
 import { PostgresAdapter, retryWhileSqliteBusy, SqliteAdapter, type DbAdapter } from "../db/adapter.ts";
 import { migrate } from "../db/migrate.ts";
+import { Activation } from "./activation.ts";
 import { AppConfig } from "./app-config.ts";
 import { Apps } from "./apps.ts";
 import { Approvals } from "./approvals.ts";
@@ -17,6 +18,7 @@ import { IapActivity } from "./iap-activity.ts";
 import { IntegrationRequests } from "./integrations.ts";
 import { LambdaFunctions } from "./lambda-functions.ts";
 import { PrPreviews } from "./pr-previews.ts";
+import { Quotas } from "./quotas.ts";
 import { Releases } from "./releases.ts";
 import { Sessions } from "./sessions.ts";
 import { Users } from "./users.ts";
@@ -26,6 +28,7 @@ export type { AppWithRole } from "./apps.ts";
 export type { BuildRecord, BuildStatus, BuildSummary } from "./builds.ts";
 export type {
   CapacityLimits,
+  CapacityReservation,
   ContainerOpKind,
   ContainerPhase,
   ContainerServicePatch,
@@ -98,6 +101,8 @@ export class ControlPlaneStore {
   readonly dataplaneTokens: DataPlaneTokens;
   readonly iapActivity: IapActivity;
   readonly prPreviews: PrPreviews;
+  readonly quotas: Quotas;
+  readonly activation: Activation;
   readonly documents: ControlDocuments;
 
   /** Opens the database (Postgres when `databaseUrl` is a postgres URL, SQLite otherwise) and runs migrations. */
@@ -137,19 +142,21 @@ export class ControlPlaneStore {
     this.users = new Users(db);
     this.sessions = new Sessions(db, this.users);
     this.audit = new AuditLog(db, storageDir);
-    this.apps = new Apps(db, this.audit, { fallbackAppDomain, defaultEnvId });
+    this.quotas = new Quotas(db, this.audit);
+    this.apps = new Apps(db, this.audit, { fallbackAppDomain, defaultEnvId }, this.quotas);
     this.lambdaFunctions = new LambdaFunctions(db);
-    this.containerServices = new ContainerServices(db);
+    this.containerServices = new ContainerServices(db, this.quotas);
     this.appConfig = new AppConfig(db, this.apps, this.audit, documents, this.lambdaFunctions, this.containerServices);
-    this.releases = new Releases(db, this.apps, this.appConfig, this.audit, storageDir);
+    this.releases = new Releases(db, this.apps, this.appConfig, this.audit, storageDir, this.quotas);
     this.builds = new Builds(db);
-    this.approvals = new Approvals(db, this.apps, this.audit);
+    this.approvals = new Approvals(db, this.apps, this.audit, this.quotas);
     this.connectors = new Connectors(db, { documents, defaultEnvId });
     this.environments = new Environments(db);
     this.integrations = new IntegrationRequests(db);
     this.dataplane = new DataPlane(db, this.apps, this.connectors);
     this.dataplaneTokens = new DataPlaneTokens(db, this.audit);
     this.iapActivity = new IapActivity(db);
-    this.prPreviews = new PrPreviews(db, this.apps);
+    this.prPreviews = new PrPreviews(db, this.apps, this.quotas);
+    this.activation = new Activation(db, this.audit, this.users);
   }
 }

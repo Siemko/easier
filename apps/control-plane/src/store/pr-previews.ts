@@ -1,5 +1,6 @@
 import type { DbAdapter, DbQueries } from "../db/adapter.ts";
 import type { Apps } from "./apps.ts";
+import type { Quotas } from "./quotas.ts";
 import type { AppRecord, UserRecord } from "./records.ts";
 
 /** One pull request of one repository, previewed for one parent app. */
@@ -66,6 +67,7 @@ export class PrPreviews {
   constructor(
     private readonly db: DbAdapter,
     private readonly apps: Apps,
+    private readonly quotas?: Quotas,
   ) {}
 
   private where = "WHERE parent_app_id = ? AND repo = ? AND pr_number = ?";
@@ -151,6 +153,9 @@ export class PrPreviews {
         if (!app) return { kind: "deleted" };
         if (app.state !== "deleted") return { kind: "ready", app, created: false };
         if (!row.deleted_by_close) return { kind: "deleted" };
+        // Restored, the preview is an active app of the owner again.
+        await this.quotas?.lock(tx, owner.id);
+        await this.quotas?.assertCanAddApp(tx, owner.id);
         const restored = await this.apps.setState(app.id, "active", owner.email, "git", tx);
         await tx.run(`UPDATE pr_previews SET deleted_by_close = 0 ${this.where}`, ...this.keyArgs(key));
         return { kind: "ready", app: restored, created: false };

@@ -324,7 +324,9 @@ for (const engine of ["sqlite", "postgres"] as const)
         expect(refused.body.retry_after).toBeLessThanOrEqual(3600);
         await setBudget(key, 0);
       }
-      // Ten other apps awake because anonymous visitors woke them: no eleventh.
+      // Ten other apps awake because anonymous visitors woke them: no eleventh (more apps than the free plan allows).
+      const alice = (await h.store.users.getByEmail("alice@acme.com"))!;
+      await h.store.quotas.setPlan(alice.id, "internal", "ops@easier.test", "test");
       for (let i = 0; i < ANONYMOUS_WAKE_LIMITS.slots; i++) {
         const id = await h.createApp(h.api, `anon-${i}`);
         await h.store.containerServices.ensure(id);

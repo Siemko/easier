@@ -413,4 +413,61 @@ describe("@easier/cli", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("whoami and usage print the plan's limits; a quota refusal prints the server's explanation", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "easier-cli-usage-"));
+    const usage = {
+      plan: { id: "free", name: "Free" },
+      limits: [
+        { name: "active_apps", label: "Active apps", unit: "count", used: 10, max: 10, window: null, resets_at: null },
+        { name: "deploys_per_day", label: "Deploys in the last 24 hours", unit: "count", used: 3, max: 50, window: "rolling_24h", resets_at: "2026-12-11T09:30:00.000Z" },
+        { name: "build_minutes_per_month", label: "Build minutes this month", unit: "minutes", used: 7, max: 120, window: "calendar_month", resets_at: "2027-01-01T00:00:00.000Z" },
+        { name: "storage_bytes", label: "Storage", unit: "bytes", used: 3 * 1024 * 1024, max: 1024 ** 3, window: null, resets_at: null },
+      ],
+      upgrade_url: "https://www.easier.sh/billing",
+    };
+    const refusal = {
+      error: "quota_exceeded",
+      limit: "active_apps",
+      used: 10,
+      max: 10,
+      plan: "free",
+      message: "You have 10 of 10 active apps on the Free plan. Delete an app you no longer need first.",
+    };
+    const cfg = {
+      apiUrl: "https://cp.example.test",
+      configDir: join(dir, "cfg"),
+      fetchImpl: (async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url.endsWith("/v1/me")) return Response.json({ user: { email: "alice@acme.com" }, actor_type: "human" });
+        if (url.endsWith("/v1/me/usage")) return Response.json(usage);
+        if (url.endsWith("/v1/apps")) return Response.json(refusal, { status: 402 });
+        throw new Error(`Unexpected network call: ${url}`);
+      }) as typeof fetch,
+    };
+    try {
+      expect((await runCli(["login", "--token", "eas_cli"], cfg)).exitCode).toBe(0);
+      const printed = await runCli(["usage"], cfg);
+      expect(printed.exitCode).toBe(0);
+      expect(printed.output.split("\n")).toEqual([
+        "Plan: Free",
+        "  Active apps                   10 of 10  (limit reached)",
+        "  Deploys in the last 24 hours  3 of 50",
+        "  Build minutes this month      7 min of 120 min  resets 2027-01-01",
+        "  Storage                       3 MB of 1 GB",
+        "Need more? https://www.easier.sh/billing",
+      ]);
+      const who = await runCli(["whoami"], cfg);
+      expect(who.output.split("\n").slice(0, 2)).toEqual([
+        "Signed in as alice@acme.com (human token) on https://cp.example.test",
+        "Plan: Free",
+      ]);
+
+      writeFileSync(join(dir, "index.html"), "<h1>hi</h1>");
+      const deploy = await runCli(["deploy", join(dir, "index.html"), "--name", "site"], cfg);
+      expect(deploy).toEqual({ exitCode: 1, output: `Failed to register app (402): ${refusal.message}` });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

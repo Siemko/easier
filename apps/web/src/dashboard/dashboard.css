@@ -2290,6 +2290,47 @@ div.ui-dialog-body.ui-dialog-desc {
   gap: 1rem;
 }
 
+.usage-list {
+  margin-top: 0.75rem;
+}
+
+.usage-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0.25rem 1rem;
+}
+
+.usage-bar {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--ui-surface-3);
+  border: 1px solid var(--ui-line);
+  overflow: hidden;
+}
+
+.usage-bar > span {
+  display: block;
+  height: 100%;
+  background: var(--ui-ok);
+}
+
+.usage-bar-warn > span {
+  background: var(--ui-warn);
+}
+
+.usage-bar-err > span {
+  background: var(--ui-err);
+}
+
+.usage-reached {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem 0.5rem;
+  font-size: 0.84rem;
+}
+
 @media (max-width: 600px) {
   .ui-hide-sm {
     display: none;
@@ -2382,5 +2423,13 @@ div.ui-dialog-body.ui-dialog-desc {
 
   .ui-dot {
     forced-color-adjust: none;
+  }
+
+  .usage-bar {
+    border-color: CanvasText;
+  }
+
+  .usage-bar > span {
+    background: CanvasText;
   }
 }

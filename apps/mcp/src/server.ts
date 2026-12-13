@@ -59,6 +59,15 @@ export const EASIER_MCP_TOOLS: readonly McpToolSpec[] = [
       "Atomically roll back an app to a previous release. For apps using SQLite (persistent storage) it answers " +
       "rollback.status 'pending': the release goes live once its task is running (poll get_app_status).",
   },
+  {
+    name: "get_usage",
+    description:
+      "Return the account's plan and, for each limit (active apps, deploys in the last 24 hours, build minutes this " +
+      "month, storage, public apps, awake apps with persistent storage), how much is used and the maximum. A tool " +
+      "refused for a limit answers error 'quota_exceeded' with limit, used, max, plan and a message to relay to the " +
+      "user (and upgrade_url when there is one); don't retry until something was freed (or, for deploys_per_day, " +
+      "until retry_after_s passed).",
+  },
 ] as const;
 
 function jsonResult(payload: unknown, isError = false) {
@@ -279,6 +288,18 @@ export function createEasierMcpServer(client: EasierMcpClient): McpServer {
     },
     async ({ app, release_id }) => {
       const res = await client.request("POST", `/v1/apps/${encodeURIComponent(app)}/rollback`, { release_id });
+      return jsonResult(res.data, !res.ok);
+    },
+  );
+
+  server.registerTool(
+    "get_usage",
+    {
+      description: EASIER_MCP_TOOLS[9]!.description,
+      inputSchema: {},
+    },
+    async () => {
+      const res = await client.request("GET", "/v1/me/usage");
       return jsonResult(res.data, !res.ok);
     },
   );

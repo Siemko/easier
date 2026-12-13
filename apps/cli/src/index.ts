@@ -130,6 +130,8 @@ export function formatHelp(): string {
     "  easier tokens revoke <prefix>                      Revoke one token by its prefix",
     "  easier deploy [dir|file] [--name <slug>]           Varlock scan + deploy (static, or a server app) (Private by default)",
     "  easier apps                                        List your apps and shared apps",
+    "  easier whoami                                      Who you're signed in as, your plan and its usage",
+    "  easier usage                                       Your plan's limits and how much of each you use",
     "  easier share <app> <email> [--role user|editor]    Share app with a colleague",
     "  easier share <app> --org|--public|--private        Change general access level",
     "  easier unshare <app> <email>                       Revoke a colleague's access immediately",
@@ -252,6 +254,58 @@ async function waitForRollback(
     }
   }
   return { ok: false, message: "Still rolling back after 20 minutes; check the dashboard for progress." };
+}
+
+/** A refusal for people: the server's message for a quota refusal (it says which limit and how to raise it). */
+export function failureDetail(text: string): string {
+  try {
+    const body = JSON.parse(text) as { error?: unknown; message?: unknown };
+    if (body.error === "quota_exceeded" && typeof body.message === "string") return body.message;
+  } catch {}
+  return text;
+}
+
+export interface UsageLimit {
+  readonly name: string;
+  readonly label: string;
+  readonly unit: "count" | "bytes" | "minutes";
+  readonly used: number;
+  readonly max: number;
+  readonly window: "rolling_24h" | "calendar_month" | null;
+  readonly resets_at: string | null;
+}
+
+export interface UsageReport {
+  readonly plan: { readonly id: string; readonly name: string };
+  readonly limits: readonly UsageLimit[];
+  readonly upgrade_url?: string;
+}
+
+function formatAmount(unit: UsageLimit["unit"], value: number): string {
+  if (unit === "minutes") return `${value} min`;
+  if (unit !== "bytes") return String(value);
+  if (value >= 1024 ** 3) return `${Number((value / 1024 ** 3).toFixed(2))} GB`;
+  if (value >= 1024 ** 2) return `${Number((value / 1024 ** 2).toFixed(1))} MB`;
+  return `${Math.ceil(value / 1024)} KB`;
+}
+
+/** `GET /v1/me/usage` as plain text: one line per limit, flagging the ones that are used up. */
+export function formatUsage(usage: UsageReport): string {
+  const width = Math.max(...usage.limits.map((l) => l.label.length));
+  const lines = [`Plan: ${usage.plan.name}`];
+  for (const l of usage.limits) {
+    const amount = `${formatAmount(l.unit, l.used)} of ${formatAmount(l.unit, l.max)}`;
+    const full = l.used >= l.max ? "  (limit reached)" : "";
+    const when =
+      l.resets_at && l.window === "rolling_24h" && l.used >= l.max
+        ? `  next deploy possible ${l.resets_at.slice(0, 16).replace("T", " ")} UTC`
+        : l.resets_at && l.window === "calendar_month"
+          ? `  resets ${l.resets_at.slice(0, 10)}`
+          : "";
+    lines.push(`  ${l.label.padEnd(width)}  ${amount}${full}${when}`);
+  }
+  if (usage.upgrade_url) lines.push(`Need more? ${usage.upgrade_url}`);
+  return lines.join("\n");
 }
 
 function parseErrorCode(text: string): string | undefined {
@@ -426,6 +480,21 @@ async function runAuthenticated(
     };
   }
 
+  if (cmd === "usage" || cmd === "whoami") {
+    const usageRes = await doFetch(`${apiUrl}/v1/me/usage`, { headers: authHeaders });
+    const usage = usageRes.ok ? formatUsage((await usageRes.json()) as UsageReport) : null;
+    if (cmd === "usage") {
+      return usage
+        ? { exitCode: 0, output: usage }
+        : { exitCode: 1, output: `Failed to read your usage (${usageRes.status}): ${await usageRes.text()}` };
+    }
+    const meRes = await doFetch(`${apiUrl}/v1/me`, { headers: authHeaders });
+    if (!meRes.ok) return { exitCode: 1, output: `Failed to read your account (${meRes.status})` };
+    const me = (await meRes.json()) as { user: { email: string }; actor_type: string };
+    const who = `Signed in as ${me.user.email} (${me.actor_type} token) on ${apiUrl}`;
+    return { exitCode: 0, output: usage ? `${who}\n${usage}` : who };
+  }
+
   if (cmd === "apps") {
     const res = await doFetch(`${apiUrl}/v1/apps`, { headers: authHeaders });
     if (!res.ok) return { exitCode: 1, output: `Failed to list apps (${res.status})` };
@@ -476,7 +545,7 @@ async function runAuthenticated(
       body: JSON.stringify({ name: appName }),
     });
     if (!createRes.ok) {
-      return { exitCode: 1, output: `Failed to register app (${createRes.status}): ${await createRes.text()}` };
+      return { exitCode: 1, output: `Failed to register app (${createRes.status}): ${failureDetail(await createRes.text())}` };
     }
     const { app } = (await createRes.json()) as { app: { id: string; slug: string; url: string; visibility: string } };
 
@@ -486,7 +555,10 @@ async function runAuthenticated(
       body: JSON.stringify({ files }),
     });
     if (!depRes.ok) {
-      return { exitCode: depRes.status === 422 ? 3 : 1, output: `Deploy failed (${depRes.status}): ${await depRes.text()}` };
+      return {
+        exitCode: depRes.status === 422 ? 3 : 1,
+        output: `Deploy failed (${depRes.status}): ${failureDetail(await depRes.text())}`,
+      };
     }
     const depData = (await depRes.json()) as {
       app: { slug: string; url: string; visibility: string };
@@ -542,7 +614,7 @@ async function runAuthenticated(
       headers: authHeaders,
       body: JSON.stringify(body),
     });
-    if (!res.ok) return { exitCode: 1, output: `Share failed (${res.status}): ${await res.text()}` };
+    if (!res.ok) return { exitCode: 1, output: `Share failed (${res.status}): ${failureDetail(await res.text())}` };
     const updated = (await res.json()) as { visibility: string; acl_epoch: number; grants: Array<{ principal_id: string; role: string }> };
     return {
       exitCode: 0,

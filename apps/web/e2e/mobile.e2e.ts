@@ -64,9 +64,9 @@ test("phone: no horizontal scroll, drawer navigation, accessible", async ({ page
   await expect(drawer).toBeVisible();
   await expectAccessible(page);
   await expectReflow(page, "the navigation drawer");
-  await drawer.getByRole("link", { name: /Tokens & sessions/ }).click();
+  await drawer.getByRole("link", { name: /Settings/ }).click();
   await expect(drawer).toBeHidden();
-  await expect(page.getByRole("heading", { level: 1, name: "Tokens & sessions" })).toBeVisible();
+  await expect(page.getByRole("heading", { level: 1, name: "Settings" })).toBeVisible();
 
   await page.goto(`/apps/${app.id}`);
   await expect(page.getByRole("heading", { level: 1, name: app.slug })).toBeVisible();

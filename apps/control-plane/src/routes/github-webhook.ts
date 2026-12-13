@@ -9,6 +9,7 @@ import type { AppContext, AppRouter } from "../http/context.ts";
 import { jsonResponse } from "../http/respond.ts";
 import { LIMITS } from "../limits.ts";
 import type { AppRecord, UserRecord } from "../store/index.ts";
+import { isQuotaExceeded } from "../store/quotas.ts";
 import {
   prRepoKey,
   type OnPreviewDeleted,
@@ -209,9 +210,22 @@ export function registerGithubWebhookRoutes(router: AppRouter, ctx: AppContext):
     void (async () => {
       // One failing app must not stop the rest of the batch.
       for (const job of jobs) {
-        await job.run().catch((err) =>
-          console.error(`[github-webhook] deploy of ${job.app.slug} from ${repoUrl} failed:`, err),
-        );
+        await job.run().catch(async (err) => {
+          if (isQuotaExceeded(err)) {
+            // Nobody waits for this answer: the app's log tells its owner why the push or PR didn't deploy.
+            await store.audit
+              .record(
+                job.app.id,
+                "github",
+                "git",
+                "quota.exceeded",
+                `${prAction ? `Pull request #${prNumber}'s preview` : "The push"} wasn't deployed: ${err.message}`,
+                err.details,
+              )
+              .catch(() => {});
+          }
+          console.error(`[github-webhook] deploy of ${job.app.slug} from ${repoUrl} failed:`, err);
+        });
       }
     })();
     return jsonResponse({ ok: true, event, queued: jobs.length }, 202);

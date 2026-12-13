@@ -178,7 +178,7 @@ export async function requestWake(
       "too_many_awake_apps",
       60,
       reserved.reason === "owner"
-        ? `Its owner already has ${options.capacity.perOwner} awake apps`
+        ? `Its owner already has ${reserved.max} awake apps (their plan's limit)`
         : `${options.capacity.perEnvironment} apps are already awake in this environment`,
     );
     await auditRefusal(store, app, answer, now);

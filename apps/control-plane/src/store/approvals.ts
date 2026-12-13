@@ -3,6 +3,7 @@ import type { DbAdapter } from "../db/adapter.ts";
 import { DomainError } from "../errors.ts";
 import type { Apps } from "./apps.ts";
 import type { AuditLog } from "./audit.ts";
+import type { Quotas } from "./quotas.ts";
 import { makeId, parseJsonOr, type AppRecord, type ApprovalRecord, type UserRecord } from "./records.ts";
 
 export class Approvals {
@@ -10,6 +11,7 @@ export class Approvals {
     private readonly db: DbAdapter,
     private readonly apps: Apps,
     private readonly audit: AuditLog,
+    private readonly quotas?: Quotas,
   ) {}
 
   async createAccessRequest(app: AppRecord, requester: UserRecord): Promise<ApprovalRecord> {
@@ -142,6 +144,16 @@ export class Approvals {
       target_visibility?: Visibility;
       grant?: { email: string; role: "user" | "editor" };
     }>(req.payload_json, {});
+    // A widening to public that the owner's plan doesn't allow fails before the decision is recorded (it stays
+    // pending); updateSharing checks again under the account's lock.
+    if (
+      decision === "approved" &&
+      req.action_kind === "share_widen" &&
+      payload.target_visibility === "public" &&
+      app.visibility !== "public"
+    ) {
+      await this.quotas?.assertCanMakePublic(this.db, app);
+    }
 
     // Conditional update: only one concurrent decision can win.
     const decided = await this.db.run(

@@ -4,6 +4,7 @@ import type { DbAdapter, DbQueries } from "../db/adapter.ts";
 import { DomainError } from "../errors.ts";
 import { appendResyncMarker } from "../sse.ts";
 import type { AuditLog } from "./audit.ts";
+import type { Quotas } from "./quotas.ts";
 import {
   makeId,
   mapAppRow,
@@ -230,6 +231,7 @@ export class Apps {
       readonly fallbackAppDomain: string;
       readonly defaultEnvId: string;
     },
+    private readonly quotas?: Quotas,
   ) {}
 
   /** The environment's app domain: stored, else a BYOC environment's own, else the fallback. */
@@ -380,6 +382,9 @@ export class Apps {
     const id = makeId("app");
     const shortId = randomBytes(3).toString("hex");
     const hostname = appHostname(slug, await this.lockAppDomain(q, this.options.defaultEnvId));
+    // The owner's active apps, counted under their account's lock: concurrent creates can't both pass the limit.
+    await this.quotas?.lock(q, owner.id);
+    await this.quotas?.assertCanAddApp(q, owner.id);
     const now = new Date().toISOString();
 
     await q.run(
@@ -499,17 +504,38 @@ export class Apps {
     },
     actorType: "human" | "agent" = "human",
   ): Promise<AppRecord> {
-    const app = await this.getById(appId);
-    if (!app) throw new DomainError("app_not_found", 404);
+    return this.db.transaction(async (tx) => {
+      const app = await this.getById(appId, tx);
+      if (!app) throw new DomainError("app_not_found", 404);
+      // Becoming public counts against the owner's public apps, under their account's lock.
+      if (patch.visibility === "public" && app.visibility !== "public" && app.state !== "deleted" && this.quotas) {
+        await this.quotas.lock(tx, app.owner_user_id);
+        await this.quotas.assertCanMakePublic(tx, app);
+      }
+      return this.applySharing(tx, app, actor, patch, actorType);
+    });
+  }
 
+  private async applySharing(
+    q: DbQueries,
+    app: AppRecord,
+    actor: UserRecord,
+    patch: {
+      readonly visibility?: Visibility;
+      readonly upsertGrant?: { readonly email: string; readonly role: "user" | "editor" };
+      readonly removeEmail?: string;
+    },
+    actorType: "human" | "agent",
+  ): Promise<AppRecord> {
+    const appId = app.id;
     if (patch.visibility) {
-      await this.db.run("UPDATE apps SET visibility = ? WHERE id = ?", patch.visibility, appId);
+      await q.run("UPDATE apps SET visibility = ? WHERE id = ?", patch.visibility, appId);
     }
 
     if (patch.upsertGrant) {
       const email = patch.upsertGrant.email.trim().toLowerCase();
       if (email && email !== app.owner_email) {
-        await this.db.run(
+        await q.run(
           `INSERT INTO app_acl_grants (app_id, principal_type, principal_id, role, granted_by, created_at)
            VALUES (?, 'invite_email', ?, ?, ?, ?)
            ON CONFLICT (app_id, principal_type, principal_id) DO UPDATE SET role = excluded.role`,
@@ -525,7 +551,7 @@ export class Apps {
     if (patch.removeEmail) {
       const email = patch.removeEmail.trim().toLowerCase();
       if (email !== app.owner_email) {
-        await this.db.run(
+        await q.run(
           "DELETE FROM app_acl_grants WHERE app_id = ? AND principal_type = 'invite_email' AND principal_id = ?",
           appId,
           email,
@@ -533,13 +559,17 @@ export class Apps {
       }
     }
 
-    await this.db.run("UPDATE apps SET acl_epoch = acl_epoch + 1 WHERE id = ?", appId);
-    await this.audit.record(appId, actor.email, actorType, "app.share.updated", "Updated sharing settings", {
-      visibility: patch.visibility,
-      grant: patch.upsertGrant,
-      removed: patch.removeEmail,
-    });
-    return (await this.getById(appId))!;
+    await q.run("UPDATE apps SET acl_epoch = acl_epoch + 1 WHERE id = ?", appId);
+    await this.audit.record(
+      appId,
+      actor.email,
+      actorType,
+      "app.share.updated",
+      "Updated sharing settings",
+      { visibility: patch.visibility, grant: patch.upsertGrant, removed: patch.removeEmail },
+      q,
+    );
+    return (await this.getById(appId, q))!;
   }
 
   /** Through `q` when it must commit with other changes (e.g. a container app's stop). */

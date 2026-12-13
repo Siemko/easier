@@ -1,5 +1,10 @@
 # Changelog: easier-sh (CLI)
 
+## Unreleased
+
+- **`easier usage`** and **`easier whoami`**: your plan's limits and how much of each you use. A deploy or share
+  refused by a plan limit prints the reason (which limit, your usage, how to raise it).
+
 ## 0.1.1
 
 - **Production by default.** The CLI talks to `https://api.easier.sh` (0.1.0 defaulted to a local control plane);

@@ -6,9 +6,11 @@ import type { ParsedEnvSchema } from "@easier/varlock-bridge";
 import type { DbAdapter, DbQueries } from "../db/adapter.ts";
 import { DomainError } from "../errors.ts";
 import { fileText, type DeployFiles } from "../files.ts";
+import { currentRequestChannel } from "../request-channel.ts";
 import type { AppConfig } from "./app-config.ts";
 import type { Apps } from "./apps.ts";
 import type { AuditLog } from "./audit.ts";
+import type { Quotas } from "./quotas.ts";
 import { makeId, type AppRecord, type ReleaseRecord, type UserRecord } from "./records.ts";
 
 export const DYNAMIC_ENTRYPOINTS = ["server.ts", "index.ts", "server.js", "index.js", "app.py"] as const;
@@ -40,6 +42,7 @@ export class Releases {
     private readonly appConfig: AppConfig,
     private readonly audit: AuditLog,
     private readonly storageDir: string,
+    private readonly quotas?: Quotas,
   ) {}
 
   async list(appId: string): Promise<readonly ReleaseRecord[]> {
@@ -105,29 +108,39 @@ export class Releases {
       created_at: new Date().toISOString(),
     };
 
+    const bytes = entries.reduce((sum, [, content]) => sum + content.byteLength, 0);
     try {
-      // Atomic per-app counter: the row update serializes concurrent deploys on both SQLite and Postgres.
-      const seq = await this.db.get<{ release_seq: number | string }>(
-        "UPDATE apps SET release_seq = release_seq + 1 WHERE id = ? RETURNING release_seq",
-        app.id,
-      );
-      if (!seq) throw new DomainError("app_not_found", 404);
-      await this.db.run(
-        `INSERT INTO releases (id, app_id, seq_num, created_by, actor_type, source_hash, file_count, runtime_tier, db_engine, manifest_json, env_schema_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        base.id,
-        base.app_id,
-        Number(seq.release_seq),
-        base.created_by,
-        base.actor_type,
-        base.source_hash,
-        base.file_count,
-        base.runtime_tier,
-        base.db_engine,
-        base.manifest_json,
-        base.env_schema_json,
-        base.created_at,
-      );
+      await this.db.transaction(async (tx) => {
+        // The owner's quotas (deploys per day, storage, build minutes) are checked under their account's lock and commit
+        // with the release, so concurrent deploys can't both pass the limit.
+        await this.quotas?.lock(tx, app.owner_user_id);
+        await this.quotas?.assertCanDeploy(tx, app.owner_user_id, { bytes, needsBuild: runtimeTier !== "static" });
+        // Atomic per-app counter: the row update serializes concurrent deploys on both SQLite and Postgres.
+        const seq = await tx.get<{ release_seq: number | string }>(
+          "UPDATE apps SET release_seq = release_seq + 1 WHERE id = ? RETURNING release_seq",
+          app.id,
+        );
+        if (!seq) throw new DomainError("app_not_found", 404);
+        await tx.run(
+          `INSERT INTO releases (id, app_id, seq_num, created_by, actor_type, source_hash, file_count, runtime_tier, db_engine, manifest_json, env_schema_json, created_at, channel)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          base.id,
+          base.app_id,
+          Number(seq.release_seq),
+          base.created_by,
+          base.actor_type,
+          base.source_hash,
+          base.file_count,
+          base.runtime_tier,
+          base.db_engine,
+          base.manifest_json,
+          base.env_schema_json,
+          base.created_at,
+          // The deploy's channel for the activation funnel ('' from webhooks and background work).
+          currentRequestChannel(),
+        );
+        await tx.run("UPDATE releases SET bytes = ? WHERE id = ?", bytes, base.id);
+      });
     } catch (err) {
       rmSync(releaseDir, { recursive: true, force: true });
       throw err;

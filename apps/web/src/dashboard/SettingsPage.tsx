@@ -2,8 +2,21 @@ import Bot from "lucide-solid/icons/bot";
 import Terminal from "lucide-solid/icons/terminal";
 import { createSignal, For, onMount, Show } from "solid-js";
 import { useUi } from "./Dashboard.tsx";
+import { type UsageReport, usageAdvice, usageAmount, usageTone } from "./model.ts";
 import { type IssuedToken, type TokenSummary, useStore } from "./store.ts";
-import { Badge, Button, Callout, Card, CodeLine, Modal, PageHeader, SelectField, Spinner, Time } from "./ui.tsx";
+import {
+  Badge,
+  Button,
+  Callout,
+  Card,
+  CodeLine,
+  Modal,
+  PageHeader,
+  SelectField,
+  Spinner,
+  StatusDot,
+  Time,
+} from "./ui.tsx";
 
 const KIND_LABEL: Record<TokenSummary["kind"], string> = { session: "Browser", cli: "CLI", agent: "Agent" };
 
@@ -14,8 +27,13 @@ export function SettingsPage() {
   const [agentDays, setAgentDays] = createSignal<"7" | "30" | "90" | "365">("90");
   const [issued, setIssued] = createSignal<IssuedToken | null>(null);
 
+  const [usage, setUsage] = createSignal<UsageReport | null>(null);
   const load = async () => setTokens((await store.listTokens()) ?? tokens() ?? []);
-  onMount(() => void load());
+  const loadUsage = async () => setUsage((await store.getUsage()) ?? usage());
+  onMount(() => {
+    void load();
+    void loadUsage();
+  });
 
   const create = async (kind: "cli" | "agent") => {
     const t = await store.createToken(kind, Number(agentDays()));
@@ -27,7 +45,69 @@ export function SettingsPage() {
 
   return (
     <div class="ui-page">
-      <PageHeader title="Tokens & sessions" description={`Signed in as ${store.user().email}.`} />
+      <PageHeader title="Settings" description={`Signed in as ${store.user().email}.`} />
+
+      <Card
+        title="Plan and usage"
+        actions={
+          <Button size="sm" variant="ghost" onClick={() => void loadUsage()}>
+            Refresh<span class="ui-sr-only"> usage</span>
+          </Button>
+        }
+      >
+        <Show when={usage()} fallback={<Spinner label="Loading usage" />}>
+          {(report) => (
+            <>
+              <p class="ui-muted">
+                You're on the <strong>{report().plan.name}</strong> plan. Limits count everything your apps use,
+                whoever deploys them (you, a teammate, an agent or GitHub).
+              </p>
+              <ul class="ui-list usage-list">
+                <For each={report().limits}>
+                  {(limit) => (
+                    <li class="ui-list-row">
+                      <span class="ui-list-main">
+                        <span class="usage-head">
+                          <strong id={`usage-${limit.name}`}>{limit.label}</strong>
+                          <span id={`usage-${limit.name}-amount`}>{usageAmount(limit)}</span>
+                        </span>
+                        <div
+                          class={`usage-bar usage-bar-${usageTone(limit)}`}
+                          role="meter"
+                          aria-labelledby={`usage-${limit.name}`}
+                          aria-valuemin={0}
+                          aria-valuemax={limit.max}
+                          aria-valuenow={Math.min(limit.used, limit.max)}
+                          aria-valuetext={usageAmount(limit)}
+                        >
+                          <span style={{ width: `${limit.max > 0 ? Math.min(100, (limit.used / limit.max) * 100) : 100}%` }} />
+                        </div>
+                        <Show when={usageAdvice(limit)}>
+                          {(advice) => (
+                            <span class="usage-reached">
+                              <StatusDot tone="err" label="Limit reached." /> {advice()}
+                            </span>
+                          )}
+                        </Show>
+                        <Show when={limit.note}>
+                          <span class="ui-muted">{limit.note}</span>
+                        </Show>
+                      </span>
+                    </li>
+                  )}
+                </For>
+              </ul>
+              <Show when={report().upgrade_url}>
+                {(url) => (
+                  <p class="ui-muted">
+                    Need more? <a href={url()}>Upgrade your plan</a>.
+                  </p>
+                )}
+              </Show>
+            </>
+          )}
+        </Show>
+      </Card>
 
       <div class="settings-create">
         <Card title={<span class="ui-title-icon"><Terminal size={18} aria-hidden="true" /> CLI token</span>}>

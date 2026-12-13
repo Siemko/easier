@@ -56,6 +56,8 @@ export interface ReleaseRecord {
   readonly env_schema_json: string | null;
   /** Null until the release has been successfully published; unpublished releases are never rollback targets. */
   readonly activated_at: string | null;
+  /** Total size of the release's files (`storage_bytes` quota); 0 for releases from before it was recorded. */
+  readonly bytes?: number | string;
   readonly created_at: string;
 }
 

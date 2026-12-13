@@ -1,5 +1,10 @@
 # Changelog: easier-sh-mcp
 
+## Unreleased
+
+- **`get_usage`**: the account's plan and, per limit, how much is used and the maximum. A call refused by a plan
+  limit returns `quota_exceeded` with the limit, usage and a message to relay to the user.
+
 ## 0.1.1
 
 - **Production by default.** The server talks to `https://api.easier.sh` (0.1.0 defaulted to a local control plane)

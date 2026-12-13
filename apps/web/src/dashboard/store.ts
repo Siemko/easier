@@ -15,7 +15,7 @@ import {
   type UserSummary,
   waitForBuild,
 } from "../apps.ts";
-import { withGrantKeys } from "./model.ts";
+import { type UsageReport, withGrantKeys } from "./model.ts";
 import type { DeployFiles } from "../files.ts";
 import { notify } from "./ui.tsx";
 
@@ -234,6 +234,16 @@ export function createDashboardStore(initialUser: UserSummary, hooks: { readonly
     }
   };
 
+  /** The account's plan and each limit's usage; null (with a toast) when it couldn't be loaded. */
+  const getUsage = async (): Promise<UsageReport | null> => {
+    try {
+      return await apiRequest<UsageReport>("/v1/me/usage");
+    } catch (err) {
+      notify.err("Could not load your plan's usage", describeError(err));
+      return null;
+    }
+  };
+
   const revokeToken = (prefix: string) =>
     run("Could not revoke the token", async () => {
       await apiRequest(`/v1/auth/tokens/${encodeURIComponent(prefix)}`, { method: "DELETE" });
@@ -282,6 +292,7 @@ export function createDashboardStore(initialUser: UserSummary, hooks: { readonly
     decide,
     createToken,
     listTokens,
+    getUsage,
     revokeToken,
     revokeAgentTokens,
     signOut,

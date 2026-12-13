@@ -107,7 +107,7 @@ describe("@easier/mcp config", () => {
 });
 
 describe("@easier/mcp", () => {
-  test("lists all 9 RFC-004 tools over live MCP transport", async () => {
+  test("lists all 10 tools (RFC-004's and get_usage) over live MCP transport", async () => {
     const { client, cleanup } = await setupMcpIntegration();
     try {
       const { tools } = await client.listTools();
@@ -115,7 +115,7 @@ describe("@easier/mcp", () => {
       for (const spec of EASIER_MCP_TOOLS) {
         expect(names).toContain(spec.name);
       }
-      expect(tools).toHaveLength(9);
+      expect(tools).toHaveLength(10);
       // Agents must not report a server deploy as live before its build finished.
       const deployTool = tools.find((t) => t.name === "deploy_app")!;
       expect(deployTool.description).toContain("poll get_app_status until build.status");
@@ -251,6 +251,36 @@ describe("@easier/mcp", () => {
       expect(logsRes.isError).toBe(false);
       const logsData = parseToolText(logsRes) as { logs: Array<{ event_type: string }> };
       expect(logsData.logs.some((l) => l.event_type === "app.rolled_back")).toBe(true);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test("get_usage reports the plan's limits; a deploy over a limit is a structured quota_exceeded error", async () => {
+    const { store, client, cleanup } = await setupMcpIntegration();
+    try {
+      const first = await client.callTool({ name: "deploy_app", arguments: { name: "quota-one", files: { "index.html": "<h1>1</h1>" } } });
+      expect(first.isError).toBe(false);
+      const alice = (await store.users.getByEmail("alice@acme.com"))!;
+      await store.quotas.setOverrides(alice.id, { active_apps: 1 }, "ops@easier.test", "test");
+
+      const usage = await client.callTool({ name: "get_usage", arguments: {} });
+      expect(usage.isError).toBe(false);
+      const report = parseToolText(usage) as { plan: { id: string }; limits: Array<{ name: string; used: number; max: number }> };
+      expect(report.plan.id).toBe("free");
+      expect(report.limits.find((l) => l.name === "active_apps")).toMatchObject({ used: 1, max: 1 });
+      expect(report.limits.find((l) => l.name === "deploys_per_day")).toMatchObject({ used: 1, max: 50 });
+
+      const refused = await client.callTool({ name: "deploy_app", arguments: { name: "quota-two", files: { "index.html": "<h1>2</h1>" } } });
+      expect(refused.isError).toBe(true);
+      expect(parseToolText(refused)).toMatchObject({
+        error: "quota_exceeded",
+        limit: "active_apps",
+        used: 1,
+        max: 1,
+        plan: "free",
+        message: expect.stringContaining("1 of 1 active app"),
+      });
     } finally {
       await cleanup();
     }

@@ -640,21 +640,21 @@ describe("ContainerRuntime", () => {
     expect((await h.ecs.describeService(name))!.desiredCount).toBe(0);
   });
 
-  test("capacity: the 4th app of one owner gets 409; a slot comes back only after its task is confirmed STOPPED", async () => {
+  test("capacity: the 4th awake app of a free-plan owner gets 402 quota_exceeded; a slot comes back only after its task is confirmed STOPPED", async () => {
     const h = await harness();
     const apps = [h.appId, await h.createApp(h.api, "second"), await h.createApp(h.api, "third")];
     for (const id of apps) await h.deployLive(undefined, id);
     const fourth = await h.createApp(h.api, "fourth");
     const refused = await h.deploy(undefined, fourth);
-    expect(refused.res.status).toBe(409);
-    expect(refused.body["error"]).toBe("container_capacity_reached");
+    expect(refused.res.status).toBe(402);
+    expect(refused.body).toMatchObject({ error: "quota_exceeded", limit: "awake_containers", used: 3, max: 3, plan: "free" });
 
     h.ecs.slowStop = true;
     h.ecs.ignoreStopTask = true;
     expect((await h.api("POST", `/v1/apps/${apps[0]}/quarantine`)).status).toBe(200);
     await h.rounds(3);
     expect((await h.service(apps[0])).capacity_reserved).toBe(1); // still STOPPING: still counts
-    expect((await h.deploy(undefined, fourth)).res.status).toBe(409);
+    expect((await h.deploy(undefined, fourth)).res.status).toBe(402);
 
     h.ecs.ignoreStopTask = false;
     h.clock.now += 6 * 60_000;
@@ -665,7 +665,7 @@ describe("ContainerRuntime", () => {
 
     // Resuming the quarantined app needs a slot again.
     const resumed = await h.api("POST", `/v1/apps/${apps[0]}/resume`);
-    expect(resumed.status).toBe(409);
+    expect(resumed.status).toBe(402);
     expect((await h.app(apps[0])).state).toBe("quarantined");
   });
 
@@ -1927,8 +1927,13 @@ describe("ContainerRuntime", () => {
       subnets: ["subnet-a", "subnet-b"],
       executionRoleArn: "arn:aws:iam::123456789012:role/EasierAppTaskExecRole-hosted-dev",
       shimRepositoryUri: "123456789012.dkr.ecr.eu-west-1.amazonaws.com/easier-hosted-dev/runtime-shim",
-      capacity: { perEnvironment: 25, perOwner: 3 },
+      // Owners' caps come from their plans; EASIER_CONTAINER_CAP_PER_OWNER is an optional ceiling.
+      capacity: { perEnvironment: 25, perOwner: undefined },
     });
+    expect(
+      loadContainerRuntimeConfig({ ...withShim, EASIER_CONTAINER_CAP_PER_OWNER: "2" }, loadLambdaRuntimeConfig(withShim))!
+        .capacity,
+    ).toEqual({ perEnvironment: 25, perOwner: 2 });
     expect(loadContainerRuntimeConfig({ ...withShim, EASIER_CONTAINER_RUNTIME: "disabled" }, null)).toBeNull();
     // The wake fast path's kill switch: on unless EASIER_WAKE_FAST_PATH=0.
     const lambda = loadLambdaRuntimeConfig(withShim);

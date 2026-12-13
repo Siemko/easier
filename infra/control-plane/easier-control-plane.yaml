@@ -82,6 +82,13 @@ Parameters:
     Description: >-
       With DynamicRuntime=lambda: comma-separated app-owner emails allowed to deploy server apps, or "*" for everyone.
       Empty allows nobody (and is rejected when DynamicRuntime=lambda).
+  OperatorEmails:
+    Type: String
+    Default: ""
+    Description: >-
+      Comma-separated emails of the deployment's operators: they may read GET /v1/ops/funnel and get the weekly
+      activation-funnel email (SES), and are left out of the funnel. Empty: no operators, and no weekly email
+      (docs/operations/funnel.md).
   RuntimeShimVersion:
     Type: String
     Default: ""
@@ -203,6 +210,7 @@ Conditions:
   HasRuntimeShimVersion: !Not [!Equals [!Ref RuntimeShimVersion, ""]]
   HasTaskSecrets: !Or [!Condition HasSmokeToken, !Condition EnableLambdaRuntime]
   HasLegacyDataPlaneToken: !Not [!Equals [!Ref DataPlaneToken, ""]]
+  HasOperatorEmails: !Not [!Equals [!Ref OperatorEmails, ""]]
 
 Resources:
   CpLogGroup:
@@ -478,6 +486,12 @@ Resources:
               Value: "ses"
             - Name: EASIER_FROM_EMAIL
               Value: "Easier <auth@easier.sh>"
+            # Operators (docs/operations/funnel.md): the ops report and the weekly funnel email; unset when empty.
+            - !If
+              - HasOperatorEmails
+              - Name: EASIER_OPERATOR_EMAILS
+                Value: !Ref OperatorEmails
+              - !Ref AWS::NoValue
             # Server apps on AWS Lambda, built and deployed through the data plane's role (see lambda-runtime.ts).
             - !If
               - EnableLambdaRuntime

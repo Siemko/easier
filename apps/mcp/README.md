@@ -47,6 +47,10 @@ Requires Node.js 20 or later.
 | `set_app_config` | Set non-sensitive config; refuses secret values |
 | `share_app` | Share with people; widening to org/public asks a human to confirm |
 | `rollback_app` | Roll back to a previous release |
+| `get_usage` | Your plan's limits and how much of each is used |
+
+A call refused by a plan limit returns `error: "quota_exceeded"` with `limit`, `used`, `max`, `plan` and a `message`
+to relay to the user (and `upgrade_url` when there is one).
 
 ## Configuration
 

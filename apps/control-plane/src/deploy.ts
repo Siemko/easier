@@ -219,7 +219,11 @@ export function createDeployPipeline(
       const envSchemaText = envSchemaFile ? fileText(envSchemaFile) : null;
       const parsedEnvSchema = envSchemaText ? parseEnvSchema(envSchemaText) : undefined;
 
-      // A container app holds a capacity slot from its first deploy on (409 when none is left).
+      // The owner's quotas, early: a refused deploy reserves nothing. Releases.create checks again under the lock.
+      const bytes = Object.values(files).reduce((sum, content) => sum + content.byteLength, 0);
+      await store.quotas.assertCanDeploy(store.db, app.owner_user_id, { bytes, needsBuild: dynamic });
+
+      // A container app holds a capacity slot from its first deploy on (refused when none is left).
       if (container) await containerRuntime!.reserveCapacity(app);
 
       // Stage → upload → activate: the app never points at a release whose artifacts are missing.

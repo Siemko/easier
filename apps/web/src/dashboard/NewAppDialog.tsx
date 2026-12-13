@@ -275,7 +275,7 @@ export function NewAppDialog(props: {
             <CodeLine code="curl -fsSL https://easier.sh/install.sh | sh" what="install command" />
             <CodeLine code="easier deploy" what="deploy command" />
             <p class="ui-help">
-              Agents connect over MCP with an agent token from <strong>Tokens &amp; sessions</strong>. They can deploy,
+              Agents connect over MCP with an agent token from <strong>Settings</strong>. They can deploy,
               but sharing changes wait for your approval.
             </p>
           </Tabs.Content>

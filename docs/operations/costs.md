@@ -9,6 +9,8 @@ Usage by anyone with an account is billed to Easier's AWS account. Three guardra
 3. **`scripts/ops/usage-estimate.ts`**, a per-account estimate from the control plane's own records, for operators
    (not shown to users yet).
 
+Each account's usage is also capped by its plan's limits: see [Quotas and plans](quotas.md).
+
 ## Cost allocation tags
 
 | Tag | Value |
