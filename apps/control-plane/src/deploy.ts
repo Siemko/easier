@@ -23,6 +23,9 @@ import {
 } from "./store/index.ts";
 
 const CLONE_TIMEOUT_MS = 60_000;
+/** A release's whole upload to the bucket, and each file's request. */
+const UPLOAD_DEADLINE_MS = 15 * 60_000;
+const UPLOAD_REQUEST_TIMEOUT_MS = 2 * 60_000;
 const INSTALL_TIMEOUT_MS = 180_000;
 const BUILD_TIMEOUT_MS = 300_000;
 
@@ -167,7 +170,7 @@ export function createDeployPipeline(
   lambdaRuntime?: LambdaRuntime,
   containerRuntime?: ContainerRuntime,
   /** The bucket releases are uploaded to (tests); default `EASIER_S3_BUCKET`. */
-  bucket?: { readonly client: Pick<S3Client, "send">; readonly name: string },
+  bucket?: { readonly client: Pick<S3Client, "send">; readonly name: string; readonly uploadDeadlineMs?: number },
 ): DeployPipeline {
   const s3Bucket = bucket?.name ?? process.env["EASIER_S3_BUCKET"] ?? "";
   const s3 = bucket?.client ?? (s3Bucket ? new S3Client({ region: process.env["AWS_REGION"] ?? "eu-west-1" }) : null);
@@ -178,18 +181,33 @@ export function createDeployPipeline(
   const containerAllowed = ownerAllowlist(process.env["EASIER_CONTAINER_RUNTIME_ALLOWLIST"]);
   const pruner = new ReleasePruner(store, s3 ? s3ReleaseArtifacts(s3, s3Bucket) : null);
 
+  // Uploads have a deadline (and each file's request a timeout), well within the hour after which the pruner removes
+  // an upload's files even if it was never marked settled (UNPUBLISHED_GRACE_MS, store/releases.ts).
+  const uploadDeadlineMs = bucket?.uploadDeadlineMs ?? UPLOAD_DEADLINE_MS;
   const uploadRelease = async (appId: string, release: ReleaseRecord, files: DeployFiles) => {
     if (!s3) return;
     const prefix = release.runtime_tier === "static" ? "static" : "releases";
+    const deadline = AbortSignal.timeout(uploadDeadlineMs);
     for (const [path, bytes] of Object.entries(files)) {
-      await s3.send(
-        new PutObjectCommand({
-          Bucket: s3Bucket,
-          Key: `apps/${appId}/${prefix}/${release.id}/${path}`,
-          Body: bytes,
-          ContentType: mimeFor(path),
-        }),
-      );
+      const request = AbortSignal.timeout(Math.min(UPLOAD_REQUEST_TIMEOUT_MS, uploadDeadlineMs));
+      try {
+        await s3.send(
+          new PutObjectCommand({
+            Bucket: s3Bucket,
+            Key: `apps/${appId}/${prefix}/${release.id}/${path}`,
+            Body: bytes,
+            ContentType: mimeFor(path),
+          }),
+          { abortSignal: AbortSignal.any([deadline, request]) as never },
+        );
+      } catch (err) {
+        if (!deadline.aborted && !request.aborted) throw err;
+        throw new DomainError(
+          "upload_timed_out",
+          504,
+          "Uploading the release's files took too long, so nothing was published. Try again.",
+        );
+      }
     }
   };
 
@@ -267,10 +285,12 @@ export function createDeployPipeline(
       }
       let updated: AppRecord;
       try {
+        let uploaded = false;
         try {
           await uploadRelease(app.id, release, files);
+          uploaded = true;
         } finally {
-          if (uploads) await store.releases.markUploadSettled(release.id);
+          if (uploads) await store.releases.markUploadSettled(release.id, uploaded);
         }
         // An older release still building must not go live after this one.
         if (lambdaRuntime) await lambdaRuntime.supersedeOlder(app.id, Number(release.seq_num));

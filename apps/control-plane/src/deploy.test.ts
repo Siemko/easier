@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DeleteObjectsCommand, ListObjectsV2Command, PutObjectCommand } from "@aws-sdk/client-s3";
+import { DeleteObjectsCommand, ListObjectsV2Command, PutObjectCommand, type S3Client } from "@aws-sdk/client-s3";
 import type { ContainerRuntime } from "./container-runtime.ts";
 import { createDeployPipeline } from "./deploy.ts";
 import type { LambdaRuntime } from "./lambda-runtime.ts";
@@ -43,6 +43,45 @@ function pausingBucket() {
     },
   };
   return { objects, client, uploading, release: () => release() };
+}
+
+/**
+ * A bucket in memory whose first upload never answers until it's aborted; S3 then commits that object anyway a little
+ * later (a PUT whose body had already arrived), as a late write the cleanup must still catch.
+ */
+function hangingBucket() {
+  const objects = new Map<string, number>();
+  let first = true;
+  const client = {
+    async send(command: unknown, options?: { abortSignal?: AbortSignal }): Promise<unknown> {
+      if (command instanceof PutObjectCommand) {
+        const key = command.input.Key!;
+        const size = (command.input.Body as Uint8Array).byteLength;
+        if (first) {
+          first = false;
+          const signal = options?.abortSignal;
+          await new Promise<never>((_, reject) => {
+            signal?.addEventListener("abort", () => {
+              setTimeout(() => objects.set(key, size), 20);
+              reject(signal.reason);
+            });
+          });
+        }
+        objects.set(key, size);
+        return {};
+      }
+      if (command instanceof ListObjectsV2Command) {
+        const prefix = command.input.Prefix ?? "";
+        return { Contents: [...objects].filter(([k]) => k.startsWith(prefix)).map(([Key, Size]) => ({ Key, Size })) };
+      }
+      if (command instanceof DeleteObjectsCommand) {
+        for (const o of command.input.Delete?.Objects ?? []) objects.delete(o.Key!);
+        return {};
+      }
+      throw new Error("unexpected S3 command");
+    },
+  };
+  return { objects, client };
 }
 
 let dir: string;
@@ -152,5 +191,45 @@ describe("a release whose upload is in flight when its app is deleted", () => {
     );
     expect(Number(row?.artifacts_removed_at)).toBeGreaterThan(0);
     expect(await store.quotas.storageBytes(store.db, owner.id)).toBe(0);
+  });
+});
+
+describe("an upload that doesn't finish", () => {
+  test("is cut off at its deadline: the deploy fails, and a late write is found and removed by a later pass", async () => {
+    const owner = await store.users.upsert("hanging-upload@acme.com");
+    const { app } = await store.apps.createOrGet(owner, "hanging-upload");
+    const bucket = hangingBucket();
+    const pipeline = createDeployPipeline(store, new IapSseHub(store.db), undefined, undefined, {
+      client: bucket.client as unknown as Pick<S3Client, "send">,
+      name: "test-bucket",
+      uploadDeadlineMs: 50,
+    });
+    const deploy = pipeline.publish(app, owner, "human", { "index.html": text("<h1>slow</h1>") });
+    expect(await within(deploy, 2_000)).toBe("done");
+    expect(await deploy.then(() => null, (e: { code?: string }) => e.code)).toBe("upload_timed_out");
+    const [release] = await store.db.all<{ id: string; upload: string; pruned_at: number | string }>(
+      "SELECT id, upload, pruned_at FROM releases WHERE app_id = ?",
+      app.id,
+    );
+    expect(release!.upload).toBe("failed");
+    expect(Number(release!.pruned_at)).toBeGreaterThan(0);
+    await pipeline.pruner.pruneApp(app.id);
+
+    // S3 committed the aborted PUT after all, after the cleanup: uncounted until a later pass finds it.
+    await Bun.sleep(50);
+    expect(bucket.objects.size).toBe(1);
+    await store.db.run(
+      "UPDATE releases SET created_at = ? WHERE id = ?",
+      new Date(Date.now() - 2 * 3600_000).toISOString(),
+      release!.id,
+    );
+    await pipeline.pruner.pruneAll();
+    expect(bucket.objects.size).toBe(0);
+    const row = await store.db.get<{ artifacts_removed_at: number | string; artifacts_verified_at: number | string }>(
+      "SELECT artifacts_removed_at, artifacts_verified_at FROM releases WHERE id = ?",
+      release!.id,
+    );
+    expect(Number(row?.artifacts_removed_at)).toBeGreaterThan(0);
+    expect(Number(row?.artifacts_verified_at)).toBeGreaterThan(0);
   });
 });

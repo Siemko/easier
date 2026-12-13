@@ -129,6 +129,54 @@ export function releasePruningCases(label: string, open: () => ControlPlaneStore
     expect(await store.quotas.storageBytes(store.db, owner.id)).toBe(0);
   });
 
+  test("files that reappear under a release whose files were removed are counted, and removed again", async () => {
+    const { store, artifacts, pruner, owner, app } = await setup();
+    const release = await store.releases.create(app, owner, files(60), { actorType: "human", uploading: true });
+    artifacts.put(release, 60);
+    await store.releases.markUploadSettled(release.id, false);
+    await store.releases.discard(release);
+    expect(await pruner.pruneApp(app.id)).toMatchObject({ removed: 1 });
+    expect(await store.quotas.storageBytes(store.db, owner.id)).toBe(0);
+    // A late write lands after the removal. Past the upload window, the next pass looks again.
+    artifacts.put(release, 60);
+    await store.db.run(
+      "UPDATE releases SET created_at = ? WHERE id = ?",
+      new Date(Date.now() - 2 * 3600_000).toISOString(),
+      release.id,
+    );
+    // While it can't be removed, it counts.
+    artifacts.failing = true;
+    expect((await pruner.pruneAll()).failed).toBeGreaterThanOrEqual(1);
+    expect(await store.quotas.storageBytes(store.db, owner.id)).toBe(60);
+    artifacts.failing = false;
+    await pruner.pruneAll();
+    expect(await artifacts.prefixBytes(`apps/${app.id}/`)).toBe(0);
+    expect(await store.quotas.storageBytes(store.db, owner.id)).toBe(0);
+    const row = (await store.releases.get(app.id, release.id))!;
+    expect(Number(row.artifacts_verified_at)).toBeGreaterThan(0);
+    // Verified: not listed again.
+    artifacts.put(release, 60);
+    await pruner.pruneAll();
+    expect(await artifacts.prefixBytes(`apps/${app.id}/`)).toBe(60);
+  });
+
+  test("the hourly pass finds an expired unpublished upload on an app with few releases", async () => {
+    const { store, artifacts, pruner, owner, app, deploy } = await setup();
+    await deploy();
+    // An upload whose control plane stopped mid-way, over an hour ago: never settled, never published.
+    const stuck = await store.releases.create(app, owner, files(30), { actorType: "human", uploading: true });
+    artifacts.put(stuck, 30);
+    await store.db.run(
+      "UPDATE releases SET created_at = ? WHERE id = ?",
+      new Date(Date.now() - 2 * 3600_000).toISOString(),
+      stuck.id,
+    );
+    await pruner.pruneAll();
+    expect(Number((await store.releases.get(app.id, stuck.id))!.artifacts_removed_at)).toBeGreaterThan(0);
+    expect(await artifacts.prefixBytes(`apps/${app.id}/static/${stuck.id}/`)).toBe(0);
+    expect(await store.quotas.storageBytes(store.db, owner.id)).toBe(100);
+  });
+
   test("a pruned release can't be rolled back to or go live", async () => {
     const { store, pruner, owner, app, deploy } = await setup();
     const releases: ReleaseRecord[] = [];

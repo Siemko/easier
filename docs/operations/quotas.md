@@ -65,12 +65,18 @@ be rolled back to (409 `release_pruned`), and its files are removed from the buc
 `storage_bytes` counts a release until its files are removed (`releases.artifacts_removed_at`), so deleting an app
 frees its storage once the pruner removed its files (seconds later), not before. A removal that failed (S3 down) is
 retried at the app's next deploy, by every control-plane task's hourly pruning pass (so a deleted app's files go
-without anything deployed again), and by `scripts/ops/releases.ts --prune`; the release counts until then.
+without anything deployed again), and by `scripts/ops/releases.ts --prune`; the release counts until then. The pass
+covers every app with something to do: more than 10 kept releases, a deleted app's files, unfinished removals,
+unpublished releases past their hour (on any app, however few releases it has), and removed prefixes to check again.
 
 **Uploads in flight.** A release whose files go to the bucket is recorded as uploading (`releases.upload`) from its
-creation until its upload finished or failed. Its files are never removed while it's uploading (a file still arriving
-would outlive the cleanup): the pruner waits until the upload settled, or an hour after the release was created (a
-control plane that stopped mid-upload). A deploy that fails after its upload started (its app deleted meanwhile, an
+creation until its upload finished (`settled`) or failed (`failed`). An upload has a deadline: 15 minutes for all of
+its files and 2 minutes per file's request; past it the deploy fails (504 `upload_timed_out`, nothing published) and
+the upload is marked failed. Its files are never removed while it's uploading (a file still arriving would outlive the
+cleanup): the pruner waits until the upload settled, or an hour after the release was created (a control plane that
+stopped mid-upload; well past the deadline). Defence in depth: once that hour has passed, the next pass lists a
+removed release's prefix again (`releases.artifacts_verified_at`); files found there (a PUT that S3 completed after it
+was aborted) count as storage again until they're removed, and an empty prefix is final. A deploy that fails after its upload started (its app deleted meanwhile, an
 activation error) doesn't delete the release row: the row stays, pruned, as the record of its files until the pruner
 removed them, and counts as storage until then (it also counts as that day's deploy). A release refused before any
 upload leaves no row.

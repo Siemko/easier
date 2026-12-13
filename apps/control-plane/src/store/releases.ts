@@ -39,7 +39,8 @@ export function releaseDbEngine(app: Pick<AppRecord, "db_engine">, files: Deploy
 export const KEPT_RELEASES = 10;
 /**
  * A release not published yet is kept this long after its creation (its deploy may still be under way); a pruned
- * one still marked uploading (a control plane that stopped mid-upload) gets its files removed after this long.
+ * one still marked uploading (a control plane that stopped mid-upload) gets its files removed after this long. Well
+ * past the upload deadline (`UPLOAD_DEADLINE_MS`, deploy.ts: 15 minutes): no upload is still running by then.
  */
 export const UNPUBLISHED_GRACE_MS = 60 * 60_000;
 
@@ -237,9 +238,36 @@ export class Releases {
     });
   }
 
-  /** The release's upload finished or failed: its files can be cleaned up once it's pruned. */
-  async markUploadSettled(releaseId: string): Promise<void> {
-    await this.db.run("UPDATE releases SET upload = 'settled' WHERE id = ? AND upload = 'uploading'", releaseId);
+  /** The release's upload finished (`ok`) or failed: its files can be cleaned up once it's pruned. */
+  async markUploadSettled(releaseId: string, ok = true): Promise<void> {
+    await this.db.run(
+      "UPDATE releases SET upload = ? WHERE id = ? AND upload = 'uploading'",
+      ok ? "settled" : "failed",
+      releaseId,
+    );
+  }
+
+  /** Removed releases with an upload whose prefix wasn't checked again after the upload window (late writes). */
+  async unverifiedRemovals(appId: string): Promise<readonly ReleaseRecord[]> {
+    return this.db.all<ReleaseRecord>(
+      `SELECT * FROM releases
+       WHERE app_id = ? AND artifacts_removed_at > 0 AND artifacts_verified_at = 0 AND upload != ''`,
+      appId,
+    );
+  }
+
+  /** Files showed up under a removed release (a late write): it counts as storage again until they're removed. */
+  async markArtifactsPresent(releaseId: string): Promise<void> {
+    await this.db.run("UPDATE releases SET artifacts_removed_at = 0 WHERE id = ? AND pruned_at > 0", releaseId);
+  }
+
+  /** The removed release's prefix was found empty after its upload window: no later check needed. */
+  async markArtifactsVerified(releaseId: string, now = Date.now()): Promise<void> {
+    await this.db.run(
+      "UPDATE releases SET artifacts_verified_at = ? WHERE id = ? AND artifacts_removed_at > 0",
+      now,
+      releaseId,
+    );
   }
 
   /** A pruned release's artifacts are gone: it no longer counts as storage. */

@@ -119,7 +119,32 @@ export class ReleasePruner {
         this.log(`[releases] removing the files of pruned release ${release.id} (${app.slug}) failed: ${String(err)}`);
       }
     }
+    // Defence in depth against a write that landed after its files were removed (an aborted PUT S3 completed anyway):
+    // once the upload window has passed, the prefix is listed again. Files found count as storage again until they're
+    // removed; an empty prefix is final.
+    for (const release of await this.store.releases.unverifiedRemovals(app.id)) {
+      if (now - Date.parse(release.created_at) < UNPUBLISHED_GRACE_MS) continue;
+      try {
+        if (await this.bytesUnder(release)) {
+          await this.store.releases.markArtifactsPresent(release.id);
+          for (const prefix of prefixes(release)) await this.artifacts?.removePrefix(prefix);
+          await this.store.releases.markArtifactsRemoved(release.id, now);
+          removed++;
+          this.log(`[releases] files written after the cleanup of release ${release.id} (${app.slug}) were removed`);
+        }
+        if (!(await this.bytesUnder(release))) await this.store.releases.markArtifactsVerified(release.id, now);
+      } catch (err) {
+        failed++;
+        this.log(`[releases] checking the removed files of release ${release.id} (${app.slug}) failed: ${String(err)}`);
+      }
+    }
     return { pruned: pruned.length, removed, failed };
+  }
+
+  private async bytesUnder(release: ReleaseRecord): Promise<number> {
+    let bytes = 0;
+    if (this.artifacts) for (const prefix of prefixes(release)) bytes += await this.artifacts.prefixBytes(prefix);
+    return bytes;
   }
 
   /** `pruneApp` in the background: never fails or delays the caller. */
@@ -127,15 +152,28 @@ export class ReleasePruner {
     void this.pruneApp(appId).catch((err) => this.log(`[releases] pruning ${appId} failed: ${String(err)}`));
   }
 
-  /** Every app with more than `KEPT_RELEASES` kept releases, deleted apps with kept releases, and unfinished removals. */
+  /**
+   * Every app with something to do: more than `KEPT_RELEASES` kept releases, a deleted app's releases with files,
+   * unfinished removals, unpublished releases past their hour (a deploy that never finished, an upload cut off), and
+   * removed releases whose prefix is to be checked again for late writes.
+   */
   async pruneAll(now = Date.now()): Promise<PruneResult & { readonly apps: number }> {
+    const expired = new Date(now - UNPUBLISHED_GRACE_MS).toISOString();
     const rows = await this.store.db.all<{ app_id: string }>(
-      `SELECT r.app_id FROM releases r JOIN apps a ON a.id = r.app_id
-       WHERE r.artifacts_removed_at = 0
-       GROUP BY r.app_id, a.state
-       HAVING a.state = 'deleted' OR SUM(CASE WHEN r.pruned_at = 0 THEN 1 ELSE 0 END) > ?
-          OR SUM(CASE WHEN r.pruned_at > 0 THEN 1 ELSE 0 END) > 0`,
+      `SELECT a.id AS app_id FROM apps a
+       WHERE (a.state = 'deleted' AND EXISTS (
+                SELECT 1 FROM releases r WHERE r.app_id = a.id AND r.artifacts_removed_at = 0))
+          OR (SELECT COUNT(*) FROM releases r WHERE r.app_id = a.id AND r.pruned_at = 0) > ?
+          OR EXISTS (
+                SELECT 1 FROM releases r WHERE r.app_id = a.id AND (
+                  (r.pruned_at > 0 AND r.artifacts_removed_at = 0)
+                  OR (r.pruned_at = 0 AND r.activated_at IS NULL AND r.created_at < ?)
+                  OR (r.artifacts_removed_at > 0 AND r.artifacts_verified_at = 0 AND r.upload != ''
+                      AND r.created_at < ?)))
+       ORDER BY a.id`,
       KEPT_RELEASES,
+      expired,
+      expired,
     );
     const total = { pruned: 0, removed: 0, failed: 0 };
     for (const { app_id } of rows) {
