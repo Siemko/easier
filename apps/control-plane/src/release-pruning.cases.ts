@@ -91,6 +91,44 @@ export function releasePruningCases(label: string, open: () => ControlPlaneStore
     expect(await store.releases.list(app.id)).toHaveLength(10);
   });
 
+  test("a release discarded after its upload started stays as the record of its files until they're removed", async () => {
+    const { store, artifacts, pruner, owner, app } = await setup();
+    const release = await store.releases.create(app, owner, files(70), { actorType: "human", uploading: true });
+    artifacts.put(release, 70);
+    await store.releases.markUploadSettled(release.id);
+    // Its activation failed: discarded, but its files are in the bucket.
+    await store.releases.discard(release);
+    const kept = (await store.releases.get(app.id, release.id))!;
+    expect(Number(kept.pruned_at)).toBeGreaterThan(0);
+    expect(await store.releases.list(app.id)).toHaveLength(0);
+    expect(await store.quotas.storageBytes(store.db, owner.id)).toBe(70);
+    expect(await pruner.pruneApp(app.id)).toMatchObject({ removed: 1 });
+    expect(await artifacts.prefixBytes(`apps/${app.id}/`)).toBe(0);
+    expect(await store.quotas.storageBytes(store.db, owner.id)).toBe(0);
+    // One that never uploaded (refused before) leaves no record.
+    const refused = await store.releases.create(app, owner, files(5), { actorType: "human" });
+    await store.releases.discard(refused);
+    expect(await store.releases.get(app.id, refused.id)).toBeNull();
+  });
+
+  test("a deleted app's release still uploading keeps its files until the upload settles (or an hour passed)", async () => {
+    const { store, artifacts, pruner, owner, app } = await setup();
+    const release = await store.releases.create(app, owner, files(40), { actorType: "human", uploading: true });
+    artifacts.put(release, 40);
+    await store.apps.delete(app.id, owner);
+    expect(await pruner.pruneApp(app.id)).toEqual({ pruned: 1, removed: 0, failed: 0 });
+    expect(await artifacts.prefixBytes(`apps/${app.id}/`)).toBe(40);
+    expect(await store.quotas.storageBytes(store.db, owner.id)).toBe(40);
+    // The control plane that uploaded stopped mid-way (never settled): an hour later, removed anyway.
+    await store.db.run(
+      "UPDATE releases SET created_at = ? WHERE id = ?",
+      new Date(Date.now() - 2 * 3600_000).toISOString(),
+      release.id,
+    );
+    expect(await pruner.pruneApp(app.id)).toEqual({ pruned: 0, removed: 1, failed: 0 });
+    expect(await store.quotas.storageBytes(store.db, owner.id)).toBe(0);
+  });
+
   test("a pruned release can't be rolled back to or go live", async () => {
     const { store, pruner, owner, app, deploy } = await setup();
     const releases: ReleaseRecord[] = [];

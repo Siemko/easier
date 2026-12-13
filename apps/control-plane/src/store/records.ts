@@ -61,6 +61,8 @@ export interface ReleaseRecord {
   /** When the release was pruned (0: kept; release-pruning.ts), and when its artifacts were removed. */
   readonly pruned_at?: number | string;
   readonly artifacts_removed_at?: number | string;
+  /** Its upload to the bucket: '' (none), 'uploading' or 'settled'. */
+  readonly upload?: string;
   readonly created_at: string;
 }
 

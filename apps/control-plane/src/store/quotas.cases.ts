@@ -407,6 +407,31 @@ export function quotaCases(label: string, backend: () => QuotaBackend): void {
     expect(await store.quotas.publicApps(store.db, user.id)).toBe(0);
   });
 
+  test("public apps: a reopened PR's preview comes back with its parent's sharing as it is now", async () => {
+    const [store] = backend().stores;
+    const user = await account({ public_apps: 1 });
+    const parent = (await store.apps.createOrGet(user, slug("reopen-parent"))).app;
+    await store.apps.updateSharing(parent.id, user, { visibility: "public" });
+    const key = { parentAppId: parent.id, repo: `github:${++repo}`, prNumber: 9 };
+    let at = 1_000;
+    const opened = await store.prPreviews.record(key, user, { action: "opened", at: (at += 1000) });
+    const claim = await store.prPreviews.claim(key, user, slug("pr-9"), opened.generation);
+    if (claim.kind !== "ready") throw new Error(claim.kind);
+    await store.apps.copyAclToPreview(parent.id, claim.app.id);
+    expect((await store.apps.getById(claim.app.id))!.visibility).toBe("public");
+    // The PR closes (its preview deleted while public), the parent goes private, another app takes the public slot.
+    await store.prPreviews.record(key, user, { action: "closed", at: (at += 1000) });
+    await store.apps.updateSharing(parent.id, user, { visibility: "restricted" });
+    const other = (await store.apps.createOrGet(user, slug("reopen-other"))).app;
+    await store.apps.updateSharing(other.id, user, { visibility: "public" });
+    // Reopened: restored private, like its parent.
+    const reopened = await store.prPreviews.record(key, user, { action: "reopened", at: (at += 1000) });
+    const restored = await store.prPreviews.claim(key, user, "unused", reopened.generation);
+    expect(restored.kind).toBe("ready");
+    expect((await store.apps.getById(claim.app.id))!.visibility).toBe("restricted");
+    expect(await store.quotas.publicApps(store.db, user.id)).toBe(1);
+  });
+
   test("public apps: a preview copying its parent's visibility can't race the parent being narrowed", async () => {
     const { stores } = backend();
     const user = await account({ public_apps: 1 });

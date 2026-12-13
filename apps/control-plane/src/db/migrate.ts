@@ -611,6 +611,9 @@ export async function migrate(db: DbAdapter, options: { readonly defaultEnvId: s
   // were removed (from then on it no longer counts as storage).
   await ensureColumn(db, "releases", "pruned_at", "BIGINT NOT NULL DEFAULT 0");
   await ensureColumn(db, "releases", "artifacts_removed_at", "BIGINT NOT NULL DEFAULT 0");
+  // The release's upload to the bucket: '' (none), 'uploading' (files may still be arriving: its cleanup waits), or
+  // 'settled' (the upload finished or failed).
+  await ensureColumn(db, "releases", "upload", "TEXT NOT NULL DEFAULT ''");
 
   // Rows created before env scoping defaulted to 'local'; adopt them into this deployment's environment.
   if (options.defaultEnvId !== "local") {

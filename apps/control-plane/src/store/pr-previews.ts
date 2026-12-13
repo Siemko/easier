@@ -166,7 +166,12 @@ export class PrPreviews {
         await this.quotas?.lock(tx, owner.id);
         await this.quotas?.assertCanAddApp(tx, owner.id, { preview: true });
         await admit?.(tx);
-        const restored = await this.apps.setState(app.id, "active", owner.email, "git", tx, ["deleted"]);
+        // It comes back with its parent's sharing as it is now (under the owner's lock, like any visibility change),
+        // never with what it had when it was deleted: a public preview of a parent made private since would be a
+        // public app nobody counted.
+        await this.apps.copyAclToPreview(key.parentAppId, app.id, tx);
+        await this.apps.setState(app.id, "active", owner.email, "git", tx, ["deleted"]);
+        const restored = (await this.apps.getById(app.id, tx))!;
         await tx.run(`UPDATE pr_previews SET deleted_by_close = 0 ${this.where}`, ...this.keyArgs(key));
         return { kind: "ready", app: restored, created: false, restored: true };
       }

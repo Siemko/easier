@@ -2,6 +2,8 @@ import { join, resolve } from "node:path";
 import { ContainerRuntime, loadContainerRuntimeConfig } from "./container-runtime.ts";
 import { LambdaRuntime, loadLambdaRuntimeConfig } from "./lambda-runtime.ts";
 import { LIMITS } from "./limits.ts";
+import { ReleasePruner, s3ReleaseArtifacts, startReleaseSweep } from "./release-pruning.ts";
+import { S3Client } from "@aws-sdk/client-s3";
 import { CostTagger } from "./cost-tagger.ts";
 import { WeeklyFunnelEmail } from "./funnel-email.ts";
 import { createContainerAws, createCostTagAws, createRuntimeAws } from "./runtime-aws.ts";
@@ -95,6 +97,13 @@ if (import.meta.main) {
   void cleanupAuth();
   const authCleanupTimer = setInterval(() => void cleanupAuth(), 60 * 60 * 1000);
   authCleanupTimer.unref();
+  // Release pruning's hourly pass: retries removals that failed, and deleted apps' files (docs/operations/quotas.md).
+  const stopReleaseSweep = startReleaseSweep(
+    new ReleasePruner(
+      store,
+      s3Bucket ? s3ReleaseArtifacts(new S3Client({ region: process.env["AWS_REGION"] ?? "eu-west-1" }), s3Bucket) : null,
+    ),
+  );
 
   const server = Bun.serve({
     port,
@@ -112,6 +121,7 @@ if (import.meta.main) {
     shuttingDown = true;
     console.log(`easier control-plane received ${signal}, shutting down`);
     clearInterval(authCleanupTimer);
+    stopReleaseSweep();
     try {
       // Every step is time-bounded so the task exits well within ECS's stop timeout (30s by default).
       // 1. Close IAP streams first so they reconnect right away, to a task that is not draining.

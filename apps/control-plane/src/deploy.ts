@@ -166,9 +166,11 @@ export function createDeployPipeline(
   sse: IapSseHub,
   lambdaRuntime?: LambdaRuntime,
   containerRuntime?: ContainerRuntime,
+  /** The bucket releases are uploaded to (tests); default `EASIER_S3_BUCKET`. */
+  bucket?: { readonly client: Pick<S3Client, "send">; readonly name: string },
 ): DeployPipeline {
-  const s3Bucket = process.env["EASIER_S3_BUCKET"] ?? "";
-  const s3 = s3Bucket ? new S3Client({ region: process.env["AWS_REGION"] ?? "eu-west-1" }) : null;
+  const s3Bucket = bucket?.name ?? process.env["EASIER_S3_BUCKET"] ?? "";
+  const s3 = bucket?.client ?? (s3Bucket ? new S3Client({ region: process.env["AWS_REGION"] ?? "eu-west-1" }) : null);
   const dynamicRuntimeEnabled =
     process.env["EASIER_DYNAMIC_RUNTIME"] === "true" || process.env["NODE_ENV"] !== "production";
   // App owners allowed to deploy server releases, and (among them) SQLite apps on ECS.
@@ -226,10 +228,14 @@ export function createDeployPipeline(
 
       // Stage → upload → activate: the app never points at a release whose artifacts are missing. Creating the release
       // admits the deploy (the owner's quotas, under their account's lock); a refused one changes nothing.
+      // Releases built for a runtime aren't uploaded here; the others' files go to the bucket, recorded as uploading
+      // from the release's creation on, so no cleanup removes them while files may still arrive.
+      const uploads = Boolean(s3) && !(dynamic && lambdaRuntime);
       const release = await store.releases.create(app, actor, files, {
         actorType,
         parsedEnvSchema,
         manifest,
+        uploading: uploads,
         ...(container ? { serverTier: "container" as const } : {}),
       });
       if (container) {
@@ -261,7 +267,11 @@ export function createDeployPipeline(
       }
       let updated: AppRecord;
       try {
-        await uploadRelease(app.id, release, files);
+        try {
+          await uploadRelease(app.id, release, files);
+        } finally {
+          if (uploads) await store.releases.markUploadSettled(release.id);
+        }
         // An older release still building must not go live after this one.
         if (lambdaRuntime) await lambdaRuntime.supersedeOlder(app.id, Number(release.seq_num));
         // A container app leaving the container tier: its task stops once this commits.
@@ -269,10 +279,12 @@ export function createDeployPipeline(
           containerRuntime ? containerRuntime.leaveTierInTx(tx, app.id, actor) : Promise.resolve(),
         );
       } catch (err) {
-        // Never leave a half-published release behind as a rollback target.
+        // Never leave a half-published release behind as a rollback target. One with files in the bucket is kept as
+        // their cleanup record (pruned), and the pruner removes them now.
         await store.releases
           .discard(release)
           .catch((cleanupErr) => console.error("[deploy] discard failed:", cleanupErr));
+        pruner.pruneLater(app.id);
         throw err;
       }
 

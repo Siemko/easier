@@ -37,8 +37,11 @@ export function releaseDbEngine(app: Pick<AppRecord, "db_engine">, files: Deploy
 
 /** Releases each app keeps (the live one always among them); older ones are pruned (release-pruning.ts). */
 export const KEPT_RELEASES = 10;
-/** A release not published yet is kept this long after its creation (its deploy may still be under way). */
-const UNPUBLISHED_GRACE_MS = 60 * 60_000;
+/**
+ * A release not published yet is kept this long after its creation (its deploy may still be under way); a pruned
+ * one still marked uploading (a control plane that stopped mid-upload) gets its files removed after this long.
+ */
+export const UNPUBLISHED_GRACE_MS = 60 * 60_000;
 
 export function releasePruned(release: Pick<ReleaseRecord, "seq_num">): DomainError {
   return new DomainError(
@@ -88,6 +91,8 @@ export class Releases {
       readonly manifest?: EasierManifest;
       /** Runtime of a server release (default `serverless`); `container` for SQLite apps on ECS. */
       readonly serverTier?: "serverless" | "container";
+      /** Its files are about to be uploaded to the bucket (`markUploadSettled` once that finished or failed). */
+      readonly uploading?: boolean;
     },
   ): Promise<ReleaseRecord> {
     const runtimeTier: AppRecord["runtime_tier"] = isDynamicRelease(files)
@@ -158,7 +163,12 @@ export class Releases {
           // The deploy's channel for the activation funnel ('' from webhooks and background work).
           currentRequestChannel(),
         );
-        await tx.run("UPDATE releases SET bytes = ? WHERE id = ?", bytes, base.id);
+        await tx.run(
+          "UPDATE releases SET bytes = ?, upload = ? WHERE id = ?",
+          bytes,
+          options.uploading ? "uploading" : "",
+          base.id,
+        );
       });
     } catch (err) {
       rmSync(releaseDir, { recursive: true, force: true });
@@ -227,6 +237,11 @@ export class Releases {
     });
   }
 
+  /** The release's upload finished or failed: its files can be cleaned up once it's pruned. */
+  async markUploadSettled(releaseId: string): Promise<void> {
+    await this.db.run("UPDATE releases SET upload = 'settled' WHERE id = ? AND upload = 'uploading'", releaseId);
+  }
+
   /** A pruned release's artifacts are gone: it no longer counts as storage. */
   async markArtifactsRemoved(releaseId: string, now = Date.now()): Promise<void> {
     await this.db.run(
@@ -237,9 +252,19 @@ export class Releases {
   }
 
   /** Removes a staged release that was never activated (e.g. its artifact upload failed). */
-  async discard(release: ReleaseRecord): Promise<void> {
+  async discard(release: ReleaseRecord, now = Date.now()): Promise<void> {
+    // One whose upload started may have files in the bucket: its row stays as their cleanup record, pruned (never
+    // live, no rollback), until the pruner removed them once the upload settled; it counts as storage until then.
+    const kept = await this.db.run(
+      `UPDATE releases SET pruned_at = CASE WHEN pruned_at = 0 THEN ? ELSE pruned_at END
+       WHERE id = ? AND upload != '' AND id NOT IN (SELECT active_release_id FROM apps WHERE id = ?)`,
+      now,
+      release.id,
+      release.app_id,
+    );
+    if (kept.changes === 1) return;
     const deleted = await this.db.run(
-      "DELETE FROM releases WHERE id = ? AND id NOT IN (SELECT active_release_id FROM apps WHERE id = ?)",
+      "DELETE FROM releases WHERE id = ? AND upload = '' AND id NOT IN (SELECT active_release_id FROM apps WHERE id = ?)",
       release.id,
       release.app_id,
     );

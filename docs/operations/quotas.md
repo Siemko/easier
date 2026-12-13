@@ -63,8 +63,17 @@ be rolled back to (409 `release_pruned`), and its files are removed from the buc
 <release>/`) and the control plane's storage. A deleted app keeps none: its releases are pruned when it's deleted.
 
 `storage_bytes` counts a release until its files are removed (`releases.artifacts_removed_at`), so deleting an app
-frees its storage once the pruner removed its files (seconds later), not before; a removal that failed (S3 down) is
-retried at the app's next deploy and by `scripts/ops/releases.ts --prune`, and the release counts until then.
+frees its storage once the pruner removed its files (seconds later), not before. A removal that failed (S3 down) is
+retried at the app's next deploy, by every control-plane task's hourly pruning pass (so a deleted app's files go
+without anything deployed again), and by `scripts/ops/releases.ts --prune`; the release counts until then.
+
+**Uploads in flight.** A release whose files go to the bucket is recorded as uploading (`releases.upload`) from its
+creation until its upload finished or failed. Its files are never removed while it's uploading (a file still arriving
+would outlive the cleanup): the pruner waits until the upload settled, or an hour after the release was created (a
+control plane that stopped mid-upload). A deploy that fails after its upload started (its app deleted meanwhile, an
+activation error) doesn't delete the release row: the row stays, pruned, as the record of its files until the pruner
+removed them, and counts as storage until then (it also counts as that day's deploy). A release refused before any
+upload leaves no row.
 
 What isn't counted or removed: data in apps' SQLite databases on EFS (out of scope: storage is release bytes only;
 EFS reports usage per file system, not per access point), server releases' container images in ECR and their Lambda
@@ -91,7 +100,8 @@ Server-side, in the store, so every channel (dashboard, CLI, MCP and the API its
   slot is only reserved for an admitted deploy, and a deploy then refused for capacity discards its release.
   Rollbacks and cron "Run now" create no release and count nothing.
 - **PR previews**: the push is cloned first; the preview is created (or a reopened PR's preview restored) only within
-  `previews` and once its deploy is admitted, in one transaction. A preview this work added whose publish is then
+  `previews` and once its deploy is admitted, in one transaction; a restored preview comes back with its parent's
+  sharing as it is now (never what it had when it was deleted). A preview this work added whose publish is then
   refused anyway (a concurrent deploy used the last of a quota) is deleted again, so the PR's next event can bring it
   back; only while that event is still the PR's latest (a newer event's work owns the preview, and may have published
   into it).

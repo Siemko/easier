@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DeleteObjectsCommand, ListObjectsV2Command, PutObjectCommand } from "@aws-sdk/client-s3";
 import type { ContainerRuntime } from "./container-runtime.ts";
 import { createDeployPipeline } from "./deploy.ts";
 import type { LambdaRuntime } from "./lambda-runtime.ts";
@@ -9,6 +10,40 @@ import { IapSseHub } from "./sse.ts";
 import { ControlPlaneStore } from "./store/index.ts";
 import { awakeContainersExceeded } from "./store/quotas.ts";
 import { SQLITE_SERVER } from "./testing/fake-ecs.ts";
+import { within } from "./testing/pause.ts";
+
+/** A bucket in memory; its first upload waits until `release()` (an upload still in flight). */
+function pausingBucket() {
+  const objects = new Map<string, number>();
+  let reached!: () => void;
+  let release!: () => void;
+  const uploading = new Promise<void>((r) => (reached = r));
+  const gate = new Promise<void>((r) => (release = r));
+  let first = true;
+  const client = {
+    async send(command: unknown): Promise<unknown> {
+      if (command instanceof PutObjectCommand) {
+        if (first) {
+          first = false;
+          reached();
+          await gate;
+        }
+        objects.set(command.input.Key!, (command.input.Body as Uint8Array).byteLength);
+        return {};
+      }
+      if (command instanceof ListObjectsV2Command) {
+        const prefix = command.input.Prefix ?? "";
+        return { Contents: [...objects].filter(([k]) => k.startsWith(prefix)).map(([Key, Size]) => ({ Key, Size })) };
+      }
+      if (command instanceof DeleteObjectsCommand) {
+        for (const o of command.input.Delete?.Objects ?? []) objects.delete(o.Key!);
+        return {};
+      }
+      throw new Error("unexpected S3 command");
+    },
+  };
+  return { objects, client, uploading, release: () => release() };
+}
 
 let dir: string;
 let store: ControlPlaneStore;
@@ -78,5 +113,44 @@ describe("the deploy pipeline prunes old releases only once a deploy is admitted
     const kept = await store.releases.list(app.id);
     expect(kept).toHaveLength(10);
     expect(kept.map((r) => r.id)).not.toContain(published[0]);
+  });
+});
+
+describe("a release whose upload is in flight when its app is deleted", () => {
+  test("keeps its cleanup record until the upload settled, then every file goes and stops counting", async () => {
+    const owner = await store.users.upsert("late-upload@acme.com");
+    const { app } = await store.apps.createOrGet(owner, "late-upload");
+    const bucket = pausingBucket();
+    const pipeline = createDeployPipeline(store, new IapSseHub(store.db), undefined, undefined, {
+      client: bucket.client,
+      name: "test-bucket",
+    });
+    const deploy = pipeline.publish(app, owner, "human", {
+      "index.html": text("<h1>one</h1>"),
+      "two.html": text("<h1>two</h1>"),
+    });
+    // Forced order: the upload has started (its first file is in flight) when the owner deletes the app and its
+    // releases are pruned.
+    expect(await within(bucket.uploading, 2_000)).toBe("done");
+    await store.apps.delete(app.id, owner);
+    await pipeline.pruner.pruneApp(app.id);
+    const [release] = await store.db.all<{ id: string; artifacts_removed_at: number | string }>(
+      "SELECT id, artifacts_removed_at FROM releases WHERE app_id = ?",
+      app.id,
+    );
+    expect(Number(release!.artifacts_removed_at)).toBe(0);
+    expect(await store.quotas.storageBytes(store.db, owner.id)).toBe(24);
+
+    // The upload finishes; the release can't go live (pruned), so the deploy fails and its files are cleaned up.
+    bucket.release();
+    expect(await deploy.then(() => null, (e: { code?: string }) => e.code)).toBe("release_pruned");
+    await pipeline.pruner.pruneApp(app.id);
+    expect([...bucket.objects.keys()]).toEqual([]);
+    const row = await store.db.get<{ artifacts_removed_at: number | string }>(
+      "SELECT artifacts_removed_at FROM releases WHERE id = ?",
+      release!.id,
+    );
+    expect(Number(row?.artifacts_removed_at)).toBeGreaterThan(0);
+    expect(await store.quotas.storageBytes(store.db, owner.id)).toBe(0);
   });
 });

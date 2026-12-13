@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { DeleteObjectsCommand, ListObjectsV2Command, type S3Client } from "@aws-sdk/client-s3";
-import { KEPT_RELEASES } from "./store/releases.ts";
+import { KEPT_RELEASES, UNPUBLISHED_GRACE_MS } from "./store/releases.ts";
 import type { ControlPlaneStore, ReleaseRecord } from "./store/index.ts";
 
 /**
@@ -102,6 +102,8 @@ export class ReleasePruner {
     let removed = 0;
     let failed = 0;
     for (const release of pending) {
+      // Files may still be arriving (an upload in flight): removed once it settled, so none outlives the cleanup.
+      if (release.upload === "uploading" && now - Date.parse(release.created_at) < UNPUBLISHED_GRACE_MS) continue;
       try {
         for (const prefix of prefixes(release)) await this.artifacts?.removePrefix(prefix);
         for (const tier of ["static", "serverless"] as const) {
@@ -169,4 +171,21 @@ export class ReleasePruner {
     }
     return { measured, unknown: rows.length - measured };
   }
+}
+
+/**
+ * The background pass: every hour (first after 5 minutes), `pruneAll` in this control-plane task, so removals that
+ * failed are retried and deleted apps' files go even if nothing is deployed again (every task runs it; it's
+ * idempotent). Returns a stop function.
+ */
+export function startReleaseSweep(pruner: ReleasePruner, intervalMs = 60 * 60_000, log = console.warn): () => void {
+  const run = () => void pruner.pruneAll().catch((err) => log(`[releases] the pruning pass failed: ${String(err)}`));
+  const first = setTimeout(run, Math.min(intervalMs, 5 * 60_000));
+  const timer = setInterval(run, intervalMs);
+  first.unref();
+  timer.unref();
+  return () => {
+    clearTimeout(first);
+    clearInterval(timer);
+  };
 }
