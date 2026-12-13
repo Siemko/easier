@@ -10,7 +10,8 @@
 # Env: AWS_PROFILE (default private), AWS_REGION (default eu-west-1), ENV_ID (default hosted-dev),
 #      REPO (default Siemko/easier), ARTIFACT_BUCKET (where the template is uploaded, under templates/ops/; default
 #      easier-cfn-artifacts-378529104742-euw1), CREATE_OIDC_PROVIDER (default: true unless the account already has the GitHub
-#      provider from elsewhere).
+#      provider from elsewhere), CP_ALB (auto, dedicated or shared: which ALB the control-plane alarms watch; auto
+#      takes the control plane's own while it exists).
 set -euo pipefail
 
 export AWS_PROFILE="${AWS_PROFILE:-private}"
@@ -43,6 +44,22 @@ tg_dimension() {
   aws elbv2 describe-target-groups --names "$1" --query 'TargetGroups[0].TargetGroupArn' --output text |
     sed 's#^.*:##'
 }
+# The control plane's API: on its own ALB, or on the IAP's (DedicatedAlb=disabled, docs/operations/load-balancer.md).
+# CP_ALB=shared points the alarms at the IAP's ALB while the control plane's still exists (the cutover).
+case "${CP_ALB:-auto}" in
+  auto)
+    if aws elbv2 describe-load-balancers --names "easier-${ENV_ID}-cp-alb" >/dev/null 2>&1; then cp_alb=dedicated
+    else cp_alb=shared; fi ;;
+  dedicated | shared) cp_alb="$CP_ALB" ;;
+  *) fail "CP_ALB must be auto, dedicated or shared" ;;
+esac
+if [ "$cp_alb" = dedicated ]; then
+  cp_lb="$(lb_dimension "easier-${ENV_ID}-cp-alb")"
+  cp_tg="$(tg_dimension "easier-${ENV_ID}-cp-tg")"
+else
+  cp_lb="$(lb_dimension "easier-${ENV_ID}-alb")"
+  cp_tg="$(tg_dimension "easier-${ENV_ID}-api-tg")"
+fi
 zone="easier-${ENV_ID}.internal."
 zone_id="$(aws route53 list-hosted-zones-by-name --dns-name "$zone" --max-items 1 \
   --query "HostedZones[?Name=='$zone' && Config.PrivateZone] | [0].Id" --output text)"
@@ -70,8 +87,8 @@ params=(
   "CloudMapHostedZoneId=${zone_id#/hostedzone/}"
   "IapLoadBalancerFullName=$(lb_dimension "easier-${ENV_ID}-alb")"
   "IapTargetGroupFullName=$(tg_dimension "easier-${ENV_ID}-iap-tg")"
-  "CpLoadBalancerFullName=$(lb_dimension "easier-${ENV_ID}-cp-alb")"
-  "CpTargetGroupFullName=$(tg_dimension "easier-${ENV_ID}-cp-tg")"
+  "CpLoadBalancerFullName=${cp_lb}"
+  "CpTargetGroupFullName=${cp_tg}"
 )
 # Unset keeps the stack's previous value (cloudformation deploy), so a re-run doesn't drop the subscription.
 if [ -n "${ALERT_EMAIL:-}" ]; then params+=("AlertEmail=${ALERT_EMAIL}"); fi

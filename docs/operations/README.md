@@ -18,7 +18,9 @@ profiles are that deployment's; adapt them for your own.
 | [Wake alarms](wake-alarms.md) | The failed-wake and slow-wake alarms and first steps when they fire. |
 | [Activation funnel](funnel.md) | Sign-up → deploy → share → viewer → day 7, `GET /v1/ops/funnel`, `scripts/ops/funnel.ts`, the weekly email, operators. |
 | [Quotas and plans](quotas.md) | Per-account limits (apps, previews, deploys, build minutes, storage, public and awake apps), release pruning, the refusal, `scripts/ops/quota.ts` for exceptions and plans, `scripts/ops/releases.ts`. |
-| [Costs](costs.md) | The monthly budget, cost allocation tags per app and account, and `scripts/ops/usage-estimate.ts`. |
+| [Costs](costs.md) | The baseline, the monthly budget, cost allocation tags per app and account, and `scripts/ops/usage-estimate.ts`. |
+| [One load balancer](load-balancer.md) | The API on the IAP's ALB (`SharedAlbListenerArn`, `DedicatedAlb`): design, the cutover with DNS, alarms, rollback. |
+| [Control-plane database](database.md) | Aurora Serverless v2 → RDS `db.t4g.micro` (`RdsDatabase`, `DatabaseEngine`, `AuroraDatabase`): the copy task, the maintenance window, rollback, removing Aurora. |
 | [Releasing the CLI and MCP server](releasing-cli-and-mcp.md) | npm trusted publishing of `easier-sh` and `easier-sh-mcp`, and the CLI's standalone binaries. |
 | [Going public](going-public.md) | Repository, environment, Actions, security and npm settings for the public repository. |
 | [PR previews](pr-previews.md) | Preview apps for pull requests of connected GitHub repositories. |

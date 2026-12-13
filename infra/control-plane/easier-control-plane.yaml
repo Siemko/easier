@@ -1,7 +1,7 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
-  Easier Control Plane + Aurora PostgreSQL 16 Serverless v2 (0-ACU auto-pause)
-  on ARM64 ECS Fargate behind an ALB.
+  Easier Control Plane + PostgreSQL 16 (Aurora Serverless v2 and/or an RDS instance)
+  on ARM64 ECS Fargate behind its own ALB and/or a rule on a shared ALB's listener.
 
 Parameters:
   EnvId:
@@ -30,10 +30,74 @@ Parameters:
     Type: String
     NoEcho: true
     MinLength: 16
+    Description: Master password of the Aurora cluster and the RDS instance (both use easier_admin).
+  AuroraDatabase:
+    Type: String
+    Default: enabled
+    AllowedValues: ["enabled", "disabled"]
+    Description: >-
+      The Aurora Serverless v2 cluster easier-<EnvId>-cp-pg. "disabled" deletes it, keeping a final snapshot
+      (an admin's change with ProtectStatefulResources=false; docs/operations/database.md).
+  RdsDatabase:
+    Type: String
+    Default: disabled
+    AllowedValues: ["enabled", "disabled"]
+    Description: >-
+      The RDS PostgreSQL instance easier-<EnvId>-cp-db (DbInstanceClass, single-AZ, gp3). Creating it moves no data
+      and no traffic (docs/operations/database.md).
+  DatabaseEngine:
+    Type: String
+    Default: aurora
+    AllowedValues: ["aurora", "rds"]
+    Description: >-
+      The database DATABASE_URL points at. Switching copies nothing: follow docs/operations/database.md.
+  DbInstanceClass:
+    Type: String
+    Default: db.t4g.micro
+    AllowedPattern: '^db\.[a-z0-9]+\.[a-z0-9]+$'
+    Description: With RdsDatabase=enabled, the instance class (a change restarts the instance).
   CertificateArn:
     Type: String
     Default: ""
     Description: Optional ACM Certificate ARN for HTTPS (443) listener on the Control Plane ALB.
+  ApiHostname:
+    Type: String
+    Default: api.easier.sh
+    AllowedPattern: "^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$"
+    ConstraintDescription: must be a lowercase DNS name, without a scheme
+    Description: >-
+      The API's public host name: PUBLIC_CP_ORIGIN is https://<it>, and the shared ALB's listener rule matches it.
+  DedicatedAlb:
+    Type: String
+    Default: enabled
+    AllowedValues: ["enabled", "disabled"]
+    Description: >-
+      "enabled" gives the control plane its own ALB (easier-<EnvId>-cp-alb). "disabled" deletes it, leaving only the
+      shared ALB's rule (requires SharedAlbListenerArn; docs/operations/load-balancer.md).
+  SharedAlbListenerArn:
+    Type: String
+    Default: ""
+    AllowedPattern: '^$|^arn:aws:elasticloadbalancing:[a-z0-9-]+:[0-9]{12}:listener/app/[A-Za-z0-9-]+/[0-9a-f]+/[0-9a-f]+$'
+    ConstraintDescription: must be empty or an ALB listener ARN
+    Description: >-
+      Optional HTTPS listener of another ALB in VpcId whose certificates cover ApiHostname (hosted: the data plane's
+      output IapHttpsListenerArn). The stack adds a target group and a host-header rule for ApiHostname to it; the
+      listener's other rules and default action are untouched. Its ALB's idle timeout should be >= 130 s. Empty:
+      none. Never a customer's data-plane ALB (BYOC): the control plane must not depend on it.
+  SharedAlbSecurityGroupId:
+    Type: String
+    Default: ""
+    AllowedPattern: '^$|^sg-([0-9a-f]{8}|[0-9a-f]{17})$'
+    ConstraintDescription: must be empty or a security group ID
+    Description: >-
+      With SharedAlbListenerArn, that ALB's security group (the data plane's output IapAlbSecurityGroupId): it may
+      reach the control-plane tasks on port 4000.
+  SharedAlbRulePriority:
+    Type: Number
+    Default: 100
+    MinValue: 1
+    MaxValue: 50000
+    Description: Priority of the ApiHostname rule on the shared listener; must be unused on that listener.
   AppDomain:
     Type: String
     Default: apps.easier.sh
@@ -204,6 +268,26 @@ Rules:
       # The parameter's pattern only admits versions >= 0.2.0.
       - Assert: !Not [!Equals [!Ref RuntimeShimVersion, ""]]
         AssertDescription: ContainerRuntime=ecs requires RuntimeShimVersion (0.2.0 or later)
+  AuroraEngineNeedsAurora:
+    RuleCondition: !Equals [!Ref DatabaseEngine, "aurora"]
+    Assertions:
+      - Assert: !Equals [!Ref AuroraDatabase, "enabled"]
+        AssertDescription: DatabaseEngine=aurora requires AuroraDatabase=enabled
+  RdsEngineNeedsRds:
+    RuleCondition: !Equals [!Ref DatabaseEngine, "rds"]
+    Assertions:
+      - Assert: !Equals [!Ref RdsDatabase, "enabled"]
+        AssertDescription: DatabaseEngine=rds requires RdsDatabase=enabled
+  SharedAlbNeedsSecurityGroup:
+    RuleCondition: !Not [!Equals [!Ref SharedAlbListenerArn, ""]]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref SharedAlbSecurityGroupId, ""]]
+        AssertDescription: SharedAlbListenerArn requires SharedAlbSecurityGroupId
+  ApiNeedsALoadBalancer:
+    RuleCondition: !Equals [!Ref DedicatedAlb, "disabled"]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref SharedAlbListenerArn, ""]]
+        AssertDescription: DedicatedAlb=disabled requires SharedAlbListenerArn (the API would have no load balancer)
 
 Conditions:
   HasHttpsCert: !Not [!Equals [!Ref CertificateArn, ""]]
@@ -217,6 +301,13 @@ Conditions:
   HasTaskSecrets: !Or [!Condition HasSmokeToken, !Condition EnableLambdaRuntime]
   HasLegacyDataPlaneToken: !Not [!Equals [!Ref DataPlaneToken, ""]]
   HasOperatorEmails: !Not [!Equals [!Ref OperatorEmails, ""]]
+  CreateDedicatedAlb: !Equals [!Ref DedicatedAlb, "enabled"]
+  DedicatedAlbHttps: !And [!Condition CreateDedicatedAlb, !Condition HasHttpsCert]
+  UseSharedAlb: !Not [!Equals [!Ref SharedAlbListenerArn, ""]]
+  HasAurora: !Equals [!Ref AuroraDatabase, "enabled"]
+  HasRds: !Equals [!Ref RdsDatabase, "enabled"]
+  HasBothDatabases: !And [!Condition HasAurora, !Condition HasRds]
+  UseRds: !Equals [!Ref DatabaseEngine, "rds"]
 
 Resources:
   CpLogGroup:
@@ -227,6 +318,7 @@ Resources:
 
   CpAlbSecurityGroup:
     Type: AWS::EC2::SecurityGroup
+    Condition: CreateDedicatedAlb
     Properties:
       GroupDescription: !Sub "Easier Control Plane ALB SG (${EnvId})"
       VpcId: !Ref VpcId
@@ -246,10 +338,20 @@ Resources:
       GroupDescription: !Sub "Easier Control Plane Fargate Task SG (${EnvId})"
       VpcId: !Ref VpcId
       SecurityGroupIngress:
-        - IpProtocol: tcp
-          FromPort: 4000
-          ToPort: 4000
-          SourceSecurityGroupId: !Ref CpAlbSecurityGroup
+        - !If
+          - CreateDedicatedAlb
+          - IpProtocol: tcp
+            FromPort: 4000
+            ToPort: 4000
+            SourceSecurityGroupId: !Ref CpAlbSecurityGroup
+          - !Ref AWS::NoValue
+        - !If
+          - UseSharedAlb
+          - IpProtocol: tcp
+            FromPort: 4000
+            ToPort: 4000
+            SourceSecurityGroupId: !Ref SharedAlbSecurityGroupId
+          - !Ref AWS::NoValue
       SecurityGroupEgress:
         - IpProtocol: "-1"
           CidrIp: 0.0.0.0/0
@@ -274,8 +376,12 @@ Resources:
   # Aurora PostgreSQL 16 Serverless v2 with MinCapacity = 0 ACU. It only auto-pauses while no control-plane task
   # is running: running tasks keep pooled connections open and poll the IAP sync outbox (iap_events), so a live
   # deployment sits at the 0.5 ACU floor. That is the price of delivering sync events across tasks.
+  # Being replaced by ControlPlaneRdsInstance (docs/operations/database.md); AuroraDatabase=disabled deletes it.
   ControlPlaneDbCluster:
     Type: AWS::RDS::DBCluster
+    Condition: HasAurora
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
     Properties:
       DBClusterIdentifier: !Sub "easier-${EnvId}-cp-pg"
       Engine: aurora-postgresql
@@ -294,14 +400,130 @@ Resources:
 
   ControlPlaneDbInstance:
     Type: AWS::RDS::DBInstance
+    Condition: HasAurora
     Properties:
       DBInstanceIdentifier: !Sub "easier-${EnvId}-cp-pg-1"
       DBClusterIdentifier: !Ref ControlPlaneDbCluster
       Engine: aurora-postgresql
       DBInstanceClass: db.serverless
 
+  # RDS PostgreSQL, single-AZ, the same subnets and security group as Aurora, encrypted with the account's RDS key
+  # (aws/rds, as Aurora). The default parameter group (default.postgres16) sizes itself from the instance's memory:
+  # on db.t4g.micro (1 GiB) max_connections = DBInstanceClassMemory/9531392, about 80-100, against one task's pool of
+  # 10 plus one-off tasks; shared_buffers is 25% of memory. Storage grows by itself up to MaxAllocatedStorage.
+  ControlPlaneRdsInstance:
+    Type: AWS::RDS::DBInstance
+    Condition: HasRds
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      DBInstanceIdentifier: !Sub "easier-${EnvId}-cp-db"
+      Engine: postgres
+      EngineVersion: "16.15"
+      AutoMinorVersionUpgrade: true
+      DBInstanceClass: !Ref DbInstanceClass
+      DBName: easier
+      MasterUsername: easier_admin
+      MasterUserPassword: !Ref DbMasterPassword
+      DBSubnetGroupName: !Ref DbSubnetGroup
+      VPCSecurityGroups:
+        - !Ref DbSecurityGroup
+      PubliclyAccessible: false
+      MultiAZ: false
+      StorageType: gp3
+      AllocatedStorage: "20"
+      MaxAllocatedStorage: 50
+      StorageEncrypted: true
+      BackupRetentionPeriod: 7
+      CopyTagsToSnapshot: true
+      DeletionProtection: true
+      EnablePerformanceInsights: false
+      MonitoringInterval: 0
+
+  # One-off copy of the Aurora database into the RDS instance while both exist (docs/operations/database.md), run by
+  # an admin with `aws ecs run-task` in the control plane's subnets and security group. The stock postgres image has
+  # pg_dump, pg_restore and psql (the control-plane image has none). MODE (a container override):
+  #   copy   refuses while anything else is connected to the source (unless ALLOW_LIVE_SOURCE=1, for a rehearsal) or
+  #          the target has tables; dumps (one consistent snapshot), restores in one transaction, ANALYZEs, verifies;
+  #   verify row counts of every table and every sequence's value, on both sides; exits 1 on a difference;
+  #   reset  empties the target (only with RESET_CONFIRM set to the target's host name).
+  DbCopyTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Condition: HasBothDatabases
+    Properties:
+      Family: !Sub "easier-${EnvId}-cp-dbcopy"
+      NetworkMode: awsvpc
+      RequiresCompatibilities:
+        - FARGATE
+      Cpu: "512"
+      Memory: "1024"
+      RuntimePlatform:
+        CpuArchitecture: ARM64
+        OperatingSystemFamily: LINUX
+      ExecutionRoleArn: !GetAtt CpExecutionRole.Arn
+      ContainerDefinitions:
+        - Name: dbcopy
+          Image: public.ecr.aws/docker/library/postgres:16
+          Essential: true
+          Environment:
+            - Name: MODE
+              Value: copy
+            - Name: SOURCE_HOST
+              Value: !GetAtt ControlPlaneDbCluster.Endpoint.Address
+            - Name: TARGET_HOST
+              Value: !GetAtt ControlPlaneRdsInstance.Endpoint.Address
+            - Name: PGPASSWORD
+              Value: !Ref DbMasterPassword
+          EntryPoint: ["sh", "-c"]
+          Command:
+            - |
+              set -eu
+              src="host=$SOURCE_HOST port=5432 dbname=easier user=easier_admin sslmode=require connect_timeout=60"
+              dst="host=$TARGET_HOST port=5432 dbname=easier user=easier_admin sslmode=require connect_timeout=60"
+              q() { psql "$1" -XAtq -v ON_ERROR_STOP=1 -c "$2"; }
+              snapshot() {
+                q "$1" "SELECT 'table ' || format('%I.%I', table_schema, table_name) || ' ' || (xpath('/row/c/text()', query_to_xml(format('SELECT count(*) AS c FROM %I.%I', table_schema, table_name), false, true, '')))[1]::text FROM information_schema.tables WHERE table_type = 'BASE TABLE' AND table_schema NOT IN ('pg_catalog', 'information_schema') ORDER BY 1"
+                q "$1" "SELECT 'sequence ' || format('%I.%I', schemaname, sequencename) || ' ' || coalesce(last_value::text, 'unset') FROM pg_sequences ORDER BY 1"
+              }
+              verify() {
+                snapshot "$src" > /tmp/source.txt
+                snapshot "$dst" > /tmp/target.txt
+                cat /tmp/source.txt
+                if diff /tmp/source.txt /tmp/target.txt; then
+                  echo "dbcopy: verify OK, $(grep -c '^table ' /tmp/source.txt) tables match"
+                else
+                  echo "dbcopy: verify FAILED (< source, > target)"; exit 1
+                fi
+              }
+              echo "dbcopy: MODE=$MODE source=$SOURCE_HOST target=$TARGET_HOST"
+              case "$MODE" in
+                copy)
+                  others=$(q "$src" "SELECT count(*) FROM pg_stat_activity WHERE datname = 'easier' AND pid <> pg_backend_pid() AND usename <> 'rdsadmin'")
+                  [ "$others" = 0 ] || [ "${ALLOW_LIVE_SOURCE:-}" = 1 ] || { echo "dbcopy: $others other connection(s) to the source: scale the control plane to 0 first"; exit 1; }
+                  tables=$(q "$dst" "SELECT count(*) FROM information_schema.tables WHERE table_schema NOT IN ('pg_catalog', 'information_schema')")
+                  [ "$tables" = 0 ] || { echo "dbcopy: the target already has $tables table(s); MODE=reset empties it"; exit 1; }
+                  q "$src" "SELECT 'dbcopy: source size ' || pg_size_pretty(pg_database_size('easier'))"
+                  pg_dump --format=custom --no-owner --no-privileges --file=/tmp/easier.dump "$src"
+                  pg_restore --no-owner --no-privileges --exit-on-error --single-transaction --dbname="$dst" /tmp/easier.dump
+                  q "$dst" "ANALYZE"
+                  verify ;;
+                verify) verify ;;
+                reset)
+                  [ "${RESET_CONFIRM:-}" = "$TARGET_HOST" ] || { echo "dbcopy: reset empties the target; set RESET_CONFIRM=$TARGET_HOST"; exit 1; }
+                  q "$dst" "DROP SCHEMA public CASCADE; CREATE SCHEMA public"
+                  echo "dbcopy: target emptied" ;;
+                *) echo "dbcopy: unknown MODE $MODE"; exit 1 ;;
+              esac
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref CpLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: dbcopy
+
   CpAlb:
     Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Condition: CreateDedicatedAlb
     Properties:
       Name: !Sub "easier-${EnvId}-cp-alb"
       Scheme: internet-facing
@@ -316,6 +538,7 @@ Resources:
 
   CpTargetGroup:
     Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Condition: CreateDedicatedAlb
     Properties:
       Name: !Sub "easier-${EnvId}-cp-tg"
       VpcId: !Ref VpcId
@@ -332,6 +555,7 @@ Resources:
 
   CpHttpListener:
     Type: AWS::ElasticLoadBalancingV2::Listener
+    Condition: CreateDedicatedAlb
     Properties:
       LoadBalancerArn: !Ref CpAlb
       Port: 80
@@ -349,7 +573,7 @@ Resources:
 
   CpHttpsListener:
     Type: AWS::ElasticLoadBalancingV2::Listener
-    Condition: HasHttpsCert
+    Condition: DedicatedAlbHttps
     Properties:
       LoadBalancerArn: !Ref CpAlb
       Port: 443
@@ -359,6 +583,49 @@ Resources:
       DefaultActions:
         - Type: forward
           TargetGroupArn: !Ref CpTargetGroup
+
+  # The API on a shared ALB (hosted: the IAP's; docs/operations/load-balancer.md). A target group belongs to one ALB,
+  # so this is a second one, with the same health check; while DedicatedAlb is also enabled the tasks are in both.
+  CpApiTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Condition: UseSharedAlb
+    Properties:
+      Name: !Sub "easier-${EnvId}-api-tg"
+      VpcId: !Ref VpcId
+      Protocol: HTTP
+      Port: 4000
+      TargetType: ip
+      HealthCheckPath: /healthz
+      HealthCheckIntervalSeconds: 15
+      HealthyThresholdCount: 2
+      TargetGroupAttributes:
+        - Key: deregistration_delay.timeout_seconds
+          Value: "30"
+
+  CpApiListenerRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Condition: UseSharedAlb
+    Properties:
+      ListenerArn: !Ref SharedAlbListenerArn
+      Priority: !Ref SharedAlbRulePriority
+      Conditions:
+        - Field: host-header
+          HostHeaderConfig:
+            Values:
+              - !Ref ApiHostname
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref CpApiTargetGroup
+
+  # ECS refuses a target group that no listener or rule uses yet, and the service needs its database. DependsOn can't
+  # name a resource whose condition is false, so the service depends on this handle, whose metadata references
+  # whichever exist.
+  CpServiceDependencies:
+    Type: AWS::CloudFormation::WaitConditionHandle
+    Metadata:
+      DedicatedListener: !If [CreateDedicatedAlb, !Ref CpHttpListener, ""]
+      SharedListenerRule: !If [UseSharedAlb, !Ref CpApiListenerRule, ""]
+      Database: !If [UseRds, !Ref ControlPlaneRdsInstance, !Ref ControlPlaneDbInstance]
 
   CpExecutionRole:
     Type: AWS::IAM::Role
@@ -465,7 +732,7 @@ Resources:
             - Name: NODE_ENV
               Value: "production"
             - Name: PUBLIC_CP_ORIGIN
-              Value: "https://api.easier.sh"
+              Value: !Sub "https://${ApiHostname}"
             - Name: EASIER_DEV_AUTH
               Value: "false"
             - Name: EASIER_DEV_MODE
@@ -486,7 +753,10 @@ Resources:
             - Name: AWS_REGION
               Value: !Ref AWS::Region
             - Name: DATABASE_URL
-              Value: !Sub "postgresql://easier_admin:${DbMasterPassword}@${ControlPlaneDbCluster.Endpoint.Address}:5432/easier?sslmode=require"
+              Value: !If
+                - UseRds
+                - !Sub "postgresql://easier_admin:${DbMasterPassword}@${ControlPlaneRdsInstance.Endpoint.Address}:5432/easier?sslmode=require"
+                - !Sub "postgresql://easier_admin:${DbMasterPassword}@${ControlPlaneDbCluster.Endpoint.Address}:5432/easier?sslmode=require"
             - Name: EASIER_DEV_DIR
               Value: "/tmp/easier-dev"
             - Name: EASIER_S3_BUCKET
@@ -624,9 +894,7 @@ Resources:
 
   CpService:
     Type: AWS::ECS::Service
-    DependsOn:
-      - CpHttpListener
-      - ControlPlaneDbInstance
+    DependsOn: CpServiceDependencies
     Properties:
       ServiceName: !Sub "easier-${EnvId}-cp"
       Cluster: !Ref EcsClusterName
@@ -644,12 +912,36 @@ Resources:
           SecurityGroups:
             - !Ref CpTaskSecurityGroup
       LoadBalancers:
-        - ContainerName: control-plane
-          ContainerPort: 4000
-          TargetGroupArn: !Ref CpTargetGroup
+        - !If
+          - CreateDedicatedAlb
+          - ContainerName: control-plane
+            ContainerPort: 4000
+            TargetGroupArn: !Ref CpTargetGroup
+          - !Ref AWS::NoValue
+        - !If
+          - UseSharedAlb
+          - ContainerName: control-plane
+            ContainerPort: 4000
+            TargetGroupArn: !Ref CpApiTargetGroup
+          - !Ref AWS::NoValue
 
 Outputs:
   ControlPlaneAlbDnsName:
+    Condition: CreateDedicatedAlb
     Value: !GetAtt CpAlb.DNSName
+  ApiTargetGroupFullName:
+    Condition: UseSharedAlb
+    Description: CloudWatch dimension of the API's target group on the shared ALB (scripts/deploy/ops-stack.sh).
+    Value: !GetAtt CpApiTargetGroup.TargetGroupFullName
+  CpTaskSecurityGroupId:
+    Description: The control-plane tasks' security group, for one-off tasks (ops helper, dbcopy).
+    Value: !Ref CpTaskSecurityGroup
   AuroraEndpoint:
+    Condition: HasAurora
     Value: !GetAtt ControlPlaneDbCluster.Endpoint.Address
+  RdsEndpoint:
+    Condition: HasRds
+    Value: !GetAtt ControlPlaneRdsInstance.Endpoint.Address
+  DbCopyTaskDefinitionArn:
+    Condition: HasBothDatabases
+    Value: !Ref DbCopyTaskDefinition

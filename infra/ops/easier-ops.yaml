@@ -50,7 +50,7 @@ Parameters:
     Default: "true"
     AllowedValues: ["true", "false"]
     Description: >-
-      "true" denies both CloudFormation service roles deleting the Aurora cluster and instance, the data bucket (and
+      "true" denies both CloudFormation service roles deleting the database (Aurora, RDS), the data bucket (and
       changing its lifecycle or policy), EFS, the KMS key, ECR repositories, secrets, the Cloud Map namespace and the
       VPC. Set "false" for a deliberate change.
   IapLoadBalancerFullName:
@@ -61,10 +61,14 @@ Parameters:
     Description: CloudWatch dimension of the IAP target group, targetgroup/easier-<EnvId>-iap-tg/<id>.
   CpLoadBalancerFullName:
     Type: String
-    Description: CloudWatch dimension of the control-plane ALB, app/easier-<EnvId>-cp-alb/<id>.
+    Description: >-
+      CloudWatch dimension of the ALB serving the control plane's API: its own, app/easier-<EnvId>-cp-alb/<id>, or the
+      IAP's when the API shares it (equal to IapLoadBalancerFullName; docs/operations/load-balancer.md).
   CpTargetGroupFullName:
     Type: String
-    Description: CloudWatch dimension of the control-plane target group, targetgroup/easier-<EnvId>-cp-tg/<id>.
+    Description: >-
+      CloudWatch dimension of the control-plane target group on that ALB, targetgroup/easier-<EnvId>-cp-tg/<id> or,
+      on the IAP's ALB, targetgroup/easier-<EnvId>-api-tg/<id>.
   CloudMapHostedZoneId:
     Type: String
     AllowedPattern: "^Z[A-Z0-9]+$"
@@ -117,6 +121,7 @@ Conditions:
   CreateOidcProvider: !Equals [!Ref CreateGitHubOidcProvider, "true"]
   ProtectStateful: !Equals [!Ref ProtectStatefulResources, "true"]
   HasBudget: !Not [!Equals [!Ref MonthlyBudgetUsd, "0"]]
+  CpSharesIapAlb: !Equals [!Ref CpLoadBalancerFullName, !Ref IapLoadBalancerFullName]
 
 Resources:
   # ---------------------------------------------------------------- alerts
@@ -310,7 +315,8 @@ Resources:
               "<status>"
               "Events: https://${AWS::Region}.console.aws.amazon.com/cloudformation/home?region=${AWS::Region}#/stacks"
 
-  # The IAP answering 502/503/504 itself: no healthy IAP task, or tasks timing out.
+  # The IAP answering 502/503/504 itself: no healthy IAP task, or tasks timing out. With the control plane's API on
+  # this ALB (CpSharesIapAlb), its ALB-generated 5xx count here too.
   IapElb5xxAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
@@ -371,28 +377,36 @@ Resources:
       AlarmActions: [!Ref AlertsTopic]
       OKActions: [!Ref AlertsTopic]
 
-  # Every control-plane 5xx is ours (it serves only the API), so ALB- and target-generated errors share one alarm.
+  # Every control-plane 5xx is ours (it serves only the API), so ALB- and target-generated errors share one alarm. On
+  # the IAP's ALB (CpSharesIapAlb) ALB-generated 5xx exist only per load balancer, so they stay with iap-alb-5xx and
+  # this alarm counts the API target group's own 5xx; cp-no-healthy-targets still covers a control plane that is down.
   Cp5xxAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: !Sub "easier-${EnvId}-cp-5xx"
-      AlarmDescription: !Sub "[easier] Control plane returned >= ${Cp5xxThreshold} 5xx (ALB + target) in 5 minutes"
+      AlarmDescription: !If
+        - CpSharesIapAlb
+        - !Sub "[easier] Control plane returned >= ${Cp5xxThreshold} 5xx (target) in 5 minutes"
+        - !Sub "[easier] Control plane returned >= ${Cp5xxThreshold} 5xx (ALB + target) in 5 minutes"
       Metrics:
         - Id: total
-          Expression: "FILL(elb, 0) + FILL(target, 0)"
+          Expression: !If [CpSharesIapAlb, "FILL(target, 0)", "FILL(elb, 0) + FILL(target, 0)"]
           Label: Control-plane 5xx
           ReturnData: true
-        - Id: elb
-          ReturnData: false
-          MetricStat:
-            Metric:
-              Namespace: AWS/ApplicationELB
-              MetricName: HTTPCode_ELB_5XX_Count
-              Dimensions:
-                - Name: LoadBalancer
-                  Value: !Ref CpLoadBalancerFullName
-            Period: 300
-            Stat: Sum
+        - !If
+          - CpSharesIapAlb
+          - !Ref AWS::NoValue
+          - Id: elb
+            ReturnData: false
+            MetricStat:
+              Metric:
+                Namespace: AWS/ApplicationELB
+                MetricName: HTTPCode_ELB_5XX_Count
+                Dimensions:
+                  - Name: LoadBalancer
+                    Value: !Ref CpLoadBalancerFullName
+              Period: 300
+              Stat: Sum
         - Id: target
           ReturnData: false
           MetricStat:
@@ -402,6 +416,8 @@ Resources:
               Dimensions:
                 - Name: LoadBalancer
                   Value: !Ref CpLoadBalancerFullName
+                - Name: TargetGroup
+                  Value: !Ref CpTargetGroupFullName
             Period: 300
             Stat: Sum
       EvaluationPeriods: 1
@@ -630,6 +646,7 @@ Resources:
                   - !Sub "arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:service/easier-${EnvId}/easier-${EnvId}-cp"
                   - !Sub "arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:service/easier-${EnvId}/easier-${EnvId}-iap"
                   - !Sub "arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/easier-${EnvId}-cp:*"
+                  - !Sub "arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/easier-${EnvId}-cp-dbcopy:*"
                   - !Sub "arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/easier-${EnvId}-iap:*"
               - Sid: EcsTaskDefinitionRegistration
                 Effect: Allow
@@ -651,6 +668,8 @@ Resources:
                 Resource:
                   - !Sub "arn:aws:rds:${AWS::Region}:${AWS::AccountId}:cluster:easier-${EnvId}-cp-pg"
                   - !Sub "arn:aws:rds:${AWS::Region}:${AWS::AccountId}:db:easier-${EnvId}-cp-pg-1"
+                  # The RDS instance replacing Aurora (docs/operations/database.md).
+                  - !Sub "arn:aws:rds:${AWS::Region}:${AWS::AccountId}:db:easier-${EnvId}-cp-db"
                   # CloudFormation names the subnet group after the stack.
                   - !Sub "arn:aws:rds:${AWS::Region}:${AWS::AccountId}:subgrp:easier-${EnvId}-cp-*"
                   - !Sub "arn:aws:rds:${AWS::Region}:${AWS::AccountId}:cluster-pg:default.*"

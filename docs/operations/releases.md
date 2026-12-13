@@ -10,7 +10,16 @@ build and deploy takes about 20 minutes), not the rollback switch. For such a re
 
 1. Push the commit to main and wait for CI. Vercel deploys the dashboard on push: check that dashboard sign-in still
    works against the old control plane before going on (the new dashboard is written to work with it).
-2. Snapshot the database (Aurora cluster `easier-hosted-dev-cp-pg`) and wait for it:
+2. Snapshot the database and wait for it. On RDS (`DatabaseEngine=rds`, the instance `easier-hosted-dev-cp-db`;
+   see [Control-plane database](database.md)):
+
+   ```bash
+   SNAP="easier-hosted-dev-cp-db-pre-$(date -u +%Y%m%d%H%M)"
+   aws rds create-db-snapshot --profile private --region eu-west-1 --db-instance-identifier easier-hosted-dev-cp-db --db-snapshot-identifier "$SNAP"
+   aws rds wait db-snapshot-available --profile private --region eu-west-1 --db-snapshot-identifier "$SNAP"
+   ```
+
+   On Aurora (the cluster `easier-hosted-dev-cp-pg`):
 
    ```bash
    SNAP="easier-hosted-dev-cp-pg-pre-$(date -u +%Y%m%d%H%M)"

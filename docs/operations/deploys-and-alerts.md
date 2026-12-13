@@ -98,15 +98,16 @@ apply to admins too.
 | CloudFormation (both stacks) | a rollback completed or failed, a deletion started |
 | `easier-hosted-dev-iap-alb-5xx` | ≥ 5 ALB-generated 5xx in 5 minutes: the IAP is down or timing out |
 | `easier-hosted-dev-iap-target-5xx` | ≥ 30% of IAP responses 5xx in 5 minutes, with ≥ 100 requests (includes server apps' own 5xx) |
-| `easier-hosted-dev-cp-5xx` | ≥ 5 control-plane 5xx (ALB + target) in 5 minutes |
+| `easier-hosted-dev-cp-5xx` | ≥ 5 control-plane 5xx (ALB + target) in 5 minutes; with the API on the IAP's ALB, the API target group's only (the ALB's own count in `iap-alb-5xx`; [One load balancer](load-balancer.md)) |
 | `easier-hosted-dev-{iap,cp}-no-healthy-targets` | no healthy task for 3 minutes, even without traffic |
 | Smoke test (`smoke.yml`) | the first failing run and the first passing run after it, never while a Deploy runs |
 | Smoke test (`deploy.yml`) | every failure right after a deploy |
 | Budget `easier-hosted-dev-monthly` | the account's spend this month passing 80% and 100% of `MonthlyBudgetUsd`, or its forecast passing 100% |
 
-Alarms also notify when they clear (the budget doesn't). Aurora has no alarm of its own: it auto-pauses, so its
-metrics go missing in normal operation, and a database problem shows up as control-plane 5xx and a failing smoke
-test. Thresholds are parameters of the ops stack.
+Alarms also notify when they clear (the budget doesn't). The database has no alarm of its own (Aurora auto-pauses,
+so its metrics go missing in normal operation; the RDS instance's metrics to watch are in
+[Control-plane database](database.md)): a database problem shows up as control-plane 5xx and a failing smoke test.
+Thresholds are parameters of the ops stack.
 
 **Budget.** Usage by anyone with an account is billed to this AWS account, so the ops stack sets a monthly cost
 budget on it (`MonthlyBudget`, AWS Budgets): all services, tax included, the whole account (not just this

@@ -754,6 +754,11 @@ Resources:
         - !Ref PublicSubnetB
       SecurityGroups:
         - !Ref AlbSecurityGroup
+      LoadBalancerAttributes:
+        # As the control plane's own ALB: a hosted control plane may serve its API through this listener
+        # (SharedAlbListenerArn), where a manual cron run waits up to 120 s. The IAP sets no server idle timeout.
+        - Key: idle_timeout.timeout_seconds
+          Value: "130"
 
   IapTargetGroup:
     Type: AWS::ElasticLoadBalancingV2::TargetGroup
@@ -1465,6 +1470,13 @@ Outputs:
   IapAlbDnsName:
     Condition: DeployIapService
     Value: !GetAtt IapAlb.DNSName
+  IapAlbSecurityGroupId:
+    Condition: DeployIapService
+    Value: !Ref AlbSecurityGroup
+  IapHttpsListenerArn:
+    Condition: HasHttpsCert
+    Description: A hosted control plane in this account may add its API here (its SharedAlbListenerArn).
+    Value: !Ref IapHttpsListener
   AppCertificateArn:
     Condition: ManagedAppDomain
     Value: !Ref AppCertificate

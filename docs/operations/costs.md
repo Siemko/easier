@@ -11,6 +11,26 @@ Usage by anyone with an account is billed to Easier's AWS account. Three guardra
 
 Each account's usage is also capped by its plan's limits: see [Quotas and plans](quotas.md).
 
+## Baseline
+
+What the hosted environment costs before any user app (eu-west-1, before tax; VAT 23% on top), and what
+[#18](https://github.com/Siemko/easier/issues/18) changes. "Before" is a measured day of December 2026 (Cost Explorer);
+"after" is expected from list prices until a day is measured with both changes in place.
+
+| Item | Before, per month | After, per month | Change |
+| --- | --- | --- | --- |
+| Control-plane database | Aurora Serverless v2 at the 0.5 ACU floor ≈ $73–76 ($2.50 a day) | RDS `db.t4g.micro` single-AZ ≈ $13, gp3 20 GB ≈ $2.50 (backups up to the database's size are free) | [Control-plane database](database.md) |
+| Load balancers | two ALBs ≈ $37 | one ALB ≈ $18 (the API is a rule on the IAP's) | [One load balancer](load-balancer.md) |
+| Public IPv4 | ≈ $23, of which the control plane's ALB ≈ $7 (two addresses) | ≈ $16 | follows the ALB |
+| ECS (Fargate: control plane, IAP) | ≈ $24 | ≈ $24 | |
+| S3 | ≈ $10 | ≈ $10 | |
+| KMS, Secrets Manager | ≈ $3 | ≈ $3 | |
+| **Total** | **≈ $173 (≈ $5.70 a day)** | **≈ $90 (≈ $3 a day; ≈ $110 with VAT)** | −$18 ALB, −$7 addresses, −$57.50 database: ≈ −$83 |
+
+While the migrations run, both databases (step 1 to step 6 of the database runbook, about a week: +$15.50 prorated)
+and, briefly, both ALBs exist. Cutting the control plane's polling (LISTEN/NOTIFY) doesn't change an instance's
+price; it would have mattered only for Aurora, which never paused.
+
 ## Cost allocation tags
 
 | Tag | Value |
@@ -75,7 +95,8 @@ What the tags can and can't split:
 - CloudWatch Logs ingestion and storage: yes, by log group.
 - EFS: no. EFS bills per file system, so the access point tags don't split storage; per-app storage would need the
   bytes under `/app-data/<app_id>` (not measured yet).
-- Shared costs (load balancers, Aurora, the IAP and control-plane tasks, NAT/VPC, Route 53) have no app.
+- Shared costs (the load balancer, the control-plane database, the IAP and control-plane tasks, NAT/VPC, Route 53)
+  have no app.
 
 ### Permissions (admin deploy)
 
