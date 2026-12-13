@@ -121,8 +121,9 @@ the age counted up to 24 h. `first_at_ms` is bounded by the receipt time:
 
 The log line, in `/easier/hosted-dev/control-plane`, starts with `[funnel] clamped an IAP's first visit time`
 (followed by the environment, the app, and the reported, received and recorded times). It's logged once per
-environment per control-plane task, so several tasks, or a restart, log it again. A clamp costs little: the visit
-lands at the bound, minutes off its real time, which rarely changes a weekly count. If you see it, check the clock of
+environment per control-plane task, so several tasks, or a restart, log it again. The visit lands at the bound:
+usually minutes off its real time, which rarely changes a weekly count, but after a long outage (visits carried over
+for hours) it can be hours off and land in the next week. If you see it, check the clock of
 the environment's IAP tasks; a line that repeats every few minutes (across tasks and restarts) needs a look.
 
 ## Operators
