@@ -464,7 +464,12 @@ export class AbuseStore {
       const now = this.clock();
       // The clearance covers the findings flagged now (`isClearedFor`), not whatever is flagged later. Another flagged
       // release that may still go live keeps the app flagged, now showing its findings (what still blocks it).
-      const current = (await this.findAppByKey(app.id, tx)) ?? app;
+      // The app's row too (Postgres; SQLite serializes writers): a release going live (which locks it) either committed
+      // before this read — its findings are the current ones — or waits for this clear.
+      const current =
+        this.db.kind === "postgres"
+          ? mapAppRow((await tx.get<Record<string, unknown>>("SELECT * FROM apps WHERE id = ? FOR UPDATE", app.id))!)
+          : ((await this.findAppByKey(app.id, tx)) ?? app);
       const cleared = current.content_flag_fingerprint || current.content_flag_summary || "";
       const pending = await pendingFlaggedRelease(tx, app.id, cleared);
       await tx.run(

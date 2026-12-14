@@ -392,7 +392,7 @@ export class Releases {
       releaseId,
     );
     const app = await this.apps.getById(appId, tx);
-    if (!app || (app.content_cleared_fingerprint ?? "") === flag.fingerprint) return;
+    if (!app || (flag.fingerprint !== "" && (app.content_cleared_fingerprint ?? "") === flag.fingerprint)) return;
     if (isPublicLikeVisibility(app.visibility, app.org_domain)) {
       throw contentFlaggedError({ summary, context: "deploy" });
     }

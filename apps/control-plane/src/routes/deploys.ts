@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { publishAppChangeInTx } from "../app-events.ts";
 import { buildProjectIfNeeded, cloneRepo } from "../deploy.ts";
 import { DomainError } from "../errors.ts";
-import { contentFlaggedError } from "../guardrails.ts";
+import { contentFlaggedError, isPublicLikeVisibility } from "../guardrails.ts";
+import { isClearedFor } from "../store/abuse.ts";
 import { collectDirFiles, decodeDeployFiles } from "../files.ts";
 import { readBody, readJson } from "../http/body.ts";
 import type { AppContext, AppRouter } from "../http/context.ts";
@@ -107,6 +108,8 @@ export function registerDeployRoutes(router: AppRouter, ctx: AppContext): void {
     const runtime = ctx.lambdaRuntime;
     const containers = ctx.containerRuntime;
     const lambdaHooks = runtime?.rollbackHooks(app);
+    // The target's scan findings when flagged and not cleared: checked again when it goes live (below).
+    let flagged: { readonly summary: string; readonly fingerprint: string } | null = null;
     const rolled = await store.releases.rollback(app, session.user, session.actorType, releaseId, {
       beforeActivate: async (target) => {
         if (target.runtime_tier === "container" && !containers) {
@@ -127,6 +130,18 @@ export function registerDeployRoutes(router: AppRouter, ctx: AppContext): void {
             const reportId = await ctx.reportContentFlag(flag.app, finding.summary);
             throw contentFlaggedError({ summary: finding.summary, context: "deploy", reportId });
           }
+          if (!flag.cleared) {
+            // A container release goes live minutes later, from its task (no check then): not rolled back to.
+            if (target.runtime_tier === "container") {
+              throw new DomainError(
+                "content_flagged",
+                422,
+                `This release was flagged by our automated safety scan (${finding.summary}) and can't be rolled back to. Deploy a clean release, or contact the Easier team if this is a false positive.`,
+                { summary: finding.summary },
+              );
+            }
+            flagged = finding;
+          }
         }
         if (target.runtime_tier === "container") return; // Checked when it is queued (deferActivation).
         await lambdaHooks?.beforeActivate(target);
@@ -139,11 +154,28 @@ export function registerDeployRoutes(router: AppRouter, ctx: AppContext): void {
       },
       // The IAP sync events commit with the activation (and the Lambda version switch), never after it.
       duringActivate: async (tx, target) => {
+        // The app may have changed since the check above (a clean release went live, lifting the flag, and it was
+        // widened): a flagged release never goes live on an app public-like by now. Its row is locked by now
+        // (`markActive`), which a widening locks too.
+        if (flagged) {
+          const now = await store.apps.getById(app.id, tx);
+          if (now && !isClearedFor(now, flagged.fingerprint) && isPublicLikeVisibility(now.visibility, now.org_domain)) {
+            throw contentFlaggedError({ summary: flagged.summary, context: "deploy" });
+          }
+        }
         await lambdaHooks?.duringActivate(tx, target);
         // Leaving the container tier (a static release): its task stops.
         await containers?.leaveTierInTx(tx, app.id, session.user);
         await publishAppChangeInTx(store, sse, tx, app.id, { acl: true });
       },
+    }).catch(async (err: unknown) => {
+      // Refused when it went live (above): reported like a refused deploy.
+      if (flagged && err instanceof DomainError && err.code === "content_flagged" && !err.details?.["report_id"]) {
+        const now = (await store.apps.getById(app.id)) ?? app;
+        const reportId = await ctx.reportContentFlag(now, flagged.summary);
+        throw contentFlaggedError({ summary: flagged.summary, context: "deploy", reportId });
+      }
+      throw err;
     });
     // Without a Lambda version for that release, the reconcile loop republishes it from its image.
     runtime?.kick();
