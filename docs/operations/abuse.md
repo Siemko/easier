@@ -95,7 +95,8 @@ a release:
   (`apps.content_flagged_at`). If anyone later tries to make the app public (or consumer-`org`), sharing is refused
   (`422 content_flagged`) and operators are alerted.
 - The flag follows the live release: a clean release going live (deploy, build or rollback) clears
-  `content_flagged_at`, and a flagged one sets it. Each release keeps its own findings
+  `content_flagged_at`, and a flagged one sets it. A clean release never clears it while another flagged release of
+  the app may still go live (its upload or build in flight), so the app can't be widened under it. Each release keeps its own findings
   (`releases.content_flag_summary`), so a rollback to a flagged release is checked like a deploy of it and refused on a
   public app.
 - **False positives**: inspect the app and clear its flag. The clearance (`apps.content_cleared_fingerprint`) covers

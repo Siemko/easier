@@ -471,6 +471,31 @@ describe("deploy-time phishing scan", () => {
     expect((await owner.call("POST", `/v1/apps/${app.id}/deploy`, { files: { "index.html": PHISHING_HTML } })).res.status).toBe(200);
   });
 
+  test("a release going live never lifts the flag while a newer flagged release may still go live (Council round 4)", async () => {
+    const owner = await loginAs(`scan-pending-${++n}@acme.com`);
+    await store.abuse.approvePublicSharing(owner.user.id, OPERATOR, "test");
+    const app = await createApp(owner, "scan-pending");
+    const enc = new TextEncoder();
+    // A flagged release created (its pre-upload check flagged the app), still uploading or building.
+    const record = (await store.apps.getById(app.id))!;
+    const finding = { summary: "a password form posting to api.telegram.org (index.html)", fingerprint: "kit" };
+    expect((await store.abuse.flagReleaseBeforePublish(app.id, finding, owner.user.email)).refused).toBe(false);
+    const pending = await store.releases.create(record, owner.user, { "index.html": enc.encode(PHISHING_HTML) }, { actorType: "human" });
+    await store.abuse.recordReleaseFlag(pending.id, finding);
+
+    // An older clean release goes live meanwhile: the flag stays, so the app can't be widened.
+    const clean = await store.releases.create(record, owner.user, { "index.html": enc.encode(CLEAN_HTML) }, { actorType: "human" });
+    await store.releases.activate(record, clean, owner.user, "human", "deployed");
+    expect((await store.apps.getById(app.id))?.content_flagged_at).toBeGreaterThan(0);
+    const widen = await owner.call("PUT", `/v1/apps/${app.id}/shares`, { visibility: "public" });
+    expect(widen.res.status).toBe(422);
+
+    // Once the flagged one is gone (refused, failed or discarded), a clean release lifts the flag.
+    await store.releases.discard(pending);
+    await store.releases.activate((await store.apps.getById(app.id))!, clean, owner.user, "human", "deployed");
+    expect((await store.apps.getById(app.id))?.content_flagged_at).toBe(0);
+  });
+
   test("a rollback to a flagged release is refused on a public app (Council round 1)", async () => {
     const owner = await loginAs(`scan-rb-${++n}@acme.com`);
     await store.abuse.approvePublicSharing(owner.user.id, OPERATOR, "test");

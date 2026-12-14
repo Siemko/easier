@@ -608,7 +608,12 @@ export class Apps {
     if (!app) throw new DomainError("app_not_found", 404);
     if (this.quotas) {
       await this.quotas.lock(q, app.owner_user_id);
-      app = (await this.getById(appId, q))!;
+      // The app's row too (Postgres; SQLite serializes writers): a release going live (which locks it first, then
+      // flags the app) commits before this read or waits for this change, so a widening never misses that flag.
+      app =
+        this.db.kind === "postgres"
+          ? mapAppRow((await q.get<Record<string, unknown>>("SELECT * FROM apps WHERE id = ? FOR UPDATE", appId))!)
+          : (await this.getById(appId, q))!;
     }
     if (app.state === "deleted" && !options.allowDeleted) throw new DomainError("app_not_found", 404);
     if (!(await this.canEdit(app, actor, q))) throw new DomainError("forbidden", 403);

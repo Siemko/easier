@@ -351,33 +351,52 @@ export class Releases {
   /**
    * The app's automated content flag follows its live release (every activation path: deploy, build, task, rollback):
    * a clean release lifts it, a flagged one sets it with its findings — unless an operator cleared exactly those.
+   * Never lifted while another flagged, uncleared release of the app may still go live (its upload or build in
+   * flight): the app stays unwidenable until that one is done, whatever finishes first.
    */
   private async syncContentFlag(q: DbQueries, appId: string, releaseId: string): Promise<void> {
     const row = await q.get<{ content_flag_summary: string | null; content_flag_fingerprint: string | null }>(
       "SELECT content_flag_summary, content_flag_fingerprint FROM releases WHERE id = ?",
       releaseId,
     );
+    const pendingFlagged = `EXISTS (
+      SELECT 1 FROM releases r LEFT JOIN release_builds b ON b.release_id = r.id
+      WHERE r.app_id = apps.id AND r.id != ? AND r.activated_at IS NULL AND r.pruned_at = 0
+        AND r.content_flag_summary != '' AND r.content_flag_fingerprint != apps.content_cleared_fingerprint
+        AND (b.release_id IS NULL OR b.status IN ('queued', 'building', 'deploying')))`;
     const summary = row?.content_flag_summary ?? "";
     if (!summary) {
       await q.run(
-        "UPDATE apps SET content_flagged_at = 0, content_flag_summary = '', content_flag_fingerprint = '' WHERE id = ? AND content_flagged_at > 0",
+        `UPDATE apps SET content_flagged_at = 0, content_flag_summary = '', content_flag_fingerprint = ''
+         WHERE id = ? AND content_flagged_at > 0 AND NOT ${pendingFlagged}`,
         appId,
+        releaseId,
       );
       return;
     }
     const fingerprint = row?.content_flag_fingerprint || summary;
     await q.run(
-      `UPDATE apps SET content_flag_summary = ?, content_flag_fingerprint = ?,
-         content_flagged_at = CASE WHEN content_cleared_fingerprint = ? THEN 0
-                                   WHEN content_flagged_at > 0 THEN content_flagged_at ELSE ? END
+      `UPDATE apps SET
+         content_flagged_at = CASE WHEN content_cleared_fingerprint = ? AND NOT ${pendingFlagged} THEN 0
+                                   WHEN content_flagged_at > 0 THEN content_flagged_at ELSE ? END,
+         content_flag_summary = CASE WHEN content_cleared_fingerprint = ? AND ${pendingFlagged} THEN content_flag_summary
+                                     ELSE ? END,
+         content_flag_fingerprint = CASE WHEN content_cleared_fingerprint = ? AND ${pendingFlagged}
+                                         THEN content_flag_fingerprint ELSE ? END
        WHERE id = ?`,
+      fingerprint,
+      releaseId,
+      Date.now(),
+      fingerprint,
+      releaseId,
       summary,
       fingerprint,
+      releaseId,
       fingerprint,
-      Date.now(),
       appId,
     );
   }
+
 
 
   /** The activation's audit event, through `q` so it commits with the activation. */

@@ -315,8 +315,8 @@ describe("an upload that doesn't finish", () => {
   });
 });
 
-describe("a flagged release whose app is widened while it uploads (Council round 3)", () => {
-  test("is refused at activation once a clean release lifted the flag and the app went public meanwhile", async () => {
+describe("a flagged release still uploading when a clean one goes live (Council rounds 3 and 4)", () => {
+  test("keeps the app flagged, so it can't be widened before the flagged release is done", async () => {
     const owner = await store.users.upsert("flag-race@acme.com");
     await store.abuse.approvePublicSharing(owner.id, "ops@easier.test", "test");
     const { app } = await store.apps.createOrGet(owner, "flag-race");
@@ -332,16 +332,20 @@ describe("a flagged release whose app is widened while it uploads (Council round
     expect(await within(bucket.uploading, 2_000)).toBe("done");
     expect((await store.apps.getById(app.id))?.content_flagged_at).toBeGreaterThan(0);
 
-    // A clean release goes live meanwhile (lifting the flag), and the owner makes the app public.
+    // A clean release goes live meanwhile: the flag stays, and widening is refused.
     await pipeline.publish((await store.apps.getById(app.id))!, owner, "human", { "index.html": text("<h1>clean</h1>") });
-    expect((await store.apps.getById(app.id))?.content_flagged_at).toBe(0);
-    await store.apps.updateSharing(app.id, owner, { visibility: "public" });
+    expect((await store.apps.getById(app.id))?.content_flagged_at).toBeGreaterThan(0);
+    const widen = await store.apps.updateSharing(app.id, owner, { visibility: "public" }).then(
+      () => null,
+      (e: { code?: string }) => e.code,
+    );
+    expect(widen).toBe("content_flagged");
 
+    // The flagged release goes live on the still-private app, flagged.
     bucket.release();
-    expect(await flagged.then(() => null, (e: { code?: string }) => e.code)).toBe("content_flagged");
+    await flagged;
     const live = await store.apps.getById(app.id);
-    expect(live?.visibility).toBe("public");
-    expect(await store.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM releases WHERE id = ? AND activated_at IS NOT NULL", live!.active_release_id)).toEqual({ n: 1 });
-    expect(await store.abuse.releaseFlag(live!.active_release_id)).toBeNull();
+    expect(live?.visibility).toBe("restricted");
+    expect(live?.content_flagged_at).toBeGreaterThan(0);
   });
 });
