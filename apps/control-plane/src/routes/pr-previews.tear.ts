@@ -82,10 +82,22 @@ async function act(w: World, a: Act): Promise<Reply> {
       case "ownerDelete": {
         const preview = await w.store.apps.getBySlug(`pr-${a.pr}-${w.parent.slug}`);
         if (!preview || preview.state === "deleted") return { result: "none" };
-        const closed = await w.store.prPreviews.isClosed(keyOf(w, a.pr));
-        await w.store.db.transaction((tx) => w.store.apps.delete(preview.id, w.owner, tx));
-        // Only a delete while the PR is open counts: a closed PR's preview was going anyway.
-        return { result: closed ? "deleted-closed" : "deleted-open", appId: preview.id };
+        // Read under the app's row lock, in the delete's transaction: a close committing since the read above may have
+        // deleted it already (then this delete changes nothing, and a reopen may restore it).
+        return w.store.db.transaction(async (tx): Promise<Reply> => {
+          const current = await w.store.apps.lockRow(tx, preview.id);
+          if (!current || current.state === "deleted") return { result: "already-deleted" };
+          const pr = await tx.get<{ closed_at: number | string }>(
+            "SELECT closed_at FROM pr_previews WHERE parent_app_id = ? AND repo = ? AND pr_number = ?",
+            w.parent.id,
+            REPO,
+            a.pr,
+          );
+          await w.store.apps.delete(preview.id, w.owner, tx);
+          // Only a delete while the PR is open counts: a closed PR's preview was going anyway.
+          const closed = Number(pr?.closed_at ?? 0) > 0;
+          return { result: closed ? "deleted-closed" : "deleted-open", appId: preview.id };
+        });
       }
     }
   } catch (err) {
