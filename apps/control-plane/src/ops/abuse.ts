@@ -171,6 +171,14 @@ export async function runAbuseOp(
     }
 
     if (args.action === "resume") {
+      // A container app needs its capacity slot and task back (the control plane's container runtime): not from here.
+      const target = await store.abuse.findAppByKey(args.key);
+      if (target && (await store.containerServices.get(target.id))) {
+        return {
+          ok: false,
+          message: `${target.slug} runs with persistent storage: resume it from /ops/abuse (or the API), which restarts its task.`,
+        };
+      }
       const app = await store.abuse.operatorResumeApp(args.key, args.operator, args.reason);
       return { ok: true, message: `Resumed ${app.slug} (${app.id}).` };
     }

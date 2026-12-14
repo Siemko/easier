@@ -675,20 +675,27 @@ async function migrateSchema(db: DbAdapter, options: { readonly defaultEnvId: st
   await ensureColumn(db, "releases", "artifacts_verified_at", "BIGINT NOT NULL DEFAULT 0");
 
   // Public sharing guardrails, account suspension, operator quarantine, deploy-time scan flags & abuse reports (issue #4).
-  const addedPublicApproval = await ensureColumn(db, "users", "public_sharing_approved_at", "BIGINT NOT NULL DEFAULT 0");
+  await ensureColumn(db, "users", "public_sharing_approved_at", "BIGINT NOT NULL DEFAULT 0");
   await ensureColumn(db, "users", "public_sharing_approved_by", "TEXT NOT NULL DEFAULT ''");
   await ensureColumn(db, "users", "public_sharing_requested_at", "BIGINT NOT NULL DEFAULT 0");
   await ensureColumn(db, "users", "public_sharing_request_note", "TEXT NOT NULL DEFAULT ''");
   await ensureColumn(db, "users", "suspended_at", "BIGINT NOT NULL DEFAULT 0");
   await ensureColumn(db, "users", "suspended_by", "TEXT NOT NULL DEFAULT ''");
   await ensureColumn(db, "users", "suspended_reason", "TEXT NOT NULL DEFAULT ''");
-  // Existing accounts predating this migration are approved once; new accounts created afterwards start at 0.
-  if (addedPublicApproval) {
-    await db.run(
+  // Existing accounts predating this migration are approved once; new accounts created afterwards start at 0. Keyed on a
+  // marker committed with the approval (not on the column having just been added), so a run that stops between the
+  // two retries it rather than leaving every existing account needing review.
+  await db.exec("CREATE TABLE IF NOT EXISTS migration_markers (name TEXT PRIMARY KEY, done_at BIGINT NOT NULL)");
+  await db.transaction(async (tx) => {
+    const marker = "public_sharing_existing_approved";
+    if (await tx.get("SELECT 1 AS x FROM migration_markers WHERE name = ?", marker)) return;
+    const now = Date.now();
+    await tx.run(
       "UPDATE users SET public_sharing_approved_at = ?, public_sharing_approved_by = 'migration:existing' WHERE public_sharing_approved_at = 0",
-      Date.now(),
+      now,
     );
-  }
+    await tx.run("INSERT INTO migration_markers (name, done_at) VALUES (?, ?)", marker, now);
+  });
 
   await ensureColumn(db, "apps", "operator_quarantined", "INTEGER NOT NULL DEFAULT 0");
   await ensureColumn(db, "apps", "quarantine_reason", "TEXT NOT NULL DEFAULT ''");
@@ -696,6 +703,8 @@ async function migrateSchema(db: DbAdapter, options: { readonly defaultEnvId: st
   await ensureColumn(db, "apps", "content_flag_summary", "TEXT NOT NULL DEFAULT ''");
   await ensureColumn(db, "apps", "content_cleared_at", "BIGINT NOT NULL DEFAULT 0");
   await ensureColumn(db, "apps", "content_cleared_by", "TEXT NOT NULL DEFAULT ''");
+  // The deploy-time scan's findings on this release ('' when clean): a rollback to it is checked like a deploy.
+  await ensureColumn(db, "releases", "content_flag_summary", "TEXT NOT NULL DEFAULT ''");
 
   await db.exec(`
     CREATE TABLE IF NOT EXISTS abuse_reports (

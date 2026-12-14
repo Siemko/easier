@@ -95,6 +95,8 @@ export async function deployPrPreview(
   publish: (app: AppRecord, owner: UserRecord, isCurrent: () => Promise<boolean>) => Promise<void>,
   release?: { readonly bytes: number; readonly needsBuild: boolean },
 ): Promise<Exclude<PreviewClaim["kind"], "ready"> | "published" | "retired"> {
+  // A parent an operator holds (or a suspended owner) gets no new or restored preview: it would serve the same content.
+  if (parent.operator_quarantined) return "deleted";
   const owner = await deps.store.users.getById(parent.owner_user_id);
   if (!owner || (await deps.store.abuse.isSuspended(owner.id))) return "deleted";
   const admit = release && ((tx: DbQueries) => deps.store.quotas.assertCanDeploy(tx, owner.id, release));

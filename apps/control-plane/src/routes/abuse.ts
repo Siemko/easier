@@ -5,33 +5,64 @@ import { htmlCsp, htmlResponse, jsonResponse } from "../http/respond.ts";
 import { isOperator } from "../operators.ts";
 import { renderReportAbusePage, renderReportReceivedPage, USER_REPORT_REASONS } from "../report-page.ts";
 import { hashReporterIp } from "../store/abuse.ts";
-import type { AbuseReportReason, AbuseReportStatus, AppRecord } from "../store/records.ts";
+import type { AbuseReportReason, AbuseReportRecord, AbuseReportStatus, AppRecord } from "../store/records.ts";
 
 const ALLOWED_USER_REASONS: ReadonlySet<string> = new Set(USER_REPORT_REASONS.map((r) => r.value));
 const FOREIGN_FORM_HTML = "<h1>Request refused</h1><p>This form must be submitted from Easier's abuse report page.</p>";
 
 function sanitizePagePath(raw: string): string {
   const trimmed = raw.trim();
-  if (!trimmed || !trimmed.startsWith("/") || trimmed.startsWith("//") || /[\r\n]/.test(trimmed)) return "";
+  if (!trimmed || !trimmed.startsWith("/") || trimmed.startsWith("//") || /[\u0000-\u001f\u007f]/.test(trimmed)) {
+    return "";
+  }
   return trimmed.slice(0, 512);
 }
 
-function extractHost(raw: string): string {
+const HOSTNAME_RE = /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/;
+
+/** A reported URL or hostname's host, lowercased; "" unless it is a plain DNS hostname (it reaches operators' email). */
+export function extractHost(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return "";
+  let host = "";
   try {
-    if (/^https?:\/\//i.test(trimmed)) return new URL(trimmed).hostname.toLowerCase();
+    if (/^https?:\/\//i.test(trimmed)) host = new URL(trimmed).hostname.toLowerCase();
   } catch {
     // fall through to plain host parsing
   }
-  return trimmed.replace(/\/.*$/, "").replace(/:\d+$/, "").toLowerCase();
+  if (!host) host = trimmed.replace(/[/?#].*$/, "").replace(/:\d+$/, "").toLowerCase();
+  return HOSTNAME_RE.test(host) ? host : "";
 }
 
-function clientIp(req: Request): string {
-  const forwarded = req.headers.get("x-forwarded-for");
-  if (forwarded) return forwarded.split(",")[0]?.trim() ?? "";
-  return req.headers.get("x-real-ip")?.trim() ?? "";
+function ipv6Prefix64(ip: string): string | null {
+  const parts = ip.split("::");
+  if (parts.length > 2) return null;
+  const head = parts[0] ? parts[0].split(":") : [];
+  const tail = parts.length === 2 && parts[1] ? parts[1].split(":") : [];
+  const missing = 8 - head.length - tail.length;
+  if (missing < 0 || (parts.length === 1 && missing !== 0)) return null;
+  const groups = [...head, ...Array<string>(missing).fill("0"), ...tail];
+  if (!groups.every((g) => /^[0-9a-f]{1,4}$/i.test(g))) return null;
+  return `${groups
+    .slice(0, 4)
+    .map((g) => Number.parseInt(g, 16).toString(16))
+    .join(":")}::/64`;
 }
+
+/**
+ * The reporter's address key for rate limits: the rightmost X-Forwarded-For entry (the one the ALB appended; earlier
+ * ones are the client's to choose), IPv6 grouped by /64 — as the IAP keys anonymous visitors. "unknown" (one shared
+ * bucket) when there is none, so a request without the header is never unlimited.
+ */
+export function reporterAddressKey(req: Request): string {
+  const forwarded = req.headers.get("x-forwarded-for") ?? "";
+  const addr = (forwarded.split(",").pop() ?? "").trim();
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(addr)) return addr;
+  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(addr);
+  if (mapped) return mapped[1]!;
+  return (addr.includes(":") && ipv6Prefix64(addr)) || "unknown";
+}
+
 
 function requireOperator(session: {
   readonly user: { readonly email: string };
@@ -65,6 +96,16 @@ export function registerAbuseRoutes(router: AppRouter, ctx: AppContext): void {
     return null;
   };
 
+  // Reporters' email to operators is capped across all reporters: a flood from many addresses still lands in the
+  // queue (`/ops/abuse`), but stops paging operators.
+  const notifyReport = async (report: AbuseReportRecord) => {
+    const notified = (await store.abuse.withinUserReportEmailBudget())
+      ? await notifyOperatorsOfAbuseReport(report, { webOrigin: config.webOrigin, send: config.emailSender })
+      : { delivered: false, error: "email_rate_limited" };
+    await store.abuse.markReportNotified(report.id, notified);
+    return notified;
+  };
+
   // ---------------------------------------------------------------------------------------------------------------
   // Public abuse report form (served on the control plane origin, targeted by IAP's /__easier/report & header)
 
@@ -73,11 +114,13 @@ export function registerAbuseRoutes(router: AppRouter, ctx: AppContext): void {
     const hostParam = (url.searchParams.get("host") ?? "").trim();
     const pagePath = sanitizePagePath(url.searchParams.get("path") ?? "");
     const app = await resolveReportedApp(appParam, hostParam);
-    // Never reveal a restricted/org app's hostname or slug from an opaque id lookup.
-    const visibleHost = app && app.visibility === "public" ? app.hostname : extractHost(hostParam);
+    // Never reveal a restricted/org app's hostname, slug or id from a lookup by something else (the POST resolves the
+    // app again from what the reporter gave).
+    const isPublic = app?.visibility === "public";
+    const visibleHost = app && isPublic ? app.hostname : extractHost(hostParam);
     return htmlResponse(
       renderReportAbusePage({
-        appId: app ? app.id : "",
+        appId: app && (isPublic || appParam === app.id) ? app.id : appParam.slice(0, 200),
         appHost: visibleHost,
         pagePath,
       }),
@@ -136,7 +179,7 @@ export function registerAbuseRoutes(router: AppRouter, ctx: AppContext): void {
       );
     }
 
-    const ipHash = hashReporterIp(clientIp(req));
+    const ipHash = hashReporterIp(reporterAddressKey(req));
     if (!(await store.abuse.checkReportRateLimit(ipHash, app?.id ?? ""))) {
       return htmlResponse(
         renderReportAbusePage({
@@ -163,11 +206,7 @@ export function registerAbuseRoutes(router: AppRouter, ctx: AppContext): void {
       reporterEmail,
       reporterIpHash: ipHash,
     });
-    const notified = await notifyOperatorsOfAbuseReport(report, {
-      webOrigin: config.webOrigin,
-      send: config.emailSender,
-    });
-    await store.abuse.markReportNotified(report.id, notified);
+    const notified = await notifyReport(report);
 
     const visibleTarget = app && app.visibility === "public" ? app.hostname : cleanHost;
     return htmlResponse(renderReportReceivedPage({ reportId: report.id, target: visibleTarget }), 200, {
@@ -200,7 +239,7 @@ export function registerAbuseRoutes(router: AppRouter, ctx: AppContext): void {
         400,
       );
     }
-    const ipHash = hashReporterIp(clientIp(req));
+    const ipHash = hashReporterIp(reporterAddressKey(req));
     if (!(await store.abuse.checkReportRateLimit(ipHash, app?.id ?? ""))) {
       return jsonResponse({ error: "rate_limited", message: "Too many abuse reports recently. Try again later." }, 429);
     }
@@ -214,11 +253,7 @@ export function registerAbuseRoutes(router: AppRouter, ctx: AppContext): void {
       reporterEmail: optionalString(body.reporter_email) ?? "",
       reporterIpHash: ipHash,
     });
-    const notified = await notifyOperatorsOfAbuseReport(report, {
-      webOrigin: config.webOrigin,
-      send: config.emailSender,
-    });
-    await store.abuse.markReportNotified(report.id, notified);
+    const notified = await notifyReport(report);
     return jsonResponse(
       {
         report: {
@@ -324,7 +359,7 @@ export function registerAbuseRoutes(router: AppRouter, ctx: AppContext): void {
   router.get("/v1/ops/abuse/accounts/:key", "session", async ({ params, session }) => {
     const denied = requireOperator(session);
     if (denied) return denied;
-    const account = await store.abuse.getAccountDetails(decodeURIComponent(params["key"]!));
+    const account = await store.abuse.getAccountDetails(params["key"]!);
     if (!account) return jsonResponse({ error: "user_not_found" }, 404);
     return jsonResponse({ account }, 200, { "Cache-Control": "no-store" });
   });
@@ -334,7 +369,7 @@ export function registerAbuseRoutes(router: AppRouter, ctx: AppContext): void {
     if (denied) return denied;
     const body = await readJson<{ reason?: string }>(req);
     const res = await store.abuse.approvePublicSharing(
-      decodeURIComponent(params["key"]!),
+      params["key"]!,
       session.user.email,
       optionalString(body?.reason) ?? "",
     );
@@ -346,7 +381,7 @@ export function registerAbuseRoutes(router: AppRouter, ctx: AppContext): void {
     if (denied) return denied;
     const body = await readJson<{ reason?: string }>(req);
     const res = await store.abuse.revokePublicSharing(
-      decodeURIComponent(params["key"]!),
+      params["key"]!,
       session.user.email,
       optionalString(body?.reason) ?? "",
     );
@@ -359,7 +394,7 @@ export function registerAbuseRoutes(router: AppRouter, ctx: AppContext): void {
     const body = await readJson<{ reason?: string }>(req);
     const containers = ctx.containerRuntime;
     const res = await store.abuse.suspendAccount(
-      decodeURIComponent(params["key"]!),
+      params["key"]!,
       session.user.email,
       optionalString(body?.reason) ?? "",
       {
@@ -375,7 +410,7 @@ export function registerAbuseRoutes(router: AppRouter, ctx: AppContext): void {
     if (denied) return denied;
     const body = await readJson<{ reason?: string }>(req);
     const res = await store.abuse.unsuspendAccount(
-      decodeURIComponent(params["key"]!),
+      params["key"]!,
       session.user.email,
       optionalString(body?.reason) ?? "",
     );
@@ -388,7 +423,7 @@ export function registerAbuseRoutes(router: AppRouter, ctx: AppContext): void {
     const body = await readJson<{ reason?: string }>(req);
     const containers = ctx.containerRuntime;
     const app = await store.abuse.operatorQuarantineApp(
-      decodeURIComponent(params["id"]!),
+      params["id"]!,
       session.user.email,
       optionalString(body?.reason) ?? "",
       {
@@ -405,7 +440,7 @@ export function registerAbuseRoutes(router: AppRouter, ctx: AppContext): void {
     if (denied) return denied;
     const body = await readJson<{ reason?: string }>(req);
     const containers = ctx.containerRuntime;
-    const target = await store.abuse.findAppByKey(decodeURIComponent(params["id"]!));
+    const target = await store.abuse.findAppByKey(params["id"]!);
     if (!target || target.state === "deleted") return jsonResponse({ error: "app_not_found" }, 404);
     const restart = target.state === "quarantined" && (await containers?.prepareResume(target, session.user));
     const app = await store.abuse.operatorResumeApp(
@@ -426,7 +461,7 @@ export function registerAbuseRoutes(router: AppRouter, ctx: AppContext): void {
     if (denied) return denied;
     const body = await readJson<{ reason?: string }>(req);
     const app = await store.abuse.clearAppContentFlag(
-      decodeURIComponent(params["id"]!),
+      params["id"]!,
       session.user.email,
       optionalString(body?.reason) ?? "",
     );

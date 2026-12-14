@@ -9,7 +9,7 @@ import { publishAppChangeInTx } from "./app-events.ts";
 import { describeScan, scanForPhishing } from "./content-scan.ts";
 import { DomainError } from "./errors.ts";
 import { fileText, mimeFor, type DeployFiles } from "./files.ts";
-import { contentFlaggedError, isPublicLikeVisibility } from "./guardrails.ts";
+import { contentFlaggedError } from "./guardrails.ts";
 import type { ContainerRuntime } from "./container-runtime.ts";
 import type { LambdaRuntime } from "./lambda-runtime.ts";
 import { runCommand } from "./process.ts";
@@ -237,12 +237,15 @@ export function createDeployPipeline(
     async publish(app, actor, actorType, files) {
       scanFilesForSecrets(files);
       const scan = scanForPhishing(files);
-      const operatorCleared = (app.content_cleared_at ?? 0) > 0;
       const scanSummary = scan.flagged ? describeScan(scan) : "";
-      if (scan.flagged && !operatorCleared && isPublicLikeVisibility(app.visibility, app.org_domain)) {
-        await store.abuse.flagAppContent(app, scanSummary, actor.email);
-        const reportId = await hooks?.onContentFlagged?.(app, scanSummary);
-        throw contentFlaggedError({ summary: scanSummary, context: "deploy", reportId });
+      // A flagged release flags its app before anything is uploaded (under the owner's lock, so a widening racing this
+      // deploy either sees the flag or is seen here), and is refused when the app is public-like.
+      if (scan.flagged) {
+        const flag = await store.abuse.flagReleaseBeforePublish(app.id, scanSummary, actor.email);
+        if (flag.refused) {
+          const reportId = await hooks?.onContentFlagged?.(flag.app, scanSummary);
+          throw contentFlaggedError({ summary: scanSummary, context: "deploy", reportId });
+        }
       }
       const manifest = parseManifest(files);
       const dynamic = isDynamicRelease(files);
@@ -285,6 +288,8 @@ export function createDeployPipeline(
         uploading: uploads,
         ...(container ? { serverTier: "container" as const } : {}),
       });
+      // Kept on the release, so a rollback to it is checked like this deploy.
+      if (scan.flagged) await store.abuse.recordReleaseFlag(release.id, scanSummary);
       if (container) {
         // A container app holds a capacity slot from its first deploy on: refused when none is left, and then the
         // release goes too (it was never published).
@@ -302,9 +307,6 @@ export function createDeployPipeline(
           // The app keeps serving its current release until the build is deployed (see LambdaRuntime and
           // ContainerRuntime).
           const build = await lambdaRuntime.startBuild(app, release, files, actor, actorType);
-          if (scan.flagged && !operatorCleared) {
-            await store.abuse.flagAppContent(app, scanSummary, actor.email);
-          }
           // Admitted for good (its build row protects it): older releases beyond the kept ones can go.
           pruner.pruneLater(app.id);
           return { app: (await store.apps.getById(app.id)) ?? app, release, build };
@@ -329,11 +331,6 @@ export function createDeployPipeline(
         // A container app leaving the container tier: its task stops once this commits. The IAPs' route and ACL events
         // commit with the activation.
         updated = await store.releases.activate(app, release, actor, actorType, "deployed", async (tx) => {
-          if (scan.flagged && !operatorCleared) {
-            await store.abuse.flagAppContent(app, scanSummary, actor.email, tx);
-          } else if (!scan.flagged && (app.content_flagged_at ?? 0) > 0) {
-            await store.abuse.clearFlagOnCleanDeploy(app.id, tx);
-          }
           await containerRuntime?.leaveTierInTx(tx, app.id, actor);
           await publishAppChangeInTx(store, sse, tx, app.id, { acl: true, secrets: false });
         });

@@ -5,6 +5,7 @@ import { DomainError } from "../errors.ts";
 import {
   contentFlaggedError,
   evaluatePublicSharingEligibility,
+  isPublicLikeVisibility,
   publicSharingGuardrailReason,
   publicSharingRefusedError,
   type PublicSharingEligibility,
@@ -30,6 +31,7 @@ const REVIEW_REAPPLY_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 const REPORT_WINDOW_MS = 60 * 60 * 1000;
 const MAX_REPORTS_PER_IP_PER_HOUR = 10;
 const MAX_REPORTS_PER_IP_APP_PER_HOUR = 5;
+const MAX_USER_REPORT_EMAILS_PER_HOUR = 30;
 
 export interface PendingReviewRecord {
   readonly user_id: string;
@@ -101,6 +103,11 @@ export interface SuspendAccountResult {
   readonly revoked_tokens: number;
   readonly session_ver: number;
   readonly quarantined_apps: readonly { readonly id: string; readonly slug: string }[];
+}
+
+/** Whether an operator cleared exactly this scan result on `app` (a clearance never covers different findings). */
+export function isClearedFor(app: AppRecord, summary: string): boolean {
+  return (app.content_cleared_at ?? 0) > 0 && (app.content_flag_summary ?? "") === summary.slice(0, 500);
 }
 
 export function hashReporterIp(ip: string): string {
@@ -247,6 +254,7 @@ export class AbuseStore {
   ): Promise<boolean> {
     const blockReason = publicSharingGuardrailReason("restricted", visibility, parent.org_domain);
     if (!blockReason) return true;
+    if (parent.operator_quarantined) return false;
     const eligibility = await this.publicSharingEligibility(parent.owner_user_id, q);
     if (!eligibility.allowed) return false;
     if ((parent.content_flagged_at ?? 0) > 0 && (parent.content_cleared_at ?? 0) === 0) return false;
@@ -367,11 +375,35 @@ export class AbuseStore {
   // ---------------------------------------------------------------------------------------------------------------
   // Content scan flags
 
+  /**
+   * Records a flagged scan of a release about to be published, before anything is uploaded, under the owner's account
+   * lock — so a concurrent widening either sees the flag or is seen here. An operator's clearance only covers the scan
+   * result it cleared: the same findings pass, anything else flags again (and drops the clearance). `refused` when the
+   * app is public-like now: the release must not be published.
+   */
+  async flagReleaseBeforePublish(
+    appId: string,
+    summary: string,
+    actorEmail: string,
+  ): Promise<{ readonly app: AppRecord; readonly cleared: boolean; readonly refused: boolean }> {
+    return this.db.transaction(async (tx) => {
+      const owner = await tx.get<{ owner_user_id: string }>("SELECT owner_user_id FROM apps WHERE id = ?", appId);
+      if (!owner) throw new DomainError("app_not_found", 404);
+      await this.quotas.lock(tx, owner.owner_user_id);
+      const app = mapAppRow((await tx.get<Record<string, unknown>>("SELECT * FROM apps WHERE id = ?", appId))!);
+      if (isClearedFor(app, summary)) return { app, cleared: true, refused: false };
+      await this.flagAppContent(app, summary, actorEmail, tx);
+      return { app, cleared: false, refused: isPublicLikeVisibility(app.visibility, app.org_domain) };
+    });
+  }
+
   async flagAppContent(app: AppRecord, summary: string, actorEmail: string, q: DbQueries = this.db): Promise<void> {
     const now = this.clock();
     const trimmed = summary.slice(0, 500);
+    // A new flag ends any earlier operator clearance (it covered other findings).
     await q.run(
-      "UPDATE apps SET content_flagged_at = ?, content_flag_summary = ? WHERE id = ?",
+      `UPDATE apps SET content_flagged_at = ?, content_flag_summary = ?, content_cleared_at = 0, content_cleared_by = ''
+       WHERE id = ?`,
       now,
       trimmed,
       app.id,
@@ -387,12 +419,18 @@ export class AbuseStore {
     );
   }
 
-  /** Clears a content scan flag when a subsequent clean deploy succeeds (never touches operator clearance). */
-  async clearFlagOnCleanDeploy(appId: string, q: DbQueries = this.db): Promise<void> {
-    await q.run(
-      "UPDATE apps SET content_flagged_at = 0, content_flag_summary = '' WHERE id = ? AND content_flagged_at > 0",
-      appId,
+  /** Keeps a flagged scan's findings on the release (`Releases.markActive` and rollbacks read them). */
+  async recordReleaseFlag(releaseId: string, summary: string): Promise<void> {
+    await this.db.run("UPDATE releases SET content_flag_summary = ? WHERE id = ?", summary.slice(0, 500), releaseId);
+  }
+
+  /** The deploy-time scan's findings on a release, "" when it was clean. */
+  async releaseFlagSummary(releaseId: string): Promise<string> {
+    const row = await this.db.get<{ content_flag_summary: string | null }>(
+      "SELECT content_flag_summary FROM releases WHERE id = ?",
+      releaseId,
     );
+    return row?.content_flag_summary ?? "";
   }
 
   async clearAppContentFlag(appKey: string, operator: string, reason: string): Promise<AppRecord> {
@@ -402,9 +440,9 @@ export class AbuseStore {
       if (!app) throw new DomainError("app_not_found", 404, `Unknown app '${appKey}'`);
       await this.quotas.lock(tx, app.owner_user_id);
       const now = this.clock();
+      // The summary stays: it is what the clearance covers (`isClearedFor`).
       await tx.run(
-        `UPDATE apps SET content_flagged_at = 0, content_flag_summary = '',
-           content_cleared_at = ?, content_cleared_by = ?
+        `UPDATE apps SET content_flagged_at = 0, content_cleared_at = ?, content_cleared_by = ?
          WHERE id = ?`,
         now,
         operator,
@@ -427,8 +465,17 @@ export class AbuseStore {
   // ---------------------------------------------------------------------------------------------------------------
   // Abuse reports
 
+  /** Whether operators may still be emailed about another user report this hour (scanner reports aren't capped). */
+  async withinUserReportEmailBudget(): Promise<boolean> {
+    const row = await this.db.get<{ n: number | string }>(
+      "SELECT COUNT(*) AS n FROM abuse_reports WHERE source = 'user' AND notified_at >= ?",
+      this.clock() - REPORT_WINDOW_MS,
+    );
+    return Number(row?.n ?? 0) < MAX_USER_REPORT_EMAILS_PER_HOUR;
+  }
+
   async checkReportRateLimit(ipHash: string, appId: string): Promise<boolean> {
-    if (!ipHash) return true;
+    if (!ipHash) ipHash = hashReporterIp("unknown");
     const since = new Date(this.clock() - REPORT_WINDOW_MS).toISOString();
     const total = await this.db.get<{ n: number | string }>(
       "SELECT COUNT(*) AS n FROM abuse_reports WHERE reporter_ip_hash = ? AND created_at >= ?",
@@ -633,6 +680,33 @@ export class AbuseStore {
       await appendOutboxEvent(tx, { type: "app.state", app_id: app.id, state: "quarantined" }, app.env_id);
       const msg = `Operator quarantined app ${app.slug}${cleanReason ? `: ${cleanReason}` : ""}`;
       await this.audit.record(app.id, operator, "operator", "operator.app.quarantined", msg, { reason: cleanReason }, tx);
+      // Its live PR previews serve the same content: held with it (each is resumed on its own).
+      const previews = await tx.all<Record<string, unknown>>(
+        `SELECT a.* FROM apps a JOIN pr_previews p ON p.preview_app_id = a.id
+         WHERE p.parent_app_id = ? AND a.state != 'deleted' AND a.operator_quarantined = 0`,
+        app.id,
+      );
+      const previewReason = `Parent app ${app.slug} quarantined by an operator${cleanReason ? `: ${cleanReason}` : ""}`.slice(0, 500);
+      for (const raw of previews) {
+        const preview = mapAppRow(raw);
+        await tx.run(
+          `UPDATE apps SET state = 'quarantined', operator_quarantined = 1, quarantine_reason = ?, acl_epoch = acl_epoch + 1
+           WHERE id = ?`,
+          previewReason,
+          preview.id,
+        );
+        await options.stopContainerInTx?.(tx, preview);
+        await appendOutboxEvent(tx, { type: "app.state", app_id: preview.id, state: "quarantined" }, preview.env_id);
+        await this.audit.record(
+          preview.id,
+          operator,
+          "operator",
+          "operator.app.quarantined",
+          `Operator quarantined preview ${preview.slug} with its parent ${app.slug}`,
+          { reason: previewReason, parent_app_id: app.id },
+          tx,
+        );
+      }
       await this.audit.record(
         `account:${app.owner_user_id}`,
         operator,

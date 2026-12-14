@@ -94,18 +94,34 @@ const PHP_KIT_FILENAMES = new Set([
 const PASSWORD_INPUT_RE =
   /\btype\s*=\s*(?:"password"|'password'|password(?=[\s/>]))|\btype\s*:\s*(?:"password"|'password'|`password`)|\.type\s*=\s*(?:"password"|'password'|`password`)|<input\b[^>]{0,200}\b(?:name|id)\s*=\s*(?:"(?:pass(?:word|wd)?|pwd)"|'(?:pass(?:word|wd)?|pwd)')/i;
 
-const EXFIL_ENDPOINTS: readonly { readonly label: string; readonly re: RegExp }[] = [
+/** `formBackend`: a hosted form service many ordinary sites post contact forms to (see `formBackendTakesCredential`). */
+const EXFIL_ENDPOINTS: readonly { readonly label: string; readonly re: RegExp; readonly formBackend?: boolean }[] = [
   { label: "api.telegram.org", re: /api\.telegram\.org\/bot/i },
   { label: "discord.com/api/webhooks", re: /(?:canary\.|ptb\.)?discord(?:app)?\.com\/api\/webhooks/i },
-  { label: "formspree.io", re: /(?<![a-z0-9-])formspree\.io\b/i },
-  { label: "getform.io", re: /(?<![a-z0-9-])getform\.io\b/i },
-  { label: "formsubmit.co", re: /(?<![a-z0-9-])formsubmit\.co\b/i },
-  { label: "submit-form.com", re: /(?<![a-z0-9-])submit-form\.com\b/i },
-  { label: "usebasin.com", re: /(?<![a-z0-9-])usebasin\.com\b/i },
-  { label: "api.web3forms.com", re: /(?<![a-z0-9-])api\.web3forms\.com\b/i },
-  { label: "api.emailjs.com", re: /(?<![a-z0-9-])api\.emailjs\.com\b/i },
+  { label: "formspree.io", re: /(?<![a-z0-9-])formspree\.io\b/i, formBackend: true },
+  { label: "getform.io", re: /(?<![a-z0-9-])getform\.io\b/i, formBackend: true },
+  { label: "formsubmit.co", re: /(?<![a-z0-9-])formsubmit\.co\b/i, formBackend: true },
+  { label: "submit-form.com", re: /(?<![a-z0-9-])submit-form\.com\b/i, formBackend: true },
+  { label: "usebasin.com", re: /(?<![a-z0-9-])usebasin\.com\b/i, formBackend: true },
+  { label: "api.web3forms.com", re: /(?<![a-z0-9-])api\.web3forms\.com\b/i, formBackend: true },
+  { label: "api.emailjs.com", re: /(?<![a-z0-9-])api\.emailjs\.com\b/i, formBackend: true },
   { label: "script.google.com", re: /script\.google\.com\/macros\/s\//i },
 ];
+
+const FORM_BLOCK_RE = /<form\b([^>]{0,1000})>([\s\S]{0,50000}?)<\/form>/gi;
+
+function formBackendTakesCredential(text: string, endpoint: RegExp, fileHasCredential: boolean): boolean {
+  let postedToByForm = false;
+  FORM_BLOCK_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = FORM_BLOCK_RE.exec(text)) !== null) {
+    if (!endpoint.test(m[1] ?? "")) continue;
+    postedToByForm = true;
+    const body = m[2] ?? "";
+    if (PASSWORD_INPUT_RE.test(body) || hasPaymentCardInputs(body) || hasSeedPhraseInput(body)) return true;
+  }
+  return !postedToByForm && fileHasCredential;
+}
 
 const EXTERNAL_FORM_ACTION_RE =
   /<form\b[^>]{0,500}\baction\s*=\s*(?:"(https?:\/\/[^"\s>]{1,300})"|'(https?:\/\/[^'\s>]{1,300})'|(https?:\/\/[^\s>]{1,300}))/gi;
@@ -153,7 +169,7 @@ function standardBrand(name: string, tokenExpr: string): BrandRule {
     name,
     headingRe: new RegExp(`\\b(?:${tokenExpr})\\b`, "i"),
     phraseRe: new RegExp(
-      `(?:(?:sign\\s*in\\s+to|log\\s*in\\s+to|login\\s+to|verify\\s+your|confirm\\s+your|unlock\\s+your|restore\\s+your|recover\\s+your|update\\s+your|secure\\s+your|access\\s+your|import\\s+your)\\s+(?:your\\s+)?(?:${tokenExpr})\\b|\\b(?:${tokenExpr})\\s+(?:account|sign[\\s-]*in|log[\\s-]*in|login|security|verification|support|billing|wallet|id|password|session|suspended|locked|express|delivery|package|online|banking)\\b|\\byour\\s+(?:${tokenExpr})\\b)`,
+      `(?:(?:sign\\s*in\\s+to|log\\s*in\\s+to|login\\s+to|verify\\s+your|confirm\\s+your|unlock\\s+your|restore\\s+your|recover\\s+your|update\\s+your|secure\\s+your|access\\s+your|import\\s+your)\\s+(?:your\\s+)?(?:${tokenExpr})\\b|\\b(?:${tokenExpr})\\s+(?:sign[\\s-]*in|log[\\s-]*in|login|security|verification|wallet|id|password|session|suspended|locked|express|delivery|package|banking)\\b)`,
       "i",
     ),
   };
@@ -313,7 +329,20 @@ function stripOAuthPhrases(text: string): string {
   return text.replace(OAUTH_BUTTON_RE, " ");
 }
 
-function detectBrandImpersonation(text: string): string | null {
+/**
+ * A heading names a brand as the page's own: it is (only) the brand's name, or it pairs the brand with sign-in wording
+ * ("Microsoft", "PayPal | Log in") — never one merely mentioning it ("Connect your Google Calendar").
+ */
+function headingImpersonates(rule: BrandRule, heading: string): boolean {
+  if (rule.caseSensitiveToken && !rule.caseSensitiveToken.test(heading)) return false;
+  if (!rule.headingRe.test(heading)) return false;
+  if (SIGNIN_WORDING_RE.test(heading)) return true;
+  const global = new RegExp(rule.headingRe.source, rule.headingRe.flags.includes("g") ? rule.headingRe.flags : `${rule.headingRe.flags}g`);
+  return /^[\s\W]*$/.test(heading.replace(global, " "));
+}
+
+/** `htmlLike`: page text (phrases are only read there; scripts mention brands for many reasons). */
+function detectBrandImpersonation(text: string, htmlLike: boolean): string | null {
   if (!SIGNIN_WORDING_RE.test(text)) return null;
 
   const headings: string[] = [];
@@ -331,12 +360,11 @@ function detectBrandImpersonation(text: string): string | null {
 
   for (const rule of BRAND_RULES) {
     for (const h of headings) {
-      if (!h) continue;
-      if (rule.caseSensitiveToken && !rule.caseSensitiveToken.test(h)) continue;
-      if (rule.headingRe.test(h)) return rule.name;
+      if (h && headingImpersonates(rule, h)) return rule.name;
     }
   }
 
+  if (!htmlLike) return null;
   const scrubbed = stripOAuthPhrases(text);
   for (const rule of BRAND_RULES) {
     if (rule.caseSensitiveToken && !rule.caseSensitiveToken.test(scrubbed)) continue;
@@ -469,13 +497,16 @@ export function scanForPhishing(files: DeployFiles): ContentScan {
     const fileHasCard = hasPaymentCardInputs(text);
     if (fileHasCard && !cardFile) cardFile = path;
 
+    const fileHasCredential = fileHasPassword || fileHasSeed || fileHasCard;
     let fileHasExfil = false;
     for (const ep of EXFIL_ENDPOINTS) {
-      if (ep.re.test(text)) {
-        fileHasExfil = true;
-        if (!exfilMatch) exfilMatch = { file: path, label: ep.label };
-        break;
-      }
+      if (!ep.re.test(text)) continue;
+      fileHasExfil = true;
+      // A form backend counts only when it receives a credential: a <form> posting to it carries one, or (no form
+      // posts to it here) a script sending to it sits with one. A contact form beside a login form is no exfiltration.
+      const counts = ep.formBackend ? formBackendTakesCredential(text, ep.re, fileHasCredential) : true;
+      if (counts && !exfilMatch) exfilMatch = { file: path, label: ep.label };
+      if (counts) break;
     }
 
     if (!externalActionMatch) {
@@ -483,12 +514,12 @@ export function scanForPhishing(files: DeployFiles): ContentScan {
       if (action) externalActionMatch = { file: path, host: action.host };
     }
 
-    let fileBrand: string | null = null;
-    if (!brandMatch || HTML_LIKE_EXTS.has(ext)) {
-      fileBrand = detectBrandImpersonation(text);
-      if (fileBrand && !brandMatch) {
-        brandMatch = { file: path, brand: fileBrand };
-      }
+    const fileBrand = detectBrandImpersonation(text, HTML_LIKE_EXTS.has(ext));
+    const fileObfuscated = HTML_LIKE_EXTS.has(ext) && hasObfuscatedBlob(text);
+    // Impersonation is a page asking for credentials as the brand: the brand and the credential field (or an
+    // obfuscated payload) in the same file.
+    if (fileBrand && !brandMatch && (fileHasCredential || fileObfuscated)) {
+      brandMatch = { file: path, brand: fileBrand };
     }
 
     if (PHP_EXTS.has(ext)) {
@@ -500,16 +531,14 @@ export function scanForPhishing(files: DeployFiles): ContentScan {
 
     if (
       !obfuscatedHtmlFile &&
-      HTML_LIKE_EXTS.has(ext) &&
-      hasObfuscatedBlob(text) &&
-      (fileHasPassword || fileHasSeed || fileHasCard || fileBrand !== null || fileHasExfil || ANY_FORM_RE.test(text))
+      fileObfuscated &&
+      (fileHasCredential || fileBrand !== null || fileHasExfil || ANY_FORM_RE.test(text))
     ) {
       obfuscatedHtmlFile = path;
     }
   }
 
   const hasCredentialField = passwordFile !== null || seedFile !== null || cardFile !== null;
-  const hasObfuscatedSignal = obfuscatedHtmlFile !== null;
 
   const signals: ContentSignal[] = [];
 
@@ -558,7 +587,7 @@ export function scanForPhishing(files: DeployFiles): ContentScan {
     });
   }
 
-  if (brandMatch && (hasCredentialField || hasObfuscatedSignal)) {
+  if (brandMatch) {
     signals.push({
       id: "brand_impersonation",
       file: brandMatch.file,

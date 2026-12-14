@@ -35,7 +35,8 @@ Every path that widens sharing goes through the same check (`AbuseStore.assertCa
 - **MCP / Agent approval links** — pre-checked on `PUT /v1/apps/:id/shares` before an approval link is created, and
   checked again inside `Approvals.decide` when a human approves.
 - **GitHub PR previews** — `Apps.copyAclToPreview` checks `canPreviewInheritVisibility`; if the owner is not eligible
-  (or the parent app is content-flagged), the preview's visibility is capped to `restricted`.
+  (or the parent app is content-flagged or under an operator hold), the preview's visibility is capped to
+  `restricted`. A parent under an operator hold gets no new or restored previews.
 
 ### Handling a review request
 When refused (`403 public_sharing_requires_review`), the user can still share with specific people by email, or click
@@ -65,7 +66,11 @@ bun scripts/ops/abuse.ts revoke-public alice@gmail.com --operator you@example.co
 - **Control-plane form & API**:
   - `GET /report` / `POST /report` (hosted on the control-plane origin so an app's JS or service worker cannot intercept
     or spoof it) and `POST /v1/abuse/reports`.
-  - Rate-limited per hashed client IP (`10/hour` total, `5/hour` per app) with a hidden honeypot field.
+  - Rate-limited per hashed client address (`10/hour` total, `5/hour` per app) with a hidden honeypot field. The
+    address is the rightmost `X-Forwarded-For` entry (the one the ALB appended), IPv6 grouped by /64; requests without
+    one share a single bucket.
+  - Operator email for user reports is capped at 30 per hour across all reporters. Reports beyond that are still
+    recorded (with `notify_error = 'email_rate_limited'`) and appear in `/ops/abuse`. Scanner reports aren't capped.
   - Inserts into `abuse_reports`, records an `abuse.reported` audit event, and immediately sends an email to
     `EASIER_OPERATOR_EMAILS` (usually delivered in a few seconds via SES/Resend).
 
@@ -87,9 +92,13 @@ a release:
 - **Private apps**: the deploy succeeds so internal prototypes are not disrupted, and the app is flagged
   (`apps.content_flagged_at`). If anyone later tries to make the app public (or consumer-`org`), sharing is refused
   (`422 content_flagged`) and operators are alerted.
-- Deploying a subsequent clean release clears `content_flagged_at` automatically.
-- **False positives**: inspect the app and clear its flag (sets `apps.content_cleared_at`, lifting the block for that
-  app):
+- The flag follows the live release: a clean release going live (deploy, build or rollback) clears
+  `content_flagged_at`, and a flagged one sets it. Each release keeps its own findings
+  (`releases.content_flag_summary`), so a rollback to a flagged release is checked like a deploy of it and refused on a
+  public app.
+- **False positives**: inspect the app and clear its flag. This sets `apps.content_cleared_at` and covers **those
+  findings only**: a release with the same findings passes, and any release with different findings is flagged again,
+  which ends the clearance.
 
 ```bash
 bun scripts/ops/abuse.ts clear-flag my-app --operator you@example.com --reason "verified legit login prototype"
@@ -117,6 +126,8 @@ bun scripts/ops/abuse.ts clear-flag my-app --operator you@example.com --reason "
    - Stops any running ECS container task (`preemptStop`).
    - Publishes `app.state = quarantined` to the IAP outbox — IAPs immediately return `451 Unavailable For Legal Reasons`.
    - Records `operator.app.quarantined` on both the app and `account:<owner_id>`.
+   - Holds the app's live PR previews the same way. Resuming the parent doesn't resume them; resume each preview on
+     its own if needed.
 3. **If the account is malicious (repeat offender, phishing kit, spammer), suspend it** — click **Suspend owner** in
    `/ops/abuse`, or run:
    ```bash

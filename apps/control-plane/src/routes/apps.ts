@@ -1,5 +1,6 @@
 import { publishAppChangeInTx, publishRouteDeleteInTx } from "../app-events.ts";
 import { idleWindow, sleepDecision, type ContainerSleepMode } from "../container-sleep.ts";
+import { DomainError } from "../errors.ts";
 import { optionalString, readJson } from "../http/body.ts";
 import type { AppContext, AppRouter } from "../http/context.ts";
 import { jsonResponse } from "../http/respond.ts";
@@ -199,6 +200,14 @@ export function registerAppRoutes(router: AppRouter, ctx: AppContext): void {
       // brought back.
       const updated = await store.db.transaction(async (tx) => {
         await store.quotas.lock(tx, app.owner_user_id);
+        // An operator's hold may have come since the read above (it takes this lock too): never lifted here.
+        if (action === "resume" && (await store.apps.getById(app.id, tx))?.operator_quarantined) {
+          throw new DomainError(
+            "operator_quarantined",
+            403,
+            "This app was paused by an Easier operator and cannot be resumed here.",
+          );
+        }
         const next = await store.apps.setState(app.id, nextState, session.user.email, session.actorType, tx, [
           app.state,
         ]);

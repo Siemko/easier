@@ -124,6 +124,30 @@ describe("migration backfill for existing accounts", () => {
   });
 });
 
+describe("migration backfill retry", () => {
+  test("a run that stopped after adding the column still approves existing accounts on the next start", async () => {
+    const db = new SqliteAdapter(":memory:");
+    await db.exec(`
+      CREATE TABLE users (
+        id TEXT PRIMARY KEY,
+        email TEXT NOT NULL UNIQUE,
+        display_name TEXT NOT NULL,
+        org_domain TEXT NOT NULL,
+        session_ver BIGINT NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        public_sharing_approved_at BIGINT NOT NULL DEFAULT 0
+      );
+      INSERT INTO users (id, email, display_name, org_domain, session_ver, created_at)
+      VALUES ('usr_legacy', 'legacy@gmail.com', 'Legacy', 'gmail.com', 1, '2026-01-01T00:00:00.000Z');
+    `);
+    await migrate(db, { defaultEnvId: "local" });
+    const legacy = await db.get<{ public_sharing_approved_by: string }>(
+      "SELECT public_sharing_approved_by FROM users WHERE id = 'usr_legacy'",
+    );
+    expect(legacy?.public_sharing_approved_by).toBe("migration:existing");
+  });
+});
+
 describe("public sharing guardrails", () => {
   test("free new accounts cannot make apps public, or org-wide on consumer email domains; company org & direct grants work", async () => {
     const company = await loginAs(`co-${++n}@acme.com`);
@@ -354,6 +378,25 @@ describe("abuse reporting", () => {
     );
     expect(limited.status).toBe(429);
   });
+
+  test("the rate limit keys on the ALB's (rightmost) X-Forwarded-For entry, and a request without one shares a bucket", async () => {
+    const report = (xff: string | null, i: number) =>
+      handle(
+        new Request(`${BASE}/v1/abuse/reports`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...(xff === null ? {} : { "X-Forwarded-For": xff }) },
+          body: JSON.stringify({ host: `spoof-${n}-${i}.apps.easier.sh`, reason: "spam" }),
+        }),
+      );
+    n++;
+    for (let i = 0; i < 10; i++) expect((await report(`10.0.0.${i}, 203.0.113.9`, i)).status).toBe(201);
+    expect((await report("10.9.9.9, 203.0.113.9", 10)).status).toBe(429);
+    // IPv6 addresses in one /64 are one reporter.
+    for (let i = 0; i < 10; i++) expect((await report(`2001:db8:1:2::${i + 1}`, 20 + i)).status).toBe(201);
+    expect((await report("2001:db8:1:2:ffff::1", 30)).status).toBe(429);
+    for (let i = 0; i < 10; i++) expect((await report(null, 40 + i)).status).toBe(201);
+    expect((await report(null, 50)).status).toBe(429);
+  });
 });
 
 describe("deploy-time phishing scan", () => {
@@ -381,6 +424,31 @@ describe("deploy-time phishing scan", () => {
       files: { "index.html": PHISHING_HTML },
     });
     expect(allowed.res.status).toBe(200);
+
+    // The clearance covers those findings only: a different kit is refused again, and the clearance ends.
+    const otherKit = PHISHING_HTML.replace("Microsoft account", "PayPal account").replace("<h1>Microsoft</h1>", "<h1>PayPal</h1>");
+    const refusedAgain = await owner.call("POST", `/v1/apps/${app.id}/deploy`, { files: { "index.html": otherKit } });
+    expect(refusedAgain.res.status).toBe(422);
+    expect(refusedAgain.body["error"]).toBe("content_flagged");
+    expect((await store.apps.getById(app.id))?.content_cleared_at).toBe(0);
+  });
+
+  test("a rollback to a flagged release is refused on a public app (Council round 1)", async () => {
+    const owner = await loginAs(`scan-rb-${++n}@acme.com`);
+    await store.abuse.approvePublicSharing(owner.user.id, OPERATOR, "test");
+    const app = await createApp(owner, "scan-rb");
+    const kit = await owner.call("POST", `/v1/apps/${app.id}/deploy`, { files: { "index.html": PHISHING_HTML } });
+    expect(kit.res.status).toBe(200);
+    const kitRelease = (kit.body["release"] as { id: string }).id;
+    expect((await owner.call("POST", `/v1/apps/${app.id}/deploy`, { files: { "index.html": CLEAN_HTML } })).res.status).toBe(200);
+    expect((await owner.call("PUT", `/v1/apps/${app.id}/shares`, { visibility: "public" })).res.status).toBe(200);
+    sentEmails = [];
+
+    const rolled = await owner.call("POST", `/v1/apps/${app.id}/rollback`, { release_id: kitRelease });
+    expect(rolled.res.status).toBe(422);
+    expect(rolled.body["error"]).toBe("content_flagged");
+    expect((await store.apps.getById(app.id))?.active_release_id).not.toBe(kitRelease);
+    expect(sentEmails).toHaveLength(1);
   });
 
   test("private deploy of flagged content succeeds but blocks making the app public until cleaned or cleared", async () => {
@@ -440,6 +508,32 @@ describe("operator quarantine and account suspension end-to-end", () => {
     expect(opsResume.res.status).toBe(200);
     expect((await store.apps.getById(app.id))?.state).toBe("active");
     expect((await store.apps.getById(app.id))?.operator_quarantined).toBe(false);
+  });
+
+  test("an operator hold covers the app's PR previews; a held parent's new previews never inherit its sharing", async () => {
+    const owner = await loginAs(`quar-pr-${++n}@acme.com`);
+    const ops = await loginAs(OPERATOR);
+    await store.abuse.approvePublicSharing(owner.user.id, OPERATOR, "test");
+    const app = await createApp(owner, "quar-pr");
+    expect((await owner.call("PUT", `/v1/apps/${app.id}/shares`, { visibility: "public" })).res.status).toBe(200);
+    const repo = `github:${20000 + n}`;
+    const open = async (pr: number) => {
+      const key = { parentAppId: app.id, repo, prNumber: pr };
+      const { generation } = await store.prPreviews.record(key, owner.user, { action: "opened", at: 1_000 + pr });
+      return store.prPreviews.claim(key, owner.user, `pr-${pr}-${app.slug}`, generation);
+    };
+    const first = await open(1);
+    expect(first.kind).toBe("ready");
+    const previewId = first.kind === "ready" ? first.app.id : "";
+    expect((await store.apps.getById(previewId))?.visibility).toBe("public");
+
+    expect((await ops.call("POST", `/v1/ops/abuse/apps/${app.id}/quarantine`, { reason: "phishing" })).res.status).toBe(200);
+    const preview = await store.apps.getById(previewId);
+    expect(preview?.state).toBe("quarantined");
+    expect(preview?.operator_quarantined).toBe(true);
+
+    const second = await open(2);
+    if (second.kind === "ready") expect(second.app.visibility).toBe("restricted");
   });
 
   test("suspending an account revokes all tokens, blocks sign-in, quarantines all apps, and audits everything", async () => {

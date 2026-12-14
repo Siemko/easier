@@ -344,7 +344,35 @@ export class Releases {
       legacy ? app.env_schema_json : release.env_schema_json,
       app.id,
     );
+    await this.syncContentFlag(q, app.id, release.id);
     return (await this.apps.getById(app.id, q))!;
+  }
+
+  /**
+   * The app's automated content flag follows its live release (every activation path: deploy, build, task, rollback):
+   * a clean release lifts it, a flagged one sets it — unless an operator cleared exactly those findings.
+   */
+  private async syncContentFlag(q: DbQueries, appId: string, releaseId: string): Promise<void> {
+    const row = await q.get<{ content_flag_summary: string | null }>(
+      "SELECT content_flag_summary FROM releases WHERE id = ?",
+      releaseId,
+    );
+    const summary = row?.content_flag_summary ?? "";
+    if (!summary) {
+      await q.run(
+        "UPDATE apps SET content_flagged_at = 0, content_flag_summary = '' WHERE id = ? AND content_flagged_at > 0",
+        appId,
+      );
+      return;
+    }
+    await q.run(
+      `UPDATE apps SET content_flagged_at = ?, content_flag_summary = ?, content_cleared_at = 0, content_cleared_by = ''
+       WHERE id = ? AND content_flagged_at = 0 AND NOT (content_cleared_at > 0 AND content_flag_summary = ?)`,
+      Date.now(),
+      summary,
+      appId,
+      summary,
+    );
   }
 
   /** The activation's audit event, through `q` so it commits with the activation. */

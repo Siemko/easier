@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { publishAppChangeInTx } from "../app-events.ts";
 import { buildProjectIfNeeded, cloneRepo } from "../deploy.ts";
 import { DomainError } from "../errors.ts";
+import { contentFlaggedError } from "../guardrails.ts";
 import { collectDirFiles, decodeDeployFiles } from "../files.ts";
 import { readBody, readJson } from "../http/body.ts";
 import type { AppContext, AppRouter } from "../http/context.ts";
@@ -108,6 +109,15 @@ export function registerDeployRoutes(router: AppRouter, ctx: AppContext): void {
     const lambdaHooks = runtime?.rollbackHooks(app);
     const rolled = await store.releases.rollback(app, session.user, session.actorType, releaseId, {
       beforeActivate: async (target) => {
+        // A release the deploy-time scan flagged is checked again, like a deploy of it (refused on a public-like app).
+        const flagged = await store.abuse.releaseFlagSummary(target.id);
+        if (flagged) {
+          const flag = await store.abuse.flagReleaseBeforePublish(app.id, flagged, session.user.email);
+          if (flag.refused) {
+            const reportId = await ctx.reportContentFlag(flag.app, flagged);
+            throw contentFlaggedError({ summary: flagged, context: "deploy", reportId });
+          }
+        }
         if (target.runtime_tier === "container") {
           if (!containers) {
             throw new DomainError("container_runtime_unavailable", 409, "Apps with persistent storage can't run here.");

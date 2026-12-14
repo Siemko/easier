@@ -169,6 +169,8 @@ export class PrPreviews {
           return { kind: "ready", app: (await this.apps.getById(app.id, tx))!, created: false };
         }
         if (!row.deleted_by_close) return { kind: "deleted" };
+        // A preview an operator held stays down: a reopened PR never brings it back.
+        if (app.operator_quarantined) return { kind: "deleted" };
         // Restored, the preview is an open preview of the owner again.
         await this.quotas?.lock(tx, owner.id);
         await this.quotas?.assertCanAddApp(tx, owner.id, { preview: true });

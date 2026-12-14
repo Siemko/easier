@@ -681,7 +681,7 @@ export function OpsAbusePage() {
                                     </Show>
                                   </div>
                                 </td>
-                                <td>{a.quarantine_reason || a.content_flag_summary || "—"}</td>
+                                <td>{a.quarantine_reason || ((a.content_flagged_at ?? 0) > 0 ? a.content_flag_summary : "") || "—"}</td>
                                 <td>
                                   <div class="ui-row">
                                     <Show when={a.operator_quarantined}>
