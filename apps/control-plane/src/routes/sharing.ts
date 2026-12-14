@@ -15,6 +15,7 @@ export function registerSharingRoutes(router: AppRouter, ctx: AppContext): void 
       visibility: app.visibility,
       org_domain: app.org_domain,
       acl_epoch: app.acl_epoch,
+      ...(await store.apps.previewInfoFor(app.id, session.user)),
       grants: await store.apps.grants(app.id),
     });
   });
@@ -37,6 +38,8 @@ export function registerSharingRoutes(router: AppRouter, ctx: AppContext): void 
     ) {
       return jsonResponse({ error: "invalid_role_must_be_user_or_editor" }, 400);
     }
+    // Before an agent's approval is asked for: approving it couldn't apply the change (updateSharing checks again).
+    await store.apps.assertNotPreview(app, session.user);
 
     // Agents require human approval for ANY visibility widening OR new principal grant.
     const isWidening =

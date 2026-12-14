@@ -15,7 +15,20 @@ import {
   type UserRecord,
 } from "./records.ts";
 
-export type AppWithRole = AppRecord & { readonly role: AppRole; readonly grants: readonly AclGrant[] };
+/** The app a PR preview belongs to: the preview follows its sharing. */
+export interface PreviewOf {
+  readonly id: string;
+  readonly slug: string;
+}
+
+export type AppWithRole = AppRecord & {
+  readonly role: AppRole;
+  readonly grants: readonly AclGrant[];
+  /** Whether the app is a PR preview following a live parent (its sharing can't be changed on its own). */
+  readonly is_preview: boolean;
+  /** The app this PR preview follows, when the user can see it (`previewOfFor`); else null. */
+  readonly preview_of: PreviewOf | null;
+};
 
 export type AppGrantRow = AclGrant & { readonly app_id: string };
 
@@ -483,13 +496,81 @@ export class Apps {
       ...visibleParams,
     );
     const grantsByApp = groupGrantsByApp(grantRows);
-    const result: AppWithRole[] = [];
+    const previewRows = await this.db.all<{ preview_app_id: string; id: string; slug: string }>(
+      `SELECT p.preview_app_id, parent.id, parent.slug FROM pr_previews p JOIN apps parent ON parent.id = p.parent_app_id
+       WHERE parent.state != 'deleted' AND p.preview_app_id IN (${visibleApps})`,
+      ...visibleParams,
+    );
+    const parentOf = new Map(previewRows.map((r) => [r.preview_app_id, { id: r.id, slug: r.slug }]));
+    const result: Omit<AppWithRole, "preview_of" | "is_preview">[] = [];
     for (const app of apps) {
       const grants = grantsByApp.get(app.id) ?? [];
       const role = roleFromGrants(app, user, grants);
       if (role) result.push({ ...app, role, grants });
     }
-    return result;
+    // A parent is named only to someone who can see it (it is in this list too).
+    const listed = new Set(result.map((a) => a.id));
+    return result.map((app) => {
+      const parent = parentOf.get(app.id);
+      return { ...app, is_preview: !!parent, preview_of: parent && listed.has(parent.id) ? parent : null };
+    });
+  }
+
+  /**
+   * Refuses a sharing change on a PR preview (`409 preview_follows_parent`): its sharing is its parent's, copied again
+   * at every deploy, so a change made here would be lost then. The parent (`details.parent`, and in the message) is
+   * named only to someone who can see it.
+   */
+  async assertNotPreview(app: AppRecord, actor: UserRecord, q: DbQueries = this.db): Promise<void> {
+    const parent = await this.previewOf(app.id, q);
+    if (!parent) return;
+    throw this.previewFollowsParent(app, (await this.canSee(parent, actor, q)) ? parent : null);
+  }
+
+  previewFollowsParent(app: AppRecord, parent: PreviewOf | null, why?: string): DomainError {
+    const follows = parent
+      ? `'${app.slug}' is a preview of '${parent.slug}' and follows its sharing`
+      : `'${app.slug}' is a pull request's preview and follows the sharing of the app it previews`;
+    const instead = parent ? `Change the sharing of '${parent.slug}' instead.` : "Change that app's sharing instead.";
+    return new DomainError(
+      "preview_follows_parent",
+      409,
+      `${follows}, so changes here would be undone at its next deploy. ${why ? `${why} ` : ""}${instead}`,
+      { parent },
+    );
+  }
+
+  /**
+   * The app `appId` is a PR preview of (`pr_previews`), or null; also null once that app is deleted: the preview no
+   * longer follows anything (its sharing was narrowed with the delete) and is shared like any other app.
+   */
+  async previewOf(appId: string, q: DbQueries = this.db): Promise<PreviewOf | null> {
+    return q.get<PreviewOf>(
+      `SELECT parent.id, parent.slug FROM pr_previews p JOIN apps parent ON parent.id = p.parent_app_id
+       WHERE p.preview_app_id = ? AND parent.state != 'deleted'`,
+      appId,
+    );
+  }
+
+  /** `previewOf`, for `viewer`: null unless they can see the parent (never identifies an app they can't open). */
+  async previewOfFor(appId: string, viewer: UserRecord, q: DbQueries = this.db): Promise<PreviewOf | null> {
+    return (await this.previewInfoFor(appId, viewer, q)).preview_of;
+  }
+
+  /** Whether `appId` is a preview (said to anyone), and its parent when `viewer` can see it. */
+  async previewInfoFor(
+    appId: string,
+    viewer: UserRecord,
+    q: DbQueries = this.db,
+  ): Promise<{ readonly is_preview: boolean; readonly preview_of: PreviewOf | null }> {
+    const parent = await this.previewOf(appId, q);
+    if (!parent) return { is_preview: false, preview_of: null };
+    return { is_preview: true, preview_of: (await this.canSee(parent, viewer, q)) ? parent : null };
+  }
+
+  private async canSee(ref: PreviewOf, user: UserRecord, q: DbQueries): Promise<boolean> {
+    const app = await this.getById(ref.id, q);
+    return !!app && app.state !== "deleted" && (await this.roleOf(app, user, q)) !== null;
   }
 
   async grants(appId: string, q: DbQueries = this.db): Promise<readonly AclGrant[]> {
@@ -551,6 +632,7 @@ export class Apps {
     // public apps, and the app's PR previews (which mirror it) follow the change, never racing a preview copying the
     // parent's sharing (`copyAclToPreview`).
     const app = await this.lockSharing(q, appId, actor);
+    await this.assertNotPreview(app, actor, q);
     if (actorType === "agent") {
       // Agents widen only through a human's approval: the caller decided none was needed from the app as it was then.
       const rank: Record<Visibility, number> = { restricted: 0, org: 1, public: 2 };
@@ -635,6 +717,8 @@ export class Apps {
       await this.quotas.lock(q, parent.owner_user_id);
       parent = (await this.getById(parentAppId, q))!;
     }
+    // A deleted parent's preview follows nothing (`previewOf`): its grants may have changed on their own since.
+    if (parent.state === "deleted") return false;
     const preview = await this.getById(previewAppId, q);
     if (!preview || preview.state === "deleted") return false;
     const synced = await this.syncGrantsFromParent(q, parent, previewAppId);
@@ -903,21 +987,32 @@ export class Apps {
     // A deleted preview keeps the ACL it had (a restore copies again once it's live).
     if (!preview || preview.state === "deleted") return false;
     const visibility = src.state === "deleted" ? "restricted" : src.visibility;
-    const synced = await this.syncGrantsFromParent(q, src, previewAppId);
+    // A deleted parent's preview follows nothing (`previewOf`) and may have been shared on its own since: a copy
+    // still queued then only keeps it private.
+    const synced =
+      src.state === "deleted" ? { removed: [], upserted: [] } : await this.syncGrantsFromParent(q, src, previewAppId);
     const grantsChanged = synced.removed.length > 0 || synced.upserted.length > 0;
     const visibilityChanged = visibility !== preview.visibility;
     if (!visibilityChanged && !grantsChanged) return false;
     await q.run("UPDATE apps SET visibility = ?, acl_epoch = acl_epoch + 1 WHERE id = ?", visibility, previewAppId);
-    const message = !visibilityChanged
-      ? `Grants synced with its parent app ${src.slug}`
-      : `Visibility set to ${visibility}${grantsChanged ? " and grants synced" : ""} from its parent app ${src.slug}`;
+    // A deleted parent isn't named: the preview's editors read this log, and the preview no longer follows it.
+    const parentDeleted = src.state === "deleted";
+    const message = parentDeleted
+      ? `Visibility set to ${visibility} (its parent app was deleted)`
+      : !visibilityChanged
+        ? `Grants synced with its parent app ${src.slug}`
+        : `Visibility set to ${visibility}${grantsChanged ? " and grants synced" : ""} from its parent app ${src.slug}`;
     await this.audit.record(
       previewAppId,
       src.owner_email,
       "git",
       "app.share.updated",
       message,
-      { ...(visibilityChanged ? { visibility } : {}), ...(grantsChanged ? synced : {}), parent_app_id: src.id },
+      {
+        ...(visibilityChanged ? { visibility } : {}),
+        ...(grantsChanged ? synced : {}),
+        ...(parentDeleted ? {} : { parent_app_id: src.id }),
+      },
       q,
     );
     await this.publishAclInTx?.(q, previewAppId);

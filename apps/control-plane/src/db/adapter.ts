@@ -212,12 +212,15 @@ const PG_POOL = { max: 10, idleTimeout: 60 } as const;
 /**
  * Server-side limits, sent as startup parameters on every pool connection (the listener's too, which only idles outside
  * a transaction, so neither applies to it). Legitimate queries take well under a second at this database's size; see
- * docs/operations/database.md#timeouts. `exclusive` (migrations) has no statement timeout but a lock timeout.
+ * docs/operations/database.md#timeouts. `exclusive` (migrations) has no statement timeout but two lock limits: a long
+ * wait for its advisory lock (another task migrating is fine to wait for), and a short `lock_timeout` for the work
+ * itself, since queries on a table queue behind a schema change waiting for that table's lock.
  */
 export const PG_TIMEOUTS = {
   statementTimeoutMs: 60_000,
   idleInTransactionTimeoutMs: 60_000,
-  exclusiveLockTimeoutMs: 60_000,
+  exclusiveWaitMs: 60_000,
+  exclusiveLockTimeoutMs: 5_000,
 } as const;
 
 export interface PostgresAdapterOptions {
@@ -225,7 +228,9 @@ export interface PostgresAdapterOptions {
   readonly statementTimeoutMs?: number;
   /** Default `PG_TIMEOUTS.idleInTransactionTimeoutMs`; 0 disables it. */
   readonly idleInTransactionTimeoutMs?: number;
-  /** Default `PG_TIMEOUTS.exclusiveLockTimeoutMs`. */
+  /** How long `exclusive` waits for its advisory lock. Default `PG_TIMEOUTS.exclusiveWaitMs`. */
+  readonly exclusiveWaitMs?: number;
+  /** `lock_timeout` for `exclusive`'s work once it holds the lock. Default `PG_TIMEOUTS.exclusiveLockTimeoutMs`. */
   readonly exclusiveLockTimeoutMs?: number;
 }
 
@@ -267,6 +272,7 @@ class PostgresClient implements DbAdapter {
 }
 
 export class PostgresAdapter extends PostgresClient {
+  private readonly exclusiveWaitMs: number;
   private readonly exclusiveLockTimeoutMs: number;
 
   constructor(
@@ -284,6 +290,7 @@ export class PostgresAdapter extends PostgresClient {
         },
       }),
     );
+    this.exclusiveWaitMs = options.exclusiveWaitMs ?? PG_TIMEOUTS.exclusiveWaitMs;
     this.exclusiveLockTimeoutMs = options.exclusiveLockTimeoutMs ?? PG_TIMEOUTS.exclusiveLockTimeoutMs;
   }
 
@@ -318,18 +325,21 @@ export class PostgresAdapter extends PostgresClient {
   /**
    * Runs `fn` on one connection reserved from the pool while holding the session advisory lock `lockName`, so the
    * same work on other tasks (or ops scripts) waits for it and then finds it done. The connection has no statement
-   * timeout (one-off startup work such as migrations may be slow) but a lock timeout: waiting longer for any lock, this
-   * advisory lock included, fails the call (`55P03`) instead of hanging behind, say, an admin's open transaction. It is
-   * closed afterwards rather than returned to the pool, which also ends the lock and the settings. Keep `fn` to
-   * database work: a waiting task waits for all of it.
+   * timeout (one-off startup work such as migrations may be slow) but two lock limits, each failing the call with
+   * `55P03` instead of hanging: `exclusiveWaitMs` for the advisory lock (another task's run is worth waiting for), then
+   * `exclusiveLockTimeoutMs` for any lock `fn` waits on. That one is short because a schema change waiting for a table
+   * lock (behind an admin's open transaction, or a running task's queries during a rolling deploy) makes every later
+   * query on that table wait behind it. The connection is closed afterwards rather than returned to the pool, which also
+   * ends the lock and the settings. Keep `fn` to database work: a waiting task waits for all of it.
    */
   async exclusive<T>(lockName: string, fn: (db: DbAdapter) => Promise<T>): Promise<T> {
     this.scope.assertOutside();
     const conn = await this.sql.reserve();
     try {
       await conn.unsafe("SET statement_timeout = 0");
-      await conn.unsafe(`SET lock_timeout = ${Math.trunc(this.exclusiveLockTimeoutMs)}`);
+      await conn.unsafe(`SET lock_timeout = ${Math.trunc(this.exclusiveWaitMs)}`);
       await conn.unsafe("SELECT pg_advisory_lock(hashtext($1))", [lockName]);
+      await conn.unsafe(`SET lock_timeout = ${Math.trunc(this.exclusiveLockTimeoutMs)}`);
       const result = await fn(new PostgresClient(conn));
       // Let a waiting task go at once (closing the connection would release it too).
       await conn.unsafe("SELECT pg_advisory_unlock(hashtext($1))", [lockName]);

@@ -4,10 +4,13 @@ import Building2 from "lucide-solid/icons/building";
 import Globe from "lucide-solid/icons/globe";
 import Lock from "lucide-solid/icons/lock";
 import X from "lucide-solid/icons/x";
+import { A } from "@solidjs/router";
 import { createComputed, createSignal, For, type JSX, on, Show } from "solid-js";
 import { formatAppUrl, type AppSummary } from "../apps.ts";
+import { useUi } from "./Dashboard.tsx";
+import { canManage } from "./model.ts";
 import { useStore } from "./store.ts";
-import { Avatar, Badge, Button, CopyButton, Field, IconButton, Modal, SelectField } from "./ui.tsx";
+import { Avatar, Badge, Button, Callout, CopyButton, Field, IconButton, Modal, SelectField } from "./ui.tsx";
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -38,6 +41,7 @@ export function ShareDialog(props: {
   readonly returnFocusTo?: () => HTMLElement | null | undefined;
 }) {
   const store = useStore();
+  const ui = useUi();
   const [email, setEmail] = createSignal("");
   const [role, setRole] = createSignal<"user" | "editor">("user");
   const [error, setError] = createSignal("");
@@ -47,7 +51,26 @@ export function ShareDialog(props: {
   const [savingAccess, setSavingAccess] = createSignal(false);
   const accessChanged = () => access() !== props.app.visibility;
   let accessGroup: HTMLDivElement | undefined;
-  createComputed(on(() => props.open, (open) => open && setAccess(props.app.visibility)));
+  let emailInput: HTMLInputElement | undefined;
+  // Reset on opening, and when the dialog moves to another app (a preview's note opens its parent's sharing).
+  createComputed(on([() => props.open, () => props.app.id], ([open]) => open && setAccess(props.app.visibility)));
+  /** A PR's preview follows its parent's sharing: shown read-only, pointing at the parent when you can see it. */
+  const isPreview = () => !!props.app.is_preview || !!props.app.preview_of;
+  const previewOf = () => props.app.preview_of ?? null;
+  /** The parent, when this user can change its sharing (the list loaded it, and they manage it). */
+  const parentApp = () => {
+    const parent = previewOf();
+    const app = parent ? store.appById(parent.id) : null;
+    return app && canManage(app) ? app : null;
+  };
+  const currentAccess = () => ACCESS_OPTIONS.find((o) => o.value === props.app.visibility) ?? ACCESS_OPTIONS[0]!;
+  const shareParent = () => {
+    const parent = parentApp();
+    if (!parent) return;
+    ui.openShare(parent);
+    // The button goes away with the note: focus the parent's email field instead of dropping it to <body>.
+    queueMicrotask(() => emailInput?.focus());
+  };
 
   const saveAccess = async () => {
     setSavingAccess(true);
@@ -78,7 +101,11 @@ export function ShareDialog(props: {
       open={props.open}
       onOpenChange={props.onOpenChange}
       title={<>Share “{props.app.slug}”</>}
-      description="Everyone you add signs in with their work email before the app opens."
+      description={
+        isPreview()
+          ? "A preview of a pull request. It's shared with the same people as the app it previews."
+          : "Everyone you add signs in with their work email before the app opens."
+      }
       footer={
         <>
           <CopyButton text={formatAppUrl(props.app)} what="link" label="Copy link" />
@@ -89,36 +116,78 @@ export function ShareDialog(props: {
         </>
       }
     >
-      <form class="share-invite" onSubmit={invite} novalidate>
-        <Field
-          class="share-email"
-          label="Add people by email"
-          placeholder="name@company.com"
-          type="email"
-          autocomplete="email"
-          value={email()}
-          onChange={(v) => {
-            setEmail(v);
-            if (error()) setError("");
-          }}
-          error={error()}
-        />
-        <SelectField
-          label="Role"
-          value={role()}
-          onChange={setRole}
-          options={[
-            { value: "user", label: "User" },
-            { value: "editor", label: "Editor" },
-          ]}
-        />
-        <Button type="submit" variant="primary" class="share-invite-btn" disabled={busy()}>
-          {busy() ? "Inviting…" : "Invite"}
-        </Button>
-      </form>
-      <p class="ui-help share-roles">
-        <strong>Users</strong> can open the app. <strong>Editors</strong> can also deploy, configure and share it.
-      </p>
+      <Show when={isPreview() && !previewOf()}>
+        <Callout tone="info" title="This is a pull request's preview">
+          <p>
+            It follows the sharing of the app it previews, and every deploy copies it again, so people and access can't
+            be changed here. Ask that app's owner to share it instead.
+          </p>
+        </Callout>
+      </Show>
+      <Show when={previewOf()}>
+        {(parent) => (
+          <Callout
+            tone="info"
+            title={<>This is a preview of {parent().slug}</>}
+            actions={
+              <Show
+                when={parentApp()}
+                fallback={
+                  <A
+                    class="ui-btn ui-btn-secondary ui-btn-sm"
+                    href={`/apps/${parent().id}`}
+                    onClick={() => props.onOpenChange(false)}
+                  >
+                    Open {parent().slug}
+                  </A>
+                }
+              >
+                <Button size="sm" onClick={shareParent}>
+                  Share {parent().slug}
+                </Button>
+              </Show>
+            }
+          >
+            <p>
+              It follows {parent().slug}'s sharing, and every deploy copies it again, so people and access can't be
+              changed here. Share {parent().slug} instead: the preview follows.
+            </p>
+          </Callout>
+        )}
+      </Show>
+      <Show when={!isPreview()}>
+        <form class="share-invite" onSubmit={invite} novalidate>
+          <Field
+            ref={(el) => (emailInput = el)}
+            class="share-email"
+            label="Add people by email"
+            placeholder="name@company.com"
+            type="email"
+            autocomplete="email"
+            value={email()}
+            onChange={(v) => {
+              setEmail(v);
+              if (error()) setError("");
+            }}
+            error={error()}
+          />
+          <SelectField
+            label="Role"
+            value={role()}
+            onChange={setRole}
+            options={[
+              { value: "user", label: "User" },
+              { value: "editor", label: "Editor" },
+            ]}
+          />
+          <Button type="submit" variant="primary" class="share-invite-btn" disabled={busy()}>
+            {busy() ? "Inviting…" : "Invite"}
+          </Button>
+        </form>
+        <p class="ui-help share-roles">
+          <strong>Users</strong> can open the app. <strong>Editors</strong> can also deploy, configure and share it.
+        </p>
+      </Show>
 
       <h3 class="ui-section-label" id="share-people">
         People with access
@@ -135,7 +204,7 @@ export function ShareDialog(props: {
                 </Show>
               </span>
               <Badge tone={g.role === "owner" ? "pink" : "muted"}>{g.role[0]!.toUpperCase() + g.role.slice(1)}</Badge>
-              <Show when={g.role !== "owner"} fallback={<span class="share-person-spacer" />}>
+              <Show when={g.role !== "owner" && !isPreview()} fallback={<span class="share-person-spacer" />}>
                 <IconButton
                   label={`Remove ${g.principal_id}`}
                   onClick={() => void store.revokeGrant(props.app, g.principal_id)}
@@ -148,35 +217,47 @@ export function ShareDialog(props: {
         </For>
       </ul>
 
-      <RadioGroup ref={accessGroup} class="share-access" value={access()} onChange={(v) => setAccess(v as Visibility)}>
-        <RadioGroup.Label class="ui-section-label">General access</RadioGroup.Label>
-        <div class="share-access-options">
-          <For each={ACCESS_OPTIONS}>
-            {(o) => (
-              <RadioGroup.Item value={o.value} class="ui-radio-card">
-                <RadioGroup.ItemInput class="ui-radio-input" />
-                <RadioGroup.ItemControl class="ui-radio-control">
-                  <RadioGroup.ItemIndicator class="ui-radio-indicator" />
-                </RadioGroup.ItemControl>
-                <span class="ui-radio-icon" aria-hidden="true">
-                  <o.Icon size={16} />
-                </span>
-                <span class="ui-radio-text">
-                  <RadioGroup.ItemLabel class="ui-radio-label">{o.label(props.app.org_domain)}</RadioGroup.ItemLabel>
-                  <RadioGroup.ItemDescription class="ui-radio-desc">{o.hint}</RadioGroup.ItemDescription>
-                </span>
-              </RadioGroup.Item>
-            )}
-          </For>
-        </div>
-      </RadioGroup>
-      <Show when={accessChanged()}>
-        <div class="ui-row share-access-save">
-          <p class="ui-help">Not saved yet: who can open the app changes when you save.</p>
-          <Button size="sm" variant="primary" disabled={savingAccess()} onClick={() => void saveAccess()}>
-            {savingAccess() ? "Saving…" : "Save general access"}
-          </Button>
-        </div>
+      <Show
+        when={!isPreview()}
+        fallback={
+          <>
+            <h3 class="ui-section-label">General access</h3>
+            <p class="ui-help">
+              {currentAccess().label(props.app.org_domain)}: {currentAccess().hint}
+            </p>
+          </>
+        }
+      >
+        <RadioGroup ref={accessGroup} class="share-access" value={access()} onChange={(v) => setAccess(v as Visibility)}>
+          <RadioGroup.Label class="ui-section-label">General access</RadioGroup.Label>
+          <div class="share-access-options">
+            <For each={ACCESS_OPTIONS}>
+              {(o) => (
+                <RadioGroup.Item value={o.value} class="ui-radio-card">
+                  <RadioGroup.ItemInput class="ui-radio-input" />
+                  <RadioGroup.ItemControl class="ui-radio-control">
+                    <RadioGroup.ItemIndicator class="ui-radio-indicator" />
+                  </RadioGroup.ItemControl>
+                  <span class="ui-radio-icon" aria-hidden="true">
+                    <o.Icon size={16} />
+                  </span>
+                  <span class="ui-radio-text">
+                    <RadioGroup.ItemLabel class="ui-radio-label">{o.label(props.app.org_domain)}</RadioGroup.ItemLabel>
+                    <RadioGroup.ItemDescription class="ui-radio-desc">{o.hint}</RadioGroup.ItemDescription>
+                  </span>
+                </RadioGroup.Item>
+              )}
+            </For>
+          </div>
+        </RadioGroup>
+        <Show when={accessChanged()}>
+          <div class="ui-row share-access-save">
+            <p class="ui-help">Not saved yet: who can open the app changes when you save.</p>
+            <Button size="sm" variant="primary" disabled={savingAccess()} onClick={() => void saveAccess()}>
+              {savingAccess() ? "Saving…" : "Save general access"}
+            </Button>
+          </div>
+        </Show>
       </Show>
     </Modal>
   );

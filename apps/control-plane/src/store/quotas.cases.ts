@@ -318,21 +318,25 @@ export function quotaCases(label: string, backend: () => QuotaBackend): void {
     await store.apps.updateSharing(b.id, user, { visibility: "public" });
   });
 
-  test("public apps: a preview mirroring its public parent is free; one made public on its own counts", async () => {
+  test("public apps: a preview mirroring its public parent is free; one made public on its own before #24 counts", async () => {
     const [store] = backend().stores;
-    const user = await account({ public_apps: 1 });
+    const user = await account({ public_apps: 2 });
     const pub = (await store.apps.createOrGet(user, slug("pub-parent"))).app;
     await store.apps.updateSharing(pub.id, user, { visibility: "public" });
     const mirrored = await openPreview(store, user, pub);
     await store.apps.copyAclToPreview(pub.id, mirrored.app.id);
     expect((await store.apps.getById(mirrored.app.id))!.visibility).toBe("public");
-    await store.apps.updateSharing(mirrored.app.id, user, { visibility: "public" });
     expect(await store.quotas.publicApps(store.db, user.id)).toBe(1);
 
-    // A private parent's preview made public is a public app like any other.
+    // A private parent's preview can't be made public on its own any more (preview_follows_parent); one made public
+    // before that is a public app like any other.
     const priv = (await store.apps.createOrGet(user, slug("priv-parent"))).app;
     const own = await openPreview(store, user, priv);
-    expectRefusal(await refusal(store.apps.updateSharing(own.app.id, user, { visibility: "public" })), "public_apps", 402, 1, 1);
+    await expect(store.apps.updateSharing(own.app.id, user, { visibility: "public" })).rejects.toMatchObject({
+      code: "preview_follows_parent",
+    });
+    await store.db.run("UPDATE apps SET visibility = 'public' WHERE id = ?", own.app.id);
+    expect(await store.quotas.publicApps(store.db, user.id)).toBe(2);
   });
 
   test("public apps: concurrent changes at the boundary never exceed the limit", async () => {

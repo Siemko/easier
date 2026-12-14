@@ -65,7 +65,8 @@ export function registerAppRoutes(router: AppRouter, ctx: AppContext): void {
   const { store, sse } = ctx;
 
   router.get("/v1/apps", "session", async ({ session }) => {
-    const apps = (await store.apps.listForUser(session.user)).map((a) => ctx.appView(a));
+    const listed = await store.apps.listForUser(session.user);
+    const apps = await Promise.all(listed.map((a) => ctx.appView(a, session.user)));
     return jsonResponse({ apps });
   });
 
@@ -82,7 +83,7 @@ export function registerAppRoutes(router: AppRouter, ctx: AppContext): void {
     if (!created && !(await store.apps.canEdit(app, session.user))) {
       return jsonResponse({ error: "app_slug_taken_or_forbidden" }, 403);
     }
-    return jsonResponse({ app: await ctx.appPayload(app), created }, created ? 201 : 200);
+    return jsonResponse({ app: await ctx.appPayload(app, session.user), created }, created ? 201 : 200);
   });
 
   router.get("/v1/apps/:id/status", "session", async ({ params, session }) => {
@@ -96,7 +97,7 @@ export function registerAppRoutes(router: AppRouter, ctx: AppContext): void {
     const canEdit = await store.apps.canEdit(app, session.user);
     const releases = await store.releases.list(app.id);
     return jsonResponse({
-      app: ctx.appView(app),
+      app: await ctx.appView(app, session.user),
       grants: await store.apps.grants(app.id),
       releases,
       // Build of the latest release (null when it needed none); the deploy is live once it has succeeded.
@@ -133,7 +134,7 @@ export function registerAppRoutes(router: AppRouter, ctx: AppContext): void {
     if (typeof body?.always_on !== "boolean") return jsonResponse({ error: "always_on (boolean) required" }, 400);
     if (!ctx.containerRuntime) return jsonResponse({ error: "not_a_container_app" }, 409);
     const updated = await ctx.containerRuntime.setAlwaysOn(app, body.always_on, session.user);
-    return jsonResponse({ app: ctx.appView(updated) });
+    return jsonResponse({ app: await ctx.appView(updated, session.user) });
   });
 
   // Owner kill switch: rename, quarantine, resume & delete
@@ -151,7 +152,7 @@ export function registerAppRoutes(router: AppRouter, ctx: AppContext): void {
       await sse.publishInTx(tx, { type: "route.upsert", route: store.dataplane.routeRecord(next) }, next.env_id);
       return next;
     });
-    return jsonResponse({ app: ctx.appView(renamed) });
+    return jsonResponse({ app: await ctx.appView(renamed, session.user) });
   });
 
   router.delete("/v1/apps/:id", "session", async ({ params, session }) => {
@@ -198,7 +199,7 @@ export function registerAppRoutes(router: AppRouter, ctx: AppContext): void {
         return next;
       });
       containers?.kick();
-      return jsonResponse({ app: ctx.appView(updated) });
+      return jsonResponse({ app: await ctx.appView(updated, session.user) });
     });
   }
 }

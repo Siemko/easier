@@ -254,11 +254,15 @@ export function createDashboardStore(initialUser: UserSummary, hooks: { readonly
       return `Renamed ${app.slug} to ${slug}`;
     });
 
-  const decide = (apr: ApprovalSummary, decision: "approved" | "denied", role: "user" | "editor" = "user") =>
-    run("Could not record your decision", async () => {
+  const decide = async (apr: ApprovalSummary, decision: "approved" | "denied", role: "user" | "editor" = "user") => {
+    const ok = await run("Could not record your decision", async () => {
       await apiRequest(`/v1/approvals/${apr.id}/decide`, { method: "POST", body: JSON.stringify({ decision, role }) });
       return `${decision === "approved" ? "Approved" : "Denied"}: ${describeApproval(apr)}`;
     });
+    // A refusal may have expired the request (its app deleted, or a preview's change filed before #24): drop it.
+    if (!ok) await refresh().catch(() => undefined);
+    return ok;
+  };
 
   const createToken = async (kind: "cli" | "agent", days: number): Promise<IssuedToken | null> => {
     try {
@@ -356,7 +360,10 @@ export function describeApproval(apr: ApprovalSummary): string {
     const target = apr.payload?.target_visibility ?? "org";
     return `widen ${apr.app_slug} to ${target === "public" ? "anyone with the link" : "your organization"}`;
   }
-  return `${apr.requested_by_email} access to ${apr.app_slug}`;
+  const preview = apr.payload?.via_preview;
+  return preview
+    ? `${apr.requested_by_email} access to ${apr.app_slug} (asked from its preview ${preview.slug})`
+    : `${apr.requested_by_email} access to ${apr.app_slug}`;
 }
 
 export const StoreContext = createContext<DashboardStore>();

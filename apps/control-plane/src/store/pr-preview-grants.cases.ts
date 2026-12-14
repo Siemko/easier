@@ -132,17 +132,22 @@ export function previewGrantCases(label: string, backend: () => PreviewGrantsBac
     const parent = (await store.apps.createOrGet(user, unique("copy"))).app;
     await store.apps.updateSharing(parent.id, user, { upsertGrant: { email: carol, role: "user" } });
     const preview = await openPreview(store, user, parent);
-    // Grants the parent doesn't have (left by a copy before this fix, or added on the preview directly), and a role
-    // the parent has changed since.
-    await store.db.run(
-      `INSERT INTO app_acl_grants (app_id, principal_type, principal_id, role, granted_by, created_at)
-       VALUES (?, 'invite_email', ?, 'editor', ?, ?)`,
-      preview.app.id,
-      bob,
-      user.id,
-      new Date().toISOString(),
-    );
-    await store.apps.updateSharing(preview.app.id, user, { upsertGrant: { email: dave, role: "user" } });
+    // Grants the parent doesn't have (left by a copy before this fix, or added on the preview directly before that was
+    // refused), and a role the parent has changed since.
+    for (const [who, role] of [
+      [bob, "editor"],
+      [dave, "user"],
+    ] as const) {
+      await store.db.run(
+        `INSERT INTO app_acl_grants (app_id, principal_type, principal_id, role, granted_by, created_at)
+         VALUES (?, 'invite_email', ?, ?, ?, ?)`,
+        preview.app.id,
+        who,
+        role,
+        user.id,
+        new Date().toISOString(),
+      );
+    }
     await store.db.run("UPDATE app_acl_grants SET role = 'editor' WHERE app_id = ? AND principal_id = ?", parent.id, carol);
     expect(await grantsOf(store, preview.app.id)).toEqual(
       [`${bob}:editor`, `${carol}:user`, `${dave}:user`, `${user.email}:owner`].sort(),
@@ -586,5 +591,166 @@ export function previewGrantCases(label: string, backend: () => PreviewGrantsBac
     expect([after.visibility, after.acl_epoch]).toEqual([before.visibility, before.acl_epoch]);
     expect(await grantsOf(store, preview.app.id)).toEqual(grants);
     expect((await store.audit.listAppLogs(preview.app.id, 200)).length).toBe(audits);
+  });
+
+  test("a preview's sharing can't be changed on its own (issue #24): 409 with its parent, nothing written", async () => {
+    const [store] = backend().stores;
+    const user = await owner(store);
+    const parent = (await store.apps.createOrGet(user, unique("follows"))).app;
+    const preview = await openPreview(store, user, parent);
+    const before = (await store.apps.getById(preview.app.id))!;
+    const events = await aclEventCount(store, preview.app.id);
+    for (const patch of [
+      { upsertGrant: { email: email("x"), role: "user" as const } },
+      { removeEmail: user.email },
+      { visibility: "org" as const },
+      { visibility: "restricted" as const },
+    ]) {
+      for (const actorType of ["human", "agent"] as const) {
+        await expect(store.apps.updateSharing(preview.app.id, user, patch, actorType)).rejects.toMatchObject({
+          code: "preview_follows_parent",
+          status: 409,
+          details: { parent: { id: parent.id, slug: parent.slug } },
+        });
+      }
+    }
+    const after = (await store.apps.getById(preview.app.id))!;
+    expect([after.visibility, after.acl_epoch]).toEqual([before.visibility, before.acl_epoch]);
+    expect(await aclEventCount(store, preview.app.id)).toBe(events);
+    // The parent's own sharing still changes, and its preview follows.
+    await store.apps.updateSharing(parent.id, user, { upsertGrant: { email: email("y"), role: "user" } });
+    expect((await grantsOf(store, preview.app.id)).length).toBe(2);
+  });
+
+  test("preview_of: set on a preview (listed or looked up), null on other apps", async () => {
+    const [store] = backend().stores;
+    const user = await owner(store);
+    const parent = (await store.apps.createOrGet(user, unique("parent-of"))).app;
+    const preview = await openPreview(store, user, parent);
+    expect(await store.apps.previewOf(preview.app.id)).toEqual({ id: parent.id, slug: parent.slug });
+    expect(await store.apps.previewOf(parent.id)).toBeNull();
+    const listed = new Map((await store.apps.listForUser(user)).map((a) => [a.id, a.preview_of]));
+    expect(listed.get(preview.app.id)).toEqual({ id: parent.id, slug: parent.slug });
+    expect(listed.get(parent.id)).toBeNull();
+  });
+
+  test("an access request on a preview is filed against its parent; approving it opens both", async () => {
+    const [store] = backend().stores;
+    const user = await owner(store);
+    const parent = (await store.apps.createOrGet(user, unique("knock"))).app;
+    const preview = await openPreview(store, user, parent);
+    const visitor = await store.users.upsert(email("visitor"));
+    const request = await store.approvals.createAccessRequest(preview.app, visitor);
+    expect([request.app_id, request.app_slug]).toEqual([parent.id, parent.slug]);
+    expect(JSON.parse(request.payload_json)).toMatchObject({ via_preview: { id: preview.app.id, slug: preview.app.slug } });
+    // Asked again from the parent or the preview: the same request.
+    expect((await store.approvals.createAccessRequest(parent, visitor)).id).toBe(request.id);
+    expect((await store.approvals.createAccessRequest(preview.app, visitor)).id).toBe(request.id);
+    await store.approvals.decide(request.id, user, "approved");
+    expect(await grantsOf(store, parent.id)).toContain(`${visitor.email}:user`);
+    expect(await grantsOf(store, preview.app.id)).toContain(`${visitor.email}:user`);
+  });
+
+  /** A grant written straight into `app_acl_grants`, as sharing a preview directly could before #24. */
+  const legacyGrant = (store: ControlPlaneStore, appId: string, who: string, role: "user" | "editor", by: UserRecord) =>
+    store.db.run(
+      `INSERT INTO app_acl_grants (app_id, principal_type, principal_id, role, granted_by, created_at)
+       VALUES (?, 'invite_email', ?, ?, ?, ?)`,
+      appId,
+      who,
+      role,
+      by.id,
+      new Date().toISOString(),
+    );
+
+  test("the parent is named only to people who can see it (a preview widened or shared before #24)", async () => {
+    const [store] = backend().stores;
+    const user = await owner(store);
+    const parent = (await store.apps.createOrGet(user, unique("hidden-parent"))).app;
+    const preview = await openPreview(store, user, parent);
+    await store.db.run("UPDATE apps SET visibility = 'public' WHERE id = ?", preview.app.id);
+    const stranger = await store.users.upsert(email("stranger"));
+    const reviewer = await store.users.upsert(email("reviewer"));
+    await legacyGrant(store, preview.app.id, reviewer.email, "editor", user);
+
+    for (const viewer of [stranger, reviewer]) {
+      // Still known to be a preview (its sharing can't change), without its parent.
+      expect(await store.apps.previewInfoFor(preview.app.id, viewer)).toEqual({ is_preview: true, preview_of: null });
+      const listed = (await store.apps.listForUser(viewer)).find((a) => a.id === preview.app.id);
+      expect([listed?.is_preview, listed?.preview_of]).toEqual([true, null]);
+    }
+    expect(await store.apps.previewOfFor(preview.app.id, user)).toEqual({ id: parent.id, slug: parent.slug });
+    // Still refused for the reviewer, without naming the parent.
+    const refused = store.apps.updateSharing(preview.app.id, reviewer, { removeEmail: user.email });
+    await expect(refused).rejects.toMatchObject({ code: "preview_follows_parent", details: { parent: null } });
+    await expect(refused).rejects.not.toThrow(parent.slug);
+  });
+
+  test("a preview whose parent is deleted follows nothing: shared, and asked for access, like any other app", async () => {
+    const [store] = backend().stores;
+    const user = await owner(store);
+    const parent = (await store.apps.createOrGet(user, unique("orphan"))).app;
+    const bob = email("bob");
+    await store.apps.updateSharing(parent.id, user, { upsertGrant: { email: bob, role: "editor" } });
+    const preview = await openPreview(store, user, parent);
+    await store.apps.delete(parent.id, user);
+    expect(await store.apps.previewOf(preview.app.id)).toBeNull();
+    const listed = (await store.apps.listForUser(user)).find((a) => a.id === preview.app.id);
+    expect([listed?.is_preview, listed?.preview_of]).toEqual([false, null]);
+    const x = email("x");
+    await store.apps.updateSharing(preview.app.id, user, { upsertGrant: { email: x, role: "user" } });
+    // A deploy's copy still queued when the parent was deleted keeps the preview private, and its grants.
+    await store.db.run("UPDATE apps SET visibility = 'org' WHERE id = ?", preview.app.id);
+    await store.apps.copyAclToPreview(parent.id, preview.app.id);
+    expect((await store.apps.getById(preview.app.id))!.visibility).toBe("restricted");
+    expect(await grantsOf(store, preview.app.id)).toContain(`${x}:user`);
+    const copied = (await store.audit.listAppLogs(preview.app.id)).find((e) => e.message.includes("parent app was deleted"));
+    expect(copied?.metadata_json).not.toContain(parent.id);
+    expect(copied?.message).not.toContain(parent.slug);
+    // Nor does the one-time reconcile of previews made before #22 copy a deleted parent's grants back.
+    await store.apps.updateSharing(preview.app.id, user, { removeEmail: bob });
+    expect(await store.db.transaction((tx) => store.apps.reconcilePreviewGrants(tx, parent.id, preview.app.id))).toBe(false);
+    expect(await grantsOf(store, preview.app.id)).not.toContain(`${bob}:editor`);
+
+    const visitor = await store.users.upsert(email("visitor"));
+    const request = await store.approvals.createAccessRequest(preview.app, visitor);
+    expect(request.app_id).toBe(preview.app.id);
+    expect(JSON.parse(request.payload_json).via_preview).toBeUndefined();
+    await store.approvals.decide(request.id, user, "approved");
+    expect(await grantsOf(store, preview.app.id)).toContain(`${visitor.email}:user`);
+  });
+
+  test("approving a sharing change filed on a preview before #24 expires it, saying why", async () => {
+    const [store] = backend().stores;
+    const user = await owner(store);
+    const parent = (await store.apps.createOrGet(user, unique("legacy-req"))).app;
+    const preview = await openPreview(store, user, parent);
+    const visitor = await store.users.upsert(email("visitor"));
+    // As createAccessRequest filed it on the preview itself before #24.
+    const id = `apr_legacy_${unique("r")}`;
+    await store.db.run(
+      `INSERT INTO approval_requests (id, app_id, app_slug, requested_by, requested_by_email, actor_type, action_kind,
+         payload_json, status, expires_at, created_at)
+       VALUES (?, ?, ?, ?, ?, 'human', 'access_request', '{}', 'pending', ?, ?)`,
+      id,
+      preview.app.id,
+      preview.app.slug,
+      visitor.id,
+      visitor.email,
+      new Date(Date.now() + 3_600_000).toISOString(),
+      new Date().toISOString(),
+    );
+    await expect(store.approvals.decide(id, user, "approved")).rejects.toMatchObject({
+      code: "preview_follows_parent",
+      status: 409,
+      details: { parent: { id: parent.id, slug: parent.slug } },
+    });
+    const row = await store.db.get<{ status: string }>("SELECT status FROM approval_requests WHERE id = ?", id);
+    expect(row?.status).toBe("expired");
+    expect(await grantsOf(store, preview.app.id)).not.toContain(`${visitor.email}:user`);
+    const audit = (await store.audit.listAppLogs(preview.app.id)).find((e) => e.event_type === "approval.expired");
+    expect(audit?.message).toContain("pull request's preview");
+    expect(audit?.message).not.toContain(parent.slug);
+    expect(await store.approvals.listPendingForOwner(user)).not.toContainEqual(expect.objectContaining({ id }));
   });
 }

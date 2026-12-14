@@ -37,14 +37,18 @@ describe.skipIf(!databaseUrl)("migrate on Postgres", () => {
     }
   }, 60_000);
 
-  test("a lock held elsewhere fails the migration after its lock timeout, and frees the migration lock", async () => {
+  test("a lock held elsewhere fails the migration after its limit, and frees the migration lock", async () => {
     await emptySchema();
     const first = adapter();
     await migrate(first, { defaultEnvId: "pg-env" });
     const admin = new SQL(databaseUrl!);
     cleanups.push(() => admin.close());
 
-    async function whileHeld(lockSql: string, run: () => Promise<unknown>): Promise<unknown> {
+    async function whileHeld(
+      lockSql: string,
+      run: () => Promise<unknown>,
+      releaseAfterMs?: number,
+    ): Promise<unknown> {
       let release!: () => void;
       const released = new Promise<void>((r) => (release = r));
       let locked!: () => void;
@@ -55,6 +59,7 @@ describe.skipIf(!databaseUrl)("migrate on Postgres", () => {
         await released;
       });
       await lockTaken;
+      if (releaseAfterMs !== undefined) setTimeout(() => release(), releaseAfterMs);
       try {
         return await Promise.race([
           run().then(
@@ -69,18 +74,29 @@ describe.skipIf(!databaseUrl)("migrate on Postgres", () => {
       }
     }
 
-    // An admin's open transaction holding a table the migration alters.
-    const blocked = adapter({ exclusiveLockTimeoutMs: 300 });
+    // An admin's open transaction holding a table the migration alters: the short schema limit, not the long wait.
+    const blocked = adapter({ exclusiveWaitMs: 30_000, exclusiveLockTimeoutMs: 300 });
+    const started = Date.now();
     const tableLock = await whileHeld("LOCK TABLE users IN ACCESS EXCLUSIVE MODE", () =>
       migrate(blocked, { defaultEnvId: "pg-env" }),
     );
     expect(tableLock).toMatchObject({ errno: "55P03" });
+    expect(Date.now() - started).toBeLessThan(5_000);
     // Its migration lock went with it: the next run goes through.
     await migrate(blocked, { defaultEnvId: "pg-env" });
 
-    // The migration lock itself, held by a task stuck elsewhere.
+    // Another task's run holding the migration lock past the schema limit: waited for.
+    const waited = await whileHeld(
+      "SELECT pg_advisory_xact_lock(hashtext('easier.migrate'))",
+      () => migrate(blocked, { defaultEnvId: "pg-env" }),
+      1_000,
+    );
+    expect(waited).toBe("migrated");
+
+    // The migration lock held by a task stuck elsewhere: fails after the wait.
+    const impatient = adapter({ exclusiveWaitMs: 300, exclusiveLockTimeoutMs: 30_000 });
     const waiting = await whileHeld("SELECT pg_advisory_xact_lock(hashtext('easier.migrate'))", () =>
-      migrate(blocked, { defaultEnvId: "pg-env" }),
+      migrate(impatient, { defaultEnvId: "pg-env" }),
     );
     expect(waiting).toMatchObject({ errno: "55P03" });
   }, 60_000);

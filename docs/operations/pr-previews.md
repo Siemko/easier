@@ -21,10 +21,10 @@ it.
 
 A preview follows its parent's sharing. Share the parent app, not the preview.
 
-- **What is copied, and when.** Each deploy into a preview, and its restore when its pull request reopens, copies
-  the parent's visibility (private while the parent is deleted) and makes the preview's grants exactly the parent's:
-  grants the parent doesn't have are removed, the parent's are added with the parent's role. The copy runs when the
-  deploy's job takes the preview, under the pull request's lock and only while the pull request is open and the
+- **What is copied, and when.** Each deploy into a preview, and its restore when its pull request reopens, copies the
+  parent's visibility and makes the preview's grants exactly the parent's (a deleted parent's: private, grants left
+  alone): grants the parent doesn't have are removed, the parent's are added with the parent's role. The copy runs when
+  the deploy's job takes the preview, under the pull request's lock and only while the pull request is open and the
   job's event is its latest (the check the publish makes): a job overtaken by a close, reopen or newer push never
   touches the preview's sharing, and a deleted preview is never changed.
 - **Visibility.** Narrowing the parent (or deleting it) narrows its live previews at once; widening it reaches them
@@ -39,9 +39,24 @@ A preview follows its parent's sharing. Share the parent app, not the preview.
 - **Audit and IAPs.** Each preview whose grants or visibility change this way gets an `app.share.updated` audit
   event (grants: who was removed and who was added or changed) and one ACL event for the IAPs, committed with the
   change. A copy that changes nothing records and sends nothing.
-- **Grants on a preview.** Sharing can still be edited on a preview directly, but only until the next sync (a
-  deploy, a reopen, or a change of the parent's grants). To give a reviewer only a preview, add them to the parent,
-  or accept that the access is temporary.
+- **Changing a preview's own sharing is refused** ([#24](https://github.com/Siemko/easier/issues/24)): every sync
+  would undo it, so `PUT /v1/apps/<preview>/shares` answers `409 {"error":"preview_follows_parent","parent":{"id",
+  "slug"},"message"}` for people and agents alike (before an agent's approval is asked for). To give a reviewer a
+  preview, add them to the parent. A sharing change filed on a preview before #24 (an access request, an agent's
+  request) expires when approved, with the same 409 and an `approval.expired` audit event (which doesn't name the
+  parent: a preview's log is read by its editors).
+- **`is_preview` and `preview_of`.** App payloads (`GET /v1/apps`, an app's status, its shares, deploys) carry
+  `is_preview` (true for a preview of a live parent) and `preview_of: {id, slug}`; the dashboard shows "Preview of
+  <parent>" and a read-only Share dialog pointing at the parent's. `preview_of` is null for other apps, and for a
+  viewer who can't open the parent (a preview widened or shared on its own before #24): the parent isn't identified
+  to them (no id or link, `parent: null` in the 409), though a preview's slug, `pr-<number>-<parent slug>`, usually
+  still contains the parent's slug. They see "Preview" and the same read-only dialog.
+- **Access requests.** Someone without access who asks for it on a preview's sign-in page files the request against
+  the parent (its payload's `via_preview` names the preview; the approvals list says "asked from its preview").
+  Approving it adds them to the parent, and so to its previews.
+- **A deleted parent.** Its previews stay (narrowed to private) but follow nothing: `is_preview` is false, and
+  their sharing and access requests work as for any other app. A deploy job still queued for one only keeps it
+  private; it no longer copies the deleted parent's grants over what was shared since.
 
 Previews made before grants were synced this way are synced once when the control plane starts (each preview once,
 audited as `system`, with an ACL event only when something changed).

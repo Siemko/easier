@@ -148,7 +148,8 @@ statement due to statement timeout`, and the next read follows.
 **The task replaces itself** if the stall lasts while the database is fine. While the reader is stalled, each health
 check reads the outbox's newest row on a fresh connection outside the task's pool (2 s to connect and answer, then
 closed), so a stuck pool can't hide a working database, and a lock on the outbox that blocks every reader counts
-against the database:
+against the database. A probe's answer stands for 5 s (`PROBE_REUSE_MS`): `/healthz` is public, so checks in a row
+share one connection rather than opening one each.
 
 - The probe answers and the reader is still stalled when it returns, on every check for 3 minutes (about 3.5 minutes
   after the reader's last good read): the task is broken. `/healthz` answers `503 {"error":"outbox_reader_stalled",
@@ -158,8 +159,8 @@ against the database:
   (task <id>) (port 4000) is unhealthy in (target-group …) due to (reason Health checks failed with these codes:
   [503])`, then `has stopped 1 running tasks: (task <id>)`, and `aws elbv2 describe-target-health` shows
   `Target.ResponseCodeMismatch` meanwhile. The API keeps answering: ECS starts the replacement before stopping the old
-  task (ECS's default maximum of 200%; the template doesn't set it), and the load balancer keeps routing to a sole
-  unhealthy target; the IAP streams reconnect.
+  task (`CpService` sets `MaximumPercent` 200 and `MinimumHealthyPercent` 100), and the load balancer keeps routing to
+  a sole unhealthy target; the IAP streams reconnect.
 - The probe can't connect, fails or doesn't answer in time: the database is the problem (an outage, a lock on
   `iap_events`). `/healthz` stays 200 and the log says `[health] outbox reader stalled, but the database doesn't
   answer a fresh connection (<why>): healthy`, since replacing tasks wouldn't help and would only loop. The 3 minutes

@@ -70,6 +70,11 @@ describe("control-plane template: one load balancer (docs/operations/load-balanc
     expect(service).toContain("            TargetGroupArn: !Ref CpApiTargetGroup\n");
   });
 
+  test("a replacement task starts before the old one stops (docs/operations/iap-sync.md)", () => {
+    const service = resource(template, "CpService");
+    expect(service).toContain("        MaximumPercent: 200\n        MinimumHealthyPercent: 100\n");
+  });
+
   test("the IAP's ALB is ready to share: 130 s idle timeout, listener and security group outputs", () => {
     expect(block(dataPlane, "IapAlb")).toContain('        - Key: idle_timeout.timeout_seconds\n          Value: "130"');
     expect(block(template, "CpAlb")).toContain('        - Key: idle_timeout.timeout_seconds\n          Value: "130"');
