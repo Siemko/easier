@@ -6,8 +6,10 @@ import { EasierManifest } from "@easier/schema";
 import { parseEnvSchema, scanTextForSecrets } from "@easier/varlock-bridge";
 import { Either, ParseResult, Schema } from "effect";
 import { publishAppChangeInTx } from "./app-events.ts";
+import { describeScan, scanForPhishing } from "./content-scan.ts";
 import { DomainError } from "./errors.ts";
 import { fileText, mimeFor, type DeployFiles } from "./files.ts";
+import { contentFlaggedError, isPublicLikeVisibility } from "./guardrails.ts";
 import type { ContainerRuntime } from "./container-runtime.ts";
 import type { LambdaRuntime } from "./lambda-runtime.ts";
 import { runCommand } from "./process.ts";
@@ -180,6 +182,8 @@ export function createDeployPipeline(
   containerRuntime?: ContainerRuntime,
   /** The bucket releases are uploaded to (tests); default `EASIER_S3_BUCKET`. */
   bucket?: { readonly client: Pick<S3Client, "send">; readonly name: string; readonly uploadDeadlineMs?: number },
+  /** Hooks for safety/abuse notifications when a deploy is refused by the static scan. */
+  hooks?: { readonly onContentFlagged?: (app: AppRecord, summary: string) => Promise<string> },
 ): DeployPipeline {
   const s3Bucket = bucket?.name ?? process.env["EASIER_S3_BUCKET"] ?? "";
   const s3 = bucket?.client ?? (s3Bucket ? new S3Client({ region: process.env["AWS_REGION"] ?? "eu-west-1" }) : null);
@@ -232,6 +236,14 @@ export function createDeployPipeline(
     pruner,
     async publish(app, actor, actorType, files) {
       scanFilesForSecrets(files);
+      const scan = scanForPhishing(files);
+      const operatorCleared = (app.content_cleared_at ?? 0) > 0;
+      const scanSummary = scan.flagged ? describeScan(scan) : "";
+      if (scan.flagged && !operatorCleared && isPublicLikeVisibility(app.visibility, app.org_domain)) {
+        await store.abuse.flagAppContent(app, scanSummary, actor.email);
+        const reportId = await hooks?.onContentFlagged?.(app, scanSummary);
+        throw contentFlaggedError({ summary: scanSummary, context: "deploy", reportId });
+      }
       const manifest = parseManifest(files);
       const dynamic = isDynamicRelease(files);
       if (dynamic && lambdaRuntime && !lambdaAllowed(app)) {
@@ -290,9 +302,12 @@ export function createDeployPipeline(
           // The app keeps serving its current release until the build is deployed (see LambdaRuntime and
           // ContainerRuntime).
           const build = await lambdaRuntime.startBuild(app, release, files, actor, actorType);
+          if (scan.flagged && !operatorCleared) {
+            await store.abuse.flagAppContent(app, scanSummary, actor.email);
+          }
           // Admitted for good (its build row protects it): older releases beyond the kept ones can go.
           pruner.pruneLater(app.id);
-          return { app, release, build };
+          return { app: (await store.apps.getById(app.id)) ?? app, release, build };
         } catch (err) {
           await store.releases
             .discard(release)
@@ -314,6 +329,11 @@ export function createDeployPipeline(
         // A container app leaving the container tier: its task stops once this commits. The IAPs' route and ACL events
         // commit with the activation.
         updated = await store.releases.activate(app, release, actor, actorType, "deployed", async (tx) => {
+          if (scan.flagged && !operatorCleared) {
+            await store.abuse.flagAppContent(app, scanSummary, actor.email, tx);
+          } else if (!scan.flagged && (app.content_flagged_at ?? 0) > 0) {
+            await store.abuse.clearFlagOnCleanDeploy(app.id, tx);
+          }
           await containerRuntime?.leaveTierInTx(tx, app.id, actor);
           await publishAppChangeInTx(store, sse, tx, app.id, { acl: true, secrets: false });
         });

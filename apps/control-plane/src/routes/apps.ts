@@ -180,6 +180,15 @@ export function registerAppRoutes(router: AppRouter, ctx: AppContext): void {
       }
       const app = await ctx.loadApp(params["id"]!, session, "edit");
       if (app instanceof Response) return app;
+      if (action === "resume" && app.operator_quarantined) {
+        return jsonResponse(
+          {
+            error: "operator_quarantined",
+            message: "This app was paused by an Easier operator and cannot be resumed here.",
+          },
+          403,
+        );
+      }
       const nextState = action === "quarantine" ? "quarantined" : "active";
       const containers = ctx.containerRuntime;
       // A container app needs its capacity slot back before it may run again (refused otherwise).

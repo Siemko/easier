@@ -71,6 +71,7 @@ describe.skipIf(!databaseUrl)("ControlPlaneStore on Postgres", () => {
 
       // listForUser's SQL visibility filter must agree with roleOf evaluated app by app.
       const carol = await store.users.upsert("carol@other.org");
+      await store.abuse.approvePublicSharing(carol.id, "ops@easier.test", "test");
       const { app: orgApp } = await store.apps.createOrGet(carol, "pg-org");
       await store.apps.updateSharing(orgApp.id, carol, { visibility: "org" });
       const { app: publicApp } = await store.apps.createOrGet(carol, "pg-public");

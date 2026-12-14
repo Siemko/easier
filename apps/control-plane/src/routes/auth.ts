@@ -16,6 +16,8 @@ import { AGENT_TOKEN_MAX_DAYS, agentTokenDays, hashSecret } from "../store/token
 
 const LINK_EXPIRED_HTML = "<h1>Link expired or already used</h1><p>Please request a new magic sign-in link.</p>";
 const FOREIGN_FORM_HTML = "<h1>Request refused</h1><p>This form must be submitted from an Easier sign-in page.</p>";
+const ACCOUNT_SUSPENDED_HTML =
+  "<h1>Account suspended</h1><p>This account has been suspended and cannot sign in. Contact the Easier team if you believe this is a mistake.</p>";
 const SOURCE_REVOKED = {
   error: "unauthorized",
   message: "Your credentials were revoked (signed out everywhere). Sign in again.",
@@ -77,6 +79,7 @@ export function registerAuthRoutes(router: AppRouter, ctx: AppContext): void {
     const app = await store.apps.getById(appId);
     if (!app) return htmlResponse("<h1>App not found</h1>", 404);
     if (!email || !email.includes("@")) return loginPage(app, returnTo, "Enter a valid email address.", 400);
+    if (await store.abuse.isEmailSuspended(email)) return htmlResponse(ACCOUNT_SUSPENDED_HTML, 403);
 
     // Security (C1): In production, POST /auth/authorize ALWAYS sends a verified Magic Link!
     if (!ctx.isDevAuthEnabled()) {
@@ -144,6 +147,9 @@ export function registerAuthRoutes(router: AppRouter, ctx: AppContext): void {
     const body = await readJson<{ email: string; app_id: string; return_to: string }>(req);
     const email = typeof body?.email === "string" ? body.email.trim().toLowerCase() : "";
     if (!email || !email.includes("@")) return jsonResponse({ error: "valid_email_required" }, 400);
+    if (await store.abuse.isEmailSuspended(email)) {
+      return jsonResponse({ error: "account_suspended", message: "This account has been suspended." }, 403);
+    }
 
     const appId = optionalString(body?.app_id);
     const created = await store.sessions.createMagicLink(email, { appId, returnTo: optionalString(body?.return_to) });
@@ -186,6 +192,7 @@ export function registerAuthRoutes(router: AppRouter, ctx: AppContext): void {
     const rawToken = String(form?.get("token") ?? "");
     const consumed = rawToken ? await store.sessions.consumeMagicLink(rawToken) : null;
     if (!consumed) return htmlResponse(LINK_EXPIRED_HTML, 401);
+    if (await store.abuse.isEmailSuspended(consumed.email)) return htmlResponse(ACCOUNT_SUSPENDED_HTML, 403);
     const user = await store.users.upsert(consumed.email);
     const issued = await store.sessions.createToken(user.id, "session");
     const cpToken = issued.token;
@@ -224,6 +231,9 @@ export function registerAuthRoutes(router: AppRouter, ctx: AppContext): void {
     if (typeof body?.email !== "string" || !body.email.includes("@")) {
       return jsonResponse({ error: "valid email required" }, 400);
     }
+    if (await store.abuse.isEmailSuspended(body.email)) {
+      return jsonResponse({ error: "account_suspended", message: "This account has been suspended." }, 403);
+    }
     // The dashboard gets a browser session (cookie only); the CLI asks for a CLI token, agents for an agent token.
     const kind = body.actor_type === "agent" ? "agent" : body.client === "cli" ? "cli" : "session";
     const user = await store.users.upsert(body.email, optionalString(body.display_name));
@@ -232,12 +242,13 @@ export function registerAuthRoutes(router: AppRouter, ctx: AppContext): void {
   });
 
   // `is_operator`: whether the operator-only reports (/v1/ops/*) answer this session (people only, never agents).
-  router.get("/v1/me", "session", ({ session }) =>
+  router.get("/v1/me", "session", async ({ session }) =>
     jsonResponse({
       user: session.user,
       actor_type: session.actorType,
       token_kind: session.tokenKind,
       is_operator: canReadOps(session),
+      public_sharing: await store.abuse.publicSharingEligibility(session.user.id),
     }),
   );
 

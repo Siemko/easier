@@ -3,6 +3,7 @@ import type { AclGrant, AppRole, AppState, EasierManifest, Visibility } from "@e
 import type { DbAdapter, DbQueries } from "../db/adapter.ts";
 import { DomainError } from "../errors.ts";
 import { appendResyncMarker } from "../sse.ts";
+import type { AbuseStore } from "./abuse.ts";
 import type { AuditLog } from "./audit.ts";
 import type { Quotas } from "./quotas.ts";
 import {
@@ -245,6 +246,7 @@ export class Apps {
       readonly defaultEnvId: string;
     },
     private readonly quotas?: Quotas,
+    private readonly abuse?: AbuseStore,
   ) {}
 
   /** The environment's app domain: stored, else a BYOC environment's own, else the fallback. */
@@ -644,6 +646,9 @@ export class Apps {
         );
       }
     }
+    if (patch.visibility && app.state !== "deleted" && this.abuse) {
+      await this.abuse.assertCanWidenSharing(q, app, patch.visibility, { self: actor.id === app.owner_user_id });
+    }
     if (patch.visibility === "public" && app.visibility !== "public" && app.state !== "deleted" && this.quotas) {
       await this.quotas.assertCanMakePublic(q, app, { self: actor.id === app.owner_user_id });
     }
@@ -986,22 +991,29 @@ export class Apps {
     const preview = await this.getById(previewAppId, q);
     // A deleted preview keeps the ACL it had (a restore copies again once it's live).
     if (!preview || preview.state === "deleted") return false;
-    const visibility = src.state === "deleted" ? "restricted" : src.visibility;
+    const parentDeleted = src.state === "deleted";
+    let visibility: Visibility = parentDeleted ? "restricted" : src.visibility;
+    let cappedByGuardrail = false;
+    if (!parentDeleted && this.abuse && !(await this.abuse.canPreviewInheritVisibility(q, src, visibility))) {
+      visibility = "restricted";
+      cappedByGuardrail = true;
+    }
     // A deleted parent's preview follows nothing (`previewOf`) and may have been shared on its own since: a copy
     // still queued then only keeps it private.
     const synced =
-      src.state === "deleted" ? { removed: [], upserted: [] } : await this.syncGrantsFromParent(q, src, previewAppId);
+      parentDeleted ? { removed: [], upserted: [] } : await this.syncGrantsFromParent(q, src, previewAppId);
     const grantsChanged = synced.removed.length > 0 || synced.upserted.length > 0;
     const visibilityChanged = visibility !== preview.visibility;
     if (!visibilityChanged && !grantsChanged) return false;
     await q.run("UPDATE apps SET visibility = ?, acl_epoch = acl_epoch + 1 WHERE id = ?", visibility, previewAppId);
     // A deleted parent isn't named: the preview's editors read this log, and the preview no longer follows it.
-    const parentDeleted = src.state === "deleted";
     const message = parentDeleted
       ? `Visibility set to ${visibility} (its parent app was deleted)`
-      : !visibilityChanged
-        ? `Grants synced with its parent app ${src.slug}`
-        : `Visibility set to ${visibility}${grantsChanged ? " and grants synced" : ""} from its parent app ${src.slug}`;
+      : cappedByGuardrail
+        ? `Visibility capped to ${visibility} (public sharing guardrail)`
+        : !visibilityChanged
+          ? `Grants synced with its parent app ${src.slug}`
+          : `Visibility set to ${visibility}${grantsChanged ? " and grants synced" : ""} from its parent app ${src.slug}`;
     await this.audit.record(
       previewAppId,
       src.owner_email,

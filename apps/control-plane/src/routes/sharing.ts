@@ -1,7 +1,20 @@
 import type { AppRole, Visibility } from "@easier/schema";
+import { DomainError } from "../errors.ts";
 import { readJson } from "../http/body.ts";
 import type { AppContext, AppRouter } from "../http/context.ts";
 import { jsonResponse } from "../http/respond.ts";
+
+/** Attaches a scanner abuse report (and emails operators) when sharing is refused because the app is content-flagged. */
+async function reportIfContentFlagged(ctx: AppContext, appId: string, err: unknown): Promise<never> {
+  if (err instanceof DomainError && err.code === "content_flagged") {
+    const app = await ctx.store.apps.getById(appId);
+    if (app) {
+      const reportId = await ctx.reportContentFlag(app, app.content_flag_summary ?? "");
+      throw new DomainError(err.code, err.status, err.message, { ...err.details, report_id: reportId });
+    }
+  }
+  throw err;
+}
 
 /** App sharing (with the agent approval escalation gate), access requests and approvals. */
 export function registerSharingRoutes(router: AppRouter, ctx: AppContext): void {
@@ -48,7 +61,17 @@ export function registerSharingRoutes(router: AppRouter, ctx: AppContext): void 
       (body.visibility === "org" || body.visibility === "public");
     const isNewGrant = body.grant !== undefined;
 
-    // Over the owner's public apps limit, an agent learns it now rather than after a human approved.
+    // Over the public-sharing guardrail, content flag, or owner's public apps limit, an agent learns it now rather
+    // than sending a human an approval link that can't be applied.
+    if (session.actorType === "agent" && body.visibility !== undefined) {
+      try {
+        await store.abuse.assertCanWidenSharing(store.db, app, body.visibility, {
+          self: session.user.id === app.owner_user_id,
+        });
+      } catch (err) {
+        await reportIfContentFlagged(ctx, app.id, err);
+      }
+    }
     if (session.actorType === "agent" && body.visibility === "public" && app.visibility !== "public") {
       await store.quotas.assertCanMakePublic(store.db, app, { self: session.user.id === app.owner_user_id });
     }
@@ -73,23 +96,27 @@ export function registerSharingRoutes(router: AppRouter, ctx: AppContext): void 
     }
 
     // Its ACL event (and its previews') commits with the change (Apps.publishAclInTx).
-    const updated = await store.apps.updateSharing(
-      app.id,
-      session.user,
-      {
-        visibility: body.visibility,
-        upsertGrant: body.grant,
-        removeEmail: typeof body.remove_email === "string" ? body.remove_email : undefined,
-      },
-      session.actorType,
-    );
-    return jsonResponse({
-      status: "applied",
-      app_id: updated.id,
-      visibility: updated.visibility,
-      acl_epoch: updated.acl_epoch,
-      grants: await store.apps.grants(updated.id),
-    });
+    try {
+      const updated = await store.apps.updateSharing(
+        app.id,
+        session.user,
+        {
+          visibility: body.visibility,
+          upsertGrant: body.grant,
+          removeEmail: typeof body.remove_email === "string" ? body.remove_email : undefined,
+        },
+        session.actorType,
+      );
+      return jsonResponse({
+        status: "applied",
+        app_id: updated.id,
+        visibility: updated.visibility,
+        acl_epoch: updated.acl_epoch,
+        grants: await store.apps.grants(updated.id),
+      });
+    } catch (err) {
+      return await reportIfContentFlagged(ctx, app.id, err);
+    }
   });
 
   router.get("/v1/approvals", "session", async ({ session }) => {
@@ -115,7 +142,18 @@ export function registerSharingRoutes(router: AppRouter, ctx: AppContext): void 
       return jsonResponse({ error: "invalid_role" }, 400);
     }
     // An approved change's ACL event commits with the decision.
-    const { approval } = await store.approvals.decide(params["id"]!, session.user, body.decision, body.role ?? "user");
-    return jsonResponse({ approval });
+    try {
+      const { approval } = await store.approvals.decide(params["id"]!, session.user, body.decision, body.role ?? "user");
+      return jsonResponse({ approval });
+    } catch (err) {
+      if (err instanceof DomainError && err.code === "content_flagged") {
+        const reqRow = await store.db.get<{ app_id: string }>(
+          "SELECT app_id FROM approval_requests WHERE id = ?",
+          params["id"]!,
+        );
+        if (reqRow) return await reportIfContentFlagged(ctx, reqRow.app_id, err);
+      }
+      throw err;
+    }
   });
 }

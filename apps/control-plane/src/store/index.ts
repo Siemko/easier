@@ -4,6 +4,7 @@ import { PostgresAdapter, retryWhileSqliteBusy, SqliteAdapter, type DbAdapter } 
 import { migrate } from "../db/migrate.ts";
 import { publishAppChangeInTx } from "../app-events.ts";
 import { appendOutboxEvent } from "../sse.ts";
+import { AbuseStore } from "./abuse.ts";
 import { Activation } from "./activation.ts";
 import { AppConfig } from "./app-config.ts";
 import { Apps } from "./apps.ts";
@@ -57,6 +58,10 @@ export { DYNAMIC_ENTRYPOINTS, isDynamicRelease, releaseDbEngine } from "./releas
 export {
   makeId,
   slugify,
+  type AbuseReportReason,
+  type AbuseReportRecord,
+  type AbuseReportSource,
+  type AbuseReportStatus,
   type AppRecord,
   type ApprovalRecord,
   type AuditEventRecord,
@@ -66,6 +71,13 @@ export {
   type ReleaseRecord,
   type UserRecord,
 } from "./records.ts";
+export type {
+  AbuseReportWithApp,
+  AccountTrustDetails,
+  PendingReviewRecord,
+  SuspendAccountResult,
+  SuspendedAccountRecord,
+} from "./abuse.ts";
 
 export interface ControlPlaneStoreOptions {
   readonly dbPath: string;
@@ -104,6 +116,7 @@ export class ControlPlaneStore {
   readonly iapActivity: IapActivity;
   readonly prPreviews: PrPreviews;
   readonly quotas: Quotas;
+  readonly abuse: AbuseStore;
   readonly activation: Activation;
   readonly documents: ControlDocuments;
 
@@ -145,7 +158,8 @@ export class ControlPlaneStore {
     this.sessions = new Sessions(db, this.users);
     this.audit = new AuditLog(db, storageDir);
     this.quotas = new Quotas(db, this.audit);
-    this.apps = new Apps(db, this.audit, { fallbackAppDomain, defaultEnvId }, this.quotas);
+    this.abuse = new AbuseStore(db, this.audit, this.quotas);
+    this.apps = new Apps(db, this.audit, { fallbackAppDomain, defaultEnvId }, this.quotas, this.abuse);
     this.lambdaFunctions = new LambdaFunctions(db);
     this.containerServices = new ContainerServices(db, this.quotas);
     this.appConfig = new AppConfig(db, this.apps, this.audit, documents, this.lambdaFunctions, this.containerServices);

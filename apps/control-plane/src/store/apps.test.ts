@@ -40,6 +40,7 @@ describe("Apps.listForUser", () => {
     const { app: sameOrg } = await store.apps.createOrGet(owner, "same-org");
     await store.apps.updateSharing(sameOrg.id, owner, { visibility: "org" });
     const outsider = await store.users.upsert("someone@other.org");
+    await store.abuse.approvePublicSharing(outsider.id, "ops@easier.test", "test");
     const { app: otherOrg } = await store.apps.createOrGet(outsider, "other-org");
     await store.apps.updateSharing(otherOrg.id, outsider, { visibility: "org" });
     const { app: publicApp } = await store.apps.createOrGet(outsider, "public");

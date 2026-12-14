@@ -37,6 +37,14 @@ export interface AppRecord {
   readonly container_token: string;
   /** 1: the owner keeps the container app awake (it never sleeps, and holds a capacity slot). */
   readonly always_on: number;
+  /** True when an operator quarantined this app (owners/editors cannot resume it themselves). */
+  readonly operator_quarantined?: boolean;
+  readonly quarantine_reason?: string;
+  /** Epoch ms when the deploy-time phishing scan flagged the app's release (0: not flagged). */
+  readonly content_flagged_at?: number;
+  readonly content_flag_summary?: string;
+  /** Epoch ms when an operator cleared the app's content flag (0: not cleared). */
+  readonly content_cleared_at?: number;
   readonly env_id: string;
   readonly created_at: string;
 }
@@ -122,6 +130,32 @@ export interface IntegrationRequestRecord {
   readonly created_at: string;
 }
 
+export type AbuseReportReason = "phishing" | "malware" | "impersonation" | "spam" | "other" | "content_scan";
+export type AbuseReportStatus = "open" | "resolved" | "dismissed";
+export type AbuseReportSource = "user" | "scanner";
+
+export interface AbuseReportRecord {
+  readonly id: string;
+  readonly app_id: string;
+  readonly app_slug: string;
+  readonly app_hostname: string;
+  readonly owner_user_id: string;
+  readonly owner_email: string;
+  readonly source: AbuseReportSource;
+  readonly reason: AbuseReportReason;
+  readonly details: string;
+  readonly page_path: string;
+  readonly reporter_email: string;
+  readonly reporter_ip_hash: string;
+  readonly status: AbuseReportStatus;
+  readonly resolved_by: string;
+  readonly resolved_note: string;
+  readonly resolved_at: number;
+  readonly notified_at: number;
+  readonly notify_error: string;
+  readonly created_at: string;
+}
+
 export function makeId(prefix: string): string {
   return `${prefix}_${randomBytes(8).toString("hex")}`;
 }
@@ -184,7 +218,36 @@ export function mapAppRow(row: Record<string, unknown>): AppRecord {
     container_state: String(row["container_state"] ?? ""),
     container_token: String(row["container_token"] ?? ""),
     always_on: Number(row["always_on"] ?? 0),
+    operator_quarantined: Boolean(Number(row["operator_quarantined"] ?? 0)),
+    quarantine_reason: String(row["quarantine_reason"] ?? ""),
+    content_flagged_at: Number(row["content_flagged_at"] ?? 0),
+    content_flag_summary: String(row["content_flag_summary"] ?? ""),
+    content_cleared_at: Number(row["content_cleared_at"] ?? 0),
     env_id: String(row["env_id"] ?? "local"),
+    created_at: String(row["created_at"]),
+  };
+}
+
+export function mapAbuseReportRow(row: Record<string, unknown>): AbuseReportRecord {
+  return {
+    id: String(row["id"]),
+    app_id: String(row["app_id"] ?? ""),
+    app_slug: String(row["app_slug"] ?? ""),
+    app_hostname: String(row["app_hostname"] ?? ""),
+    owner_user_id: String(row["owner_user_id"] ?? ""),
+    owner_email: String(row["owner_email"] ?? ""),
+    source: (row["source"] === "scanner" ? "scanner" : "user") as AbuseReportSource,
+    reason: String(row["reason"] ?? "other") as AbuseReportReason,
+    details: String(row["details"] ?? ""),
+    page_path: String(row["page_path"] ?? ""),
+    reporter_email: String(row["reporter_email"] ?? ""),
+    reporter_ip_hash: String(row["reporter_ip_hash"] ?? ""),
+    status: (row["status"] === "resolved" || row["status"] === "dismissed" ? row["status"] : "open") as AbuseReportStatus,
+    resolved_by: String(row["resolved_by"] ?? ""),
+    resolved_note: String(row["resolved_note"] ?? ""),
+    resolved_at: Number(row["resolved_at"] ?? 0),
+    notified_at: Number(row["notified_at"] ?? 0),
+    notify_error: String(row["notify_error"] ?? ""),
     created_at: String(row["created_at"]),
   };
 }

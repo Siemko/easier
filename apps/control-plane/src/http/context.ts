@@ -1,4 +1,5 @@
 import type { AclGrant } from "@easier/schema";
+import { notifyOperatorsOfAbuseReport, type EmailSender } from "../abuse-email.ts";
 import type { ContainerRuntime } from "../container-runtime.ts";
 import { createDeployPipeline, type DeployPipeline } from "../deploy.ts";
 import type { LambdaRuntime } from "../lambda-runtime.ts";
@@ -17,11 +18,14 @@ const EXPIRED_MESSAGES: Record<TokenKind, string> = {
 };
 
 function authFailure(result: Extract<AuthResult, { ok: false }>): AuthFailure {
+  if (result.error === "account_suspended") {
+    return { error: "account_suspended", message: "This account has been suspended.", status: 403 };
+  }
   if (result.error === "token_expired") {
     const when = result.expiresAt ? ` (expired ${new Date(result.expiresAt).toISOString()})` : "";
-    return { error: "token_expired", message: `${EXPIRED_MESSAGES[result.kind ?? "cli"]}${when}` };
+    return { error: "token_expired", message: `${EXPIRED_MESSAGES[result.kind ?? "cli"]}${when}`, status: 401 };
   }
-  return { error: "unauthorized", message: "Invalid or revoked credentials. Sign in again." };
+  return { error: "unauthorized", message: "Invalid or revoked credentials. Sign in again.", status: 401 };
 }
 
 /** Refused data-plane tokens are logged at most this often per token prefix (unknown tokens: all together). */
@@ -51,6 +55,8 @@ export interface ControlPlaneConfig {
   readonly runNowTimeoutMs?: number;
   /** How long the outbox reader may stay stalled, the database answering, before `/healthz` fails (default 3 min). */
   readonly stalledReaderUnhealthyMs?: number;
+  /** Overrides outbound operator notification email delivery (tests). */
+  readonly emailSender?: EmailSender;
 }
 
 export type Session = {
@@ -64,7 +70,11 @@ export type Session = {
 };
 
 /** Why a request carrying credentials was not authenticated: an API error code and a message for people. */
-export type AuthFailure = { readonly error: "unauthorized" | "token_expired"; readonly message: string };
+export type AuthFailure = {
+  readonly error: "unauthorized" | "token_expired" | "account_suspended";
+  readonly message: string;
+  readonly status?: number;
+};
 
 export type AppRouter = Router<Session>;
 
@@ -134,6 +144,8 @@ export interface AppContext {
    */
   isTrustedFormOrigin(req: Request): boolean;
   isDevAuthEnabled(): boolean;
+  /** Files an abuse report for a scanner flag (unless one is already open for `app`) and emails operators. */
+  reportContentFlag(app: AppRecord, summary: string): Promise<string>;
 }
 
 export function createAppContext(
@@ -190,10 +202,29 @@ export function createAppContext(
     };
   };
 
+  const reportContentFlag: AppContext["reportContentFlag"] = async (app, summary) => {
+    const existing = await store.abuse.findOpenScannerReport(app.id);
+    if (existing) return existing.id;
+    const report = await store.abuse.createReport({
+      app,
+      source: "scanner",
+      reason: "content_scan",
+      details: summary || "Automated phishing / credential-harvesting scan flagged this app.",
+    });
+    const result = await notifyOperatorsOfAbuseReport(report, {
+      webOrigin: config.webOrigin,
+      send: config.emailSender,
+    });
+    await store.abuse.markReportNotified(report.id, result);
+    return report.id;
+  };
+
   return {
     store,
     sse,
-    deploys: createDeployPipeline(store, sse, lambdaRuntime, containerRuntime),
+    deploys: createDeployPipeline(store, sse, lambdaRuntime, containerRuntime, undefined, {
+      onContentFlagged: reportContentFlag,
+    }),
     lambdaRuntime,
     containerRuntime,
     config,
@@ -311,5 +342,6 @@ export function createAppContext(
     },
 
     isDevAuthEnabled: () => process.env["EASIER_DEV_AUTH"] === "true" && process.env["NODE_ENV"] !== "production",
+    reportContentFlag,
   };
 }

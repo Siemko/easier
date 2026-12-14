@@ -1,20 +1,27 @@
 import type { DbAdapter } from "./adapter.ts";
 import { migrateTokens } from "./migrate-tokens.ts";
 
-export async function ensureColumn(db: DbAdapter, table: string, col: string, ddl: string): Promise<void> {
+export async function ensureColumn(db: DbAdapter, table: string, col: string, ddl: string): Promise<boolean> {
   if (db.kind === "postgres") {
+    const existing = await db.get(
+      "SELECT 1 AS x FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = ? AND column_name = ?",
+      table,
+      col,
+    );
     await db.exec(`ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS ${col} ${ddl}`);
-    return;
+    return existing === null;
   }
   const cols = await db.all<{ name: string }>(`PRAGMA table_info(${table})`);
   if (!cols.some((c) => c.name === col)) {
     try {
       await db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${ddl}`);
+      return true;
     } catch (err) {
       // Another process starting on the same file added it since the check (SQLite has no ADD COLUMN IF NOT EXISTS).
       if (!/duplicate column name/i.test(String((err as Error)?.message))) throw err;
     }
   }
+  return false;
 }
 
 /** The channel every insert into the outbox notifies (sse.ts listens on it). */
@@ -666,6 +673,56 @@ async function migrateSchema(db: DbAdapter, options: { readonly defaultEnvId: st
   // When a pass found the removed release's prefix still empty after its upload window (a late write would show up
   // there and be removed again); 0: not checked yet.
   await ensureColumn(db, "releases", "artifacts_verified_at", "BIGINT NOT NULL DEFAULT 0");
+
+  // Public sharing guardrails, account suspension, operator quarantine, deploy-time scan flags & abuse reports (issue #4).
+  const addedPublicApproval = await ensureColumn(db, "users", "public_sharing_approved_at", "BIGINT NOT NULL DEFAULT 0");
+  await ensureColumn(db, "users", "public_sharing_approved_by", "TEXT NOT NULL DEFAULT ''");
+  await ensureColumn(db, "users", "public_sharing_requested_at", "BIGINT NOT NULL DEFAULT 0");
+  await ensureColumn(db, "users", "public_sharing_request_note", "TEXT NOT NULL DEFAULT ''");
+  await ensureColumn(db, "users", "suspended_at", "BIGINT NOT NULL DEFAULT 0");
+  await ensureColumn(db, "users", "suspended_by", "TEXT NOT NULL DEFAULT ''");
+  await ensureColumn(db, "users", "suspended_reason", "TEXT NOT NULL DEFAULT ''");
+  // Existing accounts predating this migration are approved once; new accounts created afterwards start at 0.
+  if (addedPublicApproval) {
+    await db.run(
+      "UPDATE users SET public_sharing_approved_at = ?, public_sharing_approved_by = 'migration:existing' WHERE public_sharing_approved_at = 0",
+      Date.now(),
+    );
+  }
+
+  await ensureColumn(db, "apps", "operator_quarantined", "INTEGER NOT NULL DEFAULT 0");
+  await ensureColumn(db, "apps", "quarantine_reason", "TEXT NOT NULL DEFAULT ''");
+  await ensureColumn(db, "apps", "content_flagged_at", "BIGINT NOT NULL DEFAULT 0");
+  await ensureColumn(db, "apps", "content_flag_summary", "TEXT NOT NULL DEFAULT ''");
+  await ensureColumn(db, "apps", "content_cleared_at", "BIGINT NOT NULL DEFAULT 0");
+  await ensureColumn(db, "apps", "content_cleared_by", "TEXT NOT NULL DEFAULT ''");
+
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS abuse_reports (
+      id TEXT PRIMARY KEY,
+      app_id TEXT NOT NULL DEFAULT '',
+      app_slug TEXT NOT NULL DEFAULT '',
+      app_hostname TEXT NOT NULL DEFAULT '',
+      owner_user_id TEXT NOT NULL DEFAULT '',
+      owner_email TEXT NOT NULL DEFAULT '',
+      source TEXT NOT NULL DEFAULT 'user',
+      reason TEXT NOT NULL,
+      details TEXT NOT NULL DEFAULT '',
+      page_path TEXT NOT NULL DEFAULT '',
+      reporter_email TEXT NOT NULL DEFAULT '',
+      reporter_ip_hash TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'open',
+      resolved_by TEXT NOT NULL DEFAULT '',
+      resolved_note TEXT NOT NULL DEFAULT '',
+      resolved_at BIGINT NOT NULL DEFAULT 0,
+      notified_at BIGINT NOT NULL DEFAULT 0,
+      notify_error TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS abuse_reports_status_idx ON abuse_reports (status, created_at);
+    CREATE INDEX IF NOT EXISTS abuse_reports_app_idx ON abuse_reports (app_id, created_at);
+    CREATE INDEX IF NOT EXISTS abuse_reports_ip_idx ON abuse_reports (reporter_ip_hash, created_at);
+  `);
 
   // Rows created before env scoping defaulted to 'local'; adopt them into this deployment's environment.
   if (options.defaultEnvId !== "local") {
