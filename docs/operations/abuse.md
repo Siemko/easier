@@ -69,8 +69,9 @@ bun scripts/ops/abuse.ts revoke-public alice@gmail.com --operator you@example.co
   - Rate-limited per hashed client address (`10/hour` total, `5/hour` per app) with a hidden honeypot field. The
     address is the rightmost `X-Forwarded-For` entry (the one the ALB appended), IPv6 grouped by /64; requests without
     one share a single bucket.
-  - Operator email for user reports is capped at 30 per hour across all reporters. Reports beyond that are still
-    recorded (with `notify_error = 'email_rate_limited'`) and appear in `/ops/abuse`. Scanner reports aren't capped.
+  - Operator email for user reports is capped at 30 per hour across all reporters, counted by reports recorded.
+    Reports beyond that are still recorded (with `notify_error = 'email_rate_limited'`) and appear in `/ops/abuse`.
+    Scanner reports aren't capped.
   - Inserts into `abuse_reports`, records an `abuse.reported` audit event, and immediately sends an email to
     `EASIER_OPERATOR_EMAILS` (usually delivered in a few seconds via SES/Resend).
 
@@ -87,8 +88,9 @@ a release:
   collectors, payment-card forms) combined with exfiltration endpoints (Telegram Bot API, Discord webhooks, form-to-email
   collectors, Apps Script collectors), external form actions, brand impersonation in titles/headings (excluding OAuth
   `"Sign in with …"` buttons), PHP phishing-kit mailers/antibots, or obfuscated HTML blobs.
-- **Public apps** (or consumer-domain `org` apps): the deploy is **refused** (`422 content_flagged`), the app is flagged
-  (`apps.content_flagged_at`), a scanner report (`source = 'scanner'`) is filed, and operators are emailed.
+- **Public apps** (or consumer-domain `org` apps): the deploy is **refused** (`422 content_flagged`), a scanner report
+  (`source = 'scanner'`) is filed, and operators are emailed. The app isn't flagged, because its live release didn't
+  change. It keeps the refused findings so an operator can clear them.
 - **Private apps**: the deploy succeeds so internal prototypes are not disrupted, and the app is flagged
   (`apps.content_flagged_at`). If anyone later tries to make the app public (or consumer-`org`), sharing is refused
   (`422 content_flagged`) and operators are alerted.
@@ -96,9 +98,11 @@ a release:
   `content_flagged_at`, and a flagged one sets it. Each release keeps its own findings
   (`releases.content_flag_summary`), so a rollback to a flagged release is checked like a deploy of it and refused on a
   public app.
-- **False positives**: inspect the app and clear its flag. This sets `apps.content_cleared_at` and covers **those
-  findings only**: a release with the same findings passes, and any release with different findings is flagged again,
-  which ends the clearance.
+- **False positives**: inspect the app and clear its flag. The clearance (`apps.content_cleared_fingerprint`) covers
+  **those findings only**, compared without file paths so that a bundler renaming files doesn't undo it. A release with
+  the same findings passes, and a release with different findings is flagged or refused as usual. Clearing again covers
+  the app's latest findings instead.
+- Releases deployed before this feature have no recorded findings, so they count as clean when they go live again.
 
 ```bash
 bun scripts/ops/abuse.ts clear-flag my-app --operator you@example.com --reason "verified legit login prototype"

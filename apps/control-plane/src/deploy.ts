@@ -6,7 +6,7 @@ import { EasierManifest } from "@easier/schema";
 import { parseEnvSchema, scanTextForSecrets } from "@easier/varlock-bridge";
 import { Either, ParseResult, Schema } from "effect";
 import { publishAppChangeInTx } from "./app-events.ts";
-import { describeScan, scanForPhishing } from "./content-scan.ts";
+import { describeScan, scanFingerprint, scanForPhishing } from "./content-scan.ts";
 import { DomainError } from "./errors.ts";
 import { fileText, mimeFor, type DeployFiles } from "./files.ts";
 import { contentFlaggedError } from "./guardrails.ts";
@@ -237,16 +237,7 @@ export function createDeployPipeline(
     async publish(app, actor, actorType, files) {
       scanFilesForSecrets(files);
       const scan = scanForPhishing(files);
-      const scanSummary = scan.flagged ? describeScan(scan) : "";
-      // A flagged release flags its app before anything is uploaded (under the owner's lock, so a widening racing this
-      // deploy either sees the flag or is seen here), and is refused when the app is public-like.
-      if (scan.flagged) {
-        const flag = await store.abuse.flagReleaseBeforePublish(app.id, scanSummary, actor.email);
-        if (flag.refused) {
-          const reportId = await hooks?.onContentFlagged?.(flag.app, scanSummary);
-          throw contentFlaggedError({ summary: scanSummary, context: "deploy", reportId });
-        }
-      }
+      const finding = scan.flagged ? { summary: describeScan(scan), fingerprint: scanFingerprint(scan) } : null;
       const manifest = parseManifest(files);
       const dynamic = isDynamicRelease(files);
       if (dynamic && lambdaRuntime && !lambdaAllowed(app)) {
@@ -281,6 +272,16 @@ export function createDeployPipeline(
       // Releases built for a runtime aren't uploaded here; the others' files go to the bucket, recorded as uploading
       // from the release's creation on, so no cleanup removes them while files may still arrive.
       const uploads = Boolean(s3) && !(dynamic && lambdaRuntime);
+      // A flagged release (once the deploy is otherwise valid) flags its app before anything is uploaded — under the
+      // owner's lock, so a widening racing this deploy either sees the flag or is seen here — and is refused when the
+      // app is public-like.
+      if (finding) {
+        const flag = await store.abuse.flagReleaseBeforePublish(app.id, finding, actor.email);
+        if (flag.refused) {
+          const reportId = await hooks?.onContentFlagged?.(flag.app, finding.summary);
+          throw contentFlaggedError({ summary: finding.summary, context: "deploy", reportId });
+        }
+      }
       const release = await store.releases.create(app, actor, files, {
         actorType,
         parsedEnvSchema,
@@ -289,7 +290,7 @@ export function createDeployPipeline(
         ...(container ? { serverTier: "container" as const } : {}),
       });
       // Kept on the release, so a rollback to it is checked like this deploy.
-      if (scan.flagged) await store.abuse.recordReleaseFlag(release.id, scanSummary);
+      if (finding) await store.abuse.recordReleaseFlag(release.id, finding);
       if (container) {
         // A container app holds a capacity slot from its first deploy on: refused when none is left, and then the
         // release goes too (it was never published).

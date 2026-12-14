@@ -125,26 +125,36 @@ describe("migration backfill for existing accounts", () => {
 });
 
 describe("migration backfill retry", () => {
-  test("a run that stopped after adding the column still approves existing accounts on the next start", async () => {
-    const db = new SqliteAdapter(":memory:");
-    await db.exec(`
-      CREATE TABLE users (
-        id TEXT PRIMARY KEY,
-        email TEXT NOT NULL UNIQUE,
-        display_name TEXT NOT NULL,
-        org_domain TEXT NOT NULL,
-        session_ver BIGINT NOT NULL DEFAULT 1,
-        created_at TEXT NOT NULL,
-        public_sharing_approved_at BIGINT NOT NULL DEFAULT 0
-      );
-      INSERT INTO users (id, email, display_name, org_domain, session_ver, created_at)
-      VALUES ('usr_legacy', 'legacy@gmail.com', 'Legacy', 'gmail.com', 1, '2026-01-01T00:00:00.000Z');
-    `);
-    await migrate(db, { defaultEnvId: "local" });
-    const legacy = await db.get<{ public_sharing_approved_by: string }>(
-      "SELECT public_sharing_approved_by FROM users WHERE id = 'usr_legacy'",
+  const usersTable = `
+    CREATE TABLE users (
+      id TEXT PRIMARY KEY,
+      email TEXT NOT NULL UNIQUE,
+      display_name TEXT NOT NULL,
+      org_domain TEXT NOT NULL,
+      session_ver BIGINT NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      public_sharing_approved_at BIGINT NOT NULL DEFAULT 0
     );
-    expect(legacy?.public_sharing_approved_by).toBe("migration:existing");
+    INSERT INTO users (id, email, display_name, org_domain, session_ver, created_at)
+    VALUES ('usr_legacy', 'legacy@gmail.com', 'Legacy', 'gmail.com', 1, '2026-01-01T00:00:00.000Z');
+  `;
+  const approvedBy = async (db: SqliteAdapter) =>
+    (await db.get<{ by: string }>("SELECT public_sharing_approved_by AS by FROM users WHERE id = 'usr_legacy'"))?.by;
+
+  test("a run that stopped after adding the column (its pending marker kept) approves existing accounts on the next start", async () => {
+    const db = new SqliteAdapter(":memory:");
+    await db.exec(`${usersTable}
+      CREATE TABLE migration_markers (name TEXT PRIMARY KEY, done_at BIGINT NOT NULL);
+      INSERT INTO migration_markers (name, done_at) VALUES ('public_sharing_existing_approval_pending', 0);`);
+    await migrate(db, { defaultEnvId: "local" });
+    expect(await approvedBy(db)).toBe("migration:existing");
+  });
+
+  test("a database that already had the column is left alone (accounts since then, revocations)", async () => {
+    const db = new SqliteAdapter(":memory:");
+    await db.exec(usersTable);
+    await migrate(db, { defaultEnvId: "local" });
+    expect(await approvedBy(db)).toBe("");
   });
 });
 
@@ -379,6 +389,32 @@ describe("abuse reporting", () => {
     expect(limited.status).toBe(429);
   });
 
+  test("operators are emailed about the first 30 user reports of the hour; later ones are recorded but not emailed", async () => {
+    const since = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+    const row = await store.db.get<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM abuse_reports WHERE source = 'user' AND created_at >= ?",
+      since,
+    );
+    const left = Math.max(0, 30 - Number(row?.n ?? 0));
+    n++;
+    const report = (i: number) =>
+      handle(
+        new Request(`${BASE}/v1/abuse/reports`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Forwarded-For": `192.0.2.${i % 250}, 198.18.${n % 250}.${i % 250}` },
+          body: JSON.stringify({ host: `cap-${n}-${i}.apps.easier.sh`, reason: "spam" }),
+        }),
+      );
+    for (let i = 0; i < left; i++) expect((await report(i)).status).toBe(201);
+    expect(sentEmails).toHaveLength(left);
+    const over = await report(left);
+    expect(over.status).toBe(201);
+    const body = (await over.json()) as { report: { id: string; notified: boolean } };
+    expect(body.report.notified).toBe(false);
+    expect(sentEmails).toHaveLength(left);
+    expect((await store.abuse.getReport(body.report.id))?.notify_error).toBe("email_rate_limited");
+  });
+
   test("the rate limit keys on the ALB's (rightmost) X-Forwarded-For entry, and a request without one shares a bucket", async () => {
     const report = (xff: string | null, i: number) =>
       handle(
@@ -430,7 +466,9 @@ describe("deploy-time phishing scan", () => {
     const refusedAgain = await owner.call("POST", `/v1/apps/${app.id}/deploy`, { files: { "index.html": otherKit } });
     expect(refusedAgain.res.status).toBe(422);
     expect(refusedAgain.body["error"]).toBe("content_flagged");
-    expect((await store.apps.getById(app.id))?.content_cleared_at).toBe(0);
+    // The refused release never went live: the app isn't flagged, and the cleared findings still pass.
+    expect((await store.apps.getById(app.id))?.content_flagged_at).toBe(0);
+    expect((await owner.call("POST", `/v1/apps/${app.id}/deploy`, { files: { "index.html": PHISHING_HTML } })).res.status).toBe(200);
   });
 
   test("a rollback to a flagged release is refused on a public app (Council round 1)", async () => {
@@ -532,8 +570,8 @@ describe("operator quarantine and account suspension end-to-end", () => {
     expect(preview?.state).toBe("quarantined");
     expect(preview?.operator_quarantined).toBe(true);
 
-    const second = await open(2);
-    if (second.kind === "ready") expect(second.app.visibility).toBe("restricted");
+    // A held parent gets no new preview (checked in the claim, under the owner's lock).
+    expect((await open(2)).kind).toBe("deleted");
   });
 
   test("a preview whose own release is flagged never inherits its parent's public sharing", async () => {

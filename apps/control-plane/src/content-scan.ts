@@ -329,20 +329,32 @@ function stripOAuthPhrases(text: string): string {
   return text.replace(OAUTH_BUTTON_RE, " ");
 }
 
+const SIGNIN_WORDING_ALL_RE = new RegExp(SIGNIN_WORDING_RE.source, "gi");
+const HEADING_FILLER_RE =
+  /\b(?:to|your|my|the|with|of|and|for|on|account|accounts|online|365|summary|home|portal|web|app|id|page|secure)\b/gi;
+
 /**
- * A heading names a brand as the page's own: it is (only) the brand's name, or it pairs the brand with sign-in wording
- * ("Microsoft", "PayPal | Log in") — never one merely mentioning it ("Connect your Google Calendar").
+ * A heading names a brand as the page's own: a sign-in-to-the-brand phrase ("Sign in to your Microsoft account"), or
+ * nothing but the brand with sign-in or filler words ("Microsoft 365", "PayPal: Summary", "Wells Fargo Online") —
+ * never one merely mentioning it ("Connect your Google Calendar", "Log in to sync your Google Calendar").
  */
 function headingImpersonates(rule: BrandRule, heading: string): boolean {
   if (rule.caseSensitiveToken && !rule.caseSensitiveToken.test(heading)) return false;
   if (!rule.headingRe.test(heading)) return false;
-  if (SIGNIN_WORDING_RE.test(heading)) return true;
-  const global = new RegExp(rule.headingRe.source, rule.headingRe.flags.includes("g") ? rule.headingRe.flags : `${rule.headingRe.flags}g`);
-  return /^[\s\W]*$/.test(heading.replace(global, " "));
+  if (rule.phraseRe.test(heading)) return true;
+  const brand = new RegExp(rule.headingRe.source, rule.headingRe.flags.includes("g") ? rule.headingRe.flags : `${rule.headingRe.flags}g`);
+  const rest = heading.replace(brand, " ").replace(SIGNIN_WORDING_ALL_RE, " ").replace(HEADING_FILLER_RE, " ");
+  return /^[\s\W\d]*$/.test(rest);
+}
+
+interface BrandFinding {
+  readonly brand: string;
+  /** Named by a heading (the page presents itself as the brand) rather than by page text. */
+  readonly viaHeading: boolean;
 }
 
 /** `htmlLike`: page text (phrases are only read there; scripts mention brands for many reasons). */
-function detectBrandImpersonation(text: string, htmlLike: boolean): string | null {
+function detectBrandImpersonation(text: string, htmlLike: boolean): BrandFinding | null {
   if (!SIGNIN_WORDING_RE.test(text)) return null;
 
   const headings: string[] = [];
@@ -360,7 +372,7 @@ function detectBrandImpersonation(text: string, htmlLike: boolean): string | nul
 
   for (const rule of BRAND_RULES) {
     for (const h of headings) {
-      if (h && headingImpersonates(rule, h)) return rule.name;
+      if (h && headingImpersonates(rule, h)) return { brand: rule.name, viaHeading: true };
     }
   }
 
@@ -368,7 +380,7 @@ function detectBrandImpersonation(text: string, htmlLike: boolean): string | nul
   const scrubbed = stripOAuthPhrases(text);
   for (const rule of BRAND_RULES) {
     if (rule.caseSensitiveToken && !rule.caseSensitiveToken.test(scrubbed)) continue;
-    if (rule.phraseRe.test(scrubbed)) return rule.name;
+    if (rule.phraseRe.test(scrubbed)) return { brand: rule.name, viaHeading: false };
   }
 
   return null;
@@ -464,6 +476,7 @@ export function scanForPhishing(files: DeployFiles): ContentScan {
   let exfilMatch: { readonly file: string; readonly label: string } | null = null;
   let externalActionMatch: { readonly file: string; readonly host: string } | null = null;
   let brandMatch: { readonly file: string; readonly brand: string } | null = null;
+  let headingBrandMatch: { readonly file: string; readonly brand: string } | null = null;
   let phpKitMatch: PhpKitFinding | null = null;
   let obfuscatedHtmlFile: string | null = null;
 
@@ -516,11 +529,13 @@ export function scanForPhishing(files: DeployFiles): ContentScan {
 
     const fileBrand = detectBrandImpersonation(text, HTML_LIKE_EXTS.has(ext));
     const fileObfuscated = HTML_LIKE_EXTS.has(ext) && hasObfuscatedBlob(text);
-    // Impersonation is a page asking for credentials as the brand: the brand and the credential field (or an
-    // obfuscated payload) in the same file.
+    // Impersonation is a page asking for credentials as the brand. Named in page text, the brand needs the credential
+    // field (or an obfuscated payload) in the same file; named by a heading (the page presents itself as the brand),
+    // a credential field anywhere in the release will do (an app shell whose form is in its script bundle).
     if (fileBrand && !brandMatch && (fileHasCredential || fileObfuscated)) {
-      brandMatch = { file: path, brand: fileBrand };
+      brandMatch = { file: path, brand: fileBrand.brand };
     }
+    if (fileBrand?.viaHeading && !headingBrandMatch) headingBrandMatch = { file: path, brand: fileBrand.brand };
 
     if (PHP_EXTS.has(ext)) {
       const phpFinding = inspectPhpFile(path, text);
@@ -587,6 +602,7 @@ export function scanForPhishing(files: DeployFiles): ContentScan {
     });
   }
 
+  if (!brandMatch && headingBrandMatch && (hasCredentialField || obfuscatedHtmlFile !== null)) brandMatch = headingBrandMatch;
   if (brandMatch) {
     signals.push({
       id: "brand_impersonation",
@@ -622,6 +638,14 @@ export function scanForPhishing(files: DeployFiles): ContentScan {
     score,
     signals,
   };
+}
+
+/**
+ * The findings themselves, without file paths (a bundler renames files whenever their content changes): what a flag is
+ * for, and what an operator's clearance covers.
+ */
+export function scanFingerprint(scan: ContentScan): string {
+  return [...new Set(scan.signals.map((s) => `${s.id}:${s.detail}`))].sort().join("|");
 }
 
 /** One-line summary for people, e.g. "a password form posting to api.telegram.org (index.html); brand impersonation: Microsoft (index.html)". */

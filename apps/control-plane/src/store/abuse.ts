@@ -105,9 +105,9 @@ export interface SuspendAccountResult {
   readonly quarantined_apps: readonly { readonly id: string; readonly slug: string }[];
 }
 
-/** Whether an operator cleared exactly this scan result on `app` (a clearance never covers different findings). */
-export function isClearedFor(app: AppRecord, summary: string): boolean {
-  return (app.content_cleared_at ?? 0) > 0 && (app.content_flag_summary ?? "") === summary.slice(0, 500);
+/** Whether an operator cleared exactly these findings on `app` (a clearance never covers different ones). */
+export function isClearedFor(app: AppRecord, fingerprint: string): boolean {
+  return fingerprint !== "" && (app.content_cleared_fingerprint ?? "") === fingerprint;
 }
 
 export function hashReporterIp(ip: string): string {
@@ -238,7 +238,7 @@ export class AbuseStore {
       });
     }
 
-    if ((app.content_flagged_at ?? 0) > 0 && (app.content_cleared_at ?? 0) === 0) {
+    if ((app.content_flagged_at ?? 0) > 0) {
       throw contentFlaggedError({ summary: app.content_flag_summary ?? "", context: "share" });
     }
   }
@@ -259,7 +259,7 @@ export class AbuseStore {
     if ((preview?.content_flagged_at ?? 0) > 0) return false;
     const eligibility = await this.publicSharingEligibility(parent.owner_user_id, q);
     if (!eligibility.allowed) return false;
-    if ((parent.content_flagged_at ?? 0) > 0 && (parent.content_cleared_at ?? 0) === 0) return false;
+    if ((parent.content_flagged_at ?? 0) > 0) return false;
     return true;
   }
 
@@ -378,14 +378,16 @@ export class AbuseStore {
   // Content scan flags
 
   /**
-   * Records a flagged scan of a release about to be published, before anything is uploaded, under the owner's account
-   * lock — so a concurrent widening either sees the flag or is seen here. An operator's clearance only covers the scan
-   * result it cleared: the same findings pass, anything else flags again (and drops the clearance). `refused` when the
-   * app is public-like now: the release must not be published.
+   * Checks a flagged scan of a release about to be published (or rolled back to), before anything is uploaded, under
+   * the owner's account lock — so a concurrent widening either sees the flag or is seen here.
+   * - `cleared`: an operator cleared exactly these findings (`fingerprint`) on this app; nothing changes.
+   * - `refused`: the app is public-like now. The release must not go live; the app isn't flagged (the live release
+   *   didn't change) but keeps the findings for an operator's clearance, and the caller files a report.
+   * - otherwise the app is flagged with these findings, so it can't be widened while they may be live.
    */
   async flagReleaseBeforePublish(
     appId: string,
-    summary: string,
+    finding: { readonly summary: string; readonly fingerprint: string },
     actorEmail: string,
   ): Promise<{ readonly app: AppRecord; readonly cleared: boolean; readonly refused: boolean }> {
     return this.db.transaction(async (tx) => {
@@ -393,21 +395,38 @@ export class AbuseStore {
       if (!owner) throw new DomainError("app_not_found", 404);
       await this.quotas.lock(tx, owner.owner_user_id);
       const app = mapAppRow((await tx.get<Record<string, unknown>>("SELECT * FROM apps WHERE id = ?", appId))!);
-      if (isClearedFor(app, summary)) return { app, cleared: true, refused: false };
-      await this.flagAppContent(app, summary, actorEmail, tx);
-      return { app, cleared: false, refused: isPublicLikeVisibility(app.visibility, app.org_domain) };
+      if (isClearedFor(app, finding.fingerprint)) return { app, cleared: true, refused: false };
+      if (isPublicLikeVisibility(app.visibility, app.org_domain)) {
+        // Not flagged (nothing changes on the live app), but the findings are kept as the app's latest: what an
+        // operator's clear-flag covers when they turn out to be a false positive.
+        await tx.run(
+          "UPDATE apps SET content_flag_summary = ?, content_flag_fingerprint = ? WHERE id = ? AND content_flagged_at = 0",
+          finding.summary.slice(0, 500),
+          finding.fingerprint,
+          app.id,
+        );
+        return { app, cleared: false, refused: true };
+      }
+      await this.flagAppContent(app, finding.summary, actorEmail, tx, finding.fingerprint);
+      return { app, cleared: false, refused: false };
     });
   }
 
-  async flagAppContent(app: AppRecord, summary: string, actorEmail: string, q: DbQueries = this.db): Promise<void> {
+  /** Flags `app` (an operator's earlier clearance stays: it covers its own findings only, see `isClearedFor`). */
+  async flagAppContent(
+    app: AppRecord,
+    summary: string,
+    actorEmail: string,
+    q: DbQueries = this.db,
+    fingerprint: string = summary,
+  ): Promise<void> {
     const now = this.clock();
     const trimmed = summary.slice(0, 500);
-    // A new flag ends any earlier operator clearance (it covered other findings).
     await q.run(
-      `UPDATE apps SET content_flagged_at = ?, content_flag_summary = ?, content_cleared_at = 0, content_cleared_by = ''
-       WHERE id = ?`,
+      "UPDATE apps SET content_flagged_at = ?, content_flag_summary = ?, content_flag_fingerprint = ? WHERE id = ?",
       now,
       trimmed,
+      fingerprint,
       app.id,
     );
     await this.audit.record(
@@ -422,17 +441,24 @@ export class AbuseStore {
   }
 
   /** Keeps a flagged scan's findings on the release (`Releases.markActive` and rollbacks read them). */
-  async recordReleaseFlag(releaseId: string, summary: string): Promise<void> {
-    await this.db.run("UPDATE releases SET content_flag_summary = ? WHERE id = ?", summary.slice(0, 500), releaseId);
-  }
-
-  /** The deploy-time scan's findings on a release, "" when it was clean. */
-  async releaseFlagSummary(releaseId: string): Promise<string> {
-    const row = await this.db.get<{ content_flag_summary: string | null }>(
-      "SELECT content_flag_summary FROM releases WHERE id = ?",
+  async recordReleaseFlag(releaseId: string, finding: { readonly summary: string; readonly fingerprint: string }): Promise<void> {
+    await this.db.run(
+      "UPDATE releases SET content_flag_summary = ?, content_flag_fingerprint = ? WHERE id = ?",
+      finding.summary.slice(0, 500),
+      finding.fingerprint,
       releaseId,
     );
-    return row?.content_flag_summary ?? "";
+  }
+
+  /** The deploy-time scan's findings on a release, null when it was clean. */
+  async releaseFlag(releaseId: string): Promise<{ readonly summary: string; readonly fingerprint: string } | null> {
+    const row = await this.db.get<{ content_flag_summary: string | null; content_flag_fingerprint: string | null }>(
+      "SELECT content_flag_summary, content_flag_fingerprint FROM releases WHERE id = ?",
+      releaseId,
+    );
+    const summary = row?.content_flag_summary ?? "";
+    if (!summary) return null;
+    return { summary, fingerprint: row?.content_flag_fingerprint || summary };
   }
 
   async clearAppContentFlag(appKey: string, operator: string, reason: string): Promise<AppRecord> {
@@ -442,9 +468,11 @@ export class AbuseStore {
       if (!app) throw new DomainError("app_not_found", 404, `Unknown app '${appKey}'`);
       await this.quotas.lock(tx, app.owner_user_id);
       const now = this.clock();
-      // The summary stays: it is what the clearance covers (`isClearedFor`).
+      // The clearance covers the findings flagged now (`isClearedFor`), not whatever is flagged later.
       await tx.run(
-        `UPDATE apps SET content_flagged_at = 0, content_cleared_at = ?, content_cleared_by = ?
+        `UPDATE apps SET content_flagged_at = 0, content_cleared_at = ?, content_cleared_by = ?,
+           content_cleared_fingerprint = CASE WHEN content_flag_fingerprint != '' THEN content_flag_fingerprint
+                                              ELSE content_flag_summary END
          WHERE id = ?`,
         now,
         operator,
@@ -467,13 +495,18 @@ export class AbuseStore {
   // ---------------------------------------------------------------------------------------------------------------
   // Abuse reports
 
-  /** Whether operators may still be emailed about another user report this hour (scanner reports aren't capped). */
-  async withinUserReportEmailBudget(): Promise<boolean> {
+  /**
+   * Whether operators may be emailed about `report` (a user report; scanner reports aren't capped): only the first
+   * reports of the hour are. Counted by the reports recorded — each before its email is sent — so concurrent ones see
+   * each other and a burst can't all pass.
+   */
+  async withinUserReportEmailBudget(report: AbuseReportRecord): Promise<boolean> {
     const row = await this.db.get<{ n: number | string }>(
-      "SELECT COUNT(*) AS n FROM abuse_reports WHERE source = 'user' AND notified_at >= ?",
-      this.clock() - REPORT_WINDOW_MS,
+      "SELECT COUNT(*) AS n FROM abuse_reports WHERE source = 'user' AND created_at >= ? AND created_at <= ?",
+      new Date(this.clock() - REPORT_WINDOW_MS).toISOString(),
+      report.created_at,
     );
-    return Number(row?.n ?? 0) < MAX_USER_REPORT_EMAILS_PER_HOUR;
+    return Number(row?.n ?? 0) <= MAX_USER_REPORT_EMAILS_PER_HOUR;
   }
 
   async checkReportRateLimit(ipHash: string, appId: string): Promise<boolean> {

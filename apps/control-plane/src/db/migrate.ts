@@ -1,6 +1,19 @@
 import type { DbAdapter } from "./adapter.ts";
 import { migrateTokens } from "./migrate-tokens.ts";
 
+async function columnExists(db: DbAdapter, table: string, col: string): Promise<boolean> {
+  if (db.kind === "postgres") {
+    const row = await db.get(
+      "SELECT 1 AS x FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = ? AND column_name = ?",
+      table,
+      col,
+    );
+    return row !== null;
+  }
+  const cols = await db.all<{ name: string }>(`PRAGMA table_info(${table})`);
+  return cols.some((c) => c.name === col);
+}
+
 export async function ensureColumn(db: DbAdapter, table: string, col: string, ddl: string): Promise<boolean> {
   if (db.kind === "postgres") {
     const existing = await db.get(
@@ -675,6 +688,14 @@ async function migrateSchema(db: DbAdapter, options: { readonly defaultEnvId: st
   await ensureColumn(db, "releases", "artifacts_verified_at", "BIGINT NOT NULL DEFAULT 0");
 
   // Public sharing guardrails, account suspension, operator quarantine, deploy-time scan flags & abuse reports (issue #4).
+  // Accounts predating the approval column are approved once; accounts created afterwards start at 0. A "pending" marker
+  // is written before the column is added and removed with the approval in one transaction: a run stopping in between
+  // retries the approval, and a database that already had the column (approvals since then, revocations) is left alone.
+  await db.exec("CREATE TABLE IF NOT EXISTS migration_markers (name TEXT PRIMARY KEY, done_at BIGINT NOT NULL)");
+  const approvalPending = "public_sharing_existing_approval_pending";
+  if (!(await columnExists(db, "users", "public_sharing_approved_at"))) {
+    await db.run("INSERT INTO migration_markers (name, done_at) VALUES (?, 0) ON CONFLICT (name) DO NOTHING", approvalPending);
+  }
   await ensureColumn(db, "users", "public_sharing_approved_at", "BIGINT NOT NULL DEFAULT 0");
   await ensureColumn(db, "users", "public_sharing_approved_by", "TEXT NOT NULL DEFAULT ''");
   await ensureColumn(db, "users", "public_sharing_requested_at", "BIGINT NOT NULL DEFAULT 0");
@@ -682,19 +703,13 @@ async function migrateSchema(db: DbAdapter, options: { readonly defaultEnvId: st
   await ensureColumn(db, "users", "suspended_at", "BIGINT NOT NULL DEFAULT 0");
   await ensureColumn(db, "users", "suspended_by", "TEXT NOT NULL DEFAULT ''");
   await ensureColumn(db, "users", "suspended_reason", "TEXT NOT NULL DEFAULT ''");
-  // Existing accounts predating this migration are approved once; new accounts created afterwards start at 0. Keyed on a
-  // marker committed with the approval (not on the column having just been added), so a run that stops between the
-  // two retries it rather than leaving every existing account needing review.
-  await db.exec("CREATE TABLE IF NOT EXISTS migration_markers (name TEXT PRIMARY KEY, done_at BIGINT NOT NULL)");
   await db.transaction(async (tx) => {
-    const marker = "public_sharing_existing_approved";
-    if (await tx.get("SELECT 1 AS x FROM migration_markers WHERE name = ?", marker)) return;
-    const now = Date.now();
+    if (!(await tx.get("SELECT 1 AS x FROM migration_markers WHERE name = ?", approvalPending))) return;
     await tx.run(
       "UPDATE users SET public_sharing_approved_at = ?, public_sharing_approved_by = 'migration:existing' WHERE public_sharing_approved_at = 0",
-      now,
+      Date.now(),
     );
-    await tx.run("INSERT INTO migration_markers (name, done_at) VALUES (?, ?)", marker, now);
+    await tx.run("DELETE FROM migration_markers WHERE name = ?", approvalPending);
   });
 
   await ensureColumn(db, "apps", "operator_quarantined", "INTEGER NOT NULL DEFAULT 0");
@@ -703,8 +718,12 @@ async function migrateSchema(db: DbAdapter, options: { readonly defaultEnvId: st
   await ensureColumn(db, "apps", "content_flag_summary", "TEXT NOT NULL DEFAULT ''");
   await ensureColumn(db, "apps", "content_cleared_at", "BIGINT NOT NULL DEFAULT 0");
   await ensureColumn(db, "apps", "content_cleared_by", "TEXT NOT NULL DEFAULT ''");
-  // The deploy-time scan's findings on this release ('' when clean): a rollback to it is checked like a deploy.
+  // What the flag is for and what an operator's clearance covers: the findings without file paths (`scanFingerprint`).
+  await ensureColumn(db, "apps", "content_flag_fingerprint", "TEXT NOT NULL DEFAULT ''");
+  await ensureColumn(db, "apps", "content_cleared_fingerprint", "TEXT NOT NULL DEFAULT ''");
+  // The deploy-time scan's findings on this release ('' when clean): its activation, and a rollback to it, follow them.
   await ensureColumn(db, "releases", "content_flag_summary", "TEXT NOT NULL DEFAULT ''");
+  await ensureColumn(db, "releases", "content_flag_fingerprint", "TEXT NOT NULL DEFAULT ''");
 
   await db.exec(`
     CREATE TABLE IF NOT EXISTS abuse_reports (

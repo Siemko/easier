@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { describeScan, FLAG_THRESHOLD, scanForPhishing } from "./content-scan.ts";
+import { describeScan, FLAG_THRESHOLD, scanFingerprint, scanForPhishing } from "./content-scan.ts";
 import type { DeployFiles } from "./files.ts";
 
 const enc = new TextEncoder();
@@ -209,6 +209,38 @@ describe("scanForPhishing — Council round 1 false positives", () => {
     );
     expect(scan.flagged).toBe(true);
     expect(scan.signals.map((s) => s.id)).toContain("exfil_endpoint");
+  });
+});
+
+describe("scanForPhishing — Council round 2", () => {
+  test("a heading that only mentions a brand next to sign-in wording does not flag", () => {
+    const scan = scanForPhishing(
+      filesFrom({ "index.html": `<h1>Log in to sync your Google Calendar</h1><form action="/login"><input type="password"></form>` }),
+    );
+    expect(scan.flagged).toBe(false);
+  });
+
+  test("brand-titled kits flag, including an app shell whose password field is in its script bundle", () => {
+    const login = `<p>Sign in</p><form action="/login"><input type="password"></form>`;
+    for (const title of ["Microsoft 365", "Wells Fargo Online", "PayPal: Summary"]) {
+      const scan = scanForPhishing(filesFrom({ "index.html": `<title>${title}</title>${login}` }));
+      expect({ title, flagged: scan.flagged }).toEqual({ title, flagged: true });
+    }
+    const shell = scanForPhishing(
+      filesFrom({
+        "index.html": `<title>Sign in to your Microsoft account</title><div id="root"></div><script src="/assets/index.js"></script>`,
+        "assets/index.js": `const i = document.createElement("input"); i.type = "password";`,
+      }),
+    );
+    expect(shell.flagged).toBe(true);
+    expect(shell.signals.map((s) => s.id)).toEqual(["password_input", "brand_impersonation"]);
+  });
+
+  test("the fingerprint names the findings without file paths", () => {
+    const kit = (file: string) =>
+      scanForPhishing(filesFrom({ [file]: `<input type="password"><script>fetch("https://api.telegram.org/bot1/sendMessage")</script>` }));
+    expect(scanFingerprint(kit("assets/index-aaa.html"))).toBe(scanFingerprint(kit("assets/index-bbb.html")));
+    expect(scanFingerprint(kit("a.html"))).toBe("exfil_endpoint:exfiltration endpoint api.telegram.org|password_input:password input");
   });
 });
 

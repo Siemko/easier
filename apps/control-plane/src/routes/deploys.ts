@@ -109,20 +109,8 @@ export function registerDeployRoutes(router: AppRouter, ctx: AppContext): void {
     const lambdaHooks = runtime?.rollbackHooks(app);
     const rolled = await store.releases.rollback(app, session.user, session.actorType, releaseId, {
       beforeActivate: async (target) => {
-        // A release the deploy-time scan flagged is checked again, like a deploy of it (refused on a public-like app).
-        const flagged = await store.abuse.releaseFlagSummary(target.id);
-        if (flagged) {
-          const flag = await store.abuse.flagReleaseBeforePublish(app.id, flagged, session.user.email);
-          if (flag.refused) {
-            const reportId = await ctx.reportContentFlag(flag.app, flagged);
-            throw contentFlaggedError({ summary: flagged, context: "deploy", reportId });
-          }
-        }
-        if (target.runtime_tier === "container") {
-          if (!containers) {
-            throw new DomainError("container_runtime_unavailable", 409, "Apps with persistent storage can't run here.");
-          }
-          return; // Checked when it is queued (deferActivation).
+        if (target.runtime_tier === "container" && !containers) {
+          throw new DomainError("container_runtime_unavailable", 409, "Apps with persistent storage can't run here.");
         }
         if (target.runtime_tier === "serverless" && app.runtime_tier === "container") {
           throw new DomainError(
@@ -131,6 +119,16 @@ export function registerDeployRoutes(router: AppRouter, ctx: AppContext): void {
             "That release runs on AWS Lambda and the app runs with persistent storage (ECS); redeploy it instead.",
           );
         }
+        // A release the deploy-time scan flagged is checked again, like a deploy of it (refused on a public-like app).
+        const finding = await store.abuse.releaseFlag(target.id);
+        if (finding) {
+          const flag = await store.abuse.flagReleaseBeforePublish(app.id, finding, session.user.email);
+          if (flag.refused) {
+            const reportId = await ctx.reportContentFlag(flag.app, finding.summary);
+            throw contentFlaggedError({ summary: finding.summary, context: "deploy", reportId });
+          }
+        }
+        if (target.runtime_tier === "container") return; // Checked when it is queued (deferActivation).
         await lambdaHooks?.beforeActivate(target);
       },
       // A container release goes live once its task serves it; the app keeps its current release until then.

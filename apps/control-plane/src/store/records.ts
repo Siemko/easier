@@ -43,6 +43,8 @@ export interface AppRecord {
   /** Epoch ms when the deploy-time phishing scan flagged the app's release (0: not flagged). */
   readonly content_flagged_at?: number;
   readonly content_flag_summary?: string;
+  readonly content_flag_fingerprint?: string;
+  readonly content_cleared_fingerprint?: string;
   /** Epoch ms when an operator cleared the app's content flag (0: not cleared). */
   readonly content_cleared_at?: number;
   readonly env_id: string;
@@ -222,6 +224,8 @@ export function mapAppRow(row: Record<string, unknown>): AppRecord {
     quarantine_reason: String(row["quarantine_reason"] ?? ""),
     content_flagged_at: Number(row["content_flagged_at"] ?? 0),
     content_flag_summary: String(row["content_flag_summary"] ?? ""),
+    content_flag_fingerprint: String(row["content_flag_fingerprint"] ?? ""),
+    content_cleared_fingerprint: String(row["content_cleared_fingerprint"] ?? ""),
     content_cleared_at: Number(row["content_cleared_at"] ?? 0),
     env_id: String(row["env_id"] ?? "local"),
     created_at: String(row["created_at"]),
