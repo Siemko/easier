@@ -125,14 +125,11 @@ export function registerDeployRoutes(router: AppRouter, ctx: AppContext): void {
         // A release the deploy-time scan flagged is checked again, like a deploy of it (refused on a public-like app).
         const finding = await store.abuse.releaseFlag(target.id);
         if (finding) {
-          const flag = await store.abuse.flagReleaseBeforePublish(app.id, finding, session.user.email);
-          if (flag.refused) {
-            const reportId = await ctx.reportContentFlag(flag.app, finding.summary);
-            throw contentFlaggedError({ summary: finding.summary, context: "deploy", reportId });
-          }
-          if (!flag.cleared) {
-            // A container release goes live minutes later, from its task (no check then): not rolled back to.
-            if (target.runtime_tier === "container") {
+          // A container release goes live minutes later, from its task (no check then): a flagged, uncleared one is
+          // not rolled back to — refused before anything changes.
+          if (target.runtime_tier === "container") {
+            const now = await store.apps.getById(app.id);
+            if (!now || !isClearedFor(now, finding.fingerprint)) {
               throw new DomainError(
                 "content_flagged",
                 422,
@@ -140,8 +137,13 @@ export function registerDeployRoutes(router: AppRouter, ctx: AppContext): void {
                 { summary: finding.summary },
               );
             }
-            flagged = finding;
           }
+          const flag = await store.abuse.flagReleaseBeforePublish(app.id, finding, session.user.email);
+          if (flag.refused) {
+            const reportId = await ctx.reportContentFlag(flag.app, finding.summary);
+            throw contentFlaggedError({ summary: finding.summary, context: "deploy", reportId });
+          }
+          if (!flag.cleared) flagged = finding;
         }
         if (target.runtime_tier === "container") return; // Checked when it is queued (deferActivation).
         await lambdaHooks?.beforeActivate(target);
