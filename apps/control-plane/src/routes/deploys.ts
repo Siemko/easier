@@ -108,7 +108,7 @@ export function registerDeployRoutes(router: AppRouter, ctx: AppContext): void {
     const runtime = ctx.lambdaRuntime;
     const containers = ctx.containerRuntime;
     const lambdaHooks = runtime?.rollbackHooks(app);
-    // The target's scan findings when flagged and not cleared: checked again when it goes live (below).
+    // The target's scan findings when it was flagged: checked again when it goes live (below).
     let flagged: { readonly summary: string; readonly fingerprint: string } | null = null;
     const rolled = await store.releases.rollback(app, session.user, session.actorType, releaseId, {
       beforeActivate: async (target) => {
@@ -143,7 +143,8 @@ export function registerDeployRoutes(router: AppRouter, ctx: AppContext): void {
             const reportId = await ctx.reportContentFlag(flag.app, finding.summary);
             throw contentFlaggedError({ summary: finding.summary, context: "deploy", reportId });
           }
-          if (!flag.cleared) flagged = finding;
+          // Checked again when it goes live, cleared or not: a clearance may change meanwhile.
+          flagged = finding;
         }
         if (target.runtime_tier === "container") return; // Checked when it is queued (deferActivation).
         await lambdaHooks?.beforeActivate(target);
