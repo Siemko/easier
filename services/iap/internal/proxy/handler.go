@@ -197,6 +197,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if r.URL.Path == "/__easier/report" {
+		s.handleReport(w, r, route)
+		return
+	}
+
 	// Kill Switch / Quarantine check runs BEFORE anything else (RFC-002 §3.2)
 	if route.State == "quarantined" || route.State == "budget_paused" {
 		s.runtime.Stop(route.AppID)
@@ -225,6 +230,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	acl, _ := s.store.ACLForApp(route.AppID)
+	reportURL := ""
+	if acl.Visibility == "public" {
+		reportURL = s.reportAbuseURL(route.AppID)
+	}
+
 	cleanPath := path.Clean("/" + r.URL.Path)
 
 	// 1. Proxy-layer Cron Gate (RFC-002 §7)
@@ -236,7 +247,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r.Header.Set("X-Easier-App-Id", route.AppID)
 		r.Header.Set("X-Easier-Actor-Type", "cron")
 		r.Header.Set("X-Easier-Cron-Name", cronRule.Name)
-		s.dispatchApp(w, r, route, activity.Cron, true)
+		rw := newReportHeaderWriter(w, reportURL)
+		defer rw.finalize()
+		s.dispatchApp(rw, r, route, activity.Cron, true)
 		return
 	}
 
@@ -252,11 +265,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		r.Header.Set("X-Easier-App-Id", route.AppID)
 		r.Header.Set("X-Easier-Actor-Type", "webhook")
-		s.dispatchApp(w, r, route, activity.Webhook, true)
+		rw := newReportHeaderWriter(w, reportURL)
+		defer rw.finalize()
+		s.dispatchApp(rw, r, route, activity.Webhook, true)
 		return
 	}
-
-	acl, _ := s.store.ACLForApp(route.AppID)
 
 	var (
 		userID      string
@@ -304,6 +317,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+
+	rw := newReportHeaderWriter(w, reportURL)
+	defer rw.finalize()
+	w = rw
 
 	// The activation funnel's first viewer visit (docs/operations/funnel.md): a request by a signed-in user other than
 	// the owner, or a page load by an anonymous visitor of a public app. Counted, never who.
@@ -694,6 +711,7 @@ func (s *Server) proxyDynamicRelease(w http.ResponseWriter, r *http.Request, rou
 	rp := httputil.NewSingleHostReverseProxy(target)
 	rp.ModifyResponse = func(res *http.Response) error {
 		res.Header.Del(undeliveredHeader) // only the IAP says a request wasn't delivered
+		enforceUpstreamReportHeader(w, res)
 		return nil
 	}
 	w.Header().Set("X-Content-Type-Options", "nosniff")
