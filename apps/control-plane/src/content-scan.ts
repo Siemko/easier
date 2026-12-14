@@ -344,7 +344,7 @@ function headingImpersonates(rule: BrandRule, heading: string): boolean {
   if (rule.phraseRe.test(heading)) return true;
   const brand = new RegExp(rule.headingRe.source, rule.headingRe.flags.includes("g") ? rule.headingRe.flags : `${rule.headingRe.flags}g`);
   const rest = heading.replace(brand, " ").replace(SIGNIN_WORDING_ALL_RE, " ").replace(HEADING_FILLER_RE, " ");
-  return /^[\s\W\d]*$/.test(rest);
+  return /^[^\p{L}]*$/u.test(rest);
 }
 
 interface BrandFinding {
@@ -355,8 +355,6 @@ interface BrandFinding {
 
 /** `htmlLike`: page text (phrases are only read there; scripts mention brands for many reasons). */
 function detectBrandImpersonation(text: string, htmlLike: boolean): BrandFinding | null {
-  if (!SIGNIN_WORDING_RE.test(text)) return null;
-
   const headings: string[] = [];
   HEADING_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
@@ -376,7 +374,9 @@ function detectBrandImpersonation(text: string, htmlLike: boolean): BrandFinding
     }
   }
 
-  if (!htmlLike) return null;
+  // A heading names the page itself (above); page text only counts on a page that asks to sign in. An app shell's
+  // HTML often carries just its title, the sign-in wording being in its scripts.
+  if (!htmlLike || !SIGNIN_WORDING_RE.test(text)) return null;
   const scrubbed = stripOAuthPhrases(text);
   for (const rule of BRAND_RULES) {
     if (rule.caseSensitiveToken && !rule.caseSensitiveToken.test(scrubbed)) continue;

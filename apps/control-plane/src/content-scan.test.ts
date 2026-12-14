@@ -234,6 +234,21 @@ describe("scanForPhishing — Council round 2", () => {
     );
     expect(shell.flagged).toBe(true);
     expect(shell.signals.map((s) => s.id)).toEqual(["password_input", "brand_impersonation"]);
+
+    const bareShell = scanForPhishing(
+      filesFrom({
+        "index.html": `<title>Microsoft 365</title><div id="root"></div><script src="/assets/index.js"></script>`,
+        "assets/index.js": `i.type = "password"; label.textContent = "Sign in";`,
+      }),
+    );
+    expect(bareShell.flagged).toBe(true);
+  });
+
+  test("a heading in another script that names more than the brand does not count as the brand's page", () => {
+    const scan = scanForPhishing(
+      filesFrom({ "index.html": `<h1>Gmail ログイン設定ツール</h1><p>Sign in</p><form action="/login"><input type="password"></form>` }),
+    );
+    expect(scan.signals.map((s) => s.id)).not.toContain("brand_impersonation");
   });
 
   test("the fingerprint names the findings without file paths", () => {
