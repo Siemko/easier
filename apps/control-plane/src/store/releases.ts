@@ -5,6 +5,7 @@ import type { EasierManifest } from "@easier/schema";
 import type { ParsedEnvSchema } from "@easier/varlock-bridge";
 import type { DbAdapter, DbQueries } from "../db/adapter.ts";
 import { DomainError } from "../errors.ts";
+import { contentFlaggedError, isPublicLikeVisibility } from "../guardrails.ts";
 import { fileText, type DeployFiles } from "../files.ts";
 import { currentRequestChannel } from "../request-channel.ts";
 import type { AppConfig } from "./app-config.ts";
@@ -94,6 +95,12 @@ export class Releases {
       readonly serverTier?: "serverless" | "container";
       /** Its files are about to be uploaded to the bucket (`markUploadSettled` once that finished or failed). */
       readonly uploading?: boolean;
+      /**
+       * The deploy-time scan's findings on it. Kept on the release and applied to the app in the same transaction,
+       * under the owner's lock: from this commit on the app stays flagged while the release may go live
+       * (`syncContentFlag`), and a release for an app public-like by now is refused (`content_flagged`).
+       */
+      readonly contentFlag?: { readonly summary: string; readonly fingerprint: string };
     },
   ): Promise<ReleaseRecord> {
     const runtimeTier: AppRecord["runtime_tier"] = isDynamicRelease(files)
@@ -170,6 +177,7 @@ export class Releases {
           options.uploading ? "uploading" : "",
           base.id,
         );
+        if (options.contentFlag) await this.stageContentFlag(tx, app.id, base.id, options.contentFlag);
       });
     } catch (err) {
       rmSync(releaseDir, { recursive: true, force: true });
@@ -346,6 +354,34 @@ export class Releases {
     );
     await this.syncContentFlag(q, app.id, release.id);
     return (await this.apps.getById(app.id, q))!;
+  }
+
+  private async stageContentFlag(
+    tx: DbQueries,
+    appId: string,
+    releaseId: string,
+    flag: { readonly summary: string; readonly fingerprint: string },
+  ): Promise<void> {
+    const summary = flag.summary.slice(0, 500);
+    await tx.run(
+      "UPDATE releases SET content_flag_summary = ?, content_flag_fingerprint = ? WHERE id = ?",
+      summary,
+      flag.fingerprint,
+      releaseId,
+    );
+    const app = await this.apps.getById(appId, tx);
+    if (!app || (app.content_cleared_fingerprint ?? "") === flag.fingerprint) return;
+    if (isPublicLikeVisibility(app.visibility, app.org_domain)) {
+      throw contentFlaggedError({ summary, context: "deploy" });
+    }
+    await tx.run(
+      `UPDATE apps SET content_flagged_at = ?, content_flag_summary = ?, content_flag_fingerprint = ?
+       WHERE id = ? AND content_flagged_at = 0`,
+      Date.now(),
+      summary,
+      flag.fingerprint,
+      appId,
+    );
   }
 
   /**

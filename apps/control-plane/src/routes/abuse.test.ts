@@ -480,12 +480,21 @@ describe("deploy-time phishing scan", () => {
     const record = (await store.apps.getById(app.id))!;
     const finding = { summary: "a password form posting to api.telegram.org (index.html)", fingerprint: "kit" };
     expect((await store.abuse.flagReleaseBeforePublish(app.id, finding, owner.user.email)).refused).toBe(false);
-    const pending = await store.releases.create(record, owner.user, { "index.html": enc.encode(PHISHING_HTML) }, { actorType: "human" });
-    await store.abuse.recordReleaseFlag(pending.id, finding);
-
-    // An older clean release goes live meanwhile: the flag stays, so the app can't be widened.
+    // A clean release goes live between that check and the flagged release's creation (round 5): it lifts the flag,
+    // and the creation flags the app again with the findings it stages.
     const clean = await store.releases.create(record, owner.user, { "index.html": enc.encode(CLEAN_HTML) }, { actorType: "human" });
     await store.releases.activate(record, clean, owner.user, "human", "deployed");
+    expect((await store.apps.getById(app.id))?.content_flagged_at).toBe(0);
+    const pending = await store.releases.create(
+      record,
+      owner.user,
+      { "index.html": enc.encode(PHISHING_HTML) },
+      { actorType: "human", contentFlag: finding },
+    );
+    expect((await store.apps.getById(app.id))?.content_flagged_at).toBeGreaterThan(0);
+
+    // The older clean release going live again meanwhile: the flag stays, so the app can't be widened.
+    await store.releases.activate((await store.apps.getById(app.id))!, clean, owner.user, "human", "deployed");
     expect((await store.apps.getById(app.id))?.content_flagged_at).toBeGreaterThan(0);
     const widen = await owner.call("PUT", `/v1/apps/${app.id}/shares`, { visibility: "public" });
     expect(widen.res.status).toBe(422);
@@ -494,6 +503,16 @@ describe("deploy-time phishing scan", () => {
     await store.releases.discard(pending);
     await store.releases.activate((await store.apps.getById(app.id))!, clean, owner.user, "human", "deployed");
     expect((await store.apps.getById(app.id))?.content_flagged_at).toBe(0);
+
+    // A flagged release created for an app that is public-like by now is refused with its creation.
+    expect((await owner.call("PUT", `/v1/apps/${app.id}/shares`, { visibility: "public" })).res.status).toBe(200);
+    const refused = await store.releases
+      .create((await store.apps.getById(app.id))!, owner.user, { "index.html": enc.encode(PHISHING_HTML) }, {
+        actorType: "human",
+        contentFlag: finding,
+      })
+      .then(() => null, (e: { code?: string }) => e.code);
+    expect(refused).toBe("content_flagged");
   });
 
   test("a rollback to a flagged release is refused on a public app (Council round 1)", async () => {

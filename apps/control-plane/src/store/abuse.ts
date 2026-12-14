@@ -443,16 +443,6 @@ export class AbuseStore {
     );
   }
 
-  /** Keeps a flagged scan's findings on the release (`Releases.markActive` and rollbacks read them). */
-  async recordReleaseFlag(releaseId: string, finding: { readonly summary: string; readonly fingerprint: string }): Promise<void> {
-    await this.db.run(
-      "UPDATE releases SET content_flag_summary = ?, content_flag_fingerprint = ? WHERE id = ?",
-      finding.summary.slice(0, 500),
-      finding.fingerprint,
-      releaseId,
-    );
-  }
-
   /** The deploy-time scan's findings on a release, null when it was clean. */
   async releaseFlag(releaseId: string): Promise<{ readonly summary: string; readonly fingerprint: string } | null> {
     const row = await this.db.get<{ content_flag_summary: string | null; content_flag_fingerprint: string | null }>(

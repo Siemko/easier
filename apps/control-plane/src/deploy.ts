@@ -290,15 +290,26 @@ export function createDeployPipeline(
           throw contentFlaggedError({ summary: finding.summary, context: "deploy", reportId });
         }
       }
-      const release = await store.releases.create(app, actor, files, {
-        actorType,
-        parsedEnvSchema,
-        manifest,
-        uploading: uploads,
-        ...(container ? { serverTier: "container" as const } : {}),
-      });
-      // Kept on the release, so a rollback to it is checked like this deploy.
-      if (finding) await store.abuse.recordReleaseFlag(release.id, finding);
+      // The findings are kept on the release (its activation and a rollback to it follow them) and applied to the
+      // app again with its creation: a clean release going live since the check above never leaves the app
+      // unflagged while this one may still go live.
+      const release = await store.releases
+        .create(app, actor, files, {
+          actorType,
+          parsedEnvSchema,
+          manifest,
+          uploading: uploads,
+          ...(container ? { serverTier: "container" as const } : {}),
+          ...(finding ? { contentFlag: finding } : {}),
+        })
+        .catch(async (err: unknown) => {
+          if (finding && err instanceof DomainError && err.code === "content_flagged") {
+            const now = (await store.apps.getById(app.id)) ?? app;
+            const reportId = await hooks?.onContentFlagged?.(now, finding.summary);
+            throw contentFlaggedError({ summary: finding.summary, context: "deploy", reportId });
+          }
+          throw err;
+        });
       if (container) {
         // A container app holds a capacity slot from its first deploy on: refused when none is left, and then the
         // release goes too (it was never published).
