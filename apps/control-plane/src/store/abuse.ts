@@ -496,15 +496,14 @@ export class AbuseStore {
   // Abuse reports
 
   /**
-   * Whether operators may be emailed about `report` (a user report; scanner reports aren't capped): only the first
-   * reports of the hour are. Counted by the reports recorded — each before its email is sent — so concurrent ones see
-   * each other and a burst can't all pass.
+   * Whether operators may be emailed about a just-recorded user report (scanner reports aren't capped): while the
+   * hour's recorded reports, this one included, are within the cap. Every report is recorded before this check, so
+   * however concurrent reports commit, at most the cap's number of them pass.
    */
-  async withinUserReportEmailBudget(report: AbuseReportRecord): Promise<boolean> {
+  async withinUserReportEmailBudget(): Promise<boolean> {
     const row = await this.db.get<{ n: number | string }>(
-      "SELECT COUNT(*) AS n FROM abuse_reports WHERE source = 'user' AND created_at >= ? AND created_at <= ?",
+      "SELECT COUNT(*) AS n FROM abuse_reports WHERE source = 'user' AND created_at >= ?",
       new Date(this.clock() - REPORT_WINDOW_MS).toISOString(),
-      report.created_at,
     );
     return Number(row?.n ?? 0) <= MAX_USER_REPORT_EMAILS_PER_HOUR;
   }

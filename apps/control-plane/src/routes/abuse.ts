@@ -99,7 +99,7 @@ export function registerAbuseRoutes(router: AppRouter, ctx: AppContext): void {
   // Reporters' email to operators is capped across all reporters: a flood from many addresses still lands in the
   // queue (`/ops/abuse`), but stops paging operators.
   const notifyReport = async (report: AbuseReportRecord) => {
-    const notified = (await store.abuse.withinUserReportEmailBudget(report))
+    const notified = (await store.abuse.withinUserReportEmailBudget())
       ? await notifyOperatorsOfAbuseReport(report, { webOrigin: config.webOrigin, send: config.emailSender })
       : { delivered: false, error: "email_rate_limited" };
     await store.abuse.markReportNotified(report.id, notified);
