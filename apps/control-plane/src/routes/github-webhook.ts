@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { publishRouteDeleteInTx } from "../app-events.ts";
 import { buildProjectIfNeeded, cloneRepo } from "../deploy.ts";
+import { DomainError } from "../errors.ts";
 import { collectDirFiles } from "../files.ts";
 import { readText } from "../http/body.ts";
 import type { AppContext, AppRouter } from "../http/context.ts";
@@ -94,8 +95,10 @@ export async function deployPrPreview(
   publish: (app: AppRecord, owner: UserRecord, isCurrent: () => Promise<boolean>) => Promise<void>,
   release?: { readonly bytes: number; readonly needsBuild: boolean },
 ): Promise<Exclude<PreviewClaim["kind"], "ready"> | "published" | "retired"> {
+  // A parent an operator holds (or a suspended owner) gets no new or restored preview: it would serve the same content.
+  if (parent.operator_quarantined) return "deleted";
   const owner = await deps.store.users.getById(parent.owner_user_id);
-  if (!owner) return "deleted";
+  if (!owner || (await deps.store.abuse.isSuspended(owner.id))) return "deleted";
   const admit = release && ((tx: DbQueries) => deps.store.quotas.assertCanDeploy(tx, owner.id, release));
   const claim = await deps.store.prPreviews.claim(key, owner, previewSlug(key.prNumber, parent), generation, admit);
   if (claim.kind !== "ready") return claim.kind;
@@ -113,7 +116,8 @@ export async function deployPrPreview(
     return "retired";
   }
   if (failure) {
-    if (isQuotaExceeded(failure.error) && (claim.created || claim.restored)) {
+    const isContentFlagged = failure.error instanceof DomainError && failure.error.code === "content_flagged";
+    if ((isQuotaExceeded(failure.error) || isContentFlagged) && (claim.created || claim.restored)) {
       const undone = await deps.store.prPreviews.undoClaim(key, owner, claim.app.id, generation, onDeleted(deps, owner));
       if (undone) afterDeleted(deps, undone);
     }
@@ -229,7 +233,7 @@ export function registerGithubWebhookRoutes(router: AppRouter, ctx: AppContext):
           app: parent,
           run: async () => {
             const owner = await store.users.getById(parent.owner_user_id);
-            if (!owner) return;
+            if (!owner || (await store.abuse.isSuspended(owner.id))) return;
             const files = await cloneFiles();
             if (Object.keys(files).length > 0) await deploys.publish(parent, owner, "git", files);
           },
@@ -240,14 +244,14 @@ export function registerGithubWebhookRoutes(router: AppRouter, ctx: AppContext):
       // One failing app must not stop the rest of the batch.
       for (const job of jobs) {
         await job.run().catch(async (err) => {
-          if (isQuotaExceeded(err)) {
+          if (isQuotaExceeded(err) || (err instanceof DomainError && err.code === "content_flagged")) {
             // Nobody waits for this answer: the app's log tells its owner why the push or PR didn't deploy.
             await store.audit
               .record(
                 job.app.id,
                 "github",
                 "git",
-                "quota.exceeded",
+                isQuotaExceeded(err) ? "quota.exceeded" : "app.content_flagged",
                 `${prAction ? `Pull request #${prNumber}'s preview` : "The push"} wasn't deployed: ${err.message}`,
                 err.details,
               )

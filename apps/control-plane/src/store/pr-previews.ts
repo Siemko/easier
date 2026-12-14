@@ -160,6 +160,10 @@ export class PrPreviews {
       const row = await this.lock(tx, key);
       if (row.closed_at > 0) return { kind: "closed" };
       if (row.generation !== generation) return { kind: "stale" };
+      // A parent an operator holds gets no new, restored or redeployed preview: read under the owner's lock, which the
+      // hold takes too (the job's own read of the parent may be minutes old by now).
+      await this.quotas?.lock(tx, owner.id);
+      if ((await this.apps.getById(key.parentAppId, tx))?.operator_quarantined) return { kind: "deleted" };
 
       if (row.preview_app_id) {
         const app = await this.apps.getById(row.preview_app_id, tx);
@@ -169,8 +173,9 @@ export class PrPreviews {
           return { kind: "ready", app: (await this.apps.getById(app.id, tx))!, created: false };
         }
         if (!row.deleted_by_close) return { kind: "deleted" };
-        // Restored, the preview is an open preview of the owner again.
-        await this.quotas?.lock(tx, owner.id);
+        // Restored, the preview is an open preview of the owner again. A preview an operator held stays down: a
+        // reopened PR never brings it back (read under the owner's lock, taken above).
+        if ((await this.apps.getById(app.id, tx))?.operator_quarantined) return { kind: "deleted" };
         await this.quotas?.assertCanAddApp(tx, owner.id, { preview: true });
         await admit?.(tx);
         // It comes back with its parent's sharing as it is now (under the owner's lock, like any sharing change), never

@@ -8,6 +8,7 @@ import {
 } from "./http/context.ts";
 import { clearLegacySessionCookie, jsonResponse, withCors } from "./http/respond.ts";
 import { type DataPlaneCaller, Router } from "./http/router.ts";
+import { registerAbuseRoutes } from "./routes/abuse.ts";
 import { registerAppDataRoutes } from "./routes/app-data.ts";
 import { registerAppRoutes } from "./routes/apps.ts";
 import { registerAuthRoutes } from "./routes/auth.ts";
@@ -43,6 +44,7 @@ const ROUTE_MODULES: ReadonlyArray<(router: AppRouter, ctx: AppContext) => void>
   registerSharingRoutes,
   registerUsageRoutes,
   registerOpsRoutes,
+  registerAbuseRoutes,
 ];
 
 function errorResponse(err: unknown): Response {
@@ -98,7 +100,12 @@ export function createControlPlaneHandler(
     if (auth === "session") {
       const result = await ctx.authenticate(req);
       if (!result) return jsonResponse({ error: "unauthorized", message: "Sign in first." }, 401);
-      if ("failure" in result) return jsonResponse(result.failure, 401);
+      if ("failure" in result) {
+        return jsonResponse(
+          { error: result.failure.error, message: result.failure.message },
+          result.failure.status ?? 401,
+        );
+      }
       session = result.session;
 
       // Security (HIGH-1): Cookie-authenticated mutations MUST pass strict Origin check (blocks CSRF from app origins and any other site)

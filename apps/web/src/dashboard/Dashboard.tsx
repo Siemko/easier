@@ -14,6 +14,7 @@ import Plug from "lucide-solid/icons/plug";
 import Plus from "lucide-solid/icons/plus";
 import Repeat from "lucide-solid/icons/repeat";
 import Settings from "lucide-solid/icons/settings";
+import Shield from "lucide-solid/icons/shield";
 import Users from "lucide-solid/icons/users";
 import X from "lucide-solid/icons/x";
 import { createContext, createEffect, createSignal, type JSX, on, Show, useContext } from "solid-js";
@@ -26,6 +27,7 @@ import "./dashboard.css";
 import { EnvironmentsPage } from "./EnvironmentsPage.tsx";
 import { landingRedirect } from "./model.ts";
 import { NewAppDialog } from "./NewAppDialog.tsx";
+import { OpsAbusePage } from "./OpsAbusePage.tsx";
 import { createOperatorFlag, OpsFunnelPage } from "./OpsFunnelPage.tsx";
 import { SettingsPage } from "./SettingsPage.tsx";
 import { ShareDialog } from "./ShareDialog.tsx";
@@ -116,6 +118,7 @@ export function Dashboard(props: {
           <Route path="/environments" component={EnvironmentsPage} />
           <Route path="/settings" component={SettingsPage} />
           <Route path="/ops/funnel" component={OpsFunnelPage} />
+          <Route path="/ops/abuse" component={OpsAbusePage} />
           <Route path="*" component={NotFound} />
         </Router>
       </UiContext.Provider>
@@ -280,6 +283,9 @@ function SideContent(props: { readonly onSwitchUser?: (email: string) => void })
           <ul aria-labelledby="nav-operators">
             <li>
               <NavLink href="/ops/funnel" icon={<ChartColumn size={16} />} label="Activation funnel" />
+            </li>
+            <li>
+              <NavLink href="/ops/abuse" icon={<Shield size={16} />} label="Trust & safety" />
             </li>
           </ul>
         </Show>

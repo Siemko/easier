@@ -98,6 +98,7 @@ const cp = host<World, Act, Reply, Snap>({
     const store = await ControlPlaneStore.open({ dbPath: ":memory:", storageDir: join(dir, "storage") });
     const owner = await store.users.upsert("owner@acme.com");
     await store.quotas.setOverrides(owner.id, LIMITS, "tear", "model");
+    await store.abuse.approvePublicSharing(owner.id, "tear", "model");
     return { store, dir, owner, tick: 0 };
   },
   act: (w, a) => act(w, a),

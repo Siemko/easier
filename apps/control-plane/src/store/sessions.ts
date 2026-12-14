@@ -65,7 +65,7 @@ export type AuthResult =
   | { readonly ok: true; readonly token: ResolvedToken }
   | {
       readonly ok: false;
-      readonly error: "invalid_token" | "token_expired";
+      readonly error: "invalid_token" | "token_expired" | "account_suspended";
       readonly kind?: TokenKind;
       readonly expiresAt?: number;
     };
@@ -263,6 +263,7 @@ export class Sessions {
       tokenHash,
     );
     if (!row) return { ok: false, error: "invalid_token" };
+    if (Number(row["suspended_at"] ?? 0) > 0) return { ok: false, error: "account_suspended" };
     const user = mapUserRow(row);
     const kind = rowKind(row["t_kind"], row["t_actor_type"]);
     if (SLIDING_KINDS.has(kind) && Number(row["t_session_ver"]) !== user.session_ver) {
@@ -447,9 +448,11 @@ export class Sessions {
       ...(envId === null ? [] : [envId]),
     );
     if (!row || Number(row.expires_at) < Date.now()) return null;
-    const user = await this.users.getById(row.user_id);
+    const userRow = await this.db.get<Record<string, unknown>>("SELECT * FROM users WHERE id = ?", row.user_id);
+    if (!userRow || Number(userRow["suspended_at"] ?? 0) > 0) return null;
+    const user = mapUserRow(userRow);
     // The authorizing session was signed out everywhere since: its code is void too.
-    return user && user.session_ver === Number(row.session_ver) ? user : null;
+    return user.session_ver === Number(row.session_ver) ? user : null;
   }
 
   async createMagicLink(

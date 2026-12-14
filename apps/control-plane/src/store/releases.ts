@@ -5,6 +5,7 @@ import type { EasierManifest } from "@easier/schema";
 import type { ParsedEnvSchema } from "@easier/varlock-bridge";
 import type { DbAdapter, DbQueries } from "../db/adapter.ts";
 import { DomainError } from "../errors.ts";
+import { contentFlaggedError, isPublicLikeVisibility } from "../guardrails.ts";
 import { fileText, type DeployFiles } from "../files.ts";
 import { currentRequestChannel } from "../request-channel.ts";
 import type { AppConfig } from "./app-config.ts";
@@ -52,6 +53,28 @@ export function releasePruned(release: Pick<ReleaseRecord, "seq_num">): DomainEr
   );
 }
 
+/**
+ * A flagged release of the app that may still go live (not activated, not pruned, its upload or build in flight) and
+ * whose findings `exceptFingerprint` (an operator's clearance) doesn't cover; null when there is none. While there is
+ * one, the app's content flag is never lifted (`syncContentFlag`, `AbuseStore.clearAppContentFlag`).
+ */
+export async function pendingFlaggedRelease(
+  q: DbQueries,
+  appId: string,
+  exceptFingerprint: string,
+): Promise<{ readonly summary: string; readonly fingerprint: string } | null> {
+  return q.get<{ summary: string; fingerprint: string }>(
+    `SELECT r.content_flag_summary AS summary, r.content_flag_fingerprint AS fingerprint
+     FROM releases r LEFT JOIN release_builds b ON b.release_id = r.id
+     WHERE r.app_id = ? AND r.activated_at IS NULL AND r.pruned_at = 0
+       AND r.content_flag_summary != '' AND r.content_flag_fingerprint != ?
+       AND (b.release_id IS NULL OR b.status IN ('queued', 'building', 'deploying'))
+     ORDER BY r.seq_num DESC LIMIT 1`,
+    appId,
+    exceptFingerprint,
+  );
+}
+
 export class Releases {
   constructor(
     private readonly db: DbAdapter,
@@ -94,6 +117,12 @@ export class Releases {
       readonly serverTier?: "serverless" | "container";
       /** Its files are about to be uploaded to the bucket (`markUploadSettled` once that finished or failed). */
       readonly uploading?: boolean;
+      /**
+       * The deploy-time scan's findings on it. Kept on the release and applied to the app in the same transaction,
+       * under the owner's lock: from this commit on the app stays flagged while the release may go live
+       * (`syncContentFlag`), and a release for an app public-like by now is refused (`content_flagged`).
+       */
+      readonly contentFlag?: { readonly summary: string; readonly fingerprint: string };
     },
   ): Promise<ReleaseRecord> {
     const runtimeTier: AppRecord["runtime_tier"] = isDynamicRelease(files)
@@ -170,6 +199,7 @@ export class Releases {
           options.uploading ? "uploading" : "",
           base.id,
         );
+        if (options.contentFlag) await this.stageContentFlag(tx, app.id, base.id, options.contentFlag);
       });
     } catch (err) {
       rmSync(releaseDir, { recursive: true, force: true });
@@ -344,8 +374,88 @@ export class Releases {
       legacy ? app.env_schema_json : release.env_schema_json,
       app.id,
     );
+    await this.syncContentFlag(q, app.id, release.id);
     return (await this.apps.getById(app.id, q))!;
   }
+
+  private async stageContentFlag(
+    tx: DbQueries,
+    appId: string,
+    releaseId: string,
+    flag: { readonly summary: string; readonly fingerprint: string },
+  ): Promise<void> {
+    const summary = flag.summary.slice(0, 500);
+    await tx.run(
+      "UPDATE releases SET content_flag_summary = ?, content_flag_fingerprint = ? WHERE id = ?",
+      summary,
+      flag.fingerprint,
+      releaseId,
+    );
+    const app = await this.apps.getById(appId, tx);
+    if (!app || (flag.fingerprint !== "" && (app.content_cleared_fingerprint ?? "") === flag.fingerprint)) return;
+    if (isPublicLikeVisibility(app.visibility, app.org_domain)) {
+      throw contentFlaggedError({ summary, context: "deploy" });
+    }
+    await tx.run(
+      `UPDATE apps SET content_flagged_at = ?, content_flag_summary = ?, content_flag_fingerprint = ?
+       WHERE id = ? AND content_flagged_at = 0`,
+      Date.now(),
+      summary,
+      flag.fingerprint,
+      appId,
+    );
+  }
+
+  /**
+   * The app's automated content flag follows its live release (every activation path: deploy, build, task, rollback):
+   * a clean release lifts it, a flagged one sets it with its findings — unless an operator cleared exactly those.
+   * Never lifted while another flagged, uncleared release of the app may still go live (its upload or build in
+   * flight): the app stays unwidenable until that one is done, whatever finishes first.
+   */
+  private async syncContentFlag(q: DbQueries, appId: string, releaseId: string): Promise<void> {
+    const row = await q.get<{ content_flag_summary: string | null; content_flag_fingerprint: string | null }>(
+      "SELECT content_flag_summary, content_flag_fingerprint FROM releases WHERE id = ?",
+      releaseId,
+    );
+    const pendingFlagged = `EXISTS (
+      SELECT 1 FROM releases r LEFT JOIN release_builds b ON b.release_id = r.id
+      WHERE r.app_id = apps.id AND r.id != ? AND r.activated_at IS NULL AND r.pruned_at = 0
+        AND r.content_flag_summary != '' AND r.content_flag_fingerprint != apps.content_cleared_fingerprint
+        AND (b.release_id IS NULL OR b.status IN ('queued', 'building', 'deploying')))`;
+    const summary = row?.content_flag_summary ?? "";
+    if (!summary) {
+      await q.run(
+        `UPDATE apps SET content_flagged_at = 0, content_flag_summary = '', content_flag_fingerprint = ''
+         WHERE id = ? AND content_flagged_at > 0 AND NOT ${pendingFlagged}`,
+        appId,
+        releaseId,
+      );
+      return;
+    }
+    const fingerprint = row?.content_flag_fingerprint || summary;
+    await q.run(
+      `UPDATE apps SET
+         content_flagged_at = CASE WHEN content_cleared_fingerprint = ? AND NOT ${pendingFlagged} THEN 0
+                                   WHEN content_flagged_at > 0 THEN content_flagged_at ELSE ? END,
+         content_flag_summary = CASE WHEN content_cleared_fingerprint = ? AND ${pendingFlagged} THEN content_flag_summary
+                                     ELSE ? END,
+         content_flag_fingerprint = CASE WHEN content_cleared_fingerprint = ? AND ${pendingFlagged}
+                                         THEN content_flag_fingerprint ELSE ? END
+       WHERE id = ?`,
+      fingerprint,
+      releaseId,
+      Date.now(),
+      fingerprint,
+      releaseId,
+      summary,
+      fingerprint,
+      releaseId,
+      fingerprint,
+      appId,
+    );
+  }
+
+
 
   /** The activation's audit event, through `q` so it commits with the activation. */
   async recordActivated(

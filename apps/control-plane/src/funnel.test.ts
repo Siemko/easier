@@ -602,6 +602,7 @@ describe("what the control plane records for the funnel", () => {
   test("an IAP sign-in is day-7 activity, checked without a write outside the window; it isn't a viewer visit", async () => {
     const { store, handle } = await harness();
     const alice = await store.users.upsert("alice@acme.com");
+    await store.abuse.approvePublicSharing(alice.id, "ops@easier.test", "test");
     const { app } = await store.apps.createOrGet(alice, "signed-in");
     await store.apps.updateSharing(app.id, alice, { visibility: "public" });
     const now = Date.now();

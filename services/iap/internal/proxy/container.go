@@ -177,6 +177,7 @@ func (s *Server) dispatchContainer(w http.ResponseWriter, r *http.Request, route
 		ModifyResponse: func(res *http.Response) error {
 			// Only the IAP says a request wasn't delivered: an app setting it could make Run Now send its POST again.
 			res.Header.Del(undeliveredHeader)
+			enforceUpstreamReportHeader(w, res)
 			// A pre-forward rejection still there after the retry (or of a request that can't be retried).
 			if res.Header.Get(containerMarkerHeader) != "" {
 				return errSidecarMismatch

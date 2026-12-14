@@ -39,10 +39,13 @@ function expectRefusal(err: DomainError, limit: QuotaLimit, status: number, used
 
 export function quotaCases(label: string, backend: () => QuotaBackend): void {
   let n = 0;
-  const account = async (overrides: QuotaOverrides = {}): Promise<UserRecord> => {
+  const account = async (overrides: QuotaOverrides = {}, options: { readonly approvePublic?: boolean } = {}): Promise<UserRecord> => {
     const [store] = backend().stores;
     const user = await store.users.upsert(`${label}-${++n}-${Math.random().toString(36).slice(2, 6)}@acme.com`);
     if (Object.keys(overrides).length > 0) await store.quotas.setOverrides(user.id, overrides, "ops@easier.test", "test");
+    if (options.approvePublic || overrides.public_apps !== undefined) {
+      await store.abuse.approvePublicSharing(user.id, "ops@easier.test", "test");
+    }
     return user;
   };
   const slug = (name: string) => `${name}-${label}-${++n}-${Math.random().toString(36).slice(2, 6)}`;
@@ -628,7 +631,7 @@ export function quotaCases(label: string, backend: () => QuotaBackend): void {
 
   test("the usage report has every limit's used and max", async () => {
     const [store] = backend().stores;
-    const user = await account({ deploys_per_day: 7 });
+    const user = await account({ deploys_per_day: 7 }, { approvePublic: true });
     const { app } = await store.apps.createOrGet(user, slug("usage"));
     await store.releases.create(app, user, staticFiles(1234), { actorType: "human" });
     await store.apps.updateSharing(app.id, user, { visibility: "public" });

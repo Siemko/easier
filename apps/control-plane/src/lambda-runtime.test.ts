@@ -703,6 +703,7 @@ describe("LambdaRuntime", () => {
     // Viewers through org-wide and public visibility don't get it either.
     await h.api("PUT", `/v1/apps/${h.appId}/shares`, { visibility: "org" });
     expect(await buildAs("carol@acme.com")).toMatchObject({ status: "failed", log_tail: null });
+    await h.store.abuse.approvePublicSharing("alice@acme.com", "ops@easier.test", "test");
     await h.api("PUT", `/v1/apps/${h.appId}/shares`, { visibility: "public" });
     expect(await buildAs("dave@elsewhere.org")).toMatchObject({ status: "failed", log_tail: null });
     // Editors do.

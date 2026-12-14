@@ -108,6 +108,7 @@ describe("quota refusals over the API", () => {
 
   test("making an app public over the limit: 402; an agent hears it before any approval is requested", async () => {
     const owner = await signIn({ public_apps: 1 });
+    await store.abuse.approvePublicSharing(owner.userId, "ops@easier.test", "test");
     const ids: string[] = [];
     for (const name of ["pa", "pb"]) {
       const { body } = await owner.call("POST", "/v1/apps", { name: `${name}-${n}` });

@@ -6,8 +6,11 @@ import { EasierManifest } from "@easier/schema";
 import { parseEnvSchema, scanTextForSecrets } from "@easier/varlock-bridge";
 import { Either, ParseResult, Schema } from "effect";
 import { publishAppChangeInTx } from "./app-events.ts";
+import { describeScan, scanFingerprint, scanForPhishing } from "./content-scan.ts";
 import { DomainError } from "./errors.ts";
 import { fileText, mimeFor, type DeployFiles } from "./files.ts";
+import { contentFlaggedError, isPublicLikeVisibility } from "./guardrails.ts";
+import { isClearedFor } from "./store/abuse.ts";
 import type { ContainerRuntime } from "./container-runtime.ts";
 import type { LambdaRuntime } from "./lambda-runtime.ts";
 import { runCommand } from "./process.ts";
@@ -173,6 +176,13 @@ function ownerAllowlist(raw: string | undefined): (app: AppRecord) => boolean {
  * With `lambdaRuntime`, server releases are built and run on AWS Lambda, and with `containerRuntime` too, those using
  * SQLite run on ECS with their data on EFS; otherwise they activate right away.
  */
+/** A flagged release whose app became public-like while it uploaded (see the static activation). */
+class FlaggedAtActivation extends Error {
+  constructor(readonly app: AppRecord) {
+    super("content_flagged");
+  }
+}
+
 export function createDeployPipeline(
   store: ControlPlaneStore,
   sse: IapSseHub,
@@ -180,6 +190,8 @@ export function createDeployPipeline(
   containerRuntime?: ContainerRuntime,
   /** The bucket releases are uploaded to (tests); default `EASIER_S3_BUCKET`. */
   bucket?: { readonly client: Pick<S3Client, "send">; readonly name: string; readonly uploadDeadlineMs?: number },
+  /** Hooks for safety/abuse notifications when a deploy is refused by the static scan. */
+  hooks?: { readonly onContentFlagged?: (app: AppRecord, summary: string) => Promise<string> },
 ): DeployPipeline {
   const s3Bucket = bucket?.name ?? process.env["EASIER_S3_BUCKET"] ?? "";
   const s3 = bucket?.client ?? (s3Bucket ? new S3Client({ region: process.env["AWS_REGION"] ?? "eu-west-1" }) : null);
@@ -232,6 +244,8 @@ export function createDeployPipeline(
     pruner,
     async publish(app, actor, actorType, files) {
       scanFilesForSecrets(files);
+      const scan = scanForPhishing(files);
+      const finding = scan.flagged ? { summary: describeScan(scan), fingerprint: scanFingerprint(scan) } : null;
       const manifest = parseManifest(files);
       const dynamic = isDynamicRelease(files);
       if (dynamic && lambdaRuntime && !lambdaAllowed(app)) {
@@ -266,13 +280,36 @@ export function createDeployPipeline(
       // Releases built for a runtime aren't uploaded here; the others' files go to the bucket, recorded as uploading
       // from the release's creation on, so no cleanup removes them while files may still arrive.
       const uploads = Boolean(s3) && !(dynamic && lambdaRuntime);
-      const release = await store.releases.create(app, actor, files, {
-        actorType,
-        parsedEnvSchema,
-        manifest,
-        uploading: uploads,
-        ...(container ? { serverTier: "container" as const } : {}),
-      });
+      // A flagged release (once the deploy is otherwise valid) flags its app before anything is uploaded — under the
+      // owner's lock, so a widening racing this deploy either sees the flag or is seen here — and is refused when the
+      // app is public-like.
+      if (finding) {
+        const flag = await store.abuse.flagReleaseBeforePublish(app.id, finding, actor.email);
+        if (flag.refused) {
+          const reportId = await hooks?.onContentFlagged?.(flag.app, finding.summary);
+          throw contentFlaggedError({ summary: finding.summary, context: "deploy", reportId });
+        }
+      }
+      // The findings are kept on the release (its activation and a rollback to it follow them) and applied to the
+      // app again with its creation: a clean release going live since the check above never leaves the app
+      // unflagged while this one may still go live.
+      const release = await store.releases
+        .create(app, actor, files, {
+          actorType,
+          parsedEnvSchema,
+          manifest,
+          uploading: uploads,
+          ...(container ? { serverTier: "container" as const } : {}),
+          ...(finding ? { contentFlag: finding } : {}),
+        })
+        .catch(async (err: unknown) => {
+          if (finding && err instanceof DomainError && err.code === "content_flagged") {
+            const now = (await store.apps.getById(app.id)) ?? app;
+            const reportId = await hooks?.onContentFlagged?.(now, finding.summary);
+            throw contentFlaggedError({ summary: finding.summary, context: "deploy", reportId });
+          }
+          throw err;
+        });
       if (container) {
         // A container app holds a capacity slot from its first deploy on: refused when none is left, and then the
         // release goes too (it was never published).
@@ -292,7 +329,7 @@ export function createDeployPipeline(
           const build = await lambdaRuntime.startBuild(app, release, files, actor, actorType);
           // Admitted for good (its build row protects it): older releases beyond the kept ones can go.
           pruner.pruneLater(app.id);
-          return { app, release, build };
+          return { app: (await store.apps.getById(app.id)) ?? app, release, build };
         } catch (err) {
           await store.releases
             .discard(release)
@@ -314,6 +351,14 @@ export function createDeployPipeline(
         // A container app leaving the container tier: its task stops once this commits. The IAPs' route and ACL events
         // commit with the activation.
         updated = await store.releases.activate(app, release, actor, actorType, "deployed", async (tx) => {
+          // A flagged release checked before its upload may meet a different app now (a clean release went live
+          // meanwhile, lifting the flag, and the app was widened): refused again if the app is public-like now.
+          if (finding) {
+            const now = await store.apps.getById(app.id, tx);
+            if (now && !isClearedFor(now, finding.fingerprint) && isPublicLikeVisibility(now.visibility, now.org_domain)) {
+              throw new FlaggedAtActivation(now);
+            }
+          }
           await containerRuntime?.leaveTierInTx(tx, app.id, actor);
           await publishAppChangeInTx(store, sse, tx, app.id, { acl: true, secrets: false });
         });
@@ -324,6 +369,10 @@ export function createDeployPipeline(
           .discard(release)
           .catch((cleanupErr) => console.error("[deploy] discard failed:", cleanupErr));
         pruner.pruneLater(app.id);
+        if (err instanceof FlaggedAtActivation && finding) {
+          const reportId = await hooks?.onContentFlagged?.(err.app, finding.summary);
+          throw contentFlaggedError({ summary: finding.summary, context: "deploy", reportId });
+        }
         throw err;
       }
 
