@@ -1,0 +1,158 @@
+# Abuse, public-sharing guardrails and incident response
+
+Public apps on `*.apps.easier.sh` (and `*.easierapps.online`) are the main phishing and malware-hosting risk of open
+sign-up. Easier layers four controls:
+
+1. **Public-sharing guardrail** — new accounts on the Free plan cannot make apps `public`, or `org`-wide on consumer
+   email domains (`gmail.com`, `outlook.com`, `yahoo.com`, `icloud.com`, `proton.me`, …), until an operator approves
+   them or the account moves to a non-free plan.
+2. **Deploy-time static scan** — every deploy is scanned for obvious phishing kits, credential-harvesting forms,
+   crypto seed-phrase collectors, payment-card forms, and exfiltration endpoints (`content-scan.ts`).
+3. **Abuse reporting** — every response the IAP serves for a public app carries a tamper-proof `X-Easier-Report-Abuse`
+   header, and `/__easier/report` on any hosted app redirects to the control plane's report form (`/report`). Reports
+   email all configured operators (`EASIER_OPERATOR_EMAILS`) immediately.
+4. **Operator tooling** — the **Trust & safety** page (`/ops/abuse`), the `/v1/ops/abuse/*` API, and
+   `scripts/ops/abuse.ts` let operators triage reports, approve or revoke public sharing, quarantine apps (with an
+   operator hold owners cannot lift), clear false-positive scan flags, and suspend accounts.
+
+---
+
+## 1. Public-sharing guardrail
+
+### Who is allowed to share publicly
+An account may make apps `public` (or `org`-wide when its email domain is a consumer provider in
+`CONSUMER_EMAIL_DOMAINS`, [`guardrails.ts`](../../apps/control-plane/src/guardrails.ts)) when:
+- Its plan is not `free` (any paid plan or `internal`), **or**
+- An operator approved the account (`users.public_sharing_approved_at > 0`). Accounts that existed before this
+  migration were approved automatically once (`migration:existing`).
+
+Suspended accounts can never widen sharing.
+
+### Where it is enforced
+Every path that widens sharing goes through the same check (`AbuseStore.assertCanWidenSharing` / `canPreviewInheritVisibility`):
+- **API / Dashboard / CLI** (`PUT /v1/apps/:id/shares`) — enforced inside `Apps.updateSharing` under the owner's
+  account lock.
+- **MCP / Agent approval links** — pre-checked on `PUT /v1/apps/:id/shares` before an approval link is created, and
+  checked again inside `Approvals.decide` when a human approves.
+- **GitHub PR previews** — `Apps.copyAclToPreview` checks `canPreviewInheritVisibility`; if the owner is not eligible
+  (or the parent app is content-flagged), the preview's visibility is capped to `restricted`.
+
+### Handling a review request
+When refused (`403 public_sharing_requires_review`), the user can still share with specific people by email, or click
+**Request review** in the Share dialog / Settings (`POST /v1/me/public-sharing-review`). Operators receive an email
+and see the account in **Operators → Trust & safety** (`/ops/abuse`) or `bun scripts/ops/abuse.ts reviews`.
+
+Check the account's apps and email domain, then approve (or suspend if clearly malicious):
+
+```bash
+bun scripts/ops/abuse.ts reviews
+bun scripts/ops/abuse.ts account alice@gmail.com
+bun scripts/ops/abuse.ts approve-public alice@gmail.com --operator you@example.com --reason "legit portfolio app"
+# To revoke approval later (blocks new public widenings; quarantine existing abusive apps separately):
+bun scripts/ops/abuse.ts revoke-public alice@gmail.com --operator you@example.com --reason "policy violation"
+```
+
+---
+
+## 2. Abuse reporting
+
+- **Entry points on apps**:
+  - `X-Easier-Report-Abuse: https://api.easier.sh/report?app=<appId>` response header on every response the IAP serves
+    for a `public` app (stripped or replaced on every upstream response so apps cannot forge or remove it; apps' HTML
+    is never modified).
+  - `GET /__easier/report` on any routed app host (public, restricted, or quarantined) responds `302` to
+    `https://api.easier.sh/report?app=<appId>` (with an optional validated relative `&path=…`).
+- **Control-plane form & API**:
+  - `GET /report` / `POST /report` (hosted on the control-plane origin so an app's JS or service worker cannot intercept
+    or spoof it) and `POST /v1/abuse/reports`.
+  - Rate-limited per hashed client IP (`10/hour` total, `5/hour` per app) with a hidden honeypot field.
+  - Inserts into `abuse_reports`, records an `abuse.reported` audit event, and immediately sends an email to
+    `EASIER_OPERATOR_EMAILS` (usually delivered in a few seconds via SES/Resend).
+
+Make sure `EASIER_OPERATOR_EMAILS` is set on the control-plane task definition in production; if empty, reports are
+still stored in `abuse_reports` and visible in `/ops/abuse` and `scripts/ops/abuse.ts reports`, but no email is sent.
+
+---
+
+## 3. Deploy-time phishing scan
+
+Every deploy runs `scanForPhishing` ([`content-scan.ts`](../../apps/control-plane/src/content-scan.ts)) before creating
+a release:
+- Looks for combinations of signals (`FLAG_THRESHOLD = 5`): credential inputs (`type="password"`, seed-phrase
+  collectors, payment-card forms) combined with exfiltration endpoints (Telegram Bot API, Discord webhooks, form-to-email
+  collectors, Apps Script collectors), external form actions, brand impersonation in titles/headings (excluding OAuth
+  `"Sign in with …"` buttons), PHP phishing-kit mailers/antibots, or obfuscated HTML blobs.
+- **Public apps** (or consumer-domain `org` apps): the deploy is **refused** (`422 content_flagged`), the app is flagged
+  (`apps.content_flagged_at`), a scanner report (`source = 'scanner'`) is filed, and operators are emailed.
+- **Private apps**: the deploy succeeds so internal prototypes are not disrupted, and the app is flagged
+  (`apps.content_flagged_at`). If anyone later tries to make the app public (or consumer-`org`), sharing is refused
+  (`422 content_flagged`) and operators are alerted.
+- Deploying a subsequent clean release clears `content_flagged_at` automatically.
+- **False positives**: inspect the app and clear its flag (sets `apps.content_cleared_at`, lifting the block for that
+  app):
+
+```bash
+bun scripts/ops/abuse.ts clear-flag my-app --operator you@example.com --reason "verified legit login prototype"
+```
+
+---
+
+## 4. Incident response playbook
+
+### A phishing or malware report arrives
+1. **Inspect** — open the link in the email (`/ops/abuse`) or run:
+   ```bash
+   bun scripts/ops/abuse.ts reports --status open
+   bun scripts/ops/abuse.ts account <owner-email>
+   ```
+   **Do not** enter credentials or download binaries from a reported app; inspect metadata, audit logs, and release
+   files from S3/storage if needed.
+2. **Take down the app immediately** — click **Quarantine app** in `/ops/abuse`, or run:
+   ```bash
+   bun scripts/ops/abuse.ts quarantine <app-slug-or-id> --operator you@example.com --reason "phishing report abr_…"
+   ```
+   What happens in one transaction:
+   - Sets `state = 'quarantined'` and `operator_quarantined = 1` (the owner/editors receive `403 operator_quarantined`
+     if they try to resume it).
+   - Stops any running ECS container task (`preemptStop`).
+   - Publishes `app.state = quarantined` to the IAP outbox — IAPs immediately return `451 Unavailable For Legal Reasons`.
+   - Records `operator.app.quarantined` on both the app and `account:<owner_id>`.
+3. **If the account is malicious (repeat offender, phishing kit, spammer), suspend it** — click **Suspend owner** in
+   `/ops/abuse`, or run:
+   ```bash
+   bun scripts/ops/abuse.ts suspend <owner-email> --operator you@example.com --reason "phishing kit (abr_…)"
+   ```
+   What happens in one transaction:
+   - Marks `users.suspended_at` and refuses all future sign-ins, magic-link requests, API calls (`403 account_suspended`),
+     and GitHub webhook deploys.
+   - Bumps `session_ver`, deletes every token (browser sessions, CLI, agent, service), and publishes `user.revoked` to
+     every environment's IAPs.
+   - Operator-quarantines every non-deleted app owned by the account, stops container tasks, and publishes
+     `app.state = quarantined` for each.
+   - Audits `operator.account.suspended` and every quarantined app.
+   (Operator accounts in `EASIER_OPERATOR_EMAILS` cannot be suspended by this action.)
+4. **Close the report** — click **Resolve** (or **Dismiss** for invalid reports) in `/ops/abuse`, or:
+   ```bash
+   bun scripts/ops/abuse.ts resolve abr_… --operator you@example.com --note "app quarantined and owner suspended"
+   ```
+5. **Reversing a mistake**:
+   ```bash
+   bun scripts/ops/abuse.ts unsuspend <email> --operator you@example.com --reason "appeal verified"
+   # Suspended accounts' apps remain quarantined until explicitly resumed one by one:
+   bun scripts/ops/abuse.ts resume <app-slug-or-id> --operator you@example.com --reason "appeal verified"
+   ```
+
+### Running `scripts/ops/abuse.ts` in production
+Run as a one-off task of the control plane's task definition (same `ops` helper as
+[Data-plane tokens](dataplane-tokens.md) and [Quotas and plans](quotas.md)):
+
+```bash
+ops bun scripts/ops/abuse.ts reports
+ops bun scripts/ops/abuse.ts quarantine bad-app --operator you@example.com --reason "report abr_123"
+ops bun scripts/ops/abuse.ts suspend bad@gmail.com --operator you@example.com --reason "phishing kit"
+```
+
+### Checking the audit trail
+Every report, review request, approval, revocation, quarantine, resume, flag clearance, and suspension is recorded in
+`audit_events` under either the app ID or `account:<user_id>` (`operator.*`, `abuse.reported`, `app.content_flagged`,
+`account.public_sharing.requested`).
