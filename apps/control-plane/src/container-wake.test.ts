@@ -692,6 +692,23 @@ for (const engine of ["sqlite", "postgres"] as const)
       );
       expect(Number(charged?.n)).toBe(0);
     });
+    // Found by the tear model (container-wake.tear.ts): the IAP asks once per request until it has an answer.
+    test("concurrent anonymous wakes of one sleeping app charge its budgets once: one wake is queued", async () => {
+      const h = await harness();
+      await asleep(h);
+      const client = "203.0.113.9";
+      const answers = await Promise.all([1, 2, 3].map(() => wake(h, { anonymous: true, client })));
+      for (const answer of answers) expect(answer.body).toMatchObject({ state: "starting" });
+      expect((await h.service()).next_op_kind).toBe("wake");
+      const rows = await h.store.db.all<{ key: string; count: number | string }>(
+        "SELECT key, count FROM wake_budget ORDER BY key",
+      );
+      expect(rows.map((r) => [r.key, Number(r.count)])).toEqual([
+        [`app:${h.appId}`, 1],
+        [`client:test-env:${client}`, 1],
+        ["env:test-env", 1],
+      ]);
+    });
     // Council on steps 2–4 (GPT, reproduced on Postgres): a report committing inside the sleep transaction.
     test("report ingestion and the sleep serialize: a report waits for the sleep transaction, never commits inside it", async () => {
       let entered!: () => void;

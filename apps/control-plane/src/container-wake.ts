@@ -51,20 +51,9 @@ export function isAsleep(row: ContainerServiceRecord): boolean {
   return row.state === "asleep";
 }
 
-/**
- * Takes one anonymous wake from each budget, or none: under the environment's capacity lock, so every control-plane
- * task counts the same. Null when allowed, else the refusal.
- */
-async function takeAnonymousBudget(
-  tx: DbQueries,
-  app: AppRecord,
-  client: string,
-  now: number,
-  charge: boolean,
-): Promise<WakeAnswer | null> {
-  await tx.run("UPDATE runtime_capacity SET version = version + 1 WHERE env_id = ?", app.env_id);
-  const window = Math.floor(now / HOUR) * HOUR;
-  const keys: Array<[string, number, string]> = [
+/** The anonymous wake budgets one wake of `app` by `client` counts against: key, hourly limit, refusal message. */
+function budgetKeys(app: AppRecord, client: string): Array<[string, number, string]> {
+  return [
     [`app:${app.id}`, ANONYMOUS_WAKE_LIMITS.perApp, "This app was started by visitors too often this hour"],
     [
       `client:${app.env_id}:${client}`,
@@ -73,7 +62,22 @@ async function takeAnonymousBudget(
     ],
     [`env:${app.env_id}`, ANONYMOUS_WAKE_LIMITS.perEnvironment, "Visitors started too many apps this hour"],
   ];
-  for (const [key, limit, message] of keys) {
+}
+
+/**
+ * Whether an anonymous wake is within every budget and the anonymous share of the slots: under the environment's
+ * capacity lock, so every control-plane task counts the same. Null when allowed, else the refusal. Charges nothing
+ * (`chargeAnonymousBudget` does, in the same transaction).
+ */
+async function anonymousBudgetRefusal(
+  tx: DbQueries,
+  app: AppRecord,
+  client: string,
+  now: number,
+): Promise<WakeAnswer | null> {
+  await tx.run("UPDATE runtime_capacity SET version = version + 1 WHERE env_id = ?", app.env_id);
+  const window = Math.floor(now / HOUR) * HOUR;
+  for (const [key, limit, message] of budgetKeys(app, client)) {
     const row = await tx.get<{ window_start: number | string; count: number | string }>(
       "SELECT window_start, count FROM wake_budget WHERE key = ?",
       key,
@@ -91,10 +95,15 @@ async function takeAnonymousBudget(
   if (Number(anonymous?.n ?? 0) >= ANONYMOUS_WAKE_LIMITS.slots) {
     return refused("anonymous_share", 300, "Too many apps were started by visitors; try again later");
   }
-  if (!charge) return null;
+  return null;
+}
+
+/** Takes one anonymous wake from each budget, after `anonymousBudgetRefusal` allowed it in the same transaction. */
+async function chargeAnonymousBudget(tx: DbQueries, app: AppRecord, client: string, now: number): Promise<void> {
+  const window = Math.floor(now / HOUR) * HOUR;
   // Windows older than the previous hour are over: their rows go.
   await tx.run("DELETE FROM wake_budget WHERE window_start < ?", window - HOUR);
-  for (const [key] of keys) {
+  for (const [key] of budgetKeys(app, client)) {
     await tx.run(
       `INSERT INTO wake_budget (key, window_start, count) VALUES (?, ?, 1)
        ON CONFLICT (key) DO UPDATE SET
@@ -104,7 +113,6 @@ async function takeAnonymousBudget(
       window,
     );
   }
-  return null;
 }
 
 /** Records a refused wake in the app's audit log, at most hourly. */
@@ -160,7 +168,7 @@ export async function requestWake(
   const client = req.client || "unknown";
   if (req.anonymous) {
     await store.db.run("INSERT INTO runtime_capacity (env_id) VALUES (?) ON CONFLICT (env_id) DO NOTHING", app.env_id);
-    const over = await store.db.transaction((tx) => takeAnonymousBudget(tx, app, client, now, false));
+    const over = await store.db.transaction((tx) => anonymousBudgetRefusal(tx, app, client, now));
     if (over) {
       await auditRefusal(store, app, over, now);
       return over;
@@ -187,18 +195,23 @@ export async function requestWake(
   // A request (or a cron, a webhook, Run Now) counts as the app's last request; an operator's or always-on wake doesn't.
   const request = req.trigger !== "operator" && req.trigger !== "always_on";
   const over = await store.db.transaction(async (tx) => {
-    // Charged here, or not at all (a concurrent wake may have spent the budget since the check: then no wake; the
-    // slot just reserved goes back at the app's next idle check).
+    // Checked again here (a concurrent wake may have spent the budget since the check: then no wake; the slot just
+    // reserved goes back at the app's next idle check).
     if (req.anonymous) {
-      const spent = await takeAnonymousBudget(tx, app, client, now, true);
+      const spent = await anonymousBudgetRefusal(tx, app, client, now);
       if (spent) return spent;
     }
-    await store.containerServices.queue(tx, app.id, {
+    const queued = await store.containerServices.queue(tx, app.id, {
       kind: "wake",
       releaseId: app.active_release_id,
       actorId: "system",
       actorType: req.trigger,
     });
+    // A concurrent wake (or another op) was queued since this request read the app (the IAP asks once per request
+    // until it has an answer): that op starts the app. Like a wake finding one queued, this one is answered `starting`
+    // and changes nothing: no budget is charged twice for one start, and the queued wake keeps its own requester.
+    if (!queued) return null;
+    if (req.anonymous) await chargeAnonymousBudget(tx, app, client, now);
     await tx.run(
       `UPDATE container_services SET
          woken_anonymously = ?,
