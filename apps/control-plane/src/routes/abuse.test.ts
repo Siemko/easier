@@ -536,6 +536,22 @@ describe("operator quarantine and account suspension end-to-end", () => {
     if (second.kind === "ready") expect(second.app.visibility).toBe("restricted");
   });
 
+  test("a preview whose own release is flagged never inherits its parent's public sharing", async () => {
+    const owner = await loginAs(`flag-pr-${++n}@acme.com`);
+    await store.abuse.approvePublicSharing(owner.user.id, OPERATOR, "test");
+    const app = await createApp(owner, "flag-pr");
+    const key = { parentAppId: app.id, repo: `github:${30000 + n}`, prNumber: 3 };
+    const { generation } = await store.prPreviews.record(key, owner.user, { action: "opened", at: 1_000 });
+    const claim = await store.prPreviews.claim(key, owner.user, `pr-3-${app.slug}`, generation);
+    expect(claim.kind).toBe("ready");
+    if (claim.kind !== "ready") return;
+    await store.abuse.flagAppContent(claim.app, "password input (index.html)", owner.user.email);
+
+    expect((await owner.call("PUT", `/v1/apps/${app.id}/shares`, { visibility: "public" })).res.status).toBe(200);
+    await store.apps.copyAclToPreview(app.id, claim.app.id);
+    expect((await store.apps.getById(claim.app.id))?.visibility).toBe("restricted");
+  });
+
   test("suspending an account revokes all tokens, blocks sign-in, quarantines all apps, and audits everything", async () => {
     const email = `bad-actor-${++n}@gmail.com`;
     const human = await loginAs(email, "human");

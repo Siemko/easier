@@ -251,10 +251,12 @@ export class AbuseStore {
     q: DbQueries,
     parent: AppRecord,
     visibility: Visibility,
+    preview?: AppRecord,
   ): Promise<boolean> {
     const blockReason = publicSharingGuardrailReason("restricted", visibility, parent.org_domain);
     if (!blockReason) return true;
     if (parent.operator_quarantined) return false;
+    if ((preview?.content_flagged_at ?? 0) > 0) return false;
     const eligibility = await this.publicSharingEligibility(parent.owner_user_id, q);
     if (!eligibility.allowed) return false;
     if ((parent.content_flagged_at ?? 0) > 0 && (parent.content_cleared_at ?? 0) === 0) return false;

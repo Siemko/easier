@@ -994,7 +994,12 @@ export class Apps {
     const parentDeleted = src.state === "deleted";
     let visibility: Visibility = parentDeleted ? "restricted" : src.visibility;
     let cappedByGuardrail = false;
-    if (!parentDeleted && this.abuse && !(await this.abuse.canPreviewInheritVisibility(q, src, visibility))) {
+    // The preview's own live release counts too: a flagged preview never inherits a public-like sharing.
+    if (
+      !parentDeleted &&
+      this.abuse &&
+      !(await this.abuse.canPreviewInheritVisibility(q, src, visibility, preview))
+    ) {
       visibility = "restricted";
       cappedByGuardrail = true;
     }
