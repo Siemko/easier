@@ -23,6 +23,21 @@ export interface AppSummary {
   readonly is_preview?: boolean;
   /** The app it previews, when you can see that app; null otherwise. */
   readonly preview_of?: { readonly id: string; readonly slug: string } | null;
+  /** True when an Easier operator paused the app (owners/editors can't resume it themselves). */
+  readonly operator_quarantined?: boolean;
+  readonly quarantine_reason?: string;
+  /** Non-zero when the automated deploy-time scan flagged this app's latest release. */
+  readonly content_flagged_at?: number;
+  readonly content_flag_summary?: string;
+}
+
+export interface PublicSharingStatus {
+  readonly allowed: boolean;
+  readonly reason: "plan" | "approved" | "suspended" | "review_required";
+  readonly plan: string;
+  readonly approved_at: string | null;
+  readonly requested_at: string | null;
+  readonly consumer_org_domain: boolean;
 }
 
 export interface ApprovalSummary {

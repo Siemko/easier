@@ -97,6 +97,29 @@ export function SettingsPage() {
                   )}
                 </For>
               </ul>
+              <Show when={store.publicSharing() && !store.publicSharing()!.allowed}>
+                <Callout
+                  tone="info"
+                  title={
+                    store.publicSharing()?.requested_at
+                      ? "Public sharing review pending"
+                      : "Public sharing requires a quick review"
+                  }
+                  actions={
+                    <Show when={!store.publicSharing()?.requested_at}>
+                      <Button size="sm" variant="primary" onClick={() => void store.requestPublicSharingReview()}>
+                        Request review
+                      </Button>
+                    </Show>
+                  }
+                >
+                  <p>
+                    {store.publicSharing()?.requested_at
+                      ? "Your request is in the operator queue. You can still share apps with specific people by email."
+                      : "New accounts on the Free plan need a quick operator review before making apps public (or org-wide on consumer email domains)."}
+                  </p>
+                </Callout>
+              </Show>
               <Show when={report().upgrade_url}>
                 {(url) => (
                   <p class="ui-muted">

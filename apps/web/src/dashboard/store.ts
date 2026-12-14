@@ -12,6 +12,7 @@ import {
   type AppSummary,
   type BuildState,
   type DeployResponse,
+  type PublicSharingStatus,
   type UserSummary,
   waitForBuild,
 } from "../apps.ts";
@@ -46,6 +47,7 @@ const ALWAYS_ON_REFUSALS: Readonly<Record<string, string>> = {
 
 export function createDashboardStore(initialUser: UserSummary, hooks: { readonly onSignedOut: () => void }) {
   const [user, setUser] = createSignal<UserSummary>(initialUser);
+  const [publicSharing, setPublicSharing] = createSignal<PublicSharingStatus | null>(null);
   // A store, reconciled by id on every refresh: an app or approval keeps its object identity across polls, so `<For>`
   // rows (and their focus, open menus and drafts) survive, and views re-render only what changed.
   const [data, setData] = createStore<{ apps: AppSummary[]; approvals: ApprovalSummary[] }>({ apps: [], approvals: [] });
@@ -81,13 +83,14 @@ export function createDashboardStore(initialUser: UserSummary, hooks: { readonly
     const stale = () => mutations !== mutationsAtStart || seq < appliedRefresh;
     try {
       const [me, appsData, aprData] = await Promise.all([
-        apiRequest<{ user: UserSummary }>("/v1/me"),
+        apiRequest<{ user: UserSummary; public_sharing?: PublicSharingStatus }>("/v1/me"),
         apiRequest<{ apps: AppSummary[] }>("/v1/apps"),
         apiRequest<{ approvals: ApprovalSummary[] }>("/v1/approvals"),
       ]);
       if (stale()) return;
       appliedRefresh = seq;
       setUser((prev) => (JSON.stringify(prev) === JSON.stringify(me.user) ? prev : me.user));
+      if (me.public_sharing) setPublicSharing(me.public_sharing);
       setData("apps", reconcile(withGrantKeys(appsData.apps), { key: "id" }));
       setData("approvals", reconcile(aprData.approvals, { key: "id" }));
       setOffline(null);
@@ -308,6 +311,15 @@ export function createDashboardStore(initialUser: UserSummary, hooks: { readonly
       return `Revoked ${data.revoked} agent token${data.revoked === 1 ? "" : "s"}`;
     });
 
+  const requestPublicSharingReview = (note = "") =>
+    run("Could not request public sharing review", async () => {
+      const res = await apiRequest<{ message?: string }>("/v1/me/public-sharing-review", {
+        method: "POST",
+        body: JSON.stringify({ note }),
+      });
+      return res.message ?? "Review request sent to the Easier team.";
+    });
+
   const signOut = async () => {
     await apiRequest("/v1/auth/logout", { method: "POST" }).catch(() => {});
     hooks.onSignedOut();
@@ -324,6 +336,7 @@ export function createDashboardStore(initialUser: UserSummary, hooks: { readonly
 
   return {
     user,
+    publicSharing,
     apps,
     myApps,
     sharedApps,
@@ -348,6 +361,7 @@ export function createDashboardStore(initialUser: UserSummary, hooks: { readonly
     getUsage,
     revokeToken,
     revokeAgentTokens,
+    requestPublicSharingReview,
     signOut,
     signOutEverywhere,
   };

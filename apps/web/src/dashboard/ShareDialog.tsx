@@ -49,7 +49,21 @@ export function ShareDialog(props: {
   // General access is staged: moving through the radios (arrow keys select as they go) changes nothing until Save.
   const [access, setAccess] = createSignal<Visibility>(props.app.visibility);
   const [savingAccess, setSavingAccess] = createSignal(false);
+  const [reviewNote, setReviewNote] = createSignal("");
+  const [requestingReview, setRequestingReview] = createSignal(false);
   const accessChanged = () => access() !== props.app.visibility;
+  const needsReviewForChoice = () => {
+    const ps = store.publicSharing();
+    if (!ps || ps.allowed || props.app.owner_email !== store.user().email) return false;
+    if (access() === "public" && props.app.visibility !== "public") return true;
+    if (access() === "org" && props.app.visibility === "restricted" && ps.consumer_org_domain) return true;
+    return false;
+  };
+  const requestReview = async () => {
+    setRequestingReview(true);
+    await store.requestPublicSharingReview(reviewNote());
+    setRequestingReview(false);
+  };
   let accessGroup: HTMLDivElement | undefined;
   let emailInput: HTMLInputElement | undefined;
   // Reset on opening, and when the dialog moves to another app (a preview's note opens its parent's sharing).
@@ -250,6 +264,52 @@ export function ShareDialog(props: {
             </For>
           </div>
         </RadioGroup>
+        <Show when={(props.app.content_flagged_at ?? 0) > 0}>
+          <Callout tone="err" title="Flagged by automated safety scan">
+            <p>
+              This app's latest release was flagged ({props.app.content_flag_summary || "suspicious credential form"})
+              and can't be shared publicly. Remove the flagged content and redeploy, or contact the Easier team.
+            </p>
+          </Callout>
+        </Show>
+        <Show when={needsReviewForChoice()}>
+          <Callout
+            tone="info"
+            title={
+              store.publicSharing()?.requested_at
+                ? "Public sharing review pending"
+                : "Quick review needed for public sharing"
+            }
+          >
+            <Show
+              when={!store.publicSharing()?.requested_at}
+              fallback={
+                <p>
+                  Your request is in the operator queue. You can share with specific people by email in the meantime.
+                </p>
+              }
+            >
+              <p>
+                {access() === "org"
+                  ? `Sharing with everyone at ${props.app.org_domain} opens the app to anyone with a ${props.app.org_domain} address. `
+                  : ""}
+                New accounts on the Free plan need a quick operator review before sharing this widely. Share with
+                specific people by email in the meantime, or request a review below.
+              </p>
+              <div class="ui-row ui-row-bottom" style={{ "margin-top": "0.5rem" }}>
+                <Field
+                  label="What are you sharing? (optional)"
+                  placeholder="Short note for the reviewer"
+                  value={reviewNote()}
+                  onChange={setReviewNote}
+                />
+                <Button size="sm" variant="primary" disabled={requestingReview()} onClick={() => void requestReview()}>
+                  {requestingReview() ? "Sending…" : "Request review"}
+                </Button>
+              </div>
+            </Show>
+          </Callout>
+        </Show>
         <Show when={accessChanged()}>
           <div class="ui-row share-access-save">
             <p class="ui-help">Not saved yet: who can open the app changes when you save.</p>

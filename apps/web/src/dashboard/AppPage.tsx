@@ -1015,11 +1015,13 @@ function SettingsTab(props: { readonly app: AppSummary }) {
       <Card title={props.app.state === "quarantined" ? "Paused" : "Pause the app"}>
         <div class="ui-row ui-row-between">
           <p class="ui-muted">
-            {props.app.state === "quarantined"
-              ? "Nobody can open the app until you resume it. Its data is kept."
-              : "Stops serving the app to everyone, without deleting anything."}
+            {props.app.operator_quarantined
+              ? `This app was paused by an Easier operator${props.app.quarantine_reason ? ` (${props.app.quarantine_reason})` : ""} and cannot be resumed here.`
+              : props.app.state === "quarantined"
+                ? "Nobody can open the app until you resume it. Its data is kept."
+                : "Stops serving the app to everyone, without deleting anything."}
           </p>
-          <Button onClick={() => void store.togglePause(props.app)}>
+          <Button disabled={Boolean(props.app.operator_quarantined)} onClick={() => void store.togglePause(props.app)}>
             <Show when={props.app.state === "quarantined"} fallback={<><Pause size={15} aria-hidden="true" /> Pause</>}>
               <Play size={15} aria-hidden="true" /> Resume
             </Show>
