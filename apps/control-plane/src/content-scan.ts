@@ -349,38 +349,51 @@ function headingImpersonates(rule: BrandRule, heading: string): boolean {
 
 interface BrandFinding {
   readonly brand: string;
-  /** Named by a heading (the page presents itself as the brand) rather than by page text. */
-  readonly viaHeading: boolean;
+  /**
+   * Named by the page's own title (`<title>`, `<h1>`, `document.title`): the page presents itself as the brand, so a
+   * credential field anywhere in the release counts with it (an app shell whose form is in its script bundle).
+   */
+  readonly viaTitle: boolean;
 }
 
 /** `htmlLike`: page text (phrases are only read there; scripts mention brands for many reasons). */
 function detectBrandImpersonation(text: string, htmlLike: boolean): BrandFinding | null {
-  const headings: string[] = [];
+  const headings: { readonly text: string; readonly title: boolean }[] = [];
   HEADING_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
   while ((m = HEADING_RE.exec(text)) !== null) {
     const raw = m[2];
-    if (raw) headings.push(stripOAuthPhrases(raw.replace(HTML_TAG_RE, " ")).trim());
+    const tag = (m[1] ?? "").toLowerCase();
+    if (raw) {
+      headings.push({ text: stripOAuthPhrases(raw.replace(HTML_TAG_RE, " ")).trim(), title: tag === "title" || tag === "h1" });
+    }
   }
   DOC_TITLE_RE.lastIndex = 0;
   while ((m = DOC_TITLE_RE.exec(text)) !== null) {
     const raw = m[1] ?? m[2] ?? m[3];
-    if (raw) headings.push(stripOAuthPhrases(raw).trim());
+    if (raw) headings.push({ text: stripOAuthPhrases(raw).trim(), title: true });
   }
 
   for (const rule of BRAND_RULES) {
     for (const h of headings) {
-      if (h && headingImpersonates(rule, h)) return { brand: rule.name, viaHeading: true };
+      if (h.title && h.text && headingImpersonates(rule, h.text)) return { brand: rule.name, viaTitle: true };
     }
   }
 
-  // A heading names the page itself (above); page text only counts on a page that asks to sign in. An app shell's
-  // HTML often carries just its title, the sign-in wording being in its scripts.
-  if (!htmlLike || !SIGNIN_WORDING_RE.test(text)) return null;
+  // Lower headings (an integrations page's "Google", "Microsoft 365") and page text only count on a page that asks
+  // to sign in, and only with a credential field in the same file.
+  if (!SIGNIN_WORDING_RE.test(text)) return null;
+  for (const rule of BRAND_RULES) {
+    for (const h of headings) {
+      if (!h.title && h.text && headingImpersonates(rule, h.text)) return { brand: rule.name, viaTitle: false };
+    }
+  }
+
+  if (!htmlLike) return null;
   const scrubbed = stripOAuthPhrases(text);
   for (const rule of BRAND_RULES) {
     if (rule.caseSensitiveToken && !rule.caseSensitiveToken.test(scrubbed)) continue;
-    if (rule.phraseRe.test(scrubbed)) return { brand: rule.name, viaHeading: false };
+    if (rule.phraseRe.test(scrubbed)) return { brand: rule.name, viaTitle: false };
   }
 
   return null;
@@ -529,13 +542,13 @@ export function scanForPhishing(files: DeployFiles): ContentScan {
 
     const fileBrand = detectBrandImpersonation(text, HTML_LIKE_EXTS.has(ext));
     const fileObfuscated = HTML_LIKE_EXTS.has(ext) && hasObfuscatedBlob(text);
-    // Impersonation is a page asking for credentials as the brand. Named in page text, the brand needs the credential
-    // field (or an obfuscated payload) in the same file; named by a heading (the page presents itself as the brand),
-    // a credential field anywhere in the release will do (an app shell whose form is in its script bundle).
+    // Impersonation is a page asking for credentials as the brand. Named in page text or a lower heading, the brand
+    // needs the credential field (or an obfuscated payload) in the same file; named by the page's own title, a
+    // credential field anywhere in the release will do (an app shell whose form is in its script bundle).
     if (fileBrand && !brandMatch && (fileHasCredential || fileObfuscated)) {
       brandMatch = { file: path, brand: fileBrand.brand };
     }
-    if (fileBrand?.viaHeading && !headingBrandMatch) headingBrandMatch = { file: path, brand: fileBrand.brand };
+    if (fileBrand?.viaTitle && !headingBrandMatch) headingBrandMatch = { file: path, brand: fileBrand.brand };
 
     if (PHP_EXTS.has(ext)) {
       const phpFinding = inspectPhpFile(path, text);

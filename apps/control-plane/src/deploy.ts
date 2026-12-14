@@ -9,7 +9,8 @@ import { publishAppChangeInTx } from "./app-events.ts";
 import { describeScan, scanFingerprint, scanForPhishing } from "./content-scan.ts";
 import { DomainError } from "./errors.ts";
 import { fileText, mimeFor, type DeployFiles } from "./files.ts";
-import { contentFlaggedError } from "./guardrails.ts";
+import { contentFlaggedError, isPublicLikeVisibility } from "./guardrails.ts";
+import { isClearedFor } from "./store/abuse.ts";
 import type { ContainerRuntime } from "./container-runtime.ts";
 import type { LambdaRuntime } from "./lambda-runtime.ts";
 import { runCommand } from "./process.ts";
@@ -175,6 +176,13 @@ function ownerAllowlist(raw: string | undefined): (app: AppRecord) => boolean {
  * With `lambdaRuntime`, server releases are built and run on AWS Lambda, and with `containerRuntime` too, those using
  * SQLite run on ECS with their data on EFS; otherwise they activate right away.
  */
+/** A flagged release whose app became public-like while it uploaded (see the static activation). */
+class FlaggedAtActivation extends Error {
+  constructor(readonly app: AppRecord) {
+    super("content_flagged");
+  }
+}
+
 export function createDeployPipeline(
   store: ControlPlaneStore,
   sse: IapSseHub,
@@ -332,6 +340,14 @@ export function createDeployPipeline(
         // A container app leaving the container tier: its task stops once this commits. The IAPs' route and ACL events
         // commit with the activation.
         updated = await store.releases.activate(app, release, actor, actorType, "deployed", async (tx) => {
+          // A flagged release checked before its upload may meet a different app now (a clean release went live
+          // meanwhile, lifting the flag, and the app was widened): refused again if the app is public-like now.
+          if (finding) {
+            const now = await store.apps.getById(app.id, tx);
+            if (now && !isClearedFor(now, finding.fingerprint) && isPublicLikeVisibility(now.visibility, now.org_domain)) {
+              throw new FlaggedAtActivation(now);
+            }
+          }
           await containerRuntime?.leaveTierInTx(tx, app.id, actor);
           await publishAppChangeInTx(store, sse, tx, app.id, { acl: true, secrets: false });
         });
@@ -342,6 +358,10 @@ export function createDeployPipeline(
           .discard(release)
           .catch((cleanupErr) => console.error("[deploy] discard failed:", cleanupErr));
         pruner.pruneLater(app.id);
+        if (err instanceof FlaggedAtActivation && finding) {
+          const reportId = await hooks?.onContentFlagged?.(err.app, finding.summary);
+          throw contentFlaggedError({ summary: finding.summary, context: "deploy", reportId });
+        }
         throw err;
       }
 

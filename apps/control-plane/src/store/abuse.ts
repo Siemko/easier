@@ -412,7 +412,7 @@ export class AbuseStore {
     });
   }
 
-  /** Flags `app` (an operator's earlier clearance stays: it covers its own findings only, see `isClearedFor`). */
+  /** Flags `app` unless it is flagged already (an operator's earlier clearance stays: it covers its own findings only). */
   async flagAppContent(
     app: AppRecord,
     summary: string,
@@ -422,8 +422,11 @@ export class AbuseStore {
   ): Promise<void> {
     const now = this.clock();
     const trimmed = summary.slice(0, 500);
+    // An app already flagged keeps its findings (those of what may be live; a release going live resyncs them), so
+    // an operator's clearance never covers some other, never-published release's findings instead.
     await q.run(
-      "UPDATE apps SET content_flagged_at = ?, content_flag_summary = ?, content_flag_fingerprint = ? WHERE id = ?",
+      `UPDATE apps SET content_flagged_at = ?, content_flag_summary = ?, content_flag_fingerprint = ?
+       WHERE id = ? AND content_flagged_at = 0`,
       now,
       trimmed,
       fingerprint,

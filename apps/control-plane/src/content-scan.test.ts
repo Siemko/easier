@@ -244,6 +244,16 @@ describe("scanForPhishing — Council round 2", () => {
     expect(bareShell.flagged).toBe(true);
   });
 
+  test("an integrations page's brand headings beside a login page elsewhere in the release do not flag (Council round 3)", () => {
+    const scan = scanForPhishing(
+      filesFrom({
+        "integrations.html": `<nav><a href="/login">Log in</a></nav><h3>Google</h3><h3>Dropbox</h3><h3>Microsoft 365</h3>`,
+        "login.html": `<h1>Log in</h1><form action="/login"><input type="password"></form>`,
+      }),
+    );
+    expect(scan.flagged).toBe(false);
+  });
+
   test("a heading in another script that names more than the brand does not count as the brand's page", () => {
     const scan = scanForPhishing(
       filesFrom({ "index.html": `<h1>Gmail ログイン設定ツール</h1><p>Sign in</p><form action="/login"><input type="password"></form>` }),
