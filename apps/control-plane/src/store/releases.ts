@@ -53,6 +53,28 @@ export function releasePruned(release: Pick<ReleaseRecord, "seq_num">): DomainEr
   );
 }
 
+/**
+ * A flagged release of the app that may still go live (not activated, not pruned, its upload or build in flight) and
+ * whose findings `exceptFingerprint` (an operator's clearance) doesn't cover; null when there is none. While there is
+ * one, the app's content flag is never lifted (`syncContentFlag`, `AbuseStore.clearAppContentFlag`).
+ */
+export async function pendingFlaggedRelease(
+  q: DbQueries,
+  appId: string,
+  exceptFingerprint: string,
+): Promise<{ readonly summary: string; readonly fingerprint: string } | null> {
+  return q.get<{ summary: string; fingerprint: string }>(
+    `SELECT r.content_flag_summary AS summary, r.content_flag_fingerprint AS fingerprint
+     FROM releases r LEFT JOIN release_builds b ON b.release_id = r.id
+     WHERE r.app_id = ? AND r.activated_at IS NULL AND r.pruned_at = 0
+       AND r.content_flag_summary != '' AND r.content_flag_fingerprint != ?
+       AND (b.release_id IS NULL OR b.status IN ('queued', 'building', 'deploying'))
+     ORDER BY r.seq_num DESC LIMIT 1`,
+    appId,
+    exceptFingerprint,
+  );
+}
+
 export class Releases {
   constructor(
     private readonly db: DbAdapter,

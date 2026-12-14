@@ -515,6 +515,29 @@ describe("deploy-time phishing scan", () => {
     expect(refused).toBe("content_flagged");
   });
 
+  test("an operator's clear never lifts the flag while another flagged release may still go live (Council round 5)", async () => {
+    const owner = await loginAs(`scan-clear-pending-${++n}@acme.com`);
+    const ops = await loginAs(OPERATOR);
+    await store.abuse.approvePublicSharing(owner.user.id, OPERATOR, "test");
+    const app = await createApp(owner, "scan-clear-pending");
+    const enc = new TextEncoder();
+    // C (a mild finding) is live and flags the app; B (another finding) is still uploading or building.
+    const live = { summary: "password input; brand impersonation: Google (index.html)", fingerprint: "mild" };
+    const kit = { summary: "a password form posting to api.telegram.org (index.html)", fingerprint: "kit" };
+    const record = (await store.apps.getById(app.id))!;
+    const c = await store.releases.create(record, owner.user, { "index.html": enc.encode("<h1>c</h1>") }, { actorType: "human", contentFlag: live });
+    await store.releases.activate(record, c, owner.user, "human", "deployed");
+    await store.releases.create(record, owner.user, { "index.html": enc.encode(PHISHING_HTML) }, { actorType: "human", contentFlag: kit });
+    expect((await store.apps.getById(app.id))?.content_flag_fingerprint).toBe("mild");
+
+    // The operator clears C (the finding shown): the app stays flagged, now showing B's findings.
+    expect((await ops.call("POST", `/v1/ops/abuse/apps/${app.id}/clear-flag`, { reason: "C is fine" })).res.status).toBe(200);
+    const after = await store.apps.getById(app.id);
+    expect(after?.content_flagged_at).toBeGreaterThan(0);
+    expect(after?.content_flag_fingerprint).toBe("kit");
+    expect((await owner.call("PUT", `/v1/apps/${app.id}/shares`, { visibility: "public" })).res.status).toBe(422);
+  });
+
   test("a rollback to a flagged release is refused on a public app (Council round 1)", async () => {
     const owner = await loginAs(`scan-rb-${++n}@acme.com`);
     await store.abuse.approvePublicSharing(owner.user.id, OPERATOR, "test");

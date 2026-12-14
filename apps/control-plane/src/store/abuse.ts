@@ -14,6 +14,7 @@ import { isOperator } from "../operators.ts";
 import { appendOutboxEvent } from "../sse.ts";
 import type { AuditLog } from "./audit.ts";
 import { listEnvIds } from "./dataplane.ts";
+import { pendingFlaggedRelease } from "./releases.ts";
 import type { Quotas } from "./quotas.ts";
 import {
   makeId,
@@ -461,14 +462,21 @@ export class AbuseStore {
       if (!app) throw new DomainError("app_not_found", 404, `Unknown app '${appKey}'`);
       await this.quotas.lock(tx, app.owner_user_id);
       const now = this.clock();
-      // The clearance covers the findings flagged now (`isClearedFor`), not whatever is flagged later.
+      // The clearance covers the findings flagged now (`isClearedFor`), not whatever is flagged later. Another flagged
+      // release that may still go live keeps the app flagged, now showing its findings (what still blocks it).
+      const current = (await this.findAppByKey(app.id, tx)) ?? app;
+      const cleared = current.content_flag_fingerprint || current.content_flag_summary || "";
+      const pending = await pendingFlaggedRelease(tx, app.id, cleared);
       await tx.run(
-        `UPDATE apps SET content_flagged_at = 0, content_cleared_at = ?, content_cleared_by = ?,
-           content_cleared_fingerprint = CASE WHEN content_flag_fingerprint != '' THEN content_flag_fingerprint
-                                              ELSE content_flag_summary END
+        `UPDATE apps SET content_cleared_at = ?, content_cleared_by = ?, content_cleared_fingerprint = ?,
+           content_flagged_at = ?, content_flag_summary = ?, content_flag_fingerprint = ?
          WHERE id = ?`,
         now,
         operator,
+        cleared,
+        pending ? now : 0,
+        pending ? pending.summary : (current.content_flag_summary ?? ""),
+        pending ? pending.fingerprint : (current.content_flag_fingerprint ?? ""),
         app.id,
       );
       await this.audit.record(
