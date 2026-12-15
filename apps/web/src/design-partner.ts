@@ -67,6 +67,14 @@ const API_FIELDS: Readonly<Record<string, FormField>> = {
   message: "message",
 };
 
+/** An abort signal that fires after `ms`: `AbortSignal.timeout` where the browser has it (Safari 16+), else a timer. */
+function timeoutSignal(ms: number): AbortSignal {
+  if (typeof AbortSignal.timeout === "function") return AbortSignal.timeout(ms);
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(), ms);
+  return controller.signal;
+}
+
 /** Sends the form, giving up after `timeoutMs`; never throws. */
 export async function submitDesignPartner(
   form: DesignPartnerForm,
@@ -76,7 +84,7 @@ export async function submitDesignPartner(
   try {
     await request(DESIGN_PARTNER_PATH, {
       method: "POST",
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: timeoutSignal(timeoutMs),
       body: JSON.stringify({
         name: form.name.trim(),
         email: form.email.trim(),
@@ -113,7 +121,7 @@ export function describeSubmitError(err: unknown): SubmitResult {
     if (body?.scope === "global") {
       return { kind: "error", message: `We're getting a lot of requests right now — try again ${when}.` };
     }
-    return { kind: "error", message: `You've sent this form a few times already. Try again ${when}.` };
+    return { kind: "error", message: `Too many requests from your network. Try again ${when}.` };
   }
   if (err.status === 400 && err.code === "invalid_field") {
     const field = API_FIELDS[String((err.body as { field?: unknown } | null)?.field)];

@@ -386,7 +386,7 @@ export function LandingPage(props: {
                 <ul class="lp-ul">
                   <li>10 apps, shared with unlimited people</li>
                   <li>Share by email or company domain; public links after a quick review (3 public apps)</li>
-                  <li>SQLite apps with daily backups that sleep when idle</li>
+                  <li>SQLite apps that sleep when idle, backed up daily</li>
                   <li>Deploy from any agent (MCP), the CLI or the browser</li>
                   <li>Google and magic-link sign-in, secret and phishing scan on every deploy</li>
                 </ul>

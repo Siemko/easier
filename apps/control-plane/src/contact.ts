@@ -39,9 +39,9 @@ export type ParsedDesignPartner =
   | { readonly ok: false; readonly field: DesignPartnerField; readonly message: string };
 
 /** Control characters and bidi overrides: never wanted in a one-line value (it ends up in the subject). */
-const ONE_LINE_JUNK = /[\u0000-\u001f\u007f‪-‮⁦-⁩]+/g;
+const ONE_LINE_JUNK = /[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]+/g;
 /** The same in a multi-line value, except newlines and tabs. */
-const MULTI_LINE_JUNK = /[\u0000-\u0008\u000b-\u001f\u007f‪-‮⁦-⁩]+/g;
+const MULTI_LINE_JUNK = /[\u0000-\u0008\u000b-\u001f\u007f\u202a-\u202e\u2066-\u2069]+/g;
 
 const oneLine = (raw: unknown): string => (typeof raw === "string" ? raw.replace(ONE_LINE_JUNK, " ").trim() : "");
 const multiLine = (raw: unknown): string =>

@@ -105,7 +105,7 @@ describe("describeSubmitError", () => {
 
   test("429: when to try again, in plain words", () => {
     const r = describeSubmitError(api(429, { error: "rate_limited", retry_after_s: 1500 }));
-    expect(r).toEqual({ kind: "error", message: "You've sent this form a few times already. Try again in 25 minutes." });
+    expect(r).toEqual({ kind: "error", message: "Too many requests from your network. Try again in 25 minutes." });
     const soon = describeSubmitError(api(429, { error: "rate_limited", retry_after_s: 20 }));
     expect(soon.kind === "error" && soon.message).toContain("in a minute");
   });
