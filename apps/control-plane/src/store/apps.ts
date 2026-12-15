@@ -61,7 +61,7 @@ export function appHostname(slug: string, appDomain: string): string {
 /** What a deleted app's hold on its name says to its owner (`Apps.nameHold`): the 409 of a create or rename. */
 export function heldNameMessage(slug: string, hold: "review" | "preview" | null): string {
   return hold === "review"
-    ? `The name ${slug} belongs to an app you deleted that Easier is still reviewing, so it can't be used again for now. Pick another name.`
+    ? `The name ${slug} belongs to an app you deleted that Easier is still reviewing, so it can't be used again until that review is done. Pick another name.`
     : `The name ${slug} belongs to a deleted pull request preview, which comes back if its pull request is reopened. Pick another name.`;
 }
 
@@ -483,15 +483,20 @@ export class Apps {
   /**
    * Why a deleted app keeps its name from a new app of its owner (null: it gives it up):
    *
-   * - `review`: an operator holds it (`operator_quarantined`: a reported app, a suspended account's) or a content scan
-   *   flagged it and nobody cleared the flag (`content_flagged_at`). Deleting the app must not hand its URL to a fresh,
-   *   unheld app: the name stays with the deleted app for as long as the hold lasts.
+   * - `review`: an operator holds it (`operator_quarantined`: a reported app, a suspended account's), a content scan
+   *   flagged it and nobody cleared the flag (`content_flagged_at`), or an abuse report against it is still open (an
+   *   operator hasn't acted yet, and can't once the app is deleted: `operatorQuarantineApp` refuses deleted apps).
+   *   Deleting the app must not hand its URL to a fresh, unheld app: the name stays with the deleted app until an
+   *   operator releases it (resolves or dismisses the report, clears the flag).
    * - `preview`: a pull request's preview its PR's close (or a refused deploy's undo) deleted: a reopened PR restores
    *   it (`PrPreviews.claim`). A preview deleted by hand (`deleted_by_close = 0`) is never restored by a claim, so its
    *   name is free.
    */
   async nameHold(app: AppRecord, q: DbQueries = this.db): Promise<"review" | "preview" | null> {
     if (app.operator_quarantined || (app.content_flagged_at ?? 0) > 0) return "review";
+    // Read through `q`: the caller's transaction, under the owner's account lock (as the rest of the hold is).
+    const reported = await q.get("SELECT 1 AS x FROM abuse_reports WHERE app_id = ? AND status = 'open' LIMIT 1", app.id);
+    if (reported !== null) return "review";
     const restorable = await q.get("SELECT 1 AS x FROM pr_previews WHERE preview_app_id = ? AND deleted_by_close = 1", app.id);
     return restorable === null ? null : "preview";
   }
@@ -1068,7 +1073,12 @@ export class Apps {
     const found = await this.getBySlug(newSlug, q);
     const holder = found && found.id !== appId ? found : null;
     if (holder && !(await this.nameReleasable(holder, app.owner_user_id, q))) {
-      const hold = holder.state === "deleted" && holder.owner_user_id === app.owner_user_id ? await this.nameHold(holder, q) : null;
+      // Only the owner is told about their own deleted app's hold (the message says "an app you deleted"): an editor
+      // of the live app, or anyone else, gets the plain taken-name error, so the hold isn't disclosed to them.
+      const hold =
+        holder.state === "deleted" && holder.owner_user_id === app.owner_user_id && actor.id === holder.owner_user_id
+          ? await this.nameHold(holder, q)
+          : null;
       if (hold === "review") throw new DomainError("name_held_for_review", 409, heldNameMessage(newSlug, hold));
       throw new DomainError("slug_in_use", 409, `Slug '${newSlug}' is already in use`);
     }

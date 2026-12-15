@@ -481,9 +481,15 @@ async function waitForRollback(
 /** Refusals whose server message is written for people. */
 const EXPLAINED_REFUSALS = new Set(["quota_exceeded", "upload_timed_out", "name_held_by_deleted_app", "name_held_for_review"]);
 
+/** Refusals the server answers with a code alone (it says no more, so it can't be told who else has the name): our words. */
+const REFUSAL_MESSAGES: Readonly<Record<string, string>> = {
+  app_slug_taken_or_forbidden: "That name is taken. Pick another with --name.",
+};
+
 /**
  * A refusal for people: the server's message for a quota refusal (it says which limit and how to raise it), an upload
- * that timed out (what can cause it, what to do) or a name a deleted app still holds (which app, and why).
+ * that timed out (what can cause it, what to do) or a name a deleted app still holds (which app, and why); a taken name
+ * (the server sends no message) in the CLI's words.
  */
 export function failureDetail(text: string): string {
   try {
@@ -491,6 +497,7 @@ export function failureDetail(text: string): string {
     if (typeof body.error === "string" && EXPLAINED_REFUSALS.has(body.error) && typeof body.message === "string") {
       return body.message;
     }
+    if (typeof body.error === "string" && Object.hasOwn(REFUSAL_MESSAGES, body.error)) return REFUSAL_MESSAGES[body.error]!;
   } catch {}
   return text;
 }

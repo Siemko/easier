@@ -583,7 +583,7 @@ describe("@easier/cli", () => {
       },
       {
         error: "name_held_for_review",
-        message: "The name site belongs to an app you deleted that Easier is still reviewing, so it can't be used again for now. Pick another name.",
+        message: "The name site belongs to an app you deleted that Easier is still reviewing, so it can't be used again until that review is done. Pick another name.",
       },
     ];
     try {
@@ -604,6 +604,30 @@ describe("@easier/cli", () => {
           output: `Failed to register app (409): ${refusal.message}`,
         });
       }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a taken name (the server's bare 403) prints a plain sentence, not raw JSON", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "easier-cli-taken-name-"));
+    writeFileSync(join(dir, "index.html"), "<h1>hi</h1>");
+    const cfg = {
+      apiUrl: "https://cp.example.test",
+      configDir: join(dir, "cfg"),
+      fetchImpl: (async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url.endsWith("/v1/me")) return Response.json({ user: { email: "alice@acme.com" }, actor_type: "human" });
+        if (url.endsWith("/v1/apps")) return Response.json({ error: "app_slug_taken_or_forbidden" }, { status: 403 });
+        throw new Error(`Unexpected network call: ${url}`);
+      }) as typeof fetch,
+    };
+    try {
+      expect((await runCli(["login", "--token", "eas_cli"], cfg)).exitCode).toBe(0);
+      expect(await runCli(["deploy", join(dir, "index.html"), "--name", "site"], cfg)).toEqual({
+        exitCode: 1,
+        output: "Failed to register app (403): That name is taken. Pick another with --name.",
+      });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

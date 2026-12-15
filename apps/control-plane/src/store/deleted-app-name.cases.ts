@@ -214,6 +214,72 @@ export function deletedAppNameCases(label: string, backend: () => DeletedAppName
     expect(freed.app.id).not.toBe(old.id);
   });
 
+  test("an app with an open abuse report keeps its name when its owner deletes it; a resolved or dismissed report frees it", async () => {
+    const [store] = backend().stores;
+    const alice = await user(store, "alice");
+    // Reported, and deleted before an operator acted: the quarantine can't be applied to a deleted app any more.
+    const name = unique("reported");
+    const { app: old } = await store.apps.createOrGet(alice, name);
+    const report = await store.abuse.createReport({ app: old, source: "user", reason: "phishing", details: "fake sign-in" });
+    await store.apps.delete(old.id, alice);
+    await expect(store.abuse.operatorQuarantineApp(old.id, "ops@easier.test", "late")).rejects.toMatchObject({ code: "app_not_found" });
+    expect(await store.apps.nameHold((await store.apps.getById(old.id))!)).toBe("review");
+
+    const held = await store.apps.createOrGet(alice, name);
+    expect(held).toMatchObject({ created: false, app: { id: old.id, slug: name, state: "deleted" } });
+    expect((await store.audit.listAppLogs(old.id)).map((e) => e.event_type)).not.toContain("app.name.released");
+    const { app: other } = await store.apps.createOrGet(alice, unique("other"));
+    await expect(store.apps.rename(other.id, name, alice)).rejects.toMatchObject({ code: "name_held_for_review", status: 409 });
+    expect((await store.apps.getById(old.id))!.slug).toBe(name);
+
+    // The operator closes the report: the name is free.
+    await store.abuse.resolveReport(report.id, "resolved", "ops@easier.test", "app deleted by its owner");
+    expect(await store.apps.nameHold((await store.apps.getById(old.id))!)).toBeNull();
+    const freed = await store.apps.createOrGet(alice, name);
+    expect(freed.created).toBe(true);
+    expect(freed.app.id).not.toBe(old.id);
+
+    // A dismissed report doesn't hold it either; a report of another app doesn't hold this one.
+    const dismissedName = unique("dismissed");
+    const { app: noisy } = await store.apps.createOrGet(alice, dismissedName);
+    const dismissed = await store.abuse.createReport({ app: noisy, source: "scanner", reason: "content_scan", details: "" });
+    await store.abuse.resolveReport(dismissed.id, "dismissed", "ops@easier.test");
+    await store.abuse.createReport({ app: freed.app, source: "user", reason: "spam", details: "" });
+    await store.apps.delete(noisy.id, alice);
+    expect(await store.apps.nameHold((await store.apps.getById(noisy.id))!)).toBeNull();
+    expect((await store.apps.createOrGet(alice, dismissedName)).created).toBe(true);
+  });
+
+  test("renaming to the owner's held deleted app's name: the owner is told it is held, anyone else just that it is taken", async () => {
+    const [store] = backend().stores;
+    const alice = await user(store, "alice");
+    const bob = await user(store, "bob");
+    const name = unique("held-private");
+    const { app: old } = await store.apps.createOrGet(alice, name);
+    await store.abuse.operatorQuarantineApp(old.id, "ops@easier.test", "reported phishing");
+    await store.apps.delete(old.id, alice);
+    const { app: live } = await store.apps.createOrGet(alice, unique("live"));
+    await store.db.run(
+      "INSERT INTO app_acl_grants (app_id, principal_type, principal_id, role, granted_by, created_at) VALUES (?, 'user', ?, 'editor', ?, ?)",
+      live.id,
+      bob.id,
+      alice.id,
+      new Date().toISOString(),
+    );
+
+    // An editor of the live app isn't the owner of the deleted one: nothing says it is held, or under review.
+    const asEditor = await store.apps.rename(live.id, name, bob).then(
+      () => null,
+      (e: unknown) => e as { code: string; status: number; message: string },
+    );
+    expect(asEditor).toMatchObject({ code: "slug_in_use", status: 409 });
+    expect(asEditor!.message).not.toMatch(/deleted|review/i);
+    expect((await store.apps.getById(live.id))!.slug).not.toBe(name);
+
+    await expect(store.apps.rename(live.id, name, alice)).rejects.toMatchObject({ code: "name_held_for_review", status: 409 });
+    expect((await store.apps.getById(old.id))!.slug).toBe(name);
+  });
+
   test("a preview its owner deleted by hand is never restored by a claim, so its name is free; a claim doesn't revive it", async () => {
     const [store] = backend().stores;
     const alice = await user(store, "alice");
