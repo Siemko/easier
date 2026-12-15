@@ -106,7 +106,9 @@ function segmentDeploy(segment: string): string | null {
 /**
  * A command split into the commands the shell would run: on `;`, `&&`, `||`, `|` and newlines, but not inside single
  * or double quotes (`printf "a; vercel --prod"`) and not inside heredoc bodies (`cat <<EOF … EOF`, `<<-EOF`, quoted
- * delimiters), which are data. Quotes are kept in the segments.
+ * delimiters), which are data. Quotes are kept in the segments. A `#` that starts a word (`# Don't…`, `a; # note`)
+ * begins a comment, skipped to the end of its line so an apostrophe or `<<EOF` in it can't open a quote or heredoc;
+ * inside a word (`foo#bar`, `${#x}`) it is an ordinary character.
  */
 export function shellSegments(command: string): string[] {
   const segments: string[] = [];
@@ -118,9 +120,17 @@ export function shellSegments(command: string): string[] {
     current = "";
   };
   let i = 0;
+  /** Whether `command[i]` would start a new word: after an unquoted, unescaped metacharacter or at the start. */
+  let wordStart = true;
   while (i < command.length) {
     const ch = command[i]!;
-    if (ch === "\\") {
+    const startsWord = wordStart;
+    wordStart = false;
+    if (ch === "#" && startsWord) {
+      // A comment, to (not through) the newline, so heredocs opened earlier on the line still take their bodies.
+      const end = command.indexOf("\n", i);
+      i = end < 0 ? command.length : end;
+    } else if (ch === "\\") {
       current += command.slice(i, i + 2);
       i += 2;
     } else if (ch === "'" || ch === '"') {
@@ -133,12 +143,14 @@ export function shellSegments(command: string): string[] {
       // A here-string, not a heredoc.
       current += "<<<";
       i += 3;
+      wordStart = true;
     } else if (command.startsWith("<<", i)) {
       // A heredoc: `<<` or `<<-`, then a delimiter word, maybe quoted (`'EOF'`, `"EOF"`, `\EOF`).
       const m = /^<<(-?)[ \t]*(?:'([^']*)'|"([^"]*)"|\\?([^\s;&|<>()]+))/.exec(command.slice(i));
       if (!m) {
         current += "<<";
         i += 2;
+        wordStart = true;
         continue;
       }
       heredocs.push({ delimiter: m[2] ?? m[3] ?? m[4] ?? "", stripTabs: m[1] === "-" });
@@ -157,12 +169,15 @@ export function shellSegments(command: string): string[] {
         }
       }
       heredocs = [];
+      wordStart = true;
     } else if (ch === ";" || ch === "|" || (ch === "&" && command[i + 1] === "&")) {
       flush();
       i += (ch === "|" && command[i + 1] === "|") || ch === "&" ? 2 : 1;
+      wordStart = true;
     } else {
       current += ch;
       i += 1;
+      wordStart = /[\s&()<>]/.test(ch);
     }
   }
   flush();

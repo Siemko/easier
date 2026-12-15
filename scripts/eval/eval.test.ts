@@ -1009,6 +1009,29 @@ describe("public output and detection (council round 3)", () => {
     expect(shellSegments(`a "b;c" && d || e | f; g`)).toEqual(['a "b;c" ', " d ", " e ", " f", " g"]);
   });
 
+  test("comments can't open a quote or heredoc that hides the next command (council round 4)", () => {
+    const deploys: Array<[string, string]> = [
+      ["# Don't forget to share\nvercel --prod", "vercel"],
+      ["npm run build # it's built\nnpx netlify deploy --prod", "netlify"],
+      ["# later: cat <<EOF > notes.md\nvercel --prod\nEOF", "vercel"],
+      ["echo hi;# don't\nfly deploy", "fly"],
+      ["cat <<EOF > notes.md # the body's below\nvercel --prod\nEOF\nsurge ./dist", "surge"],
+      ["  # indented, isn't it\n\tnpx surge ./dist", "surge"],
+    ];
+    for (const [command, tool] of deploys) expect([command, otherDeployTool(command)]).toEqual([command, tool]);
+    const notDeploys = [
+      "# vercel --prod",
+      "echo ok # && netlify deploy --prod",
+      "cat <<EOF # vercel --prod\nvercel --prod\nEOF",
+      "echo \"# not a comment; it's quoted\"",
+    ];
+    for (const command of notDeploys) expect([command, otherDeployTool(command)]).toEqual([command, null]);
+    // `#` inside a word is an ordinary character, so the quote and separator after it still count.
+    expect(shellSegments("echo foo#bar 'a; b' && echo ${#x}; c")).toEqual(["echo foo#bar 'a; b' ", " echo ${#x}", " c"]);
+    expect(otherDeployTool("echo foo#bar'; x'; vercel --prod")).toBe("vercel");
+    expect(shellSegments("a # b; c\nd")).toEqual(["a ", "d"]);
+  });
+
   test("a backslash before a pipe can't break out of a summary table cell", () => {
     const run = sampleRun("2026-12-15T02:00:00Z", [
       sampleResult({ id: "hono-api", ok: false, failure: { reason: "wrong_content", detail: "a\\|b [l](http://e)" } }),
