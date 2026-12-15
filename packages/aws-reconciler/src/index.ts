@@ -142,6 +142,8 @@ export interface PresignStaticBuildInput {
   readonly expiresInSeconds: number;
   /** The output upload is refused above this many bytes (and for an empty body). */
   readonly maxOutputBytes: number;
+  /** The release (or build) id: part of the STS session name, so CloudTrail ties each URL's signer to its build. */
+  readonly sessionLabel?: string;
 }
 
 export interface PresignedStaticBuild {
@@ -407,6 +409,8 @@ function assumeRoleCredentials(env: EnvironmentCredentials, sessionName: string,
       const sts = new STSClient({
         region: env.region,
         credentials: env.awsProfile ? fromIni({ profile: env.awsProfile }) : undefined,
+        // The SDK has no default timeout (see envClients): a hung AssumeRole would stall the deploy that asked for it.
+        requestHandler: { connectionTimeout: 5_000, requestTimeout: 60_000 },
       });
       const res = await sts.send(
         new AssumeRoleCommand({
@@ -525,6 +529,17 @@ export const PRESIGN_SESSION_MARGIN_SECONDS = 10 * 60;
 /** STS's floor for a session, and the ceiling of a chained one (the control plane's task role assumes the env role). */
 const MIN_SESSION_SECONDS = 900;
 const MAX_CHAINED_SESSION_SECONDS = 3600;
+
+const PRESIGN_SESSION_PREFIX = "easier-presign-";
+
+/**
+ * The STS session name of a presign: the prefix plus the release (or build) id, so CloudTrail shows whose URLs a signer
+ * made. RoleSessionName is 2..64 characters of `[\w+=,.@-]`: anything else becomes `-`, and it is cut to fit.
+ */
+export function presignSessionName(label?: string): string {
+  const clean = (label ?? "").replace(/[^\w+=,.@-]/g, "-");
+  return `${PRESIGN_SESSION_PREFIX}${clean}`.slice(0, 64).replace(/-+$/, "") || "easier-presign";
+}
 
 export interface SigningSession {
   readonly accessKeyId: string;
@@ -1058,7 +1073,7 @@ export const AwsReconcilerLive = Layer.succeed(AwsReconciler, {
           region: input.env.region,
           session: async (durationSeconds) => {
             const exit = await Effect.runPromiseExit(
-              assumeRoleCredentials(input.env, "easier-presign-static-build", durationSeconds),
+              assumeRoleCredentials(input.env, presignSessionName(input.sessionLabel), durationSeconds),
             );
             if (Exit.isSuccess(exit)) return exit.value;
             const failure = Cause.squash(exit.cause) as { readonly reason?: string };

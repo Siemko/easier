@@ -851,6 +851,8 @@ Resources:
               commands:
                 - npm install -g bun@1.4.5
             pre_build:
+              # No source, no build: without this, post_build would still run against a missing output.zip.
+              on-failure: ABORT
               commands:
                 - mkdir -p /tmp/app
                 - |

@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
 import { Effect } from "effect";
 import {
   AwsReconciler,
@@ -7,6 +7,7 @@ import {
   CONCURRENT_CHANGE,
   deployFunctionWith,
   PRESIGN_SESSION_MARGIN_SECONDS,
+  presignSessionName,
   presignStaticBuildWith,
   readBuildOutputWith,
   sendConfiguration,
@@ -236,6 +237,10 @@ describe("presignStaticBuildWith (a static build's source URL and output upload)
       return session(grant(durationSeconds));
     },
   });
+  // The SDK signs with the real clock, which is also what its policy's `expiration` is computed from: freeze it at the
+  // same instant the credentials are validated against, so both generated expirations can be compared to theirs.
+  beforeEach(() => setSystemTime(new Date(NOW)));
+  afterEach(() => setSystemTime());
   const policyOf = (fields: Readonly<Record<string, string>>) =>
     JSON.parse(Buffer.from(fields["Policy"]!, "base64").toString("utf8")) as {
       expiration: string;
@@ -255,8 +260,26 @@ describe("presignStaticBuildWith (a static build's source URL and output upload)
     expect(url.searchParams.get("x-id")).toBe("GetObject");
   });
 
+  test("both URLs expire no later than the credentials that signed them", async () => {
+    // The session lasts the expiry plus the margin (what the control plane asks STS for).
+    const credentialExpiry = NOW + (EXPIRES + PRESIGN_SESSION_MARGIN_SECONDS) * 1000;
+    const out = await presignStaticBuildWith(deps((d) => d), input);
+    const url = new URL(out.sourceUrl);
+    const signed = url.searchParams.get("X-Amz-Date")!; // 20261215T120000Z
+    const signedAt = Date.parse(signed.replace(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/, "$1-$2-$3T$4:$5:$6Z"));
+    const getExpiry = signedAt + Number(url.searchParams.get("X-Amz-Expires")) * 1000;
+    expect(signedAt).toBe(NOW);
+    expect(getExpiry).toBe(NOW + EXPIRES * 1000);
+    expect(getExpiry).toBeLessThanOrEqual(credentialExpiry);
+    const postExpiry = Date.parse(policyOf(out.outputUpload.fields).expiration);
+    expect(postExpiry).toBe(NOW + EXPIRES * 1000);
+    expect(postExpiry).toBeLessThanOrEqual(credentialExpiry);
+    // Even a session that lasts exactly as long as the URLs (the least the guard accepts) is enough.
+    const exact = await presignStaticBuildWith(deps(() => EXPIRES), input);
+    expect(Date.parse(policyOf(exact.outputUpload.fields).expiration)).toBeLessThanOrEqual(NOW + EXPIRES * 1000);
+  });
+
   test("the output upload is a POST policy for exactly output.zip, 1 byte to the cap, expiring with the URLs", async () => {
-    const before = Date.now();
     const { outputUpload } = await presignStaticBuildWith(deps((d) => d), input);
     expect(outputUpload.url).toBe("https://test-bucket.s3.eu-west-1.amazonaws.com/");
     expect(outputUpload.fields["key"]).toBe(input.outputS3Key);
@@ -267,10 +290,8 @@ describe("presignStaticBuildWith (a static build's source URL and output upload)
     // The key is pinned exactly (never a starts-with prefix).
     expect(policy.conditions).toContainEqual({ key: input.outputS3Key });
     expect(JSON.stringify(policy.conditions)).not.toContain("starts-with");
-    // Expires `expiresInSeconds` from now (the SDK reads the real clock).
-    const lifetime = (Date.parse(policy.expiration) - before) / 1000;
-    expect(lifetime).toBeGreaterThan(EXPIRES - 5);
-    expect(lifetime).toBeLessThan(EXPIRES + 5);
+    // Expires `expiresInSeconds` from now (the clock is frozen).
+    expect(Date.parse(policy.expiration)).toBe(NOW + EXPIRES * 1000);
   });
 
   test("signs with a session asked to outlive the URLs by the margin", async () => {
@@ -299,6 +320,21 @@ describe("presignStaticBuildWith (a static build's source URL and output upload)
     ).rejects.toThrow("would expire before");
   });
 
+});
+
+describe("presignSessionName (CloudTrail's trace of whose URLs a signer made)", () => {
+  const valid = /^[\w+=,.@-]{2,64}$/;
+
+  test("carries the release id, within STS's rules for a session name", () => {
+    expect(presignSessionName("rel_0123456789abcdef")).toBe("easier-presign-rel_0123456789abcdef");
+    expect(presignSessionName()).toMatch(valid);
+    for (const label of ["rel_" + "a".repeat(100), "weird id/with spaces & symbols!", "", "-", "é".repeat(80)]) {
+      const name = presignSessionName(label);
+      expect(name).toMatch(valid);
+      expect(name.startsWith("easier-presign")).toBe(true);
+    }
+    expect(presignSessionName("rel_" + "a".repeat(100)).length).toBe(64);
+  });
 });
 
 describe("buildEnvironmentOverrides", () => {

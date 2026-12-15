@@ -69,6 +69,7 @@ export function createRuntimeAws(config: LambdaRuntimeConfig): RuntimeAws {
             readonly outputS3Key: string;
             readonly expiresInSeconds: number;
             readonly maxOutputBytes: number;
+            readonly sessionLabel: string;
           }) => run(reconciler.presignStaticBuild({ env, bucketName: config.dataBucket, ...input })),
         }
       : {}),

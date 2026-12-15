@@ -157,6 +157,8 @@ export interface RuntimeAws {
     readonly outputS3Key: string;
     readonly expiresInSeconds: number;
     readonly maxOutputBytes: number;
+    /** The release id: named in the STS session that signs, for CloudTrail. */
+    readonly sessionLabel: string;
   }): Promise<{ readonly sourceUrl: string; readonly outputUpload: PresignedUpload }>;
   /**
    * The archive a static build wrote (null: none), refused when larger than `maxBytes`. Always available (it only needs
@@ -449,6 +451,7 @@ export class LambdaRuntime {
         outputS3Key: build.output_key,
         expiresInSeconds: STATIC_BUILD_URL_EXPIRY_SECONDS,
         maxOutputBytes: LIMITS.releaseBytes,
+        sessionLabel: release.id,
       });
       buildId = (
         await this.aws.startStaticBuild({
@@ -463,7 +466,8 @@ export class LambdaRuntime {
       ).buildId;
       marked = await this.store.builds.markBuilding(release, buildId);
     } catch (err) {
-      console.error(`[lambda-runtime] could not start the static build of ${release.id}:`, err);
+      // Name and message only: an error may carry the request it failed on, and that holds the presigned URLs.
+      console.error(`[lambda-runtime] could not start the static build of ${release.id}:`, describeError(err));
       // CodeBuild accepted it but it isn't tracked: it must not run on unseen. When it can't be stopped, the release and
       // its build row stay (the caller keeps them), and the reservation holds until the loop sees the build end, or its
       // deadline passes.

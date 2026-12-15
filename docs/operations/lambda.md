@@ -175,9 +175,30 @@ doesn't print them (`curl -fsS`, no `-v`; the form is piped to curl so it is on 
 plane's logs, audit trail and build rows don't hold them. The bucket's default KMS encryption applies to the object
 the POST writes, using the signer's KMS permission; nothing is asked of the client.
 
+**Size.** The signer's session token is in each URL: as the `X-Amz-Security-Token` query parameter of `SOURCE_URL`, as a
+form field of the POST, and again base64-encoded inside that POST's `Policy` field (which names the token in a condition).
+So a chained role session's token (about 1.3 KB) is in the variables three times. Measured with `presignStaticBuildWith`
+(the real signer, a 1.3 KB token, URLs for typical keys): `SOURCE_URL` 1.8 KB, `OUTPUT_UPLOAD_URL` 0.1 KB,
+`OUTPUT_UPLOAD_FIELDS` 4.0 KB, **5.9 KB in all** (6.1 KB with the other variables); a 2 KB token gives 8.3 KB. Each extra
+100 bytes of token adds about 300 to 400 bytes (more when it holds `+`, `/` or `=`, which the URL percent-encodes). That is
+the largest `StartBuild` override the control plane sends, and whether CodeBuild accepts it is only settled by a real
+build: rollout step 2 below is that gate.
+
+**Where the URLs are visible.** CloudTrail's `StartBuild` records hold the request parameters, so they hold the URLs, and
+so does `codebuild:BatchGetBuilds` for anyone allowed to call it (the build's environment). Acceptable: each URL grants one
+object (one GET, one POST of up to 50 MB at a fixed key) for about 30 minutes, and the object is that build's own. Don't
+widen who may read CloudTrail or call `BatchGetBuilds` on the environment's account beyond its admins and the
+control-plane role without thinking of this. The signer's STS session is named `easier-presign-<release id>`, so CloudTrail's
+`AssumeRole` record for a build's URLs names its release.
+
+**SDK packages.** `@aws-sdk/s3-presigned-post` and `@aws-sdk/s3-request-presigner` are pinned to an exact version in
+`packages/aws-reconciler/package.json` (JSON can't hold a comment), and must move together with `@aws-sdk/client-s3`
+(they take its client as an argument and share its signer and middleware: a mismatch gives type errors at best, URLs that
+S3 refuses at worst). Bump all three in one change and run the reconciler's `presignStaticBuildWith` tests.
+
 A presigned URL **stops working when the credentials that signed it expire**, whatever its own expiry says. The control
 plane's usual environment-role session is 15 minutes (cached by the SDK), so each build's URLs are signed with a session
-of their own (`presignStaticBuild`: one STS `AssumeRole` per build, `easier-presign-static-build`) asked to last the URLs'
+of their own (`presignStaticBuild`: one STS `AssumeRole` per build, named `easier-presign-<release id>`, with the 5 s connect and 60 s request timeouts of the other clients) asked to last the URLs'
 expiry plus 10 minutes (40 minutes; STS allows an hour at most for a role that is assumed from another role's
 session, which the task role is, and the role's `MaxSessionDuration` is 3600). It checks the session it got lasts as long
 as the URLs and refuses to start the build otherwise (502 `build_start_failed`).
@@ -242,8 +263,22 @@ as above):
 
 1. **Deploy the release normally** (`both`). The data-plane change set has no IAM change (`StaticBuildS3Access` defaults to
    `role`, and the buildspec change is no IAM change), the control plane starts presigning. Builds now use the URLs.
-2. **Check the builds use the URLs**: deploy a small Vite site (`easier deploy`) and see it go live, then list the
-   *names* (never the values: they are the URLs) of that build's variables:
+2. **The gate: one real build with URLs.** Deploy a small Vite site (`easier deploy`) and see it go live, **before
+   going on to step 3**. A successful build here is the proof that (a) CodeBuild accepted the size of the environment
+   overrides (about 6 KB, see Size above), (b) S3 accepted the presigned POST with the bucket's SSE-KMS and the session
+   token, and (c) the signer's session lasted. If it fails, nothing has changed in IAM yet: stay on `role`, and fix or roll
+   back first. A CodeBuild size rejection shows as a **502 `build_start_failed`** on the deploy, with the `StartBuild` error
+   in the control plane's logs (the line starts `[lambda-runtime] could not start the static build of rel_…:`; the log is
+   name and message only, never the URLs):
+
+   ```bash
+   aws logs filter-log-events --log-group-name <control-plane log group> --filter-pattern '"could not start the static build"' \
+     --start-time $(( ($(date +%s) - 600) * 1000 )) --query 'events[].message' --output text
+   # e.g. `ValidationException` / `InvalidInputException` naming the environment variables' size. A 403 from S3 at the
+   # upload shows instead in the app's build log (`curl: (22) … error: 403`), after the build was accepted.
+   ```
+
+   Then list the *names* (never the values: they are the URLs) of that build's variables, to see it ran with URLs:
 
    ```bash
    aws codebuild batch-get-builds --ids <build id from the app's status> \
@@ -276,14 +311,19 @@ as above):
    ```
 
 4. **Verify**: `aws iam get-role-policy --role-name EasierStaticBuildRole-<env> --policy-name EasierStaticBuildScoped`
-   shows only `logs:CreateLogStream` / `logs:PutLogEvents`; deploy a small site and see it build and go live (this is the
-   proof that S3 accepts the POST policy and that the bucket's KMS key works with the signer's writes; the control plane
-   reads the output as the environment role, as before). If it fails, set `role` the same way and look at the build's log
+   shows only `logs:CreateLogStream` / `logs:PutLogEvents`; deploy a small site and see it build and go live (step 2 proved
+   S3 takes the POST and CodeBuild takes the variables; this proves the build needed nothing else). If it fails, set `role` the same way and look at the build's log
    tail: `curl: (22) … error: 403` is an expired or refused URL (signer session or policy), 400 a body over the size range.
 
 A new environment can enable `StaticBuilds` and set `StaticBuildS3Access=presigned` in the same admin change set once the
 control plane presigns. The buildspec's `aws s3 cp` fallback, and the `role` value, can be removed in a later release,
 once nothing runs without presigning.
+
+**Rolling back from presigned URLs.** Order matters. Once `StaticBuildS3Access=presigned`, set it back to `role` (the same
+admin change set as step 3, with the value swapped, when no static build is running) **before** rolling the control plane
+back to a version from before #58: that version starts builds without URLs, and a build without URLs falls back to `aws s3 cp`,
+which the role no longer allows (`AccessDenied`, every build fails). The other order is safe: a control plane that presigns
+builds fine under `role`.
 
 **Rolling back.** Set the control-plane stack's `StaticBuilds=disabled` (builds stop being accepted; the
 control plane still reads output with its environment role's S3 access, so builds already running finish and publish as

@@ -679,6 +679,7 @@ export class FakeBuilder implements RuntimeAws {
     readonly outputS3Key: string;
     readonly expiresInSeconds: number;
     readonly maxOutputBytes: number;
+    readonly sessionLabel: string;
   }> = [];
   /** What the static builds wrote, by output key (a zip archive). */
   readonly outputs = new Map<string, Uint8Array>();
@@ -720,6 +721,7 @@ export class FakeBuilder implements RuntimeAws {
     readonly outputS3Key: string;
     readonly expiresInSeconds: number;
     readonly maxOutputBytes: number;
+    readonly sessionLabel: string;
   }): Promise<{
     readonly sourceUrl: string;
     readonly outputUpload: { readonly url: string; readonly fields: Readonly<Record<string, string>> };

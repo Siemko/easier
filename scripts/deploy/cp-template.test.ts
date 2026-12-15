@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { STATIC_BUILD_QUEUE_MINUTES, STATIC_BUILD_RUN_MINUTES, STATIC_BUILD_URL_EXPIRY_SECONDS } from "../../apps/control-plane/src/lambda-runtime.ts";
 
 const template = await Bun.file(new URL("../../infra/control-plane/easier-control-plane.yaml", import.meta.url)).text();
 const dataPlane = await Bun.file(new URL("../../infra/byoc/cloudformation/easier-dataplane.yaml", import.meta.url)).text();
@@ -464,6 +465,17 @@ describe("static builds (docs/operations/lambda.md#static-sites-with-a-build-scr
     expect(dataPlane).toContain("  StaticBuildConcurrency:\n    Type: Number\n    Default: 5\n");
   });
 
+  test("the presigned URLs' expiry is tied to the project's queue and run timeouts", () => {
+    // The control plane's URLs (STATIC_BUILD_URL_EXPIRY_SECONDS) must outlast a build that waits its whole queue time and
+    // then runs its whole timeout: change either number in the template and this fails until the constants follow.
+    const properties = (Bun.YAML.parse(dataPlane) as {
+      Resources: { StaticBuilderProject: { Properties: { QueuedTimeoutInMinutes: number; TimeoutInMinutes: number } } };
+    }).Resources.StaticBuilderProject.Properties;
+    expect(properties.QueuedTimeoutInMinutes).toBe(STATIC_BUILD_QUEUE_MINUTES);
+    expect(properties.TimeoutInMinutes).toBe(STATIC_BUILD_RUN_MINUTES);
+    expect(STATIC_BUILD_URL_EXPIRY_SECONDS).toBeGreaterThan((properties.QueuedTimeoutInMinutes + properties.TimeoutInMinutes) * 60);
+  });
+
   test("the buildspec installs by lockfile, builds with NODE_ENV=production, and uploads only a successful build's output", () => {
     const spec = buildSpec();
     expect(spec).not.toContain("docker");
@@ -488,6 +500,12 @@ describe("static builds (docs/operations/lambda.md#static-sites-with-a-build-scr
     // Links aren't archived; the archive is written only after a build that didn't fail.
     expect(spec).toContain("if not os.path.islink(path):");
     expect(spec).toContain("              on-failure: ABORT\n");
+    // A source that can't be fetched or unzipped aborts too: post_build never runs against a missing output.zip.
+    const phases = (Bun.YAML.parse(spec.slice("BuildSpec: |\n".length).replace(/^ {10}/gm, "").replace(/\n {6}Tags:[\s\S]*$/, "")) as {
+      phases: Record<string, Record<string, unknown>>;
+    }).phases;
+    expect(phases["pre_build"]).toMatchObject({ "on-failure": "ABORT" });
+    expect(phases["build"]).toMatchObject({ "on-failure": "ABORT" });
     const post = spec.slice(spec.indexOf("post_build:"));
     // Presigned (the control plane gave URLs) or, during the rollout, the role's own access.
     expect(post).toContain('aws s3 cp /tmp/output.zip "s3://${DATA_BUCKET}/${OUTPUT_S3_KEY}"');
