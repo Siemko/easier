@@ -29,6 +29,11 @@ export interface BuildRecord {
   readonly log_tail: string;
   /** Runtime shim version the image was wrapped with ('' when the control plane didn't choose one). */
   readonly shim_version: string;
+  /**
+   * The build of a static site (its release's tier is `static`): the bucket key its output archive is written to
+   * (unguessable, under `_staging/static-builds/`); '' for a server build.
+   */
+  readonly output_key: string;
   /** Rollouts of this build abandoned because the function changed concurrently. */
   readonly deploy_attempts: number;
   /** Epoch ms before which a deploying build isn't rolled out again (backoff after a concurrent change). */
@@ -59,6 +64,23 @@ function mapBuild(row: Record<string, unknown>): BuildRecord {
 export interface LeaseFence {
   readonly owner: string;
   readonly now: number;
+}
+
+/**
+ * The build of a static release, created in the transaction that creates the release (its build minutes are reserved
+ * with it, see Quotas.assertCanDeploy). Its output goes to `outputKey`.
+ */
+export async function createStaticBuild(q: DbQueries, appId: string, releaseId: string, outputKey: string): Promise<void> {
+  const now = new Date().toISOString();
+  await q.run(
+    `INSERT INTO release_builds (release_id, app_id, status, output_key, created_at, updated_at)
+     VALUES (?, ?, 'queued', ?, ?, ?)`,
+    releaseId,
+    appId,
+    outputKey,
+    now,
+    now,
+  );
 }
 
 export class Builds {

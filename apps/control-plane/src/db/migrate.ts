@@ -676,6 +676,8 @@ async function migrateSchema(db: DbAdapter, options: { readonly defaultEnvId: st
   await ensureColumn(db, "users", "quota_seq", "BIGINT NOT NULL DEFAULT 0");
   await ensureColumn(db, "releases", "bytes", "BIGINT NOT NULL DEFAULT -1");
   await ensureColumn(db, "release_builds", "built_at", "TEXT");
+  // A static site's build (its release is `static`): where its output archive goes in the bucket ('' for server builds).
+  await ensureColumn(db, "release_builds", "output_key", "TEXT NOT NULL DEFAULT ''");
   // Release pruning (release-pruning.ts): when a release stopped being kept (no rollback to it), and when its artifacts
   // were removed (from then on it no longer counts as storage).
   await ensureColumn(db, "releases", "pruned_at", "BIGINT NOT NULL DEFAULT 0");

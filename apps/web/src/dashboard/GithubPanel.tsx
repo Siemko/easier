@@ -191,8 +191,8 @@ export function GithubDeployNotice(props: { readonly app: AppSummary }) {
                   <code>{current().full_name}</code> is linked, but branch <code>{current().branch}</code> has no release
                   here. If this repository was linked a moment ago, its first release may still be deploying — the logs
                   show its progress. Otherwise push a commit to <code>{current().branch}</code>, or change the branch in
-                  Settings. A repository whose <code>package.json</code> has a <code>build</code> script can't deploy in
-                  production yet.
+                  Settings. A repository whose <code>package.json</code> has a <code>build</code> script is built first,
+                  which takes a few minutes; where builds aren't set up it can't deploy, and the logs say so.
                 </p>
               </Callout>
             }
@@ -200,8 +200,8 @@ export function GithubDeployNotice(props: { readonly app: AppSummary }) {
             <Callout tone="info" role="status" title="Deploying from GitHub" actions={logs}>
               <p>
                 Deploying the latest commit of <code>{current().branch}</code> in <code>{current().full_name}</code>.
-                The first release appears here within a minute or two. If it doesn't, the logs say why: a repository
-                whose <code>package.json</code> has a <code>build</code> script can't deploy in production yet.
+                The first release appears here within a minute or two (a few more when the repository has a{" "}
+                <code>build</code> script: it is built first). If it doesn't, the logs say why.
               </p>
             </Callout>
           </Show>

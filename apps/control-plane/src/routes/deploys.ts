@@ -13,7 +13,7 @@ import { readBody, readJson } from "../http/body.ts";
 import type { AppContext, AppRouter } from "../http/context.ts";
 import { jsonResponse } from "../http/respond.ts";
 import { LIMITS } from "../limits.ts";
-import { makeId, type BuildRecord } from "../store/index.ts";
+import { isDynamicRelease, makeId, type BuildRecord } from "../store/index.ts";
 import { extractZip } from "../zip.ts";
 
 /** A build as deploy responses report it (also the template deploy's). */
@@ -88,7 +88,9 @@ export function registerDeployRoutes(router: AppRouter, ctx: AppContext): void {
     try {
       const repoDir = join(tmpDir, "repo");
       await cloneRepo(repoUrl, repoDir, branch);
-      const files = collectDirFiles(await buildProjectIfNeeded(repoDir));
+      // Production builds a static site's source in CodeBuild (publish does); a server app is never built by its script.
+      const codeBuild = deploys.buildsStatically(app) && !isDynamicRelease(collectDirFiles(repoDir));
+      const files = collectDirFiles(await buildProjectIfNeeded(repoDir, { codeBuild }));
       if (Object.keys(files).length === 0) return jsonResponse({ error: "no_deployable_files_in_repo" }, 400);
 
       const { app: updated, release, build } = await deploys.publish(app, session.user, "git", files);

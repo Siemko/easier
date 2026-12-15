@@ -350,7 +350,8 @@ export class Quotas {
     }>(
       `SELECT r.created_at AS release_at, b.status, b.created_at, b.built_at, b.finished_at, b.updated_at
        FROM releases r JOIN apps a ON a.id = r.app_id LEFT JOIN release_builds b ON b.release_id = r.id
-       WHERE a.owner_user_id = ? AND r.runtime_tier IN ('serverless', 'container') AND r.created_at >= ?`,
+       WHERE a.owner_user_id = ? AND r.created_at >= ?
+         AND (r.runtime_tier IN ('serverless', 'container') OR b.output_key != '')`,
       userId,
       new Date(from - MAX_BUILD_MS - PENDING_BUILD_MS).toISOString(),
     );
@@ -389,6 +390,29 @@ export class Quotas {
       userId,
     );
     return Number(row?.n ?? 0);
+  }
+
+  /**
+   * After a release's recorded size changed (a built static site: its output replaced its source): refuses (402
+   * `storage_bytes`) when the account's stored bytes, this release's new size included, exceed its plan. Run in the
+   * transaction that updated the size, under the account's lock, so the refusal undoes the change.
+   */
+  async assertStorageWithin(q: DbQueries, userId: string, releaseBytes: number, who: Requester = SELF): Promise<void> {
+    const account = await this.account(userId, q);
+    const stored = await this.storageBytes(q, userId);
+    const maxBytes = account.limits.storage_bytes;
+    if (stored <= maxBytes) return;
+    const planName = PLANS[account.plan].name;
+    throw quotaExceeded({
+      limit: "storage_bytes",
+      used: stored - releaseBytes,
+      max: maxBytes,
+      plan: account.plan,
+      billingStatus: account.billingStatus,
+      who,
+      message: `The built site (${formatQuantity("storage_bytes", releaseBytes)}) would take ${who.self ? "your" : "this app's owner's"} storage to ${formatQuantity("storage_bytes", stored)}, over the ${formatQuantity("storage_bytes", maxBytes)} of the ${planName} plan. Each app keeps its last 10 releases; delete apps you no longer need to free space.`,
+      extra: { requested: releaseBytes },
+    });
   }
 
   /**
@@ -484,7 +508,7 @@ export class Quotas {
       active_apps: "Pull request previews don't count here; they have their own limit.",
       storage_bytes:
         "Files of your apps' releases. Each app keeps its last 10 releases; older ones are removed. Data in apps' databases isn't counted.",
-      build_minutes_per_month: `Builds of server apps. A build in progress counts at least ${BUILD_RESERVATION_MINUTES} minutes until it ends. Static deploys don't use build minutes.`,
+      build_minutes_per_month: `Builds of server apps and of static sites with a build script. A build in progress counts at least ${BUILD_RESERVATION_MINUTES} minutes until it ends. Static files deployed without a build don't use build minutes.`,
       public_apps: "Apps anyone with the link can open. A pull request preview of a public app doesn't count.",
       awake_containers: "Apps with a database (persistent storage) that are running now; sleeping apps don't count.",
       previews: "Preview apps of open pull requests; a preview is deleted when its pull request closes.",
@@ -575,7 +599,7 @@ export class Quotas {
   }
 
   /**
-   * Before a release of `bytes` bytes is created for an app of the account (`needsBuild`: a server release, which
+   * Before a release of `bytes` bytes is created for an app of the account (`needsBuild`: a server release or a static site that is built, which
    * reserves `BUILD_RESERVATION_MINUTES` of the month's build minutes).
    */
   async assertCanDeploy(
@@ -642,8 +666,8 @@ export class Quotas {
         billingStatus: account.billingStatus,
           who,
           message: thisMonth
-            ? `${who.self ? "Your" : "This app's owner's"} server app builds used ${minutes} of ${maxMinutes} build minutes this month on the ${planName} plan, and a build needs ${needed} free. Static deploys still work; build minutes reset ${humanizeIn(to - now)} (${new Date(to).toISOString().slice(0, 10)}).`
-            : `${who.self ? "Your" : "This app's owner's"} server app builds already have ${minutes} of ${maxMinutes} build minutes of next month (from ${new Date(from).toISOString().slice(0, 10)}) on the ${planName} plan, and a build starting now needs ${needed} of them. Static deploys still work.`,
+            ? `${who.self ? "Your" : "This app's owner's"} builds used ${minutes} of ${maxMinutes} build minutes this month on the ${planName} plan, and a build needs ${needed} free. Deploys without a build still work; build minutes reset ${humanizeIn(to - now)} (${new Date(to).toISOString().slice(0, 10)}).`
+            : `${who.self ? "Your" : "This app's owner's"} builds already have ${minutes} of ${maxMinutes} build minutes of next month (from ${new Date(from).toISOString().slice(0, 10)}) on the ${planName} plan, and a build starting now needs ${needed} of them. Deploys without a build still work.`,
           extra: {
             resets_at: new Date(to).toISOString(),
             reservation: BUILD_RESERVATION_MINUTES,

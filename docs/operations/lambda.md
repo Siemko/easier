@@ -63,6 +63,109 @@ Enabling it: store the data-plane stack's ExternalId as a plain-string secret (e
 update the data-plane stack, publish the shim image, then update the control-plane stack with `DynamicRuntime=lambda`,
 `EnvExternalIdSecretArn=<full secret ARN>` and `DynamicRuntimeAllowlist`. `DynamicRuntime=disabled` turns it off.
 
+## Static sites with a build script
+
+A static site whose `package.json` has a `build` script (a Vite, Astro or Create React App site) builds in its own
+CodeBuild project, the **static builder** (`easier-<env>-static-builder`), never in the control plane. Server apps are
+not affected: an app with a server entrypoint is built from its Dockerfile as above, and its `build` script is not run.
+
+**What happens.** Any deploy path (GitHub link, push or PR preview, the dashboard's upload, the CLI, MCP, the API) calls
+`DeployPipeline.publish`. When the files have a root `package.json` with `scripts.build`, no server entrypoint, and the
+runtime has a static builder (`EASIER_STATIC_BUILD_PROJECT`), and builds aren't allowed in-process (they are only with
+`EASIER_ALLOW_INPROCESS_BUILD=true`, development), publish:
+
+1. scans the source for hardcoded secrets (the phishing scan runs on the output, which is what gets served);
+2. creates the release **and its build row** (`release_builds`, `output_key` set) in one transaction, so the owner's
+   quotas are admitted together: `deploys_per_day`, storage for the source's size, and the 10-minute reservation of
+   `build_minutes_per_month`, exactly as for a server deploy; a GitHub deploy's fence is checked in that transaction;
+3. zips the source to `_staging/static-builds/<app>/<random 128 bits>/source.zip` and starts the build with
+   `SOURCE_S3_KEY` and `OUTPUT_S3_KEY` (the same folder's `output.zip`), then answers `202` with the build
+   (`queued → building`); the app keeps serving its current release. Older in-flight builds of the app are superseded
+   and stopped (`release_builds.superseded`), and a later release that goes live first supersedes this one;
+4. the reconcile loop (`LambdaRuntime`, every task) polls CodeBuild; on success the build goes `building → deploying`
+   (its minutes stop counting there) and one task, holding the app's lease, reads `output.zip` (at most 50 MB) and
+   publishes it **through the same pipeline as an upload** (`StaticBuildPublisher`): the output is extracted within the
+   release budget (5,000 files, 50 MB), then the secret scan, the phishing scan (flagging the app, or refusing on a
+   public-like one, exactly as an upload), the owner's storage quota with the output's size, the upload to
+   `apps/<app>/static/<release>/`, the deploy fence again, and the activation transaction, which also marks the build
+   `succeeded`. Whatever refuses it fails the build with the reason (`Build output refused: Hardcoded secret detected …
+   Found in: assets/config.js (aws-access-key, line 1)`; never the value), and nothing goes live;
+5. a failed build keeps the end of its CodeBuild log (`build.log_tail`, the app's secrets redacted, 8 KB), like a server
+   build's: the dashboard, `easier deploy` and `GET /v1/apps/:id/status` show it. A build with no output folder fails with
+   "none of dist, build, out, .output/public or public holds an index.html". Builds stuck over 30 minutes are failed.
+
+**In the build.** `unzip`, then the package manager of the lockfile (`bun.lock`/`bun.lockb` → `bun install`;
+`pnpm-lock.yaml` → `pnpm install --frozen-lockfile`; `yarn.lock` → `yarn install`; `package-lock.json` → `npm ci`;
+none → `bun install`), then `<pm> run build` with `NODE_ENV=production` (only for the build: the install keeps the dev
+dependencies the build needs) and `CI=true`; Node 22 and bun 1.4.5. The output is the first of `dist`, `build`, `out`,
+`.output/public`, `public` with an `index.html` (the same list as the development build), archived without symlinks
+(the archive is never trusted beyond the scans above).
+
+**Isolation.** The project is not the server builder: a project and role of their own (`EasierStaticBuildRole-<env>`)
+with no Docker (`PrivilegedMode: false`), no ECR, no VPC, and no secrets in its environment (`DATA_BUCKET`, `CI`, and
+the build's `APP_ID`, `RELEASE_ID`, `SOURCE_S3_KEY`, `OUTPUT_S3_KEY`: no control-plane credentials, no app secrets). Its
+role may only `s3:GetObject` and `s3:PutObject` under `_staging/static-builds/*` (expires after a day), KMS through
+S3, and write its log stream; it can't list the bucket, so a build reaches another build's objects only by guessing a
+128-bit key. The site's own scripts run without the project's AWS credentials in their environment (the credential
+variables are unset, as defence in depth: the container's credentials endpoint is reachable from it, as in the server
+builder's accepted gap below, which is why the role is that narrow). Network egress is open, as for server builds
+(`bun install` needs the registry). The control plane starts, stops and reads the project's builds as its environment
+role (`ManageEnvStaticBuilds`); it reads and deletes nothing else new.
+
+**Configuration.** Data-plane stack `StaticBuilds` (`disabled` default: creates nothing, no IAM change, sites with a
+build script are refused as before) and control-plane stack `StaticBuilds` (`disabled` default; sets
+`EASIER_STATIC_BUILD_PROJECT=easier-<env>-static-builder`; needs `DynamicRuntime=lambda`, whose loop drives the
+builds). With it unset the runtime has no static builder: `POST …/deploy` of a site with a build script publishes the
+files as they are (the pre-existing behaviour), and a git deploy (GitHub, `deploy-github`) is refused with 422
+`build_failed` "In-process builds are disabled in production for security, and isolated static builds (CodeBuild) aren't
+set up in this environment. Upload the prebuilt output (e.g. the dist/ folder) instead."
+
+**What counts as "a site to build".** Upload paths (dashboard, CLI, MCP, API) build the files they receive when the root
+`package.json` has a `build` script, like a git deploy always did. To publish a folder as it is, deploy the built
+output itself (`dist/`, which has no `package.json`), or remove the `build` script. Static sites without a `build`
+script, and server apps, are unaffected.
+
+**Rolling it out** (the data-plane change adds an IAM role, which CI's service role can't create, so an admin makes
+the change set by hand, as for [Google sign-in](google-sign-in.md)):
+
+1. **Deploy this release normally** (the Deploy workflow, `both`). Both templates gain `StaticBuilds` defaulting to
+   `disabled`, so the change sets contain no IAM change and CI accepts them; the migration adds
+   `release_builds.output_key`. Nothing changes for apps.
+2. **Admin change set on the data-plane stack** with `StaticBuilds=enabled`, keeping every other parameter, with the
+   admin service role ([Which service role](deploys-and-alerts.md)):
+
+   ```bash
+   export AWS_PROFILE=private AWS_REGION=eu-west-1
+   aws cloudformation describe-stacks --stack-name easier-hosted-dev \
+     --query 'Stacks[0].Parameters[].ParameterKey' --output json \
+     | python3 -c 'import json,sys; keys = json.load(sys.stdin)
+   print(json.dumps([{"ParameterKey": "StaticBuilds", "ParameterValue": "enabled"}]
+                    + [{"ParameterKey": k, "UsePreviousValue": True} for k in keys if k != "StaticBuilds"]))' \
+     > /tmp/dp-params.json
+   aws cloudformation create-change-set --stack-name easier-hosted-dev --change-set-name admin-static-builds \
+     --use-previous-template --capabilities CAPABILITY_NAMED_IAM --parameters file:///tmp/dp-params.json \
+     --role-arn arn:aws:iam::378529104742:role/easier-hosted-dev-cfn-admin
+   aws cloudformation wait change-set-create-complete --stack-name easier-hosted-dev --change-set-name admin-static-builds
+   aws cloudformation describe-change-set --stack-name easier-hosted-dev --change-set-name admin-static-builds \
+     --query 'Changes[].ResourceChange.[Action,LogicalResourceId,Replacement]' --output table
+   # Expect exactly: Add StaticBuildServiceRole, StaticBuilderProject; Modify ControlPlaneRole (the added statement).
+   aws cloudformation execute-change-set --stack-name easier-hosted-dev --change-set-name admin-static-builds
+   aws cloudformation wait stack-update-complete --stack-name easier-hosted-dev
+   ```
+
+   (Substitute the data-plane stack's real name if it differs.) Do this **before** step 3: a control plane pointing at a
+   project that doesn't exist, or that its role may not start, fails each build start with 502 `build_start_failed`.
+3. **Change set on the control-plane stack** with `StaticBuilds=enabled` (any parameter-only change set; it adds only an
+   environment variable, so a new task definition and service rollout, no IAM), keeping every other parameter as in the
+   Google sign-in steps. The control plane logs nothing special; check `easier-<env>-static-builder` in CodeBuild.
+4. **Check it end to end**: deploy a small Vite site (e.g. `bun create vite`) with `easier deploy`: it answers "Building…"
+   then goes live; deploy a site whose build fails and see the log lines; deploy one whose `dist/` writes a string like
+   `AKIAIOSFODNN7EXAMPLE` and see `Build output refused`.
+
+**Rolling back.** Set the control-plane stack's `StaticBuilds=disabled` (builds stop being accepted; in-flight ones are
+failed as stuck, or finish and publish, whichever the loop sees first). The data-plane resources can stay; setting its
+`StaticBuilds=disabled` removes the role and project through another admin change set.
+
 Follow-ups (known gaps):
 
 - Secrets are Lambda environment variables: readable by anyone allowed `lambda:GetFunction*` in the account and
@@ -73,6 +176,6 @@ Follow-ups (known gaps):
   deleted (needs `lambda:DeleteFunction` on qualified ARNs and a keep-active-plus-last-N policy).
 - ECR only expires untagged images; a control-plane GC should delete app images that back neither the live release
   nor the last N releases of each app.
-- Builds share one CodeBuild project and role. Build containers can't reach the credentials endpoints, but a build
+- Server builds share one CodeBuild project and role. Build containers can't reach the credentials endpoints, but a build
   that escaped its container could read other apps' source archives under `_staging/builds/` and push to the apps
   repository; isolate per build (per-build session policy or project).

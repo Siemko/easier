@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { publishRouteDeleteInTx } from "../app-events.ts";
-import { buildProjectIfNeeded } from "../deploy.ts";
+import { buildProjectIfNeeded, hasBuildScript, type DeployPipeline } from "../deploy.ts";
 import { DomainError } from "../errors.ts";
 import { collectDirFiles, fileText } from "../files.ts";
 import { canDeployWith, type GithubApp, type InstallationRepo } from "../github-app.ts";
@@ -137,25 +137,25 @@ export async function deployPrPreview(
 const isId = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v > 0;
 const isSha = (v: unknown): v is string => typeof v === "string" && /^[0-9a-f]{40}$/.test(v);
 
-/** Whether the release's `package.json` has a build script (`buildProjectIfNeeded` then needs a directory). */
-function hasBuildScript(files: DeployFiles): boolean {
-  const pkg = files["package.json"];
-  if (!pkg) return false;
-  try {
-    return Boolean((JSON.parse(fileText(pkg) ?? "{}") as { scripts?: Record<string, string> }).scripts?.["build"]);
-  } catch {
-    return false;
-  }
-}
-
 /**
  * The repository's files at `ref` (a commit SHA, or a branch for a first deploy), fetched with an installation token
  * scoped to that one repository: GitHub's zip archive of exactly that commit, extracted within the release budget. A
- * repository with a build script is built as a cloned one was (`buildProjectIfNeeded`: development only).
+ * repository with a build script is built where `app`'s deploys are built: in isolated CodeBuild in production (the
+ * source is returned as it is, and `publish` builds it), in this process in development (`buildProjectIfNeeded`), and
+ * refused where neither is available.
  */
-export async function githubSourceFiles(github: GithubApp, repo: InstallationRepo, ref: string): Promise<DeployFiles> {
+export async function githubSourceFiles(
+  github: GithubApp,
+  repo: InstallationRepo,
+  ref: string,
+  deploys: Pick<DeployPipeline, "buildsStatically">,
+  app: Pick<AppRecord, "env_id">,
+): Promise<DeployFiles> {
   const files = extractZip(await github.zipball(repo, ref, LIMITS.githubArchiveBytes));
   if (!hasBuildScript(files)) return files;
+  // Server apps (an entrypoint) are built from their Dockerfile on deploy, not by their build script.
+  const codeBuild = deploys.buildsStatically(app) && !isDynamicRelease(files);
+  if (codeBuild) return files;
   const tmpDir = mkdtempSync(join(tmpdir(), "easier-gh-src-"));
   try {
     for (const [path, bytes] of Object.entries(files)) {
@@ -280,7 +280,7 @@ export async function deployBranchCommit(
   if ((await github.branchHead(repo, link.branch)) !== sha) return skip(moved);
   let seq = await ctx.store.github.claimBranchDeploy(app.id, link.linkId);
   if (seq === null) return skip(unlinked);
-  const files = await githubSourceFiles(github, repo, sha);
+  const files = await githubSourceFiles(github, repo, sha, ctx.deploys, app);
   if (Object.keys(files).length === 0) return recordEmptyArchive(ctx, admitted.app, label, sha);
   for (let reclaims = 0; ; reclaims++) {
     // The download and build took a while: whoever linked it may have lost their authority meanwhile.
@@ -500,13 +500,14 @@ export function registerGithubWebhookRoutes(router: AppRouter, ctx: AppContext):
             const admitted = await admitLinkedDeploy(ctx, github, parent, link, repo, label);
             if (!admitted) return;
             // Fetched first: the preview is only created (or restored) once its deploy is admitted.
-            const files = await githubSourceFiles(github, repo, prSha);
+            const files = await githubSourceFiles(github, repo, prSha, ctx.deploys, parent);
             if (Object.keys(files).length === 0) return recordEmptyArchive(ctx, parent, label, prSha);
             const release = {
               bytes: Object.values(files).reduce((sum, content) => sum + content.byteLength, 0),
-              needsBuild: isDynamicRelease(files),
+              needsBuild: isDynamicRelease(files) || ctx.deploys.needsBuild(parent, files),
             };
             let preview: AppRecord | null = null;
+            let building = false;
             const result = await deployPrPreview(
               ctx,
               admitted.app,
@@ -525,7 +526,7 @@ export function registerGithubWebhookRoutes(router: AppRouter, ctx: AppContext):
                 try {
                   // Fenced: the release goes live only while this update is the PR's latest, the PR is open and the
                   // parent is still linked as `link` (store/deploy-fence.ts), whenever its activation happens.
-                  await deploys.publish(app, owner, "git", files, {
+                  const published = await deploys.publish(app, owner, "git", files, {
                     fence: {
                       kind: "github_preview",
                       parentAppId: parent.id,
@@ -536,6 +537,7 @@ export function registerGithubWebhookRoutes(router: AppRouter, ctx: AppContext):
                     },
                   });
                   preview = app;
+                  building = Boolean(published.build);
                 } catch (err) {
                   if (!isDeploySuperseded(err)) throw err;
                   await skip(STALE_FENCE_MESSAGE);
@@ -550,8 +552,10 @@ export function registerGithubWebhookRoutes(router: AppRouter, ctx: AppContext):
               const url = ctx.appUrl((preview as AppRecord).hostname);
               const body =
                 `**Preview of \`${parent.slug}\`:** ${url}\n\n` +
-                `Deployed from ${prSha.slice(0, 7)}. Only people who can open \`${parent.slug}\` can open it; it's ` +
-                "deleted when this pull request closes.";
+                (building
+                  ? `Building ${prSha.slice(0, 7)}; the preview shows it once the build finishes. `
+                  : `Deployed from ${prSha.slice(0, 7)}. `) +
+                `Only people who can open \`${parent.slug}\` can open it; it's deleted when this pull request closes.`;
               await commentOnPr(ctx, github, repo, parent, keyFor(parent), body, true);
             }
           },

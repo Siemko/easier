@@ -157,6 +157,9 @@ export function registerGithubRoutes(router: AppRouter, ctx: AppContext): void {
       enabled: true,
       install_url: ctx.github.installUrl(),
       connect_url: `${ctx.publicCpOrigin()}/github/connect`,
+      // Whether a repository with a `build` script is built here (in CodeBuild) rather than refused: what the New app
+      // dialog says about it.
+      static_builds: ctx.deploys.buildsStatically({ env_id: store.defaultEnvId }),
       connection: connection
         ? { login: connection.login, connected_at: new Date(connection.refreshedAt).toISOString() }
         : null,

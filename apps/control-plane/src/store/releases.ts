@@ -12,6 +12,7 @@ import { deploySuperseded, fenceHolds, lockFenceHead, serializeFence, type Deplo
 import type { AppConfig } from "./app-config.ts";
 import type { Apps } from "./apps.ts";
 import type { AuditLog } from "./audit.ts";
+import { createStaticBuild } from "./builds.ts";
 import type { Quotas } from "./quotas.ts";
 import { makeId, type AppRecord, type ReleaseRecord, type UserRecord } from "./records.ts";
 
@@ -135,6 +136,12 @@ export class Releases {
        * plan with the other quotas (`scheduled_crons`, `cron_min_interval_minutes`).
        */
       readonly crons?: { readonly count: number; readonly shortestMinutes: number | null };
+      /**
+       * `files` are the source of a static site that is built in CodeBuild (its output is published later, see
+       * `replaceFiles`): the release's build is created with it, reserving the owner's build minutes like a server
+       * release does. `outputKey` is where the build writes its output archive.
+       */
+      readonly staticBuild?: { readonly outputKey: string };
     },
   ): Promise<ReleaseRecord> {
     const runtimeTier: AppRecord["runtime_tier"] = isDynamicRelease(files)
@@ -182,7 +189,7 @@ export class Releases {
           app.owner_user_id,
           {
             bytes,
-            needsBuild: runtimeTier !== "static",
+            needsBuild: runtimeTier !== "static" || Boolean(options.staticBuild),
             ...(options.crons ? { crons: { appId: app.id, ...options.crons } } : {}),
           },
           { self: actor.id === app.owner_user_id },
@@ -221,12 +228,72 @@ export class Releases {
           base.id,
         );
         if (options.contentFlag) await this.stageContentFlag(tx, app.id, base.id, options.contentFlag);
+        if (options.staticBuild) await createStaticBuild(tx, app.id, base.id, options.staticBuild.outputKey);
       });
     } catch (err) {
       rmSync(releaseDir, { recursive: true, force: true });
       throw err;
     }
     return (await this.get(app.id, releaseId))!;
+  }
+
+  /**
+   * A built static site's output takes the place of the source the release was created with: its size, file count and
+   * hash, and the files on disk. The owner's storage is checked again with the new size (402 `storage_bytes`; nothing
+   * changes then). Only for a release not published or pruned yet.
+   */
+  async replaceFiles(app: AppRecord, release: ReleaseRecord, files: DeployFiles, actor: UserRecord): Promise<ReleaseRecord> {
+    const hash = createHash("sha256");
+    const entries = Object.entries(files).sort(([a], [b]) => a.localeCompare(b));
+    for (const [relPath, bytes] of entries) {
+      hash.update(relPath);
+      hash.update("\0");
+      hash.update(bytes);
+    }
+    const bytes = entries.reduce((sum, [, content]) => sum + content.byteLength, 0);
+    await this.db.transaction(async (tx) => {
+      await this.quotas?.lock(tx, app.owner_user_id);
+      const { changes } = await tx.run(
+        `UPDATE releases SET bytes = ?, file_count = ?, source_hash = ?
+         WHERE id = ? AND pruned_at = 0 AND activated_at IS NULL`,
+        bytes,
+        entries.length,
+        hash.digest("hex"),
+        release.id,
+      );
+      if (changes !== 1) throw releasePruned(release);
+      await this.quotas?.assertStorageWithin(tx, app.owner_user_id, bytes, { self: actor.id === app.owner_user_id });
+    });
+    const releaseDir = this.dir(app.id, release);
+    rmSync(releaseDir, { recursive: true, force: true });
+    for (const [relPath, content] of entries) {
+      const dest = join(releaseDir, relPath);
+      mkdirSync(dirname(dest), { recursive: true });
+      writeFileSync(dest, content);
+    }
+    return (await this.get(app.id, release.id))!;
+  }
+
+  /**
+   * The release's files are about to go to the bucket (it didn't start as an upload): until `markUploadSettled`, its
+   * cleanup waits, as for any release recorded as uploading from its creation.
+   */
+  async markUploading(releaseId: string): Promise<void> {
+    await this.db.run("UPDATE releases SET upload = 'uploading' WHERE id = ? AND upload = ''", releaseId);
+  }
+
+  /**
+   * The scan's findings on a release already created (a built site's output): kept on it and applied to the app under
+   * the owner's lock, as when the release is created with them. Throws `content_flagged` for an app that is public-like.
+   */
+  async setContentFlag(
+    release: ReleaseRecord,
+    flag: { readonly summary: string; readonly fingerprint: string },
+  ): Promise<void> {
+    await this.db.transaction(async (tx) => {
+      await tx.run("UPDATE apps SET release_seq = release_seq WHERE id = ?", release.app_id);
+      await this.stageContentFlag(tx, release.app_id, release.id, flag);
+    });
   }
 
   /**

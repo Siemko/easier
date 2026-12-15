@@ -12,6 +12,7 @@ import {
 import { LambdaRuntime, type RuntimeAws } from "../lambda-runtime.ts";
 import { createControlPlaneHandler } from "../server.ts";
 import { IapSseHub } from "../sse.ts";
+import { createZip } from "../zip.ts";
 import { ControlPlaneStore } from "../store/index.ts";
 
 /** How a task of a given revision behaves once ECS launched it. */
@@ -660,8 +661,22 @@ export class FakeBuilder implements RuntimeAws {
   readonly builds = new Map<string, ContainerBuildStatus>();
   readonly started: Array<{ readonly releaseId: string; readonly shimImage?: string }> = [];
   readonly stopped: string[] = [];
-
-  async uploadBuildSource(): Promise<void> {}
+  /** Build sources uploaded to the bucket, by key. */
+  readonly uploads = new Map<string, Uint8Array>();
+  /** Static builds started (their own CodeBuild project): what they were asked to read and write. */
+  readonly staticStarted: Array<{
+    readonly appId: string;
+    readonly releaseId: string;
+    readonly sourceS3Key: string;
+    readonly outputS3Key: string;
+  }> = [];
+  /** What the static builds wrote, by output key (a zip archive). */
+  readonly outputs = new Map<string, Uint8Array>();
+  /** A static build's log lines by build id. */
+  readonly logs = new Map<string, readonly string[]>();
+  async uploadBuildSource(key: string, body: Uint8Array): Promise<void> {
+    this.uploads.set(key, body);
+  }
 
   async startBuild(input: {
     readonly releaseId: string;
@@ -673,6 +688,47 @@ export class FakeBuilder implements RuntimeAws {
     return { buildId: id };
   }
 
+  /** `delete` it to model an environment without a static build project (as before one is configured). */
+  startStaticBuild? = async (input: {
+    readonly appId: string;
+    readonly releaseId: string;
+    readonly sourceS3Key: string;
+    readonly outputS3Key: string;
+  }): Promise<{ readonly buildId: string }> => {
+    const id = `easier-test-env-static-builder:${input.releaseId}`;
+    this.builds.set(id, { id, status: "IN_PROGRESS" });
+    this.staticStarted.push(input);
+    return { buildId: id };
+  };
+
+  readBuildOutput? = async (key: string, maxBytes: number): Promise<Uint8Array | null> => {
+    const out = this.outputs.get(key);
+    if (out && out.byteLength > maxBytes) throw new Error("BuildOutputTooLarge");
+    return out ?? null;
+  };
+
+  /**
+   * A static build ends: `SUCCEEDED` after it wrote `files` (as the archive its buildspec makes; none: it wrote
+   * nothing), or `FAILED` with its log lines.
+   */
+  finishStatic(
+    releaseId: string,
+    status: ContainerBuildStatus["status"],
+    options: { readonly files?: Readonly<Record<string, Uint8Array>>; readonly log?: readonly string[] } = {},
+  ): void {
+    const id = `easier-test-env-static-builder:${releaseId}`;
+    const started = this.staticStarted.find((s) => s.releaseId === releaseId)!;
+    if (options.files) this.outputs.set(started.outputS3Key, createZip(options.files));
+    if (options.log) this.logs.set(id, options.log);
+    this.builds.set(id, {
+      id,
+      status,
+      ...(status === "FAILED"
+        ? { reason: "BUILD phase failed", logGroupName: "/easier/test-env/builds", logStreamName: id }
+        : {}),
+    });
+  }
+
   async stopBuild(buildId: string): Promise<void> {
     this.stopped.push(buildId);
   }
@@ -681,8 +737,8 @@ export class FakeBuilder implements RuntimeAws {
     return buildIds.flatMap((id) => this.builds.get(id) ?? []);
   }
 
-  async getBuildLogTail(): Promise<readonly string[]> {
-    return [];
+  async getBuildLogTail(build: ContainerBuildStatus): Promise<readonly string[]> {
+    return this.logs.get(build.id) ?? [];
   }
 
   async ensureExecutionRole(): Promise<{ readonly roleArn: string }> {

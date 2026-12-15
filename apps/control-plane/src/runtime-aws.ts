@@ -37,6 +37,29 @@ export function createRuntimeAws(config: LambdaRuntimeConfig): RuntimeAws {
     uploadBuildSource: (key, body) =>
       run(reconciler.uploadBuildSource({ env, bucketName: config.dataBucket, key, body })),
     startBuild: (input) => run(reconciler.triggerContainerBuild({ env, projectName: config.buildProject, ...input })),
+    // Static sites with a build script build in their own project (see LambdaRuntime.startStaticBuild).
+    ...(config.staticBuildProject
+      ? {
+          startStaticBuild: (input: {
+            readonly appId: string;
+            readonly releaseId: string;
+            readonly sourceS3Key: string;
+            readonly outputS3Key: string;
+          }) =>
+            run(
+              reconciler.triggerContainerBuild({
+                env,
+                projectName: config.staticBuildProject,
+                appId: input.appId,
+                releaseId: input.releaseId,
+                sourceS3Key: input.sourceS3Key,
+                outputS3Key: input.outputS3Key,
+              }),
+            ),
+          readBuildOutput: (key: string, maxBytes: number) =>
+            run(reconciler.readBuildOutput({ env, bucketName: config.dataBucket, key, maxBytes })),
+        }
+      : {}),
     stopBuild: (buildId) => run(reconciler.stopContainerBuild({ env, buildId })),
     getBuilds: (buildIds) => run(reconciler.getContainerBuilds({ env, buildIds })),
     getBuildLogTail: async (build) =>

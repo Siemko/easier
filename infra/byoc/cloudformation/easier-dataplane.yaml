@@ -76,7 +76,19 @@ Parameters:
       pushed to the runtime-shim repository (output RuntimeShimRepositoryUri) as `runtime-shim-<version>` before builds
       run.
 
+  StaticBuilds:
+    Type: String
+    Default: disabled
+    AllowedValues: ["enabled", "disabled"]
+    Description: >-
+      "enabled" creates the static builder: a CodeBuild project of its own (output CodeBuildStaticProjectName) that
+      builds static sites with a build script (`bun install`, then the build script, then collects dist/) with a role
+      that can only read and write `_staging/static-builds/` in the data bucket, and lets the control plane's role start
+      it. Adds IAM, so an admin deploys it (docs/operations/lambda.md). "disabled" leaves everything as it was (sites with a
+      build script are refused in production).
+
 Conditions:
+  EnableStaticBuilds: !Equals [!Ref StaticBuilds, "enabled"]
   DeployIapService: !Not [!Equals [!Ref IapImageUri, ""]]
   UseLegacyDataPlaneToken: !Not [!Equals [!Ref DataPlaneToken, ""]]
   ManagedAppDomain: !And
@@ -715,6 +727,156 @@ Resources:
               commands:
                 - docker push "${ECR_URI}:${APP_ID}-${RELEASE_ID}"
 
+  # Static sites with a build script (StaticBuilds=enabled): built here, never in the control plane. A project and role
+  # of their own, apart from the app image builder: no Docker, no ECR, and S3 access only to the staging prefix below.
+  StaticBuildServiceRole:
+    Type: AWS::IAM::Role
+    Condition: EnableStaticBuilds
+    Properties:
+      RoleName: !Sub "EasierStaticBuildRole-${EnvId}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codebuild.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: EasierStaticBuildScoped
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # The source archive a build reads and the output archive it writes: objects named by random folders, under
+              # a prefix nothing else uses. No ListBucket: a build can't find another build's objects.
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                Resource: !Sub "${DataBucket.Arn}/_staging/static-builds/*"
+              - Effect: Allow
+                Action:
+                  - kms:Decrypt
+                  - kms:GenerateDataKey
+                Resource: !GetAtt EnvKmsKey.Arn
+                Condition:
+                  StringEquals:
+                    "kms:ViaService": !Sub "s3.${AWS::Region}.amazonaws.com"
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt BuildsLogGroup.Arn
+      Tags:
+        - Key: easier:managed
+          Value: "true"
+        - Key: easier:env-id
+          Value: !Ref EnvId
+
+  StaticBuilderProject:
+    Type: AWS::CodeBuild::Project
+    Condition: EnableStaticBuilds
+    Properties:
+      Name: !Sub "easier-${EnvId}-static-builder"
+      Description: !Sub "Ephemeral ARM64 builder of static sites for Easier (${EnvId}): no secrets, no Docker"
+      ServiceRole: !GetAtt StaticBuildServiceRole.Arn
+      TimeoutInMinutes: 20
+      Artifacts:
+        Type: NO_ARTIFACTS
+      LogsConfig:
+        CloudWatchLogs:
+          Status: ENABLED
+          GroupName: !Ref BuildsLogGroup
+      Environment:
+        Type: ARM_CONTAINER
+        ComputeType: BUILD_GENERAL1_SMALL
+        Image: aws/codebuild/amazonlinux-aarch64-standard:3.0
+        PrivilegedMode: false
+        # Nothing secret: the bucket's name and CI. StartBuild adds APP_ID, RELEASE_ID, SOURCE_S3_KEY and OUTPUT_S3_KEY.
+        EnvironmentVariables:
+          - Name: DATA_BUCKET
+            Value: !Ref DataBucket
+          - Name: CI
+            Value: "true"
+      Source:
+        Type: NO_SOURCE
+        BuildSpec: |
+          version: 0.2
+          phases:
+            install:
+              runtime-versions:
+                nodejs: 22
+              commands:
+                - npm install -g bun@1.4.5
+            pre_build:
+              commands:
+                - mkdir -p /tmp/app && aws s3 cp "s3://${DATA_BUCKET}/${SOURCE_S3_KEY}" /tmp/source.zip --only-show-errors
+                - unzip -q /tmp/source.zip -d /tmp/app
+            build:
+              # A failed build must not upload anything (post_build is skipped).
+              on-failure: ABORT
+              commands:
+                - |
+                  # The site's own install and build scripts run here. In a subshell, without this project's AWS
+                  # credentials in its environment (defence in depth: the role can only touch the staging prefix anyway).
+                  (
+                    set -e
+                    cd /tmp/app
+                    unset AWS_CONTAINER_CREDENTIALS_RELATIVE_URI AWS_CONTAINER_CREDENTIALS_FULL_URI AWS_CONTAINER_AUTHORIZATION_TOKEN AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+                    # The package manager follows the lockfile (bun when there is none).
+                    if [ -f bun.lock ] || [ -f bun.lockb ]; then PM=bun
+                    elif [ -f pnpm-lock.yaml ]; then PM=pnpm
+                    elif [ -f yarn.lock ]; then PM=yarn
+                    elif [ -f package-lock.json ] || [ -f npm-shrinkwrap.json ]; then PM=npm
+                    else PM=bun
+                    fi
+                    echo "Easier: installing dependencies with $PM"
+                    case "$PM" in
+                      bun) bun install ;;
+                      pnpm) corepack enable && pnpm install --frozen-lockfile ;;
+                      yarn) corepack enable && yarn install ;;
+                      npm) npm ci ;;
+                    esac
+                    # NODE_ENV=production only for the build itself: the install keeps the dev dependencies the build needs.
+                    echo "Easier: running the build script with $PM"
+                    case "$PM" in
+                      bun) NODE_ENV=production bun run build ;;
+                      pnpm) NODE_ENV=production pnpm run build ;;
+                      yarn) NODE_ENV=production yarn run build ;;
+                      npm) NODE_ENV=production npm run build ;;
+                    esac
+                    # The first folder with an index.html is the site.
+                    OUT=""
+                    for d in dist build out .output/public public; do
+                      if [ -f "$d/index.html" ]; then OUT="$d"; break; fi
+                    done
+                    if [ -z "$OUT" ]; then
+                      echo "Easier: the build finished, but none of dist, build, out, .output/public or public holds an index.html" >&2
+                      exit 1
+                    fi
+                    echo "Easier: publishing $OUT/"
+                    echo "$OUT" > /tmp/outdir
+                  )
+                - |
+                  python3 - "/tmp/app/$(cat /tmp/outdir)" /tmp/output.zip <<'PY'
+                  import os, sys, zipfile
+                  src, dest = sys.argv[1], sys.argv[2]
+                  with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as archive:
+                      for root, _, names in os.walk(src):
+                          for name in names:
+                              path = os.path.join(root, name)
+                              # Links could point anywhere in this container: only the site's own files go in.
+                              if not os.path.islink(path):
+                                  archive.write(path, os.path.relpath(path, src))
+                  PY
+            post_build:
+              commands:
+                - aws s3 cp /tmp/output.zip "s3://${DATA_BUCKET}/${OUTPUT_S3_KEY}" --only-show-errors
+      Tags:
+        - Key: easier:managed
+          Value: "true"
+        - Key: easier:env-id
+          Value: !Ref EnvId
+
   # IAP (when IapImageUri is set)
   AlbSecurityGroup:
     Type: AWS::EC2::SecurityGroup
@@ -1199,6 +1361,16 @@ Resources:
                   - codebuild:StopBuild
                   - codebuild:BatchGetBuilds
                 Resource: !GetAtt AppBuilderProject.Arn
+              - !If
+                - EnableStaticBuilds
+                - Sid: ManageEnvStaticBuilds
+                  Effect: Allow
+                  Action:
+                    - codebuild:StartBuild
+                    - codebuild:StopBuild
+                    - codebuild:BatchGetBuilds
+                  Resource: !GetAtt StaticBuilderProject.Arn
+                - !Ref AWS::NoValue
               - Sid: CreateAppRolesOnlyWithBoundary
                 Effect: Allow
                 Action:
@@ -1465,6 +1637,9 @@ Outputs:
     Value: !Ref AppServiceNamespace
   CodeBuildProjectName:
     Value: !Ref AppBuilderProject
+  CodeBuildStaticProjectName:
+    Condition: EnableStaticBuilds
+    Value: !Ref StaticBuilderProject
   VpcId:
     Value: !Ref EnvVpc
   IapAlbDnsName:
