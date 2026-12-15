@@ -1,3 +1,4 @@
+import { isEmailAddress } from "@easier/schema/email";
 import { ApiError, apiRequest } from "./api.ts";
 
 /**
@@ -27,21 +28,23 @@ export interface DesignPartnerForm {
   readonly company: string;
   readonly teamSize: string;
   readonly message: string;
-  /** The hidden honeypot: people leave it empty. */
-  readonly website: string;
+  /** The hidden honeypot (`hp_contact_url`, a name autofill doesn't know): people leave it empty. */
+  readonly hpContactUrl: string;
 }
 
 export type FormField = "name" | "email" | "company" | "teamSize" | "message";
 
-export const EMPTY_FORM: DesignPartnerForm = { name: "", email: "", company: "", teamSize: "", message: "", website: "" };
+export const EMPTY_FORM: DesignPartnerForm = { name: "", email: "", company: "", teamSize: "", message: "", hpContactUrl: "" };
 
-const EMAIL_RE = /^[^\s@]+@[^\s@.]+(?:\.[^\s@.]+)+$/;
+/** How long a send may take before the form gives up and offers a retry. */
+export const SUBMIT_TIMEOUT_MS = 20_000;
 
 /** The first problem with the form, for people, or null when it can be sent. */
 export function validateDesignPartner(form: DesignPartnerForm): { readonly field: FormField; readonly message: string } | null {
   if (!form.name.trim()) return { field: "name", message: "Enter your name." };
   const email = form.email.trim();
-  if (!email || email.length > FIELD_LIMITS.email || !EMAIL_RE.test(email)) {
+  // The API's own check (packages/schema/src/email.ts): no display names, quotes, commas or spaces.
+  if (!email || email.length > FIELD_LIMITS.email || !isEmailAddress(email)) {
     return { field: "email", message: "Enter a valid work email address, like you@company.com." };
   }
   if (!form.company.trim()) return { field: "company", message: "Enter your company's name." };
@@ -64,21 +67,23 @@ const API_FIELDS: Readonly<Record<string, FormField>> = {
   message: "message",
 };
 
-/** Sends the form; never throws. */
+/** Sends the form, giving up after `timeoutMs`; never throws. */
 export async function submitDesignPartner(
   form: DesignPartnerForm,
   request: typeof apiRequest = apiRequest,
+  timeoutMs: number = SUBMIT_TIMEOUT_MS,
 ): Promise<SubmitResult> {
   try {
     await request(DESIGN_PARTNER_PATH, {
       method: "POST",
+      signal: AbortSignal.timeout(timeoutMs),
       body: JSON.stringify({
         name: form.name.trim(),
         email: form.email.trim(),
         company: form.company.trim(),
         team_size: form.teamSize,
         message: form.message.trim(),
-        website: form.website,
+        hp_contact_url: form.hpContactUrl,
       }),
     });
     return { kind: "sent" };
@@ -87,15 +92,27 @@ export async function submitDesignPartner(
   }
 }
 
+const isTimeout = (err: unknown): boolean =>
+  typeof err === "object" && err !== null && ["TimeoutError", "AbortError"].includes((err as { name?: unknown }).name as string);
+
 export function describeSubmitError(err: unknown): SubmitResult {
+  if (isTimeout(err)) {
+    return { kind: "error", message: "Sending is taking too long. Check your connection and try again." };
+  }
   if (!(err instanceof ApiError)) {
     return { kind: "error", message: "We couldn't reach Easier. Check your connection and try again." };
   }
-  if (err.status === 503) return { kind: "unavailable" };
+  // Only the API's own "no recipient configured" means the form is off; any other 503 (a deploy, a busy load
+  // balancer) is worth retrying.
+  if (err.status === 503 && err.code === "contact_unavailable") return { kind: "unavailable" };
   if (err.status === 429) {
-    const seconds = Number((err.body as { retry_after_s?: unknown } | null)?.retry_after_s);
+    const body = err.body as { retry_after_s?: unknown; scope?: unknown } | null;
+    const seconds = Number(body?.retry_after_s);
     const minutes = Number.isFinite(seconds) && seconds > 0 ? Math.ceil(seconds / 60) : 0;
     const when = minutes > 1 ? `in ${minutes} minutes` : minutes === 1 ? "in a minute" : "later";
+    if (body?.scope === "global") {
+      return { kind: "error", message: `We're getting a lot of requests right now — try again ${when}.` };
+    }
     return { kind: "error", message: `You've sent this form a few times already. Try again ${when}.` };
   }
   if (err.status === 400 && err.code === "invalid_field") {

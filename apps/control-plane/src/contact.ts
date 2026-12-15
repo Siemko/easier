@@ -1,3 +1,4 @@
+import { isEmailAddress as isAcceptedAddress } from "@easier/schema/email";
 import { escapeHtml, type Email } from "./mailer.ts";
 
 /**
@@ -17,8 +18,11 @@ export const DESIGN_PARTNER_FIELD_LIMITS = {
 export const TEAM_SIZES = ["1-10", "11-50", "51-200", "201-1000", "1000+"] as const;
 export type TeamSize = (typeof TEAM_SIZES)[number];
 
-/** The form's hidden field: people never see or fill it, form-filling bots do. */
-export const HONEYPOT_FIELD = "website";
+/**
+ * The form's hidden field: people never see or fill it, form-filling bots do. A name no browser autofill or password
+ * manager recognises (unlike "website" or "url"), so a person's browser never fills it in for them.
+ */
+export const HONEYPOT_FIELD = "hp_contact_url";
 
 export interface DesignPartnerRequest {
   readonly name: string;
@@ -38,14 +42,17 @@ export type ParsedDesignPartner =
 const ONE_LINE_JUNK = /[\u0000-\u001f\u007f‪-‮⁦-⁩]+/g;
 /** The same in a multi-line value, except newlines and tabs. */
 const MULTI_LINE_JUNK = /[\u0000-\u0008\u000b-\u001f\u007f‪-‮⁦-⁩]+/g;
-/** Deliberately loose (one @, a dot in the domain, no spaces): the reply is the real check. */
-const EMAIL_RE = /^[^\s@]+@[^\s@.]+(?:\.[^\s@.]+)+$/;
 
 const oneLine = (raw: unknown): string => (typeof raw === "string" ? raw.replace(ONE_LINE_JUNK, " ").trim() : "");
 const multiLine = (raw: unknown): string =>
   typeof raw === "string" ? raw.replace(/\r\n?/g, "\n").replace(MULTI_LINE_JUNK, "").trim() : "";
 
-export const isEmailAddress = (s: string): boolean => s.length <= DESIGN_PARTNER_FIELD_LIMITS.email && EMAIL_RE.test(s);
+/**
+ * A dot-atom local part and an LDH domain (packages/schema/src/email.ts, shared with the web form): no quotes, angle
+ * brackets, commas, semicolons or whitespace, so the visitor's address can't add a display name or a second address
+ * to the Reply-To header.
+ */
+export const isEmailAddress = (s: string): boolean => s.length <= DESIGN_PARTNER_FIELD_LIMITS.email && isAcceptedAddress(s);
 
 /** Whether the hidden field came back filled in (a bot): the caller pretends it worked and sends nothing. */
 export function isHoneypotFilled(body: Readonly<Record<string, unknown>>): boolean {
@@ -154,7 +161,9 @@ export class SlidingWindowLimiter {
   ) {}
 
   /** Counts an attempt from `address` unless it's over a limit; otherwise says when to try again (seconds). */
-  take(address: string): { readonly ok: true } | { readonly ok: false; readonly retryAfterS: number } {
+  take(
+    address: string,
+  ): { readonly ok: true } | { readonly ok: false; readonly scope: "address" | "global"; readonly retryAfterS: number } {
     const now = this.now();
     const since = now - this.limits.windowMs;
     const mine = (this.byAddress.get(address) ?? []).filter((t) => t > since);
@@ -163,9 +172,9 @@ export class SlidingWindowLimiter {
       Math.max(1, Math.ceil((hits[0]! + this.limits.windowMs - now) / 1000));
     if (mine.length >= this.limits.perAddress) {
       this.byAddress.set(address, mine);
-      return { ok: false, retryAfterS: retryAfter(mine) };
+      return { ok: false, scope: "address", retryAfterS: retryAfter(mine) };
     }
-    if (this.all.length >= this.limits.global) return { ok: false, retryAfterS: retryAfter(this.all) };
+    if (this.all.length >= this.limits.global) return { ok: false, scope: "global", retryAfterS: retryAfter(this.all) };
     mine.push(now);
     this.all.push(now);
     this.byAddress.delete(address); // re-inserted last: Map order is then least recently used first

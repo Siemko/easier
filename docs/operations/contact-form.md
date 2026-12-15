@@ -36,10 +36,13 @@ it doesn't, check the control plane's log for:
 
 | Log line | Meaning |
 | --- | --- |
-| `[contact] sending a design-partner request failed: <error>` | SES refused the email or didn't answer, e.g. an unverified recipient in the sandbox, or throttling. The visitor saw "We couldn't send your message. Try again in a minute." The line never includes what the visitor wrote. |
-| `[contact] no email provider configured; … was not sent` | Local development without SES or Resend. Production never gets here: without a provider the send fails instead. |
+| `[contact] sending a design-partner request failed: <error>` | SES refused the email or didn't answer, e.g. an unverified recipient in the sandbox, or throttling. `<error>` is only the error's name, the provider's code and the HTTP status (e.g. `EmailRejectedError provider=ses code=MessageRejected status=400`), never its message, which can echo addresses and the subject. The visitor saw "We couldn't send your message. Try again in a minute." |
+| `[contact] no email provider configured; a design-partner request was not sent` | Local development without SES or Resend. Production never gets here: without a provider the send fails instead. |
+| `[contact] design-partner global rate limit reached; refused` | The overall limit (below) refused a submission. One line per refusal, so the count shows how many were turned away. |
+| `[contact] design-partner honeypot hit; dropped` | A bot filled in the hidden field. One line per hit. |
 
-The answers for a 503 (form off) or a 429 (rate limit) aren't logged.
+No line includes what the visitor wrote, their address or their company. The answers for a 503 (form off) and for
+the per-address 429 aren't logged.
 
 ## The endpoint
 
@@ -50,11 +53,11 @@ pages get `403 forbidden_origin`, while callers that send no `Origin` (scripts) 
 | Field | Rule |
 | --- | --- |
 | `name` | required, up to 100 characters |
-| `email` | required, a valid address, up to 254 characters; becomes the email's `Reply-To` |
+| `email` | required, up to 254 characters; becomes the email's `Reply-To`. A dot-atom local part and a domain of letters, digits and hyphens (`packages/schema/src/email.ts`, shared with the web form): no quotes, angle brackets, commas, semicolons or spaces, so it can't add a display name or a second address to the header. |
 | `company` | required, up to 120 characters; it goes in the subject |
 | `team_size` | one of `1-10`, `11-50`, `51-200`, `201-1000`, `1000+` |
 | `message` | required, up to 2,000 characters |
-| `website` | the honeypot: hidden in the form. When it's filled in, the answer is `200 {"ok":true}` and nothing is sent or counted. |
+| `hp_contact_url` | the honeypot: hidden in the form, under a name browsers' autofill doesn't recognise. When it's filled in, the answer is `200 {"ok":true}` and nothing is sent or counted. |
 
 Control characters are stripped (newlines only in `message`). Every field is HTML-escaped in the email. A wrong field
 gets `400 invalid_field` with `field` and a message for people. A failed send gets `502 send_failed`, and the visitor can
@@ -64,7 +67,9 @@ retry. Each submission is sent once, with no SDK retries, so a timeout can't del
 
 Valid submissions are limited to **5 per address per hour** (IPv4 address or IPv6 /64, from the ALB's
 `X-Forwarded-For` entry, as for abuse reports) and **30 per hour overall**. Over a limit, the endpoint answers
-`429 rate_limited` with `Retry-After`. Invalid submissions and honeypot hits don't count.
+`429 rate_limited` with `Retry-After`, `retry_after_s` and `scope`: `address` (this visitor sent too many) or
+`global` (the overall ceiling; the dialog says "We're getting a lot of requests right now — try again in N minutes").
+Invalid submissions and honeypot hits don't count. Bodies over the JSON limit (1 MiB) get `413` before they're parsed.
 
 The counts live **in memory, per control-plane task**. With N tasks the overall ceiling is N × 30, and a restart
 resets them. That's enough for a form whose worst case is mail to the team. If it's ever abused at scale, move the

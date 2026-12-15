@@ -23,7 +23,7 @@ export const FAQ: readonly FaqEntry[] = [
   {
     question: "Can I run Easier in my own AWS account?",
     answer:
-      "Yes. Start on the hosted cloud, or deploy the open-source CloudFormation stack into your own AWS account. We're working with a few companies as design partners on SSO, custom domains and connectors.",
+      "Yes. Start on the hosted cloud, or deploy the open-source CloudFormation stack into your own AWS account. We're looking for a few companies as design partners on SSO, custom domains and connectors.",
   },
   {
     question: "Do the people I share apps with have to pay?",

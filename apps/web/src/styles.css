@@ -61,7 +61,10 @@ code {
 
 /* ───────────────────────── Landing page ───────────────────────── */
 
-.lp {
+/* The landing page's tokens and type. Also on the design-partner dialog's positioner: Kobalte portals the dialog to
+   the end of <body>, outside .lp, and it needs them too (but not the page's background or height). */
+.lp,
+.lp-dialog-positioner {
   --lp-bg: #050505;
   --lp-surface: #0b0b0d;
   --lp-surface-2: #111114;
@@ -80,24 +83,31 @@ code {
   --lp-pink-line: rgba(255, 79, 155, 0.38);
   --lp-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 
-  min-height: 100vh;
-  background: var(--lp-bg);
   color: var(--lp-text);
   font-family: "Inter", -apple-system, BlinkMacSystemFont, sans-serif;
+}
+
+.lp {
+  min-height: 100vh;
+  background: var(--lp-bg);
   overflow-x: clip;
 }
 
-.lp ::selection {
+.lp ::selection,
+.lp-dialog-positioner ::selection {
   background: rgba(255, 79, 155, 0.35);
   color: #fff;
 }
 
 .lp a,
-.lp button {
+.lp button,
+.lp-dialog-positioner a,
+.lp-dialog-positioner button {
   -webkit-tap-highlight-color: transparent;
 }
 
-.lp :focus-visible {
+.lp :focus-visible,
+.lp-dialog-positioner :focus-visible {
   outline: 2px solid var(--lp-pink);
   outline-offset: 2px;
 }
@@ -1089,6 +1099,14 @@ code {
   color: var(--lp-dim);
 }
 
+.lp-tiers-note {
+  margin: 1.25rem 0 0;
+  text-align: center;
+  font-size: 0.85rem;
+  line-height: 1.45;
+  color: var(--lp-dim);
+}
+
 .lp-tier-alt {
   margin: -0.2rem 0 0.6rem;
   font-size: 0.8rem;
@@ -1350,6 +1368,19 @@ code {
   width: 100%;
   margin-bottom: 0.9rem;
   font-family: inherit;
+  /* 16px or more, or iOS Safari zooms the page in when a field gets focus. */
+  font-size: 1rem;
+}
+
+.lp-req {
+  color: var(--lp-pink-soft);
+  font-weight: 600;
+}
+
+.lp-dp-required-note {
+  margin: -0.5rem 0 1rem;
+  color: var(--lp-muted);
+  font-size: 0.8rem;
 }
 
 .lp-select {

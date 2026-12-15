@@ -9,8 +9,26 @@ import {
 import { readJson } from "../http/body.ts";
 import type { AppContext, AppRouter } from "../http/context.ts";
 import { jsonResponse } from "../http/respond.ts";
-import { sendEmail } from "../mailer.ts";
+import { EmailRejectedError, sendEmail } from "../mailer.ts";
 import { reporterAddressKey } from "./abuse.ts";
+
+/**
+ * What a failed send's log line says: the provider error's name, code and HTTP status, never its message (providers
+ * echo addresses and the subject, i.e. what the visitor wrote, in theirs).
+ */
+export function describeSendError(err: unknown): string {
+  if (err instanceof EmailRejectedError) {
+    return [`${err.name} provider=${err.provider}`, err.code && `code=${err.code}`, err.status && `status=${err.status}`]
+      .filter(Boolean)
+      .join(" ");
+  }
+  if (!err || typeof err !== "object") return typeof err;
+  const e = err as { name?: unknown; code?: unknown; $metadata?: { httpStatusCode?: unknown } };
+  const parts = [typeof e.name === "string" ? e.name : "Error"];
+  if (typeof e.code === "string" || typeof e.code === "number") parts.push(`code=${e.code}`);
+  if (typeof e.$metadata?.httpStatusCode === "number") parts.push(`status=${e.$metadata.httpStatusCode}`);
+  return parts.join(" ");
+}
 
 /**
  * The landing page's contact forms (docs/operations/contact-form.md). Public: the web app calls it cross-origin like
@@ -35,18 +53,27 @@ export function registerContactRoutes(router: AppRouter, ctx: AppContext): void 
     }
     const body = await readJson<Record<string, unknown>>(req);
     if (!body) return jsonResponse({ error: "invalid_json", message: "Send the form as a JSON object." }, 400);
-    // Looks like success to the bot; nothing is sent or counted.
-    if (isHoneypotFilled(body)) return jsonResponse({ ok: true });
+    // Looks like success to the bot; nothing is sent or counted. A count line only: nothing the bot sent.
+    if (isHoneypotFilled(body)) {
+      console.log("[contact] design-partner honeypot hit; dropped");
+      return jsonResponse({ ok: true });
+    }
     const parsed = parseDesignPartner(body);
     if (!parsed.ok) {
       return jsonResponse({ error: "invalid_field", field: parsed.field, message: parsed.message }, 400);
     }
     const allowed = limiter.take(reporterAddressKey(req));
     if (!allowed.ok) {
+      // The overall ceiling means a flood (or real demand): worth a line to count. No address or field values.
+      if (allowed.scope === "global") console.warn("[contact] design-partner global rate limit reached; refused");
       return jsonResponse(
         {
           error: "rate_limited",
-          message: "Too many requests from here. Try again later.",
+          scope: allowed.scope,
+          message:
+            allowed.scope === "global"
+              ? "We're getting a lot of requests right now. Try again later."
+              : "Too many requests from here. Try again later.",
           retry_after_s: allowed.retryAfterS,
         },
         429,
@@ -57,12 +84,11 @@ export function registerContactRoutes(router: AppRouter, ctx: AppContext): void 
     const email = designPartnerEmail(parsed.value, recipients);
     try {
       const provider = await send(email);
-      // Local development without a mail provider: nothing to send to (production throws instead).
-      if (!provider) console.log(`[contact] no email provider configured; "${email.subject}" was not sent`);
+      // Local development without a mail provider: nothing to send to (production throws instead). No subject: it
+      // carries the visitor's company.
+      if (!provider) console.log("[contact] no email provider configured; a design-partner request was not sent");
     } catch (err) {
-      // Never the message: it's the visitor's. The error says why (throttled, rejected, timed out).
-      const why = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
-      console.error(`[contact] sending a design-partner request failed: ${why}`);
+      console.error(`[contact] sending a design-partner request failed: ${describeSendError(err)}`);
       return jsonResponse(
         { error: "send_failed", message: "We couldn't send your message. Try again in a minute." },
         502,

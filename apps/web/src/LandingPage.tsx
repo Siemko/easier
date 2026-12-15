@@ -373,8 +373,8 @@ export function LandingPage(props: {
             </p>
           </div>
 
-          {/* Limits match apps/control-plane/src/plans.ts. List only what ships today; upcoming features go in the
-              tier's note until they do. */}
+          {/* Limits match apps/control-plane/src/plans.ts. List only what ships today; upcoming features go in a
+              note (the Company tier's, or the plan-neutral one below the tiers) until they're live. */}
           <div class="lp-tiers">
             <div class="lp-tier">
               <div>
@@ -385,7 +385,7 @@ export function LandingPage(props: {
                 <p class="lp-p">Make tools and share them with your team.</p>
                 <ul class="lp-ul">
                   <li>10 apps, shared with unlimited people</li>
-                  <li>Share by email, company domain or public link (3 public apps)</li>
+                  <li>Share by email or company domain; public links after a quick review (3 public apps)</li>
                   <li>SQLite apps with daily backups that sleep when idle</li>
                   <li>Deploy from any agent (MCP), the CLI or the browser</li>
                   <li>Google and magic-link sign-in, secret and phishing scan on every deploy</li>
@@ -413,7 +413,6 @@ export function LandingPage(props: {
                   <li>3,000 build minutes a month and 20 GB of storage</li>
                   <li>Viewers still free, however many</li>
                 </ul>
-                <p class="lp-tier-note">Coming to Pro: scheduled cron jobs, GitHub deploys and PR previews.</p>
               </div>
               <button class="lp-btn-primary lp-btn-block" onClick={openAuth}>
                 Start with Free, upgrade anytime
@@ -429,7 +428,7 @@ export function LandingPage(props: {
                 <p class="lp-p">Easier inside your company's own AWS account.</p>
                 <ul class="lp-ul">
                   <li>One CloudFormation stack, no NAT gateway</li>
-                  <li>Apps, data and logs never leave your account</li>
+                  <li>Apps and their data stay in your AWS account; our hosted control plane runs deploys and sign-in</li>
                   <li>Any agent your teams already use</li>
                   <li>Open source, no lock-in</li>
                 </ul>
@@ -443,6 +442,8 @@ export function LandingPage(props: {
               </div>
             </div>
           </div>
+          {/* Built but off in production, and not decided per plan: so under no plan. */}
+          <p class="lp-tiers-note">Coming soon: scheduled cron jobs, deploys from GitHub with PR previews.</p>
         </section>
 
         <section id="faq" class="lp-container lp-block" aria-labelledby="lp-faq-title">

@@ -32,14 +32,17 @@ export function DesignPartnerDialog(props: { readonly submit?: (form: DesignPart
   };
 
   const onOpenChange = (next: boolean) => {
-    if (!next && phase() === "sending") return; // let the request finish; the button says it's sending
     setOpen(next);
-    // A sent form starts over next time; a half-filled one is kept.
-    if (!next && phase() === "sent") {
+    if (next) return;
+    // A sent form starts over next time; a half-filled one is kept. "Unavailable" is checked again on the next try.
+    // While sending, the request carries on (the phase stays "sending", so reopening can't send it twice) and its
+    // answer is kept for when the dialog opens again.
+    if (phase() === "sent") {
       setForm(EMPTY_FORM);
       setPhase("editing");
     }
-    if (!next) setError(null);
+    if (phase() === "unavailable") setPhase("editing");
+    if (phase() !== "sending") setError(null);
   };
 
   const showError = (message: string, field?: FormField) => {
@@ -60,15 +63,28 @@ export function DesignPartnerDialog(props: { readonly submit?: (form: DesignPart
       showError(result.message, result.field);
       return;
     }
+    // Closed while sending: the thanks is waiting when it opens again; "unavailable" isn't worth keeping.
+    if (!open() && result.kind === "unavailable") {
+      setPhase("editing");
+      return;
+    }
     setPhase(result.kind);
     // The form is gone: move focus to what replaced it, so it's announced and Tab starts from there.
-    queueMicrotask(() => outcome?.focus());
+    if (open()) queueMicrotask(() => outcome?.focus());
+  };
+
+  /** Opening: focus the first field (or the outcome when the form was already sent), not the Close button. */
+  const onOpenAutoFocus = (e: Event) => {
+    e.preventDefault();
+    (phase() === "editing" || phase() === "sending" ? fields.name : outcome)?.focus();
   };
 
   /** Props tying a control to its label, the error message when it's the field at fault, and its ref. */
   const control = (field: FormField) => ({
     id: `dp-${field}`,
     ref: (el: HTMLElement) => (fields[field] = el),
+    required: true,
+    "aria-required": "true" as const,
     "aria-invalid": error()?.field === field ? ("true" as const) : undefined,
     "aria-describedby": error()?.field === field ? "dp-error" : undefined,
   });
@@ -79,7 +95,7 @@ export function DesignPartnerDialog(props: { readonly submit?: (form: DesignPart
       <Dialog.Portal>
         <Dialog.Overlay class="lp-overlay" />
         <div class="lp-dialog-positioner">
-          <Dialog.Content class="lp-modal lp-modal-scroll">
+          <Dialog.Content class="lp-modal lp-modal-scroll" onOpenAutoFocus={onOpenAutoFocus}>
             <div class="lp-modal-top">
               <span class="lp-logo">
                 <span class="lp-dot" /> easier.sh
@@ -97,7 +113,7 @@ export function DesignPartnerDialog(props: { readonly submit?: (form: DesignPart
             <Switch>
               <Match when={phase() === "sent"}>
                 <div ref={outcome} tabIndex={-1} class="lp-dp-outcome">
-                  <div class="banner banner-ok">Thanks — we'll reply within two business days.</div>
+                  <div class="banner banner-ok">Thanks — we'll reply by email.</div>
                   <button type="button" class="lp-btn-primary lp-btn-block" onClick={() => onOpenChange(false)}>
                     Done
                   </button>
@@ -116,6 +132,9 @@ export function DesignPartnerDialog(props: { readonly submit?: (form: DesignPart
               </Match>
               <Match when={true}>
                 <form class="lp-dp-form" novalidate onSubmit={(e) => void onSubmit(e)}>
+                  <p class="lp-dp-required-note">
+                    <Req /> Required
+                  </p>
                   <Show when={error()}>
                     {(err) => (
                       <div id="dp-error" class="banner banner-err" role="alert">
@@ -124,7 +143,7 @@ export function DesignPartnerDialog(props: { readonly submit?: (form: DesignPart
                     )}
                   </Show>
                   <label class="lp-label" for="dp-name">
-                    Name
+                    Name <Req />
                   </label>
                   <input
                     {...control("name")}
@@ -136,7 +155,7 @@ export function DesignPartnerDialog(props: { readonly submit?: (form: DesignPart
                     onInput={set("name")}
                   />
                   <label class="lp-label" for="dp-email">
-                    Work email
+                    Work email <Req />
                   </label>
                   <input
                     {...control("email")}
@@ -149,7 +168,7 @@ export function DesignPartnerDialog(props: { readonly submit?: (form: DesignPart
                     onInput={set("email")}
                   />
                   <label class="lp-label" for="dp-company">
-                    Company
+                    Company <Req />
                   </label>
                   <input
                     {...control("company")}
@@ -161,16 +180,25 @@ export function DesignPartnerDialog(props: { readonly submit?: (form: DesignPart
                     onInput={set("company")}
                   />
                   <label class="lp-label" for="dp-teamSize">
-                    Team size
+                    Team size <Req />
                   </label>
-                  <select {...control("teamSize")} class="lp-input lp-select" value={form().teamSize} onChange={set("teamSize")}>
-                    <option value="" disabled>
+                  {/* Selection follows the form through each option's `selected`, not the select's `value`: that's set before
+                      the options exist, and a select with nothing selected shows its first enabled option. So the
+                      placeholder isn't disabled either, or the browser would skip past it to "1–10 people". */}
+                  <select {...control("teamSize")} class="lp-input lp-select" onChange={set("teamSize")}>
+                    <option value="" selected={form().teamSize === ""}>
                       Choose one
                     </option>
-                    <For each={TEAM_SIZES}>{(size) => <option value={size.value}>{size.label}</option>}</For>
+                    <For each={TEAM_SIZES}>
+                      {(size) => (
+                        <option value={size.value} selected={form().teamSize === size.value}>
+                          {size.label}
+                        </option>
+                      )}
+                    </For>
                   </select>
                   <label class="lp-label" for="dp-message">
-                    What would your teams build?
+                    What would your teams build? <Req />
                   </label>
                   <textarea
                     {...control("message")}
@@ -180,17 +208,18 @@ export function DesignPartnerDialog(props: { readonly submit?: (form: DesignPart
                     value={form().message}
                     onInput={set("message")}
                   />
-                  {/* The honeypot: hidden from people and assistive tech, left empty by everyone but bots. */}
+                  {/* The honeypot: hidden from people and assistive tech, left empty by everyone but bots. Its name is
+                      one no autofill or password manager knows, so a person's browser never fills it in. */}
                   <div class="lp-hp" aria-hidden="true">
-                    <label for="dp-website">Website</label>
+                    <label for="dp-hp">Leave this empty</label>
                     <input
-                      id="dp-website"
-                      name="website"
+                      id="dp-hp"
+                      name="hp_contact_url"
                       type="text"
                       tabIndex={-1}
                       autocomplete="off"
-                      value={form().website}
-                      onInput={set("website")}
+                      value={form().hpContactUrl}
+                      onInput={set("hpContactUrl")}
                     />
                   </div>
                   <button type="submit" class="lp-btn-primary lp-btn-block lp-dp-submit" disabled={phase() === "sending"}>
@@ -203,5 +232,14 @@ export function DesignPartnerDialog(props: { readonly submit?: (form: DesignPart
         </div>
       </Dialog.Portal>
     </Dialog.Root>
+  );
+}
+
+/** The visible "required" mark; the controls themselves say it with `required` and `aria-required`. */
+function Req() {
+  return (
+    <span class="lp-req" aria-hidden="true">
+      *
+    </span>
   );
 }

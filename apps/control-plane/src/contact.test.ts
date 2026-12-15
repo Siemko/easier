@@ -9,7 +9,7 @@ describe("SlidingWindowLimiter", () => {
     now += 10_000;
     expect(limiter.take("a").ok).toBe(true);
     const refused = limiter.take("a");
-    expect(refused).toEqual({ ok: false, retryAfterS: 50 });
+    expect(refused).toEqual({ ok: false, scope: "address", retryAfterS: 50 });
     now += 50_001; // the first try has left the window
     expect(limiter.take("a").ok).toBe(true);
     expect(limiter.take("a").ok).toBe(false);
@@ -20,7 +20,7 @@ describe("SlidingWindowLimiter", () => {
     const limiter = new SlidingWindowLimiter({ perAddress: 5, global: 2, windowMs: 1_000 }, () => now);
     expect(limiter.take("a").ok).toBe(true);
     expect(limiter.take("b").ok).toBe(true);
-    expect(limiter.take("c")).toEqual({ ok: false, retryAfterS: 1 });
+    expect(limiter.take("c")).toEqual({ ok: false, scope: "global", retryAfterS: 1 });
     now = 1_001;
     expect(limiter.take("c").ok).toBe(true);
   });

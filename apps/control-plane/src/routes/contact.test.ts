@@ -19,7 +19,10 @@ let failNext: Error | null = null;
 let ipCounter = 0;
 
 /** A fresh handler (fresh rate limits) whose emails land in `sent`, or throw `failNext`. */
-const handler = (limits = { perAddress: 5, global: 30, windowMs: 60 * 60_000 }) =>
+const handler = (
+  limits = { perAddress: 5, global: 30, windowMs: 60 * 60_000 },
+  provider: "ses" | null = "ses",
+) =>
   createControlPlaneHandler(store, new IapSseHub(store.db), {
     iapPort: 8080,
     webOrigin: WEB,
@@ -31,7 +34,7 @@ const handler = (limits = { perAddress: 5, global: 30, windowMs: 60 * 60_000 }) 
         throw err;
       }
       sent.push(msg);
-      return "ses";
+      return provider;
     },
   });
 
@@ -47,11 +50,11 @@ const valid = {
 function post(
   handle: (req: Request) => Promise<Response>,
   body: unknown,
-  options: { ip?: string; origin?: string | null } = {},
+  options: { ip?: string; origin?: string | null; forwardedFor?: string } = {},
 ): Promise<Response> {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
-    "X-Forwarded-For": `198.51.100.${options.ip ?? String(++ipCounter % 250)}`,
+    "X-Forwarded-For": options.forwardedFor ?? `198.51.100.${options.ip ?? String(++ipCounter % 250)}`,
   };
   if (options.origin !== null) headers["Origin"] = options.origin ?? WEB;
   return handle(
@@ -119,11 +122,57 @@ describe("POST /v1/contact/design-partner", () => {
     expect(email!.subject).not.toMatch(/[\r\n]/);
   });
 
-  test("a filled-in honeypot looks like success but sends nothing", async () => {
-    const res = await post(handler(), { ...valid, website: "https://spam.example.test" });
-    expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ ok: true });
+  test("a filled-in honeypot looks like success but sends nothing, and logs a count line without what was sent", async () => {
+    const logs = spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const res = await post(handler(), { ...valid, hp_contact_url: "https://spam.example.test" });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ ok: true });
+      expect(sent).toHaveLength(0);
+      const logged = logs.mock.calls.flat().join(" ");
+      expect(logged).toContain("[contact] design-partner honeypot hit");
+      for (const value of ["spam.example.test", "Ada", "Analytical", "198.51.100"]) expect(logged).not.toContain(value);
+      // The old field name is just an unknown field now: browsers' autofill may fill "website", so it means nothing.
+      expect((await post(handler(), { ...valid, website: "https://example.test" })).status).toBe(200);
+      expect(sent).toHaveLength(1);
+    } finally {
+      logs.mockRestore();
+    }
+  });
+
+  test("a hostile email can't add a display name or a second address to Reply-To", async () => {
+    const handle = handler();
+    for (const email of [
+      '"CEO"<x@evil.com>',
+      "CEO <x@evil.com>",
+      "x@evil.com, ceo@example.test",
+      "x@evil.com;ceo@example.test",
+      "x@evil.com\r\nBcc: ceo@example.test",
+      "<x@evil.com>",
+    ]) {
+      const res = await post(handle, { ...valid, email });
+      expect(res.status).toBe(400);
+      expect(((await res.json()) as { field: string }).field).toBe("email");
+    }
     expect(sent).toHaveLength(0);
+  });
+
+  test("a body over the JSON limit is refused with 413 before it's parsed", async () => {
+    const res = await post(handler(), { ...valid, message: "m".repeat(1024 * 1024 + 1) });
+    expect(res.status).toBe(413);
+    expect(sent).toHaveLength(0);
+  });
+
+  test("the local no-provider path logs neither the subject nor the company", async () => {
+    const logs = spyOn(console, "log").mockImplementation(() => {});
+    try {
+      expect((await post(handler(undefined, null), valid)).status).toBe(200);
+      const logged = logs.mock.calls.flat().join(" ");
+      expect(logged).toContain("no email provider configured");
+      for (const value of ["Analytical Engines", "Design partner:", "Ada"]) expect(logged).not.toContain(value);
+    } finally {
+      logs.mockRestore();
+    }
   });
 
   test("invalid input is refused with the field and a message for people", async () => {
@@ -188,15 +237,23 @@ describe("POST /v1/contact/design-partner", () => {
     const errors = spyOn(console, "error").mockImplementation(() => {});
     try {
       const handle = handler();
-      failNext = new EmailRejectedError("ses", 400, "MessageRejected: Email address is not verified.");
+      failNext = new EmailRejectedError(
+        "ses",
+        400,
+        "MessageRejected: Email address is not verified. ada@example.test, Design partner: Analytical Engines",
+        "MessageRejected",
+      );
       const res = await post(handle, valid, { ip: "7" });
       expect(res.status).toBe(502);
       const json = (await res.json()) as { error: string; message: string };
       expect(json.error).toBe("send_failed");
       expect(json.message).toContain("Try again");
       const logged = errors.mock.calls.flat().join(" ");
-      expect(logged).toContain("MessageRejected");
-      for (const secret of ["Internal dashboards", "Ada Lovelace", "ada@example.test"]) expect(logged).not.toContain(secret);
+      // The error's name, code and status; never its message, which can echo the addresses and the subject.
+      expect(logged).toContain("EmailRejectedError provider=ses code=MessageRejected status=400");
+      for (const secret of ["not verified", "Internal dashboards", "Ada Lovelace", "ada@example.test", "Analytical"]) {
+        expect(logged).not.toContain(secret);
+      }
       // The retry goes through.
       expect((await post(handle, valid, { ip: "7" })).status).toBe(200);
       expect(sent).toHaveLength(1);
@@ -211,20 +268,43 @@ describe("POST /v1/contact/design-partner", () => {
     expect((await post(handle, valid, { ip: "10" })).status).toBe(200);
     const perAddress = await post(handle, valid, { ip: "10" });
     expect(perAddress.status).toBe(429);
-    expect(((await perAddress.json()) as { error: string }).error).toBe("rate_limited");
+    const perAddressBody = (await perAddress.json()) as { error: string; scope: string; retry_after_s: number };
+    expect(perAddressBody.error).toBe("rate_limited");
+    expect(perAddressBody.scope).toBe("address");
+    expect(perAddressBody.retry_after_s).toBeGreaterThan(0);
     expect(Number(perAddress.headers.get("retry-after"))).toBeGreaterThan(0);
 
     expect((await post(handle, valid, { ip: "11" })).status).toBe(200);
-    // A fourth address, under its own limit, meets the overall one.
-    const overall = await post(handle, valid, { ip: "12" });
-    expect(overall.status).toBe(429);
+    // A fourth address, under its own limit, meets the overall one: a count line, without the address.
+    const warnings = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const overall = await post(handle, valid, { ip: "12" });
+      expect(overall.status).toBe(429);
+      expect(((await overall.json()) as { scope: string }).scope).toBe("global");
+      const logged = warnings.mock.calls.flat().join(" ");
+      expect(logged).toContain("[contact] design-partner global rate limit reached");
+      for (const value of ["198.51.100", "Ada", "Analytical"]) expect(logged).not.toContain(value);
+    } finally {
+      warnings.mockRestore();
+    }
     expect(sent).toHaveLength(3);
+  });
+
+  test("visitors are keyed by the rightmost X-Forwarded-For address (the one the ALB added)", async () => {
+    const handle = handler({ perAddress: 1, global: 10, windowMs: 60 * 60_000 });
+    // A visitor can put anything on the left; it doesn't buy a fresh limit.
+    expect((await post(handle, valid, { forwardedFor: "203.0.113.1, 198.51.100.200" })).status).toBe(200);
+    expect((await post(handle, valid, { forwardedFor: "203.0.113.2, 198.51.100.200" })).status).toBe(429);
+    expect((await post(handle, valid, { forwardedFor: "198.51.100.200" })).status).toBe(429);
+    // Same left-hand value, different real client: its own limit.
+    expect((await post(handle, valid, { forwardedFor: "203.0.113.1, 198.51.100.201" })).status).toBe(200);
+    expect(sent).toHaveLength(2);
   });
 
   test("invalid submissions and honeypot hits don't use up the visitor's tries", async () => {
     const handle = handler({ perAddress: 1, global: 10, windowMs: 60 * 60_000 });
     expect((await post(handle, { ...valid, email: "nope" }, { ip: "20" })).status).toBe(400);
-    expect((await post(handle, { ...valid, website: "x" }, { ip: "20" })).status).toBe(200);
+    expect((await post(handle, { ...valid, hp_contact_url: "x" }, { ip: "20" })).status).toBe(200);
     expect((await post(handle, valid, { ip: "20" })).status).toBe(200);
     expect((await post(handle, valid, { ip: "20" })).status).toBe(429);
     expect(sent).toHaveLength(1);
