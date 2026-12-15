@@ -7,6 +7,7 @@ import type { IapSseHub } from "../sse.ts";
 import type { AppRecord, ControlPlaneStore, PreviewOf, UserRecord } from "../store/index.ts";
 import type { AuthResult } from "../store/sessions.ts";
 import { MAGIC_LINK_TTL_MS, secretsEqual, type TokenKind } from "../store/tokens.ts";
+import { createGithubApp, type GithubApp, type GithubAppConfig } from "../github-app.ts";
 import { createGoogleOidc, type GoogleOidc, type GoogleSignInConfig } from "../google-oidc.ts";
 import { randomBytes } from "node:crypto";
 import { OAUTH_FLOW_TTL_MS } from "../store/identities.ts";
@@ -72,6 +73,8 @@ export interface ControlPlaneConfig {
   readonly emailSender?: EmailSender;
   /** Google sign-in's OAuth client (`EASIER_GOOGLE_OAUTH`); absent: Google sign-in is off. */
   readonly google?: GoogleSignInConfig;
+  /** The GitHub App deploys and PR previews come from (`EASIER_GITHUB_APP`); absent: they are off. */
+  readonly githubApp?: GithubAppConfig;
   /** The "Shared with Easier" line on the pages shared-app visitors see (`EASIER_SHARE_PROMO`; default on). */
   readonly sharePromo?: boolean;
 }
@@ -150,6 +153,8 @@ export interface AppContext {
   ): Response;
   /** Google sign-in, when configured. */
   readonly google?: GoogleOidc;
+  /** The GitHub App (deploy on push, PR previews), when configured. */
+  readonly github?: GithubApp;
   /** The flow cookie of the sign-in at Google with `state`: setting it (for the flow's lifetime), clearing, reading. */
   oauthFlowCookie(state: string, handle: string): string;
   clearOAuthFlowCookie(state: string): string;
@@ -296,6 +301,7 @@ export function createAppContext(
     },
 
     ...(config.google ? { google: createGoogleOidc(config.google) } : {}),
+    ...(config.githubApp ? { github: createGithubApp(config.githubApp) } : {}),
     oauthFlowCookie: (state, handle) =>
       oauthFlowCookie(state, handle, Math.floor(OAUTH_FLOW_TTL_MS / 1000), isProduction),
     clearOAuthFlowCookie: (state) => clearOAuthFlowCookie(state, isProduction),

@@ -137,6 +137,16 @@ Parameters:
       {"client_id":"....apps.googleusercontent.com","client_secret":"..."}, injected whole as EASIER_GOOGLE_OAUTH
       (docs/operations/google-sign-in.md). Empty: Google sign-in is off. Setting or clearing it changes the execution
       role's policy: an admin deploy.
+  GitHubAppSecretArn:
+    Type: String
+    Default: ""
+    AllowedPattern: '^$|^arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+-[A-Za-z0-9]{6}$'
+    ConstraintDescription: must be empty or a FULL secret ARN (including the 6-character random suffix)
+    Description: >-
+      Optional Secrets Manager secret ARN (full ARN) holding the GitHub App deploys and PR previews come from,
+      {"app_id":...,"slug":"...","private_key":"-----BEGIN...","webhook_secret":"...","client_id":"Iv...",
+      "client_secret":"..."}, injected whole as EASIER_GITHUB_APP (docs/operations/github-app.md). Empty: GitHub
+      deploys are off. Setting or clearing it changes the execution role's policy: an admin deploy.
   DynamicRuntime:
     Type: String
     Default: disabled
@@ -306,6 +316,7 @@ Conditions:
   CircuitBreakerRollbackEnabled: !Equals [!Ref CircuitBreakerRollback, "true"]
   HasSmokeToken: !Not [!Equals [!Ref SmokeTokenSecretArn, ""]]
   HasGoogleOAuth: !Not [!Equals [!Ref GoogleOAuthSecretArn, ""]]
+  HasGitHubApp: !Not [!Equals [!Ref GitHubAppSecretArn, ""]]
   EnableLambdaRuntime: !Equals [!Ref DynamicRuntime, "lambda"]
   EnableContainerRuntime: !Equals [!Ref ContainerRuntime, "ecs"]
   WakeFastPathDisabled: !Equals [!Ref WakeFastPath, "disabled"]
@@ -313,8 +324,8 @@ Conditions:
   HasRuntimeShimVersion: !Not [!Equals [!Ref RuntimeShimVersion, ""]]
   # The execution role reads the RDS password from the instance's creation on (the copy task needs it before the
   # switch); the control-plane container gets it once DATABASE_URL points at RDS.
-  HasTaskSecrets: !Or [!Condition HasSmokeToken, !Condition EnableLambdaRuntime, !Condition HasRds, !Condition HasGoogleOAuth]
-  HasContainerSecrets: !Or [!Condition HasSmokeToken, !Condition EnableLambdaRuntime, !Condition UseRds, !Condition HasGoogleOAuth]
+  HasTaskSecrets: !Or [!Condition HasSmokeToken, !Condition EnableLambdaRuntime, !Condition HasRds, !Condition HasGoogleOAuth, !Condition HasGitHubApp]
+  HasContainerSecrets: !Or [!Condition HasSmokeToken, !Condition EnableLambdaRuntime, !Condition UseRds, !Condition HasGoogleOAuth, !Condition HasGitHubApp]
   HasLegacyDataPlaneToken: !Not [!Equals [!Ref DataPlaneToken, ""]]
   HasOperatorEmails: !Not [!Equals [!Ref OperatorEmails, ""]]
   CreateDedicatedAlb: !Equals [!Ref DedicatedAlb, "enabled"]
@@ -714,6 +725,7 @@ Resources:
                   Resource:
                     - !If [HasSmokeToken, !Ref SmokeTokenSecretArn, !Ref AWS::NoValue]
                     - !If [HasGoogleOAuth, !Ref GoogleOAuthSecretArn, !Ref AWS::NoValue]
+                    - !If [HasGitHubApp, !Ref GitHubAppSecretArn, !Ref AWS::NoValue]
                     - !If [EnableLambdaRuntime, !Ref EnvExternalIdSecretArn, !Ref AWS::NoValue]
                     - !If [HasRds, !Ref CpDbMasterSecret, !Ref AWS::NoValue]
         - !Ref AWS::NoValue
@@ -951,6 +963,12 @@ Resources:
                 - HasGoogleOAuth
                 - Name: EASIER_GOOGLE_OAUTH
                   ValueFrom: !Ref GoogleOAuthSecretArn
+                - !Ref AWS::NoValue
+              # The GitHub App (app id, private key, webhook secret, OAuth client), the whole JSON secret as ONE value.
+              - !If
+                - HasGitHubApp
+                - Name: EASIER_GITHUB_APP
+                  ValueFrom: !Ref GitHubAppSecretArn
                 - !Ref AWS::NoValue
               - !If
                 - EnableLambdaRuntime

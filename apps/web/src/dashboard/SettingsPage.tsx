@@ -2,6 +2,7 @@ import Bot from "lucide-solid/icons/bot";
 import Terminal from "lucide-solid/icons/terminal";
 import { createSignal, For, onMount, Show } from "solid-js";
 import { useUi } from "./Dashboard.tsx";
+import { GithubCard } from "./GithubPanel.tsx";
 import { type UsageReport, usageAdvice, usageAmount, usageTone } from "./model.ts";
 import { type IssuedToken, type TokenSummary, useStore } from "./store.ts";
 import {
@@ -131,6 +132,8 @@ export function SettingsPage() {
           )}
         </Show>
       </Card>
+
+      <GithubCard />
 
       <div class="settings-create">
         <Card title={<span class="ui-title-icon"><Terminal size={18} aria-hidden="true" /> CLI token</span>}>

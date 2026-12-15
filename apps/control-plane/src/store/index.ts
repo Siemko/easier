@@ -23,6 +23,7 @@ import { LambdaFunctions } from "./lambda-functions.ts";
 import { PrPreviews } from "./pr-previews.ts";
 import { Quotas } from "./quotas.ts";
 import { Releases } from "./releases.ts";
+import { GithubStore } from "./github.ts";
 import { Identities } from "./identities.ts";
 import { Sessions } from "./sessions.ts";
 import { Users } from "./users.ts";
@@ -117,6 +118,7 @@ export class ControlPlaneStore {
   readonly dataplaneTokens: DataPlaneTokens;
   readonly iapActivity: IapActivity;
   readonly prPreviews: PrPreviews;
+  readonly github: GithubStore;
   readonly quotas: Quotas;
   readonly abuse: AbuseStore;
   readonly activation: Activation;
@@ -184,6 +186,7 @@ export class ControlPlaneStore {
     this.dataplaneTokens = new DataPlaneTokens(db, this.audit);
     this.iapActivity = new IapActivity(db);
     this.prPreviews = new PrPreviews(db, this.apps, this.quotas);
+    this.github = new GithubStore(db, this.audit);
     this.activation = new Activation(db, this.audit, this.users);
   }
 }

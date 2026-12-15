@@ -8,6 +8,7 @@ import { CostTagger } from "./cost-tagger.ts";
 import { parseSharePromo } from "./share-promo.ts";
 import { WeeklyFunnelEmail } from "./funnel-email.ts";
 import { createContainerAws, createCostTagAws, createRuntimeAws } from "./runtime-aws.ts";
+import { parseGithubAppConfig } from "./github-app.ts";
 import { parseGoogleOAuthConfig } from "./google-oidc.ts";
 import { createControlPlaneHandler } from "./server.ts";
 import { parseSmokeCredential, SMOKE_EMAIL, syncSmokeAccount } from "./smoke-account.ts";
@@ -37,6 +38,21 @@ if (import.meta.main) {
     process.exit(1);
   }
   console.log(google ? "Google sign-in is on" : "Google sign-in is off (EASIER_GOOGLE_OAUTH unset)");
+  let githubApp: ReturnType<typeof parseGithubAppConfig>;
+  try {
+    githubApp = parseGithubAppConfig(process.env["EASIER_GITHUB_APP"]);
+  } catch (err) {
+    console.error(`refusing to start: EASIER_GITHUB_APP: ${(err as Error).message}`);
+    process.exit(1);
+  }
+  console.log(
+    githubApp
+      ? `GitHub deploys are on (GitHub App ${githubApp.slug})`
+      : "GitHub deploys are off (EASIER_GITHUB_APP unset)",
+  );
+  if (process.env["EASIER_GITHUB_WEBHOOK_SECRET"]) {
+    console.warn("EASIER_GITHUB_WEBHOOK_SECRET is no longer used: GitHub deploys come from the GitHub App (EASIER_GITHUB_APP)");
+  }
   let lambdaConfig: ReturnType<typeof loadLambdaRuntimeConfig>;
   let containerConfig: ReturnType<typeof loadContainerRuntimeConfig>;
   try {
@@ -103,7 +119,13 @@ if (import.meta.main) {
   const handler = createControlPlaneHandler(
     store,
     sse,
-    { iapPort, webOrigin, sharePromo: parseSharePromo(process.env["EASIER_SHARE_PROMO"]), ...(google ? { google } : {}) },
+    {
+      iapPort,
+      webOrigin,
+      sharePromo: parseSharePromo(process.env["EASIER_SHARE_PROMO"]),
+      ...(google ? { google } : {}),
+      ...(githubApp ? { githubApp } : {}),
+    },
     lambdaRuntime,
     containerRuntime,
   );

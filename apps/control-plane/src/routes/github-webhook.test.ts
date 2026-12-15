@@ -3,21 +3,22 @@ import { createHmac } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { parseGithubAppConfig } from "../github-app.ts";
 import { createControlPlaneHandler } from "../server.ts";
+import { FAKE_WEBHOOK_SECRET, FakeGithub } from "../testing/fake-github.ts";
 import { IapSseHub } from "../sse.ts";
 import { ControlPlaneStore, type UserRecord } from "../store/index.ts";
 import type { PrAction, PrKey } from "../store/pr-previews.ts";
 import type { AppRecord } from "../store/records.ts";
 import { deployPrPreview, recordPrEvent, type PreviewDeps } from "./github-webhook.ts";
 
-const SECRET = "webhook-test-secret";
-const REPO_URL = "https://github.com/acme/tool";
 const REPO_ID = 4242;
+const INSTALLATION_ID = 77;
+const HEAD_SHA = "a".repeat(40);
 let dir: string;
 let store: ControlPlaneStore;
 let handle: (req: Request) => Promise<Response>;
 let deps: PreviewDeps;
-let previousSecret: string | undefined;
 let alice: UserRecord;
 let parent: AppRecord;
 
@@ -26,8 +27,6 @@ let clock = Date.parse("2026-06-01T00:00:00Z");
 const tick = () => (clock += 1000);
 
 beforeAll(async () => {
-  previousSecret = process.env["EASIER_GITHUB_WEBHOOK_SECRET"];
-  process.env["EASIER_GITHUB_WEBHOOK_SECRET"] = SECRET;
   dir = mkdtempSync(join(tmpdir(), "easier-gh-webhook-test-"));
   store = await ControlPlaneStore.open({ dbPath: ":memory:", storageDir: join(dir, "storage"), appDomain: "localhost" });
   const sse = new IapSseHub(store.db);
@@ -37,22 +36,28 @@ beforeAll(async () => {
     if (event.type === "route.delete") throw new Error("route.delete must commit with the delete, not be broadcast");
     return broadcast(event as never, envId);
   }) as typeof sse.broadcast;
-  handle = createControlPlaneHandler(store, sse, { iapPort: 8080, webOrigin: "http://localhost:3000" });
+  const github = new FakeGithub();
+  handle = createControlPlaneHandler(store, sse, {
+    iapPort: 8080,
+    webOrigin: "http://localhost:3000",
+    githubApp: github.withFake(parseGithubAppConfig(github.secretJson())!),
+  });
   deps = { store, sse };
   alice = await store.users.upsert("alice@acme.com");
   // More open PR previews than the free plan allows (quotas are tested in quotas.cases.ts).
   await store.quotas.setPlan(alice.id, "internal", "ops@easier.test", "test");
   parent = (await store.apps.createOrGet(alice, "tool")).app;
-  await store.apps.setGitRepo(parent.id, REPO_URL);
+  await store.github.setLink(
+    { appId: parent.id, installationId: INSTALLATION_ID, repoId: REPO_ID, fullName: "acme/tool", branch: "main", linkedBy: alice.id },
+    alice.email,
+  );
 });
 
 afterAll(() => {
-  if (previousSecret === undefined) delete process.env["EASIER_GITHUB_WEBHOOK_SECRET"];
-  else process.env["EASIER_GITHUB_WEBHOOK_SECRET"] = previousSecret;
   rmSync(dir, { recursive: true, force: true });
 });
 
-function webhook(event: string, payload: unknown, secret = SECRET): Request {
+function webhook(event: string, payload: unknown, secret = FAKE_WEBHOOK_SECRET): Request {
   const body = JSON.stringify(payload);
   const signature = createHmac("sha256", secret).update(body).digest("hex");
   return new Request("http://localhost:4000/v1/git/github-webhook", {
@@ -65,8 +70,12 @@ function webhook(event: string, payload: unknown, secret = SECRET): Request {
 const prPayload = (action: string, number: number, opts: { repoId?: number; at?: number } = {}) => ({
   action,
   number,
-  repository: { id: opts.repoId ?? REPO_ID, html_url: REPO_URL },
-  pull_request: { updated_at: new Date(opts.at ?? tick()).toISOString(), head: { ref: "feature" } },
+  installation: { id: INSTALLATION_ID },
+  repository: { id: opts.repoId ?? REPO_ID, full_name: "acme/tool", private: true },
+  pull_request: {
+    updated_at: new Date(opts.at ?? tick()).toISOString(),
+    head: { ref: "feature", sha: HEAD_SHA, repo: { id: opts.repoId ?? REPO_ID } },
+  },
 });
 
 const key = (prNumber: number, repo = `github:${REPO_ID}`): PrKey => ({ parentAppId: parent.id, repo, prNumber });
@@ -74,7 +83,8 @@ const key = (prNumber: number, repo = `github:${REPO_ID}`): PrKey => ({ parentAp
 async function closeViaWebhook(number: number, opts: { repoId?: number; at?: number } = {}): Promise<string[]> {
   const res = await handle(webhook("pull_request", prPayload("closed", number, opts)));
   expect(res.status).toBe(200);
-  return ((await res.json()) as { deleted: string[] }).deleted;
+  // A repository no app is linked to matches nothing (`{matched: 0}`): nothing deleted.
+  return ((await res.json()) as { deleted?: string[] }).deleted ?? [];
 }
 
 /** Records a PR event as the webhook does on receipt; returns the generation its queued work carries. */
@@ -151,9 +161,11 @@ describe("PR previews are associated with their parent, repository and PR", () =
     expect(await state(preview.id)).toBe("active");
   });
 
-  test("PR events without a repository id, and other actions, are ignored", async () => {
-    const noId = await handle(webhook("pull_request", { action: "closed", number: 31, repository: { html_url: REPO_URL } }));
-    expect(await noId.json()).toEqual({ ok: true, event: "pull_request", ignored: "no_repository_id" });
+  test("PR events without an installation or repository id, and other actions, are ignored", async () => {
+    const noId = await handle(
+      webhook("pull_request", { action: "closed", number: 31, installation: { id: INSTALLATION_ID }, repository: { full_name: "acme/tool" } }),
+    );
+    expect(await noId.json()).toEqual({ ok: true, event: "pull_request", ignored: "event" });
     const labeled = await handle(webhook("pull_request", prPayload("labeled", 31)));
     expect(await labeled.json()).toEqual({ ok: true, event: "pull_request", ignored: "event" });
   });

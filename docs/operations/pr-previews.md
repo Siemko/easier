@@ -1,7 +1,9 @@
 # PR previews
 
-An app connected to a GitHub repository (`git_repo_url`, through `EASIER_GITHUB_WEBHOOK_SECRET`) gets a preview app
-`pr-<number>-<slug>` for each pull request, owned by the app's owner and following its sharing ([below](#sharing)). The association of
+An app linked to a GitHub repository through the [GitHub App](github-app.md) gets a preview app
+`pr-<number>-<slug>` for each pull request, owned by the app's owner and following its sharing ([below](#sharing)), and
+the App keeps one comment on the pull request with the preview's link (updated on each push, and when the pull request
+closes). Pull requests from forks get no preview: their code would be served to the parent's audience. The association of
 parent app, repository (GitHub's immutable repository id) and pull request with the preview is stored
 (`pr_previews`), so only that preview is ever deployed into or deleted: an app that merely has a matching slug is
 never adopted. Each pull request event changes the pull request's recorded state when the webhook arrives, before
@@ -10,7 +12,8 @@ newer event; at the same time, a close beats an open), and bumps its generation.
 deletes the preview at once, like the owner's delete. The clone, build and publish queued for an update run in the
 background under the generation they were queued at and do nothing once the pull request is closed or has a newer
 event, so a delayed job never brings back a closed pull request's preview; a close that lands during a publish
-deletes the preview again afterwards. Reopening the pull request restores the preview its close deleted; a preview
+deletes the preview again afterwards. Each update deploys the pull request's head commit, fetched with the App's
+installation token. Reopening the pull request restores the preview its close deleted; a preview
 the owner deleted stays deleted while the pull request is open. The preview's AWS resources follow the app-delete gaps of [Lambda](lambda.md) and [container](containers.md) apps. The dashboard's own previews are
 Vercel's (one deployment per pull request push); Vercel doesn't delete them when the pull request closes, its
 deployment retention policy (project settings) does. Keep Deployment Protection on for previews and Git fork

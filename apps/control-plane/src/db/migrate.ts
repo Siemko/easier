@@ -789,6 +789,48 @@ async function migrateSchema(db: DbAdapter, options: { readonly defaultEnvId: st
   // says so before signing anyone in (a forwarded link would sign them in as its requester).
   await ensureColumn(db, "magic_links", "requester_hash", "TEXT NOT NULL DEFAULT ''");
 
+  // GitHub App deploys (issue #13; docs/operations/github-app.md). `github_connections`: the GitHub account a user
+  // authorized the App as (user-to-server OAuth). `github_repo_access`: the repositories GitHub said that account could
+  // reach through the App's installations when the user last connected (the only source of which repositories a user
+  // may link; an installation id in a redirect is never trusted). `github_app_links`: the repository and branch an app
+  // deploys from, and who linked it (their access is checked again before each deploy of a private repository).
+  // `oauth_flows.user_id`: the Easier user a connect flow belongs to (its callback must come from their session).
+  // `pr_previews.comment_id`: the App's comment on the pull request with the preview's link (0: none yet).
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS github_connections (
+      user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      github_user_id BIGINT NOT NULL,
+      github_login TEXT NOT NULL,
+      connected_at BIGINT NOT NULL,
+      refreshed_at BIGINT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS github_connections_github_user_idx ON github_connections (github_user_id);
+
+    CREATE TABLE IF NOT EXISTS github_repo_access (
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      repo_id BIGINT NOT NULL,
+      installation_id BIGINT NOT NULL,
+      full_name TEXT NOT NULL,
+      private INTEGER NOT NULL DEFAULT 0,
+      default_branch TEXT NOT NULL DEFAULT '',
+      PRIMARY KEY (user_id, repo_id)
+    );
+    CREATE INDEX IF NOT EXISTS github_repo_access_installation_idx ON github_repo_access (installation_id, repo_id);
+
+    CREATE TABLE IF NOT EXISTS github_app_links (
+      app_id TEXT PRIMARY KEY,
+      installation_id BIGINT NOT NULL,
+      repo_id BIGINT NOT NULL,
+      full_name TEXT NOT NULL,
+      branch TEXT NOT NULL,
+      linked_by TEXT NOT NULL,
+      linked_at BIGINT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS github_app_links_repo_idx ON github_app_links (repo_id, installation_id);
+  `);
+  await ensureColumn(db, "oauth_flows", "user_id", "TEXT NOT NULL DEFAULT ''");
+  await ensureColumn(db, "pr_previews", "comment_id", "BIGINT NOT NULL DEFAULT 0");
+
   // Rows created before env scoping defaulted to 'local'; adopt them into this deployment's environment.
   if (options.defaultEnvId !== "local") {
     await db.run("UPDATE apps SET env_id = ? WHERE env_id = 'local'", options.defaultEnvId);
