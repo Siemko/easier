@@ -11,11 +11,14 @@
   whether it's new) before deploying, and when only `easier.toml` names the app and that app already exists (a copied
   folder, a cloned repo), it refuses instead of replacing the app's live release: "easier.toml names an existing app
   X; deploy with --name X to update it". `--name X` or `--yes` deploys over it.
-- **A folder remembers the app it deployed to** (`.easier/app.json`: the app's id and slug, the API's URL and the
-  folder's path; no token). When easier.toml names an existing app that this same folder deployed before, on the same
-  API, `deploy` updates it without asking, so `easier init` → `easier deploy` → edit → `easier deploy` just works. A
-  cloned repo or a copied folder (no `.easier/`, or one naming another app, API or folder) is still refused as above.
-  `.easier/` is never uploaded, has its own `.gitignore` (`*`), and every template's `.gitignore` names it.
+- **The CLI remembers which app each folder deployed to**, in its config dir (`apps.json` next to `credentials.json`,
+  written atomically with 0600 permissions; the app's id and slug, keyed by the folder's real path and the API's
+  origin; no token). When easier.toml names an existing app that this same folder deployed before, on the same API,
+  `deploy` updates it without asking, so `easier init` → `easier deploy` → edit → `easier deploy` just works. A cloned
+  repo, a copied folder (another real path) or another API is still refused as above. Nothing is kept in the folder
+  itself, so a repository can't carry a record that skips the check.
+- The config dir follows `$XDG_CONFIG_HOME` (`$XDG_CONFIG_HOME/easier`) when `~/.config/easier` doesn't exist yet;
+  `EASIER_CONFIG_DIR` still wins, and an existing `~/.config/easier` stays where it is.
 - `init --name` checks the name the way the API names apps (lowercase letters, digits and dashes, at most 42
   characters) and suggests one that is.
 

@@ -8,7 +8,7 @@ export const GENERATED_PATH = "src/files.generated.ts";
 function walk(dir: string, base = dir): string[] {
   return readdirSync(dir, { withFileTypes: true })
     .flatMap((e) => (e.isDirectory() ? walk(join(dir, e.name), base) : [relative(base, join(dir, e.name)).replaceAll("\\", "/")]))
-    .filter((p) => !p.endsWith(".DS_Store") && !p.startsWith(".easier-dev/") && !p.startsWith(".easier/"))
+    .filter((p) => !p.endsWith(".DS_Store") && !p.startsWith(".easier-dev/"))
     .sort();
 }
 

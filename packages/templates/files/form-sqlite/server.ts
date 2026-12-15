@@ -7,7 +7,9 @@
 // sees a thank-you and their own answer, never anyone else's.
 //
 // The database lives at $EASIER_DB_PATH, on storage that survives restarts and redeploys. Run it locally with
-// `bun server.ts` (data then goes to .easier-dev/, which deploys leave out; you're the owner there).
+// `EASIER_LOCAL_DEV=1 bun server.ts`: data then goes to .easier-dev/ (which deploys leave out) and you're the owner.
+// Without that flag, a request that doesn't say who sent it is an anonymous visitor: it can send the form but never
+// sees the answers. Behind Easier the flag does nothing (Easier sets EASIER_APP_ID and EASIER_DB_PATH).
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 
@@ -41,9 +43,24 @@ db.exec(`CREATE TABLE IF NOT EXISTS answers (
 
 type Answer = { id: number; submitted_by: string; submitted_at: string; data: string };
 
-/** Who's asking. Behind Easier its headers say so; run locally (no Easier headers), you're the owner. */
+/**
+ * Local owner mode: only when you ask for it (EASIER_LOCAL_DEV=1) and the app isn't running on Easier, which always
+ * sets EASIER_APP_ID and EASIER_DB_PATH. Anywhere else, a request without Easier's headers is an anonymous visitor.
+ */
+const LOCAL_DEV =
+  process.env.EASIER_LOCAL_DEV === "1" && !process.env.EASIER_APP_ID && !process.env.EASIER_DB_PATH;
+/** The app Easier runs this as (unset locally): its headers must name this app. */
+const APP_ID = process.env.EASIER_APP_ID || null;
+
+/**
+ * Who's asking. Behind Easier its headers say so. A request can arrive without them, and then it's an anonymous
+ * visitor (never the owner): it can send the form, saved as "anonymous", and sees no answers.
+ */
 function whoIs(req: Request): { email: string; canSeeAnswers: boolean; signedIn: boolean } {
-  if (!req.headers.get("x-easier-app-id")) return { email: "local@example.com", canSeeAnswers: true, signedIn: true };
+  const appId = req.headers.get("x-easier-app-id");
+  if (!appId && LOCAL_DEV) return { email: "local@example.com", canSeeAnswers: true, signedIn: true };
+  // Headers for another app (or none at all) say nothing about this one.
+  if (!appId || (APP_ID !== null && appId !== APP_ID)) return { email: "anonymous", canSeeAnswers: false, signedIn: false };
   const email = req.headers.get("x-easier-user-email");
   const role = req.headers.get("x-easier-user-role");
   // A public app's visitors may not be signed in: their answers are saved as "anonymous".
@@ -258,4 +275,8 @@ Bun.serve({
   },
 });
 
-console.log(`${TITLE} listening on :${port}`);
+console.log(
+  `${TITLE} listening on :${port}${
+    LOCAL_DEV ? " (local dev: you're the owner)" : APP_ID ? "" : " (run with EASIER_LOCAL_DEV=1 to see the answers locally)"
+  }`,
+);

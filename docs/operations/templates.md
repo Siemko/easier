@@ -24,8 +24,13 @@ own entry (nothing is deduplicated, and the IAP's signature check doesn't stop a
 **Who sees the form's answers.** Everyone the app is shared with (or anyone, if it's public) can send the form; only
 the app's owner and editors (the `X-Easier-User-Role` the IAP sends) see the answers table and download
 `/answers.csv`. Someone who sends an answer sees a thank-you and, when signed in, their own answer. Answers carry the
-sender's email (`X-Easier-User-Email`), or `anonymous` on a public app for a visitor who isn't signed in;
-`local@example.com` only when run locally (no `X-Easier-App-Id`). Both server templates refuse cross-site posts (a
+sender's email (`X-Easier-User-Email`), or `anonymous` on a public app for a visitor who isn't signed in. The form
+fails closed: a request can arrive without identity headers, and one that does (or whose `X-Easier-App-Id` isn't the
+app's own `EASIER_APP_ID`) is an anonymous visitor: it can send the form, saved as `anonymous`, but gets no answers
+table and a 403 on the CSV. Local owner mode (`local@example.com`, sees everything) needs an explicit
+`EASIER_LOCAL_DEV=1` (`EASIER_LOCAL_DEV=1 bun server.ts`) and is off whenever `EASIER_APP_ID` or `EASIER_DB_PATH` is
+set, which every Easier runtime (Lambda, container, the local IAP's runtime) does, so the flag does nothing behind
+Easier. Both server templates refuse cross-site posts (a
 `Sec-Fetch-Site` other than `same-origin`/`none`, or an `Origin` that isn't the app's own host) to the form and to
 "Send a test event". The form keeps at most 10,000 answers (then it says it's full; `MAX_ANSWERS` in `server.ts`),
 takes at most 32 KB per post, prefixes CSV cells starting with `=`, `+`, `-`, `@`, a tab or a CR with `'` (so a
@@ -40,8 +45,8 @@ and running `streamlit run app.py --server.port $PORT --server.address 0.0.0.0`,
 ## Where they live and who uses them
 
 - **`packages/templates`** (`@easier/templates`): each template's files under `files/<id>/` (ordinary files: open the
-  HTML, or `bun server.ts`; local data goes to `.easier-dev/`, which every deploy path leaves out), its metadata in
-  `src/index.ts`, and `src/files.generated.ts`, the files as one module (`bun run generate`).
+  HTML, or `bun server.ts`, and `EASIER_LOCAL_DEV=1 bun server.ts` to be the form's owner; local data goes to
+  `.easier-dev/`, which every deploy path leaves out), its metadata in `src/index.ts`, and `src/files.generated.ts`, the files as one module (`bun run generate`).
 - **Control plane** (`apps/control-plane/src/routes/templates.ts`), all signed in:
   - `GET /v1/templates`: the list, each with `available` and `unavailable_reason` for the caller (below).
   - `GET /v1/templates/:id`: one template with its files' contents.
@@ -64,10 +69,12 @@ and running `streamlit run app.py --server.port $PORT --server.address 0.0.0.0`,
   `deploy` prints the app it deploys to first; when only `easier.toml` names it and that app already exists (a
   copied folder, a cloned repo), it refuses unless given `--name <app>` or `--yes`, so a copy never replaces someone's
   live app by accident. The exception is the folder that deployed that app: after each deploy (and when a deploy
-  creates the app) the CLI writes `.easier/app.json` there (app id, slug, API URL, the folder's path; no token), and a
-  later deploy whose easier.toml name resolves to that same app id, on the same API, from the same folder goes ahead
-  without asking. `.easier/` is skipped by the upload, ignored by git (its own `.gitignore`, and every template's), so
-  a clone or a copy doesn't carry a match.
+  creates the app) the CLI records it in its own config dir, `apps.json` next to `credentials.json`
+  (`$EASIER_CONFIG_DIR`, else `~/.config/easier` if it exists, else `$XDG_CONFIG_HOME/easier`; written atomically,
+  0600; no token), keyed by the folder's real path and the API's origin. A later deploy whose easier.toml name resolves
+  to that same app id, from the same folder, on the same API origin goes ahead without asking. Nothing is written to
+  or read from the folder, so a repository can't ship a record (or a `.easier` symlink) that skips the check, and a
+  clone, a copy (another real path) or another API is refused as above.
 - **MCP server**: `list_templates` (and one template's files) and `deploy_template` (the deploy endpoint).
 
 ### Who can deploy which

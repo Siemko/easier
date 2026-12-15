@@ -392,7 +392,7 @@ describe("@easier/mcp", () => {
       expect(templates.every((t) => t["available"] === true)).toBe(true);
 
       const one = parseToolText(await client.callTool({ name: "list_templates", arguments: { template: "prototype" } }));
-      expect(Object.keys((one["template"] as { files: object }).files)).toEqual([".gitignore", "index.html"]);
+      expect(Object.keys((one["template"] as { files: object }).files)).toEqual(["index.html"]);
 
       const deployed = await client.callTool({ name: "deploy_template", arguments: { template: "prototype" } });
       expect(deployed.isError).toBe(false);

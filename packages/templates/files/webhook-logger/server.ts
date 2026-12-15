@@ -4,7 +4,8 @@
 // secret is set. Requests are kept in SQLite at $EASIER_DB_PATH (the latest 500). Every delivery is logged, a
 // service's retries and replays of the same event included (nothing is deduplicated).
 //
-// Run it locally with `bun server.ts` (data then goes to .easier-dev/, which deploys leave out).
+// Run it locally with `bun server.ts` (data then goes to .easier-dev/, which deploys leave out). Who may read the log
+// is decided by Easier before a request gets here; the app itself never grants anything from a missing header.
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 
@@ -140,7 +141,7 @@ Bun.serve({
     }
     if (url.pathname === "/test" && req.method === "POST") {
       if (!fromThisSite(req)) return new Response("Test events can only be sent from this app's page.", { status: 403 });
-      const from = req.headers.get("x-easier-user-email") || "you";
+      const from = req.headers.get("x-easier-user-email") || "anonymous";
       await record(req, "/test", JSON.stringify({ event: "test", sent_by: from, at: new Date().toISOString() }));
       return new Response(null, { status: 303, headers: { Location: "/" } });
     }
