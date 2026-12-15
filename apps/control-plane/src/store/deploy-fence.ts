@@ -111,7 +111,10 @@ export type FenceDialect = "sqlite" | "postgres";
  * A rename (`Apps.rename`) locks its app's row `FOR UPDATE` after the domains' and reads whether the app is held for
  * review only then: the writers of a hold that don't take the owner's row serialize with it on this one. A content
  * flag (`Releases.setContentFlag`) updates the row (`lockAppRow`); an abuse report (`AbuseStore.createReport`) share-locks
- * it before inserting (`abuse_reports.app_id` has no foreign key) and holds nothing else while it waits.
+ * it before inserting (`abuse_reports.app_id` has no foreign key) and holds nothing else while it waits. Releasing the
+ * name of a deleted app (`releaseName`) then writes that holder's row after the renamed app's own: two apps' rows, in no
+ * id order, which is safe only because the holder is a deleted app of the same owner and every writer of a holder takes
+ * the owner's row first.
  *
  * Other single-app locks on a parent's row cannot be part of that cycle: operator clearing of a content flag
  * (`AbuseStore.clearAppContentFlag`) takes the owner's row, then the one app's row (`FOR UPDATE`), and writes that app
