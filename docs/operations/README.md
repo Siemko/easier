@@ -19,6 +19,7 @@ profiles are that deployment's; adapt them for your own.
 | [SQLite apps on ECS Fargate + EFS](containers.md) | `ContainerRuntime=ecs`: the reconciler, sleep and wake, kill switches, maintenance hold, restoring data, DNS check. |
 | [Wake alarms](wake-alarms.md) | The failed-wake and slow-wake alarms and first steps when they fire. |
 | [Activation funnel](funnel.md) | Sign-up → deploy → share → viewer → day 7, `GET /v1/ops/funnel`, `scripts/ops/funnel.ts`, the weekly email, operators, the "Shared with Easier" line's clicks (`/go/easier`). |
+| [Templates and the first-run checklist](templates.md) | Starter templates (`@easier/templates`, `/v1/templates`, `easier init`, MCP), who can deploy which, adding one, the checklist, reading the 60-second goal from the funnel. |
 | [Quotas and plans](quotas.md) | Per-account limits (apps, previews, deploys, build minutes, storage, public and awake apps), release pruning, the refusal, `scripts/ops/quota.ts` for exceptions and plans, `scripts/ops/releases.ts`. |
 | [Abuse and public-sharing guardrails](abuse.md) | Public-sharing guardrails for new accounts, deploy-time phishing scan, abuse reporting (`/report`, `X-Easier-Report-Abuse`), `/ops/abuse` and `scripts/ops/abuse.ts`, quarantine and account suspension. |
 | [Costs](costs.md) | The baseline, the monthly budget, cost allocation tags per app and account, and `scripts/ops/usage-estimate.ts`. |

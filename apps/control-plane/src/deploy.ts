@@ -151,6 +151,17 @@ export interface DeployPipeline {
   ): Promise<PublishResult>;
   /** Keeps each app's last releases (release-pruning.ts); also run after an app is deleted. */
   readonly pruner: ReleasePruner;
+  /**
+   * Which releases apps owned by `ownerEmail` may deploy here, by the same rules `publish` refuses with: `server`
+   * (a server entrypoint) and `sqlite` (a server app using SQLite). Lets a caller say so before creating anything
+   * (the template gallery).
+   */
+  runtimeSupport(ownerEmail: string): RuntimeSupport;
+}
+
+export interface RuntimeSupport {
+  readonly server: boolean;
+  readonly sqlite: boolean;
 }
 
 /** Rejects with the signal's reason once it's aborted. */
@@ -162,7 +173,7 @@ function rejectOnAbort(signal: AbortSignal): Promise<never> {
 }
 
 /** Comma-separated owner emails; `*` is everyone, empty or unset is nobody. */
-function ownerAllowlist(raw: string | undefined): (app: AppRecord) => boolean {
+function ownerAllowlist(raw: string | undefined): (app: Pick<AppRecord, "owner_email">) => boolean {
   const allowed = new Set(
     (raw ?? "")
       .split(",")
@@ -242,6 +253,14 @@ export function createDeployPipeline(
 
   return {
     pruner,
+    runtimeSupport(ownerEmail) {
+      const owner = { owner_email: ownerEmail };
+      // Mirrors publish's refusals below: with Lambda, the allowlists decide (SQLite also needs the container runtime);
+      // without it, server releases run only where the dynamic runtime is enabled (dev, or EASIER_DYNAMIC_RUNTIME).
+      if (!lambdaRuntime) return { server: dynamicRuntimeEnabled, sqlite: dynamicRuntimeEnabled };
+      const server = lambdaAllowed(owner);
+      return { server, sqlite: server && Boolean(containerRuntime) && containerAllowed(owner) };
+    },
     async publish(app, actor, actorType, files) {
       scanFilesForSecrets(files);
       const scan = scanForPhishing(files);

@@ -349,3 +349,44 @@ describe("a flagged release still uploading when a clean one goes live (Council 
     expect(live?.content_flagged_at).toBeGreaterThan(0);
   });
 });
+
+describe("runtimeSupport says what publish would refuse", () => {
+  /** A pipeline built with `env` set (read when it's created), restored afterwards. */
+  function pipelineWith(env: Record<string, string | undefined>, lambda?: LambdaRuntime, containers?: ContainerRuntime) {
+    const before = Object.fromEntries(Object.keys(env).map((k) => [k, process.env[k]]));
+    for (const [k, v] of Object.entries(env)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    try {
+      return createDeployPipeline(store, new IapSseHub(store.db), lambda, containers);
+    } finally {
+      for (const [k, v] of Object.entries(before)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  }
+  const lambda = {} as LambdaRuntime;
+  const containers = {} as ContainerRuntime;
+
+  test("without Lambda: everything in dev, static only in production unless the dynamic runtime is on", () => {
+    expect(pipelineWith({ NODE_ENV: "test" }).runtimeSupport("a@acme.com")).toEqual({ server: true, sqlite: true });
+    const prod = { NODE_ENV: "production", EASIER_DYNAMIC_RUNTIME: undefined };
+    expect(pipelineWith(prod).runtimeSupport("a@acme.com")).toEqual({ server: false, sqlite: false });
+    const enabled = { NODE_ENV: "production", EASIER_DYNAMIC_RUNTIME: "true" };
+    expect(pipelineWith(enabled).runtimeSupport("a@acme.com")).toEqual({ server: true, sqlite: true });
+  });
+
+  test("with Lambda: the allowlists decide, and SQLite also needs the container runtime", () => {
+    const lists = { EASIER_DYNAMIC_RUNTIME_ALLOWLIST: "a@acme.com,B@acme.com", EASIER_CONTAINER_RUNTIME_ALLOWLIST: "b@acme.com" };
+    const both = pipelineWith(lists, lambda, containers);
+    expect(both.runtimeSupport("a@acme.com")).toEqual({ server: true, sqlite: false });
+    expect(both.runtimeSupport("b@ACME.com")).toEqual({ server: true, sqlite: true });
+    expect(both.runtimeSupport("c@acme.com")).toEqual({ server: false, sqlite: false });
+    expect(pipelineWith(lists, lambda).runtimeSupport("b@acme.com")).toEqual({ server: true, sqlite: false });
+    // On the container allowlist but not the server one: publish refuses any server release first.
+    const containerOnly = { EASIER_DYNAMIC_RUNTIME_ALLOWLIST: "", EASIER_CONTAINER_RUNTIME_ALLOWLIST: "*" };
+    expect(pipelineWith(containerOnly, lambda, containers).runtimeSupport("b@acme.com")).toEqual({ server: false, sqlite: false });
+  });
+});

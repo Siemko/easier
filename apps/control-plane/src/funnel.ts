@@ -142,13 +142,14 @@ function releaseChannel(channel: string, actorType: string): FunnelChannel {
   return "unknown";
 }
 
-interface SharingChange {
+export interface SharingChange {
   readonly visibility?: unknown;
   readonly grant?: { readonly email?: unknown } | null;
   readonly removed?: unknown;
 }
 
-function parseSharing(metadataJson: string): SharingChange {
+/** An `app.share.updated` audit event's metadata. */
+export function parseSharing(metadataJson: string): SharingChange {
   try {
     const meta = JSON.parse(metadataJson) as unknown;
     return meta && typeof meta === "object" ? (meta as SharingChange) : {};
@@ -159,8 +160,11 @@ function parseSharing(metadataJson: string): SharingChange {
 
 const lowerEmail = (v: unknown) => (typeof v === "string" ? v.trim().toLowerCase() : "");
 
-/** A sharing change that widens access: a grant to someone else, or the visibility set to org or public. */
-function widens(change: SharingChange, ownerEmail: string): boolean {
+/**
+ * A sharing change that widens access: a grant to someone else, or the visibility set to org or public (the first
+ * share; also the dashboard's first-run checklist, store/activation.ts).
+ */
+export function widens(change: SharingChange, ownerEmail: string): boolean {
   if (change.visibility === "org" || change.visibility === "public") return true;
   const grantee = lowerEmail(change.grant?.email);
   return grantee !== "" && grantee !== ownerEmail.toLowerCase();

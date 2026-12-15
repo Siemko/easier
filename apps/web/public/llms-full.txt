@@ -100,6 +100,8 @@ MCP registry name: `io.github.Siemko/easier` (https://registry.modelcontextproto
 | `get_usage` | The account's plan, its limits and how much of each is used. |
 | `list_environments` | Hosted and bring-your-own-cloud environments, their policies and allowed connectors. |
 | `list_connectors` | Managed connectors and their usage docs (no credentials). |
+| `list_templates` | Starter templates (a prototype page, a CSV dashboard, a form saving to SQLite, a webhook logger) and whether the account can deploy each; with `template`, its files to customize and deploy with `deploy_app`. |
+| `deploy_template` | Create a new private app from a template (a fresh name unless you pass `name`; never an existing app) and deploy it in one call. |
 
 ## Deploy and share: the flow
 

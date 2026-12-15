@@ -158,7 +158,7 @@ describe("tool docs", () => {
 });
 
 describe("@easier/mcp", () => {
-  test("lists all 10 tools (RFC-004's and get_usage) over live MCP transport", async () => {
+  test("lists all 12 tools (RFC-004's, get_usage and the templates') over live MCP transport", async () => {
     const { client, cleanup } = await setupMcpIntegration();
     try {
       const { tools } = await client.listTools();
@@ -166,7 +166,7 @@ describe("@easier/mcp", () => {
       for (const spec of EASIER_MCP_TOOLS) {
         expect(names).toContain(spec.name);
       }
-      expect(tools).toHaveLength(10);
+      expect(tools).toHaveLength(12);
       // Agents must not report a server deploy as live before its build finished.
       const deployTool = tools.find((t) => t.name === "deploy_app")!;
       expect(deployTool.description).toContain("poll get_app_status until build.status");
@@ -378,6 +378,33 @@ describe("@easier/mcp", () => {
         plan: "free",
         message: expect.stringContaining("1 of 1 active app"),
       });
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test("lists templates and deploys one into a new private app (issue #14)", async () => {
+    const { client, cleanup } = await setupMcpIntegration();
+    try {
+      const listed = parseToolText(await client.callTool({ name: "list_templates", arguments: {} }));
+      const templates = listed["templates"] as Array<Record<string, unknown>>;
+      expect(templates.map((t) => t["id"])).toContain("prototype");
+      expect(templates.every((t) => t["available"] === true)).toBe(true);
+
+      const one = parseToolText(await client.callTool({ name: "list_templates", arguments: { template: "prototype" } }));
+      expect(Object.keys((one["template"] as { files: object }).files)).toEqual(["index.html"]);
+
+      const deployed = await client.callTool({ name: "deploy_template", arguments: { template: "prototype" } });
+      expect(deployed.isError).toBe(false);
+      const body = parseToolText(deployed);
+      const app = body["app"] as { slug: string; visibility: string; url: string };
+      expect(app.slug).toMatch(/^prototype-[0-9a-f]{4}$/);
+      expect(app.visibility).toBe("restricted");
+      expect((body["next_steps"] as string[]).length).toBeGreaterThan(0);
+
+      const unknown = await client.callTool({ name: "deploy_template", arguments: { template: "nope" } });
+      expect(unknown.isError).toBe(true);
+      expect(parseToolText(unknown)["error"]).toBe("template_not_found");
     } finally {
       await cleanup();
     }
