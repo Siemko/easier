@@ -39,6 +39,8 @@ export interface QuotaAccount {
   readonly plan: PlanId;
   readonly limits: PlanLimits;
   readonly overrides: QuotaOverrides;
+  /** The subscription's status as billing last derived it ('' none; `BillingSummary.status`). */
+  readonly billingStatus: string;
 }
 
 export interface LimitUsage {
@@ -69,6 +71,11 @@ export interface BillingSummary {
   /** Until when Pro limits stay after a failed payment or the subscription's end (ISO; null: no grace period). */
   readonly grace_until: string | null;
   readonly interval: "" | "month" | "year";
+  /**
+   * A Polar customer of ours: a subscription is recorded for the account (in any state, an incomplete one whose payment
+   * needs fixing too) or its customer id. The customer portal is available to them.
+   */
+  readonly customer: boolean;
   /** The intervals checkout offers ("year" only when a yearly product is configured). */
   readonly intervals: readonly ("month" | "year")[];
   /** Pro's limits (`PLANS.pro`), for the upgrade offer; present while billing is on. */
@@ -152,8 +159,10 @@ export function quotaExceeded(input: {
   readonly extra?: Record<string, unknown>;
   /** Who is refused: only the account's owner can upgrade it (someone else is told to ask them). */
   readonly who?: Requester;
+  /** The account's subscription status (`QuotaAccount.billingStatus`): Pro whose subscription ended is offered checkout. */
+  readonly billingStatus?: string;
 }): DomainError {
-  const upgrade = upgradeFor(input.plan);
+  const upgrade = upgradeFor(input.plan, input.billingStatus ?? "");
   // An editor deploying to someone's app can't upgrade that account: no checkout link for them.
   const owner = input.who?.self !== false;
   const checkout = upgrade.checkout && owner;
@@ -181,8 +190,15 @@ export function isQuotaExceeded(err: unknown): err is DomainError {
 }
 
 /** The owner's database apps awake at once are at their plan's cap (container wake, deploy, always on). */
-export function awakeContainersExceeded(used: number, max: number, plan: PlanId, who: Requester = SELF): DomainError {
+export function awakeContainersExceeded(
+  used: number,
+  max: number,
+  plan: PlanId,
+  who: Requester = SELF,
+  billingStatus = "",
+): DomainError {
   return quotaExceeded({
+    billingStatus,
     limit: "awake_containers",
     used,
     max,
@@ -231,13 +247,14 @@ export class Quotas {
       plan,
       limits,
       overrides,
+      billingStatus: row ? String(row["billing_status"] ?? "") : "",
     };
   }
 
   /** The account's plan and limits (an unknown user: the default plan). */
   async account(userId: string, q: DbQueries = this.db): Promise<QuotaAccount> {
     const row = await q.get<Record<string, unknown>>(
-      "SELECT id, email, plan, quota_overrides_json FROM users WHERE id = ?",
+      "SELECT id, email, plan, quota_overrides_json, billing_status FROM users WHERE id = ?",
       userId,
     );
     return this.accountFrom(row, userId);
@@ -245,7 +262,7 @@ export class Quotas {
 
   async accountByEmail(email: string, q: DbQueries = this.db): Promise<QuotaAccount | null> {
     const row = await q.get<Record<string, unknown>>(
-      "SELECT id, email, plan, quota_overrides_json FROM users WHERE email = ?",
+      "SELECT id, email, plan, quota_overrides_json, billing_status FROM users WHERE email = ?",
       email.trim().toLowerCase(),
     );
     return row ? this.accountFrom(row, "") : null;
@@ -456,8 +473,10 @@ export class Quotas {
   /** The account's subscription as last derived (store/billing.ts): while billing is on, or once it had one. */
   async billingSummary(userId: string, q: DbQueries = this.db): Promise<BillingSummary | null> {
     const row = await q.get<Record<string, unknown>>(
-      `SELECT billing_status, billing_period_end, billing_grace_until, billing_cancel_at_period_end, billing_interval
+      `SELECT billing_status, billing_period_end, billing_grace_until, billing_cancel_at_period_end, billing_interval,
+         billing_customer_id, EXISTS (SELECT 1 FROM billing_subscriptions WHERE user_id = ?) AS has_subscription
        FROM users WHERE id = ?`,
+      userId,
       userId,
     );
     const enabled = billingConfigured();
@@ -473,6 +492,7 @@ export class Quotas {
       cancel_at_period_end: Number(row?.["billing_cancel_at_period_end"] ?? 0) === 1,
       grace_until: at(row?.["billing_grace_until"]),
       interval: interval === "month" || interval === "year" ? interval : "",
+      customer: !!row?.["billing_customer_id"] || Number(row?.["has_subscription"] ?? 0) === 1 || row?.["has_subscription"] === true,
       intervals: enabled ? (yearly ? ["month", "year"] : ["month"]) : [],
       ...(enabled ? { pro: { name: PLANS.pro.name, limits: PLANS.pro.limits } } : {}),
     };
@@ -494,6 +514,7 @@ export class Quotas {
         used,
         max,
         plan: account.plan,
+        billingStatus: account.billingStatus,
         message: `This app's owner has ${used} of ${plural(max, "open pull request preview")} on the ${planName} plan. Close or merge a pull request (its preview goes with it) first.`,
       });
     }
@@ -505,6 +526,7 @@ export class Quotas {
       used,
       max,
       plan: account.plan,
+      billingStatus: account.billingStatus,
       message: `You have ${used} of ${plural(max, "active app")} on the ${planName} plan. Delete an app you no longer need first.`,
     });
   }
@@ -533,6 +555,7 @@ export class Quotas {
         used: deploys.count,
         max: maxDeploys,
         plan: account.plan,
+        billingStatus: account.billingStatus,
         who,
         message: `${who.self ? "You" : "This app's owner"} deployed ${plural(deploys.count, "time")} in the last 24 hours, the most the ${planName} plan allows. ${who.self ? "You can deploy" : "Deploys can resume"} again ${humanizeIn(retryAt - now)}.`,
         extra: { retry_after_s: Math.max(1, Math.ceil((retryAt - now) / 1000)), resets_at: new Date(retryAt).toISOString() },
@@ -546,6 +569,7 @@ export class Quotas {
         used: stored,
         max: maxBytes,
         plan: account.plan,
+        billingStatus: account.billingStatus,
         who,
         message: `This release (${formatQuantity("storage_bytes", release.bytes)}) would take ${who.self ? "your" : "this app's owner's"} storage to ${formatQuantity("storage_bytes", stored + release.bytes)}, over the ${formatQuantity("storage_bytes", maxBytes)} of the ${planName} plan. Each app keeps its last 10 releases; delete apps you no longer need to free space.`,
         extra: { requested: release.bytes },
@@ -569,6 +593,7 @@ export class Quotas {
           used: minutes,
           max: maxMinutes,
           plan: account.plan,
+        billingStatus: account.billingStatus,
           who,
           message: thisMonth
             ? `${who.self ? "Your" : "This app's owner's"} server app builds used ${minutes} of ${maxMinutes} build minutes this month on the ${planName} plan, and a build needs ${needed} free. Static deploys still work; build minutes reset ${humanizeIn(to - now)} (${new Date(to).toISOString().slice(0, 10)}).`
@@ -616,6 +641,7 @@ export class Quotas {
       used,
       max,
       plan: account.plan,
+      billingStatus: account.billingStatus,
       who,
       message: preview
         ? `${whose} ${used} open pull request previews and the ${planName} plan allows ${max}; only the ${max} oldest can be deployed. Close or merge older pull requests first. Nothing was deleted.`
@@ -642,6 +668,7 @@ export class Quotas {
       used,
       max,
       plan: account.plan,
+      billingStatus: account.billingStatus,
       who,
       message:
         max === 0
@@ -674,16 +701,24 @@ export class Quotas {
       used,
       max,
       plan: account.plan,
+      billingStatus: account.billingStatus,
       who,
       message: `${who.self ? "You have" : "This app's owner has"} ${used} of ${plural(max, "public app")} on the ${PLANS[account.plan].name} plan. Make one of them private (or share it with the organization or specific people) first.`,
     });
   }
 
   /** The cap on the owner's database apps awake at once (their plan's; an unknown owner: the default plan's). */
-  async awakeContainerLimit(q: DbQueries, ownerEmail: string): Promise<{ readonly plan: PlanId; readonly max: number }> {
+  async awakeContainerLimit(
+    q: DbQueries,
+    ownerEmail: string,
+  ): Promise<{ readonly plan: PlanId; readonly max: number; readonly billingStatus: string }> {
     const account = await this.accountByEmail(ownerEmail, q);
     const plan = account?.plan ?? DEFAULT_PLAN;
-    return { plan, max: account?.limits.awake_containers ?? PLANS[plan].limits.awake_containers };
+    return {
+      plan,
+      max: account?.limits.awake_containers ?? PLANS[plan].limits.awake_containers,
+      billingStatus: account?.billingStatus ?? "",
+    };
   }
 
   // ---------------------------------------------------------------------------------------------------------------

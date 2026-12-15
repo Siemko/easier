@@ -159,7 +159,7 @@ function capacityRefusal(
   capacity: CapacityLimits,
   who: { readonly self: boolean } = { self: true },
 ): DomainError {
-  if (res.reason === "owner") return awakeContainersExceeded(res.used, res.max, res.plan, who);
+  if (res.reason === "owner") return awakeContainersExceeded(res.used, res.max, res.plan, who, res.billingStatus);
   return new DomainError(
     "container_capacity_reached",
     409,

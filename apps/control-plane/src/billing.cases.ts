@@ -5,7 +5,7 @@
  * deliveries, the reconcile fixing drift, and what a downgrade does to apps (nothing deleted).
  */
 import { expect, test } from "bun:test";
-import { Billing } from "./billing.ts";
+import { Billing, type BillingOptions } from "./billing.ts";
 import type { PolarConfig } from "./billing-config.ts";
 import type { DomainError } from "./errors.ts";
 import { PLANS } from "./plans.ts";
@@ -30,7 +30,7 @@ export const TEST_POLAR: PolarConfig = {
 export function billingCases(label: string, backend: () => BillingBackend): void {
   let n = 0;
   const clock = { now: Date.UTC(2026, 11, 1, 12) };
-  const setup = (config: PolarConfig = TEST_POLAR) => {
+  const setup = (config: PolarConfig = TEST_POLAR, extra: Partial<BillingOptions> = {}) => {
     const [a, b] = backend().stores;
     const polar = new FakePolar(TEST_POLAR.webhookSecret, () => clock.now);
     const errors: string[] = [];
@@ -40,8 +40,9 @@ export function billingCases(label: string, backend: () => BillingBackend): void
         now: () => clock.now,
         log: () => {},
         error: (line) => errors.push(line),
+        ...extra,
       });
-    return { store: a, polar, billing: make(a), other: make(b), errors };
+    return { store: a, otherStore: b, polar, billing: make(a), other: make(b), errors };
   };
   const account = async (store: ControlPlaneStore): Promise<UserRecord> =>
     store.users.upsert(`billing-${label}-${++n}-${Math.random().toString(36).slice(2, 6)}@acme.com`);
@@ -289,7 +290,9 @@ export function billingCases(label: string, backend: () => BillingBackend): void
       await send(billing, polar.setStatus(sub.id, status));
       const err = await refusal(user);
       expect([status, err?.code, err?.status]).toEqual([status, "already_subscribed", 409]);
-      expect(err!.message).toContain(status === "trialing" ? "You already have Pro" : "update your payment method");
+      expect(err!.message).toContain(
+        status === "trialing" ? "You already have Pro" : status === "paused" ? "is paused: resume it" : "update your payment method",
+      );
     }
     const user = await account(store);
     const { sub, active } = polar.subscribe(user.id, user.email, TEST_POLAR.products.month);
@@ -468,5 +471,163 @@ export function billingCases(label: string, backend: () => BillingBackend): void
     await billing.reconcile();
     expect(polar.fetched).not.toContain(late.sub.id);
     expect((await plan(store, unpaid)).plan).toBe("free");
+  });
+  test("a recovery's stale past_due_at can't end a later failure's grace early: an unpaid update a second later, repeated ends", async () => {
+    const { store, polar, billing } = setup();
+    const user = await account(store);
+    const { sub, active } = polar.subscribe(user.id, user.email, TEST_POLAR.products.month);
+    await send(billing, active);
+    clock.now += 30 * DAY;
+    const firstFailure = clock.now;
+    await send(billing, polar.pastDue(sub.id));
+    clock.now += DAY;
+    await send(billing, polar.recover(sub.id, { keepPastDueAt: true }));
+    // A month later another failure (Polar's past_due_at still the first one's), then unpaid a second later.
+    clock.now += 30 * DAY;
+    const secondFailure = clock.now;
+    await send(billing, polar.pastDue(sub.id, { keepPastDueAt: true }));
+    clock.now += 1000;
+    await send(billing, polar.setStatus(sub.id, "unpaid"));
+    expect(polar.get(sub.id).past_due_at).toBe(iso(firstFailure));
+    let p = await plan(store, user);
+    expect([p.plan, p.status, p.grace_until]).toEqual(["pro", "past_due", iso(secondFailure + GRACE_MS)]);
+    // It ends, and Polar updates the ended subscription again: the grace still runs from the second failure.
+    clock.now += 2 * DAY;
+    await send(billing, polar.revoke(sub.id));
+    clock.now += DAY;
+    await send(billing, polar.setStatus(sub.id, "canceled"));
+    p = await plan(store, user);
+    expect([p.plan, p.status, p.grace_until]).toEqual(["pro", "ended", iso(secondFailure + GRACE_MS)]);
+
+    // A failure, a recorded recovery, then the end and a second ended update: 7 days from the end, both times.
+    const other = await account(store);
+    const second = polar.subscribe(other.id, other.email, TEST_POLAR.products.month);
+    await send(billing, second.active);
+    clock.now += 30 * DAY;
+    await send(billing, polar.pastDue(second.sub.id));
+    clock.now += DAY;
+    await send(billing, polar.recover(second.sub.id, { keepPastDueAt: true }));
+    clock.now += 10 * DAY;
+    const endedAt = clock.now;
+    await send(billing, polar.revoke(second.sub.id));
+    clock.now += 1000;
+    await send(billing, polar.setStatus(second.sub.id, "canceled"));
+    p = await plan(store, other);
+    expect([p.plan, p.status, p.grace_until]).toEqual(["pro", "ended", iso(endedAt + GRACE_MS)]);
+  });
+
+  test("first seen ended: Polar's past_due_at counts only within one billing period before the end", async () => {
+    const { store, polar, billing } = setup();
+    // Nothing delivered before the end. A failure that recovered, a renewal, then the end over a period later.
+    const user = await account(store);
+    const { sub } = polar.subscribe(user.id, user.email, TEST_POLAR.products.month);
+    clock.now += 30 * DAY;
+    polar.pastDue(sub.id);
+    clock.now += DAY;
+    polar.recover(sub.id, { keepPastDueAt: true });
+    polar.cycle(sub.id);
+    clock.now = Date.parse(polar.get(sub.id).current_period_end) + DAY;
+    const endedAt = clock.now;
+    await send(billing, polar.revoke(sub.id));
+    let p = await plan(store, user);
+    expect([p.plan, p.status, p.grace_until]).toEqual(["pro", "ended", iso(endedAt + GRACE_MS)]);
+
+    // A failure 3 days before the end, nothing delivered before it: the grace runs from the failure.
+    const late = await account(store);
+    const second = polar.subscribe(late.id, late.email, TEST_POLAR.products.month);
+    clock.now += 30 * DAY;
+    const failedAt = clock.now;
+    polar.pastDue(second.sub.id);
+    clock.now += 3 * DAY;
+    await send(billing, polar.revoke(second.sub.id));
+    p = await plan(store, late);
+    expect([p.plan, p.status, p.grace_until]).toEqual(["pro", "ended", iso(failedAt + GRACE_MS)]);
+  });
+
+  test("two first deliveries of one subscription naming different accounts: the newer is stored, only its account has Pro", async () => {
+    const { store, polar, billing, other } = setup();
+    for (let i = 0; i < 5; i++) {
+      const from = await account(store);
+      const to = await account(store);
+      // Neither delivery has arrived yet: no row to lock. The newer one names another account.
+      const { sub, active } = polar.subscribe(from.id, from.email, TEST_POLAR.products.month);
+      clock.now += 1000;
+      const moved = polar.reassign(sub.id, to.id);
+      const outcomes = await Promise.all([send(billing, active), send(other, moved)]);
+      expect(outcomes.every((o) => o.status === 200)).toBe(true);
+      const recorded = (await store.billing.subscription(sub.id))!;
+      expect([recorded.userId, recorded.modifiedAt]).toEqual([to.id, Date.parse(polar.get(sub.id).modified_at!)]);
+      expect([(await plan(store, from)).plan, (await plan(store, to)).plan]).toEqual(["free", "pro"]);
+    }
+  });
+
+  test("the owner changing while the accounts are locked: rolled back and locked again, a few times at most", async () => {
+    const attempts: number[] = [];
+    let move: (id: string, attempt: number) => Promise<void> = async () => {};
+    const { store, otherStore, polar, billing } = setup(TEST_POLAR, {
+      beforeAccountLocks: async (id, attempt) => {
+        attempts.push(attempt);
+        await move(id, attempt);
+      },
+    });
+    // Only Postgres runs transactions side by side (SQLite runs one write transaction at a time).
+    if (store.db.kind !== "postgres") return;
+    const [from, to, elsewhere] = [await account(store), await account(store), await account(store)];
+    const { sub, active } = polar.subscribe(from.id, from.email, TEST_POLAR.products.month);
+    await send(billing, active);
+    // A writer that doesn't take the subscription's lock moves it (and left that account on Pro) once, in between.
+    move = async (id, attempt) => {
+      if (attempt > 0) return;
+      await otherStore.db.run("UPDATE billing_subscriptions SET user_id = ? WHERE id = ?", elsewhere.id, id);
+      await otherStore.db.run("UPDATE users SET plan = 'pro' WHERE id = ?", elsewhere.id);
+    };
+    attempts.length = 0;
+    clock.now += DAY;
+    expect((await send(billing, polar.reassign(sub.id, to.id))).body).toEqual({ ok: true, outcome: "applied" });
+    expect(attempts).toEqual([0, 1]);
+    expect((await store.billing.subscription(sub.id))!.userId).toBe(to.id);
+    // The account it was found on under the locks is derived again: no subscription, Free.
+    expect([(await plan(store, to)).plan, (await plan(store, elsewhere)).plan]).toEqual(["pro", "free"]);
+
+    // Moving every time: given up after 3 attempts, nothing recorded (Polar retries the delivery).
+    move = async (id, attempt) => {
+      await otherStore.db.run("UPDATE billing_subscriptions SET user_id = ? WHERE id = ?", attempt % 2 ? to.id : elsewhere.id, id);
+    };
+    attempts.length = 0;
+    clock.now += DAY;
+    const restless = polar.reassign(sub.id, from.id);
+    await expect(send(billing, restless)).rejects.toThrow("moved while locking");
+    expect(attempts).toEqual([0, 1, 2]);
+    expect(await store.billing.eventOutcome(restless.id)).toBeNull();
+  });
+
+  test("an incomplete subscription (its payment to fix): checkout points to the portal, and the portal opens", async () => {
+    const { store, polar, billing } = setup();
+    const user = await account(store);
+    const { active } = polar.subscribe(user.id, user.email, TEST_POLAR.products.month, { status: "incomplete" });
+    await send(billing, active);
+    expect(await plan(store, user)).toMatchObject({ plan: "free" });
+    const err = await billing.checkout(user, "month").then(() => null, (e: unknown) => e as DomainError);
+    expect([err?.code, err?.message]).toEqual(["already_subscribed", expect.stringContaining("update your payment method")]);
+    expect(await billing.portal(user)).toBe(`https://sandbox.polar.test/portal/${user.id}`);
+    // Never a customer: no portal.
+    const stranger = await account(store);
+    const none = await billing.portal(stranger).then(() => null, (e: unknown) => e as DomainError);
+    expect(none?.code).toBe("no_subscription");
+  });
+
+  test("two paid Pro subscriptions on one account (two checkouts went through): an error for an operator to refund one", async () => {
+    const { store, polar, billing, errors } = setup();
+    const user = await account(store);
+    const first = polar.subscribe(user.id, user.email, TEST_POLAR.products.month);
+    await send(billing, first.active);
+    expect(errors).toEqual([]);
+    const second = polar.subscribe(user.id, user.email, TEST_POLAR.products.month);
+    await send(billing, second.active);
+    expect((await plan(store, user)).plan).toBe("pro");
+    const line = errors.find((e) => e.includes("2 paid Pro subscriptions"));
+    expect(line).toContain(first.sub.id);
+    expect(line).toContain(second.sub.id);
+    expect(line).toContain("refund");
   });
 }

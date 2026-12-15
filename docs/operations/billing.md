@@ -36,24 +36,35 @@ Code: [`billing.ts`](../../apps/control-plane/src/billing.ts) (the service, the 
   and $120): change them there when the Polar products' prices change. The limits shown come from the API (`PLANS.pro`).
 - **Customer portal.** **Manage billing** (or **Update payment method** after a failed payment) calls
   `POST /v1/billing/portal`, which creates a short-lived Polar customer session for that external id. People cancel,
-  switch monthly/yearly, download invoices and change their card there.
+  switch monthly/yearly, download invoices and change their card there. It's open to every Polar customer of ours (a
+  subscription recorded in any state, or a customer id), including one whose subscription is still `incomplete`: the
+  checkout refusal tells them to fix the payment there. A `paused` subscription's refusal says to resume it there.
 - **Webhook** `POST https://api.easier.sh/v1/billing/polar/webhook`. The SDK's `validateEvent` verifies every delivery
   (Standard Webhooks: HMAC-SHA256 over `webhook-id.webhook-timestamp.body`, at most 5 minutes of clock skew), and a bad
   one gets 403. A delivery is processed once: its `webhook-id` is recorded (`billing_events`) in the same transaction
   that applies it, so retries and redeliveries answer `{"outcome":"duplicate"}` and change nothing. A subscription's
   state is applied only if it's strictly newer than the recorded one (Polar's `modified_at`, kept to the microsecond),
-  so out-of-order deliveries can't roll it back and the same version again is a no-op (`{"outcome":"stale"}`). Only
+  so out-of-order deliveries can't roll it back and the same version again is a no-op (`{"outcome":"stale"}`). The
+  states of one subscription are applied one at a time, its first deliveries too: on Postgres a transaction advisory
+  lock on the subscription id comes before anything else is read, and the version check is part of the write (an
+  upsert that only replaces an older `modified_us`). The account locks are taken after the subscription's owner is
+  read, all at once in id order; should the owner differ once they're held, the transaction rolls back and locks
+  again (3 attempts, then the delivery fails and Polar retries it). Only
   `subscription.*` events matter; the others are acknowledged (202). If a subscription's customer now carries another
   user's external id, it moves to that account, and the account it left is derived again in the same transaction.
 - **The plan** is derived from the account's recorded subscriptions of the configured Pro products, in the same
   transaction as the webhook and under the account's quota lock, so limits change at the next request:
   - an `active` subscription: **Pro** (`active`; renews or, if canceled, ends at the period's end);
   - a failed payment (`past_due`/`unpaid`): **Pro for 7 days from the failure** (`past_due`, the grace period); a
-    recovered payment ends it. Polar keeps a `past_due_at` after a recovery: one that isn't after the recorded paid
-    state is stale, and a new failure's grace starts when it's received;
+    recovered payment ends it. Polar keeps a `past_due_at` after a recovery, so each subscription keeps a recovery
+    watermark (`billing_subscriptions.recovered_at`: when it was last recorded paid), through every later state. A
+    `past_due_at` not after it is stale, and a new failure's grace starts when it's received. The failure time
+    established then is kept through the whole unrecovered failure (`past_due` → `unpaid` → ended), so a later update
+    carrying the stale `past_due_at` can't move the grace's start back;
   - an ended subscription (`canceled` after its period, or revoked): **Pro for 7 days from the end** (`ended`), or
     from the failed payment that preceded it, if no recovery was recorded after that failure (the end doesn't extend
-    that grace);
+    that grace). A subscription first seen already ended uses Polar's `past_due_at` only if it's within one billing
+    period before the end (an older one is from a failure that recovered);
   - after the grace period, or never subscribed: **Free**.
 
   Billing only moves accounts between `free` and `pro`. An account on an operator's plan (`internal`) keeps it; its
@@ -180,7 +191,10 @@ Failed payments are hard to trigger in the sandbox (they need a renewal on a car
 `4000 0000 0000 0341`); the fake-Polar tests cover them (`apps/control-plane/src/billing.cases.ts`, on SQLite and
 Postgres): subscribe, upgrade, cancel, downgrade after the grace period, failed payment and recovery, replays,
 out-of-order (to the microsecond) and concurrent deliveries, trialing and unpaid subscriptions, several at once, a
-stale `past_due_at` after a recovery, a subscription moving to another account, legacy products, checkout refused
+stale `past_due_at` after a recovery (an unpaid update a second after the next failure, repeated ended updates, a
+subscription first seen ended), two first deliveries of one subscription naming different accounts at once, the owner
+changing while the accounts are locked (Postgres), two paid subscriptions on one account, the portal for an incomplete
+subscription, a subscription moving to another account, legacy products, checkout refused
 while a subscription is open, unknown customers, operator plans, the reconcile fixing drift (paging through Polar's
 list, stopping at 404s) and its hourly claim.
 
@@ -201,6 +215,25 @@ In production run them as one-off tasks of the control plane's task definition (
   `[billing] … Polar customer cus_… matches no account`) is a subscription bought without our external id (not
   through our checkout); it isn't recorded. Link it by setting that customer's external id to the user id in Polar,
   then `--reconcile`.
+- **Two Pro subscriptions on one account** (two checkouts both went through, e.g. in two tabs, before the first
+  webhook arrived): the account is Pro once, but Polar charges both. Every derivation logs an error,
+  `[billing] account usr_… has 2 paid Pro subscriptions (sub_…, sub_…): refund and revoke all but one in Polar`.
+  Keep the older one; refund the newer one's order and revoke that subscription in Polar. Its webhook leaves the
+  account on Pro through the one kept.
+- **A subscription Polar answers 404 for** (a tombstone: `[billing] reconcile: Polar answers 404 for subscription
+  sub_…`, `polar_gone_at` set): nothing about it changes any more, so **the account keeps the plan it gives** (Pro,
+  if it was active) until an operator clears it. First check it's really gone: look it up in the Polar organization
+  of that environment (a sandbox subscription in a production database, or a deleted organization, also answers 404).
+  If it is, end it in our records and derive the account again:
+
+  ```bash
+  ops bun -e 'const sql = new Bun.SQL(process.env.DATABASE_URL); console.log(await sql`UPDATE billing_subscriptions SET status = ${"revoked"}, ended_at = ${Date.now()} WHERE id = ${"sub_…"} AND polar_gone_at > 0 RETURNING id, user_id`); process.exit(0)'
+  bun scripts/ops/billing.ts --reconcile   # derives every billed account again: Free now (a revoked one gives nothing)
+  ```
+
+  For the usual 7 days of grace instead, set `status = 'canceled'` (the grace runs from `ended_at`). The plan change
+  is audited by the reconcile (`account.plan.changed`, actor `billing@polar`); note the reason in the support ticket.
+  A later webhook of that subscription replaces the row (a newer state) and clears `polar_gone_at`.
 - **Refunds** are made in Polar (Orders → Refund). A refund doesn't end the subscription: revoke it in Polar too if Pro
   should end (then the 7-day grace applies, as for any end).
 - **Chargebacks and disputes** are Polar's (merchant of record); a revoked subscription arrives as a webhook.

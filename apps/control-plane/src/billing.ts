@@ -87,6 +87,7 @@ export function snapshotFromPolar(raw: unknown): SubscriptionSnapshot | null {
     status,
     cancelAtPeriodEnd: o["cancel_at_period_end"] === true,
     currentPeriodEnd: ms(o["current_period_end"]),
+    currentPeriodStart: ms(o["current_period_start"]),
     pastDueAt: ms(o["past_due_at"]),
     endedAt: ms(o["ended_at"]),
     modifiedAt: Math.floor(modifiedUs / 1000),
@@ -116,7 +117,18 @@ export interface BillingOptions {
   readonly log?: (line: string) => void;
   /** Error-level lines (default `console.error`). */
   readonly error?: (line: string) => void;
+  /**
+   * Tests only: runs in the transaction applying a subscription's state after its owner was read, before the account
+   * locks are taken (`attempt` counts from 0), to model the owner changing in between.
+   */
+  readonly beforeAccountLocks?: (subscriptionId: string, attempt: number) => Promise<void>;
 }
+
+/** How many times a subscription's state is applied again when its owner changed while its accounts were locked. */
+const OWNER_ATTEMPTS = 3;
+
+/** The subscription's recorded owner changed between reading it and locking the accounts: rolled back, retried. */
+class OwnerMoved extends Error {}
 
 export class Billing {
   private readonly now: () => number;
@@ -160,31 +172,50 @@ export class Billing {
     /** The account the subscription was recorded for before, when it moved to another one. */
     readonly previousChange?: AccountChange;
   }> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.applySubscriptionOnce(sub, reason, claim, attempt);
+      } catch (err) {
+        if (!(err instanceof OwnerMoved) || attempt + 1 >= OWNER_ATTEMPTS) throw err;
+      }
+    }
+  }
+
+  private async applySubscriptionOnce(
+    sub: SubscriptionSnapshot,
+    reason: string,
+    claim: { readonly id: string; readonly type: string } | undefined,
+    attempt: number,
+  ): Promise<{
+    readonly outcome: "duplicate" | "unknown_customer" | "stale" | "applied";
+    readonly change?: AccountChange;
+    readonly previousChange?: AccountChange;
+  }> {
     return this.store.db.transaction(async (tx) => {
       const now = this.now();
       if (claim && !(await this.store.billing.claimEvent(tx, claim.id, claim.type, now))) {
         return { outcome: "duplicate" as const };
       }
+      // Every state of this subscription is applied one at a time, its first deliveries too (no row yet): two of them
+      // can't each find no recorded owner, lock different accounts and both write.
+      await this.store.billing.lockSubscription(tx, sub.id);
       const userId = await this.store.billing.resolveUser(tx, sub);
       if (!userId) {
         if (claim) await this.store.billing.setEventOutcome(tx, claim.id, "unknown_customer");
         return { outcome: "unknown_customer" as const };
       }
       // The user it was recorded for, if another (the customer's external id changed in Polar): its account is derived
-      // again in this transaction too. Both accounts are locked in id order, so two such moves can't deadlock.
+      // again in this transaction too. The owner is read first (stable under the subscription's lock), then every
+      // account is locked at once, in id order, so two such moves can't deadlock. Should the owner still differ under
+      // the locks (a writer not taking the subscription's lock), the transaction is rolled back and the locking retried.
       const recordedFor = async () =>
         (await tx.get<{ user_id: string }>("SELECT user_id FROM billing_subscriptions WHERE id = ?", sub.id))?.user_id;
-      const locked = new Set<string>();
-      const lockAll = async (ids: readonly (string | undefined)[]) => {
-        for (const id of [...new Set(ids)].filter((x): x is string => !!x && !locked.has(x)).sort()) {
-          await this.store.quotas.lock(tx, id);
-          locked.add(id);
-        }
-      };
-      await lockAll([userId, await recordedFor()]);
-      // Read again under the locks: another delivery may have moved it in between.
       const previous = await recordedFor();
-      await lockAll([previous]);
+      await this.options.beforeAccountLocks?.(sub.id, attempt);
+      for (const id of [...new Set([userId, previous])].filter((x): x is string => !!x).sort()) {
+        await this.store.quotas.lock(tx, id);
+      }
+      if ((await recordedFor()) !== previous) throw new OwnerMoved(`subscription ${sub.id} moved while locking`);
       const recorded = await this.store.billing.record(tx, userId, sub, now);
       // Derived either way: the plan also depends on the time (a grace period), and deriving is idempotent.
       const change = await this.store.billing.apply(tx, userId, this.products, reason, now);
@@ -201,6 +232,13 @@ export class Billing {
 
   private report(change: AccountChange | undefined): void {
     if (!change) return;
+    if (change.paidProSubscriptions.length > 1) {
+      // Two checkouts that both went through (two tabs): Polar charges for each. An operator refunds and revokes one.
+      this.error(
+        `[billing] account ${change.userId} has ${change.paidProSubscriptions.length} paid Pro subscriptions ` +
+          `(${change.paidProSubscriptions.join(", ")}): refund and revoke all but one in Polar (billing.md)`,
+      );
+    }
     if (change.from !== change.to) {
       this.log(`[billing] account ${change.userId}: plan ${change.from} -> ${change.to} (${change.billing.status || "none"})`);
     }
@@ -263,6 +301,13 @@ export class Billing {
         "You already have Pro. Change or cancel it in the billing portal (Settings → Plan and usage → Manage billing).",
       );
     }
+    if (open.some((sub) => sub.status === "paused")) {
+      throw new DomainError(
+        "already_subscribed",
+        409,
+        "Your Pro subscription is paused: resume it in the billing portal (Settings → Plan and usage → Manage billing) instead of subscribing again.",
+      );
+    }
     if (open.length > 0) {
       throw new DomainError(
         "already_subscribed",
@@ -280,10 +325,12 @@ export class Billing {
     return url;
   }
 
-  /** The customer portal of a person who has (or had) a subscription. */
+  /**
+   * The customer portal of a Polar customer of ours: a subscription recorded in any state (an incomplete one, whose
+   * payment the checkout refusal says to fix there, too) or a customer id; not only one that gives Pro.
+   */
   async portal(user: UserRecord): Promise<string> {
-    const billing = await this.store.quotas.billingSummary(user.id);
-    if (!billing?.status) {
+    if (!(await this.store.billing.hasCustomer(user.id))) {
       throw new DomainError("no_subscription", 409, "You don't have a subscription yet: upgrade to Pro first.");
     }
     const { url } = await this.api.createPortalSession({ externalCustomerId: user.id, returnUrl: this.settingsUrl() });

@@ -11,6 +11,7 @@ import { IapSseHub } from "./sse.ts";
 import { PLANS } from "./plans.ts";
 import { deriveBilling, GRACE_MS, type SubscriptionSnapshot } from "./store/billing.ts";
 import { ControlPlaneStore } from "./store/index.ts";
+import { awakeContainersExceeded } from "./store/quotas.ts";
 import { FakePolar } from "./testing/fake-polar.ts";
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -322,7 +323,28 @@ describe("billing over the API", () => {
     expect(usage["billing"]).toMatchObject({ status: "ended" });
     expect([usage["upgrade_plan"], usage["upgrade_url"]]).toEqual(["pro", "https://easier.test/settings#plan"]);
     expect(usage["billing"]["pro"]).toEqual({ name: "Pro", limits: PLANS.pro.limits });
+    // A refusal in the grace period offers the checkout too, like Settings (the owner's own and the capacity one).
+    await store.quotas.setOverrides(user.id, { active_apps: 0 }, "ops@easier.test", "test");
+    const refusal = (await call("POST", "/v1/apps", { name: `grace-refused-${n}` })).body;
+    expect(refusal).toMatchObject({ plan: "pro", upgrade_plan: "pro", upgrade_url: "https://easier.test/settings#plan" });
+    expect(refusal["message"]).toEndWith("Pro has higher limits: upgrade in Settings, https://easier.test/settings#plan");
+    expect(awakeContainersExceeded(10, 10, "pro", { self: true }, "ended").details).toMatchObject({ upgrade_plan: "pro" });
+    expect(awakeContainersExceeded(10, 10, "pro", { self: true }, "active").details?.["upgrade_plan"]).toBeUndefined();
     expect((await call("POST", "/v1/billing/checkout", { interval: "month" })).res.status).toBe(200);
+  });
+
+  test("an incomplete subscription: usage says the person is a customer (the portal is offered), and the portal opens", async () => {
+    configure();
+    const { user, call } = await signIn();
+    expect((await call("GET", "/v1/me/usage")).body["billing"]).toMatchObject({ status: "", customer: false });
+    await post(polar.subscribe(user.id, user.email, TEST_POLAR.products.month, { status: "incomplete" }).active);
+    const usage = (await call("GET", "/v1/me/usage")).body;
+    expect(usage["plan"]).toEqual({ id: "free", name: "Free" });
+    expect(usage["billing"]).toMatchObject({ status: "", customer: true });
+    const checkout = await call("POST", "/v1/billing/checkout", { interval: "month" });
+    expect([checkout.res.status, checkout.body["error"]]).toEqual([409, "already_subscribed"]);
+    const portal = await call("POST", "/v1/billing/portal");
+    expect([portal.res.status, portal.body["url"]]).toEqual([200, `https://sandbox.polar.test/portal/${user.id}`]);
   });
 
   test("a refusal on someone else's app doesn't offer them the upgrade: they're told to ask the owner", async () => {

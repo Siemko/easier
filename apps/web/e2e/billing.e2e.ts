@@ -18,6 +18,7 @@ async function withBilling(page: Page) {
       cancel_at_period_end: false,
       grace_until: null as string | null,
       interval: "",
+      customer: false,
       intervals: ["month", "year"],
       // Pro's limits as the API sends them (PLANS.pro).
       pro: {
@@ -36,7 +37,9 @@ async function withBilling(page: Page) {
     },
   };
   const requests: Array<{ path: string; body: unknown }> = [];
+  const usage = { calls: 0 };
   await page.route("**/v1/me/usage", async (route) => {
+    usage.calls++;
     const response = await route.fetch();
     const body = (await response.json()) as Record<string, unknown>;
     // The API offers the upgrade on Free, and on Pro whose subscription ended (its grace period).
@@ -69,7 +72,7 @@ async function withBilling(page: Page) {
   await page.route(`${POLAR}/**`, (route) =>
     route.fulfill({ contentType: "text/html", body: `<!doctype html><title>Polar</title><h1>Polar ${new URL(route.request().url()).pathname}</h1>` }),
   );
-  return { state, requests };
+  return { state, requests, usage };
 }
 
 const planCard = (page: Page) => page.locator("section#plan");
@@ -191,4 +194,44 @@ test("a deploy refused by a plan limit offers the upgrade next to the form", asy
   await upgrade.click();
   await expect(page).toHaveURL(/\/settings#plan$/);
   await expect(planCard(page).getByRole("button", { name: "Upgrade to Pro" })).toBeVisible();
+});
+
+test("back from a re-upgrade in the grace period: still Pro meanwhile, the card keeps checking with the buttons disabled", async ({ page }) => {
+  const { state, usage } = await withBilling(page);
+  // Ended, in its grace period (already on Pro): the plan alone can't tell the webhook landed.
+  state.plan = { id: "pro", name: "Pro" };
+  state.billing = { ...state.billing, status: "ended", grace_until: "2027-01-21T12:00:00.000Z", interval: "month", customer: true };
+  await page.goto("/settings?checkout=success#plan");
+  const card = planCard(page);
+  await expect(card.getByText("Thanks for upgrading")).toBeVisible();
+  await expect(card.getByRole("button", { name: "Upgrade to Pro" })).toBeDisabled();
+  // Two more checks (every 3 seconds) and the buttons still disabled: the poll didn't stop on "Pro".
+  const before = usage.calls;
+  await expect.poll(() => usage.calls, { timeout: 15_000 }).toBeGreaterThanOrEqual(before + 2);
+  await expect(card.getByRole("button", { name: "Upgrade to Pro" })).toBeDisabled();
+  await expect(card.getByRole("button", { name: "Upgrade yearly" })).toBeDisabled();
+  await expectAccessible(page);
+
+  // The webhook arrived: active again, no upgrade offered, nothing more to wait for.
+  state.billing = { ...state.billing, status: "active", grace_until: null, period_end: "2027-02-14T12:00:00.000Z" };
+  await expect(card).toContainText("Billed monthly; renews on", { timeout: 15_000 });
+  await expect(card.getByText("Thanks for upgrading")).toHaveCount(0);
+  await expect(card.getByRole("button", { name: "Upgrade to Pro" })).toHaveCount(0);
+  const settled = usage.calls;
+  await page.waitForTimeout(4_000);
+  expect(usage.calls).toBe(settled);
+});
+
+test("an incomplete subscription (its payment to fix): Settings offers the billing portal", async ({ page }) => {
+  const { state, requests } = await withBilling(page);
+  // Still Free (it never gave Pro), but a Polar customer of ours: checkout refers to the portal, so it's offered.
+  state.billing = { ...state.billing, status: "", customer: true };
+  await page.goto("/settings");
+  const card = planCard(page);
+  await expect(card).toContainText("You're on the Free plan.");
+  await expect(card.getByRole("button", { name: "Manage billing" })).toBeVisible();
+  await expectAccessible(page);
+  await card.getByRole("button", { name: "Manage billing" }).click();
+  await expect(page).toHaveURL(`${POLAR}/portal/test`);
+  expect(requests.map((r) => r.path)).toEqual(["/v1/billing/portal"]);
 });

@@ -14,6 +14,7 @@ import {
   slugFromRepoUrl,
   slugify,
   billingStatusText,
+  canManageBilling,
   canUpgrade,
   proLimitsText,
   type BillingSummary,
@@ -384,6 +385,13 @@ describe("plan usage", () => {
     expect(canUpgrade({ plan: pro, billing: { ...billing, status: "active" } })).toBe(false);
     expect(canUpgrade({ plan: pro, billing: { ...billing, status: "past_due" } })).toBe(false);
     expect(canUpgrade({ plan: { id: "internal", name: "Internal" }, billing: { ...billing, status: "ended" } })).toBe(false);
+    // The billing portal: for a Polar customer of ours in any state (an incomplete subscription's payment is fixed
+    // there), not while a payment failed (its own button), never with billing off.
+    expect(canManageBilling({ billing })).toBe(false);
+    expect(canManageBilling({ billing: { ...billing, customer: true } })).toBe(true);
+    expect(canManageBilling({ billing: { ...billing, status: "ended" } })).toBe(true);
+    expect(canManageBilling({ billing: { ...billing, customer: true, status: "past_due" } })).toBe(false);
+    expect(canManageBilling({ billing: { ...billing, customer: true, enabled: false } })).toBe(false);
     expect(
       proLimitsText({
         active_apps: 100,

@@ -818,7 +818,8 @@ async function migrateSchema(db: DbAdapter, options: { readonly defaultEnvId: st
       ended_at BIGINT NOT NULL DEFAULT 0,
       modified_us BIGINT NOT NULL,
       received_at BIGINT NOT NULL,
-      polar_gone_at BIGINT NOT NULL DEFAULT 0
+      polar_gone_at BIGINT NOT NULL DEFAULT 0,
+      recovered_at BIGINT NOT NULL DEFAULT 0
     );
     CREATE INDEX IF NOT EXISTS billing_subscriptions_user_idx ON billing_subscriptions (user_id);
     CREATE INDEX IF NOT EXISTS users_billing_customer_idx ON users (billing_customer_id);

@@ -288,6 +288,11 @@ export interface BillingSummary {
   /** Until when Pro limits stay after a failed payment or the subscription's end. */
   readonly grace_until: string | null;
   readonly interval: "" | "month" | "year";
+  /**
+   * A Polar customer of ours (a subscription recorded in any state, e.g. an incomplete one whose payment needs fixing):
+   * the billing portal is available.
+   */
+  readonly customer?: boolean;
   /** What checkout offers ("year" only when a yearly price is set up). */
   readonly intervals: readonly ("month" | "year")[];
   /** Pro's limits, from the API's plan data (present while billing is on). */
@@ -317,6 +322,15 @@ export function canUpgrade(report: Pick<UsageReport, "plan" | "billing">): boole
   const b = report.billing;
   if (!b?.enabled) return false;
   return report.plan.id === "free" || (report.plan.id === "pro" && b.status === "ended");
+}
+
+/**
+ * Whether Settings offers "Manage billing" (the billing portal): billing on and the person is a Polar customer of ours,
+ * whatever their subscription's state (a failed payment has its own "Update payment method" instead).
+ */
+export function canManageBilling(report: Pick<UsageReport, "billing">): boolean {
+  const b = report.billing;
+  return !!b?.enabled && (!!b.customer || !!b.status) && b.status !== "past_due";
 }
 
 const count = (n: number, one: string, many = `${one}s`) =>

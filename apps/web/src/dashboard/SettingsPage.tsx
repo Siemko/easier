@@ -4,6 +4,7 @@ import { createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import { useUi } from "./Dashboard.tsx";
 import {
   billingStatusText,
+  canManageBilling,
   canUpgrade,
   PRO_PRICES,
   proLimitsText,
@@ -58,8 +59,10 @@ export function SettingsPage() {
       const until = Date.now() + 2 * 60_000;
       setPolling(true);
       checkoutPoll = setInterval(() => {
-        // Done once usage has loaded and shows a paid plan (not while it's still loading), or after two minutes.
-        if ((usage() && usage()!.plan.id !== "free") || Date.now() > until) stopPolling();
+        // Done once usage has loaded and no longer offers the upgrade (the webhook landed: Pro, active), not while it's
+        // still loading, or after two minutes. A re-upgrade during an ended subscription's grace is already on Pro, so
+        // the plan alone can't tell.
+        if ((usage() && !canUpgrade(usage()!)) || Date.now() > until) stopPolling();
         else void loadUsage();
       }, 3_000);
     }
@@ -101,7 +104,7 @@ export function SettingsPage() {
                 <Show when={billingStatusText(report())}>{(text) => <>{text()} </>}</Show>
                 Limits count everything your apps use, whoever deploys them (you, a teammate, an agent or GitHub).
               </p>
-              <Show when={fromCheckout() && report().plan.id === "free"}>
+              <Show when={fromCheckout() && canUpgrade(report())}>
                 <Callout tone="info" role="status" title="Thanks for upgrading">
                   <p>Your plan changes to Pro here as soon as Polar confirms the payment, usually within a minute.</p>
                 </Callout>
@@ -153,7 +156,7 @@ export function SettingsPage() {
                   </span>
                 </div>
               </Show>
-              <Show when={report().billing?.enabled && report().billing?.status && report().billing?.status !== "past_due"}>
+              <Show when={canManageBilling(report())}>
                 <div class="ui-row">
                   <Button size="sm" disabled={billingBusy()} onClick={() => void billingAction(store.openBillingPortal)}>
                     Manage billing
