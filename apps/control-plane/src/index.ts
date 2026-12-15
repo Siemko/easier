@@ -48,7 +48,8 @@ if (import.meta.main) {
   }
   console.log(
     polar
-      ? `billing is on (Polar ${polar.server}${polar.products.year ? ", monthly and yearly" : ", monthly"})`
+      ? `billing is on (Polar ${polar.server}${polar.products.year ? ", monthly and yearly" : ", monthly"}` +
+          `${polar.products.legacy ? `, ${polar.products.legacy.length} legacy product(s) still Pro` : ""})`
       : "billing is off (EASIER_POLAR unset)",
   );
   let lambdaConfig: ReturnType<typeof loadLambdaRuntimeConfig>;

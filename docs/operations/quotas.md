@@ -180,7 +180,9 @@ until the test lets it go). Narrowing never refuses.
   caller is allowed to do this, just not this much.
 - `upgrade_url`: on the Free plan with billing on, the dashboard's upgrade (`WEB_ORIGIN/settings#plan`), with
   `upgrade_plan: "pro"`; the message ends "Pro has higher limits: upgrade in Settings, <url>", and the dashboard's
-  toast offers an **Upgrade to Pro** link. Otherwise (Pro, `internal`, or billing off) it's `EASIER_UPGRADE_URL`, set
+  toast offers an **Upgrade to Pro** link. Only the account's owner gets that: someone refused on another account's
+  app (an editor deploying) gets neither field, and the message ends "Pro has higher limits: ask the app's owner to
+  upgrade." Otherwise (Pro, `internal`, or billing off) it's `EASIER_UPGRADE_URL`, set
   from the control-plane stack's `UpgradeUrl` parameter. Its default (also when the variable is unset) is the public
   **"Request a higher limit"** GitHub issue form,
   [`.github/ISSUE_TEMPLATE/limit-increase.yml`](../../.github/ISSUE_TEMPLATE/limit-increase.yml): no email needed, and

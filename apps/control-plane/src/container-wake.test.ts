@@ -894,6 +894,30 @@ for (const engine of ["sqlite", "postgres"] as const)
       expect((await h.api("PUT", `/v1/apps/${other}/always-on`, { always_on: true })).status).toBe(200);
     });
 
+    test("always on re-reads the flag under the owner's lock: a downgrade clearing it in between can't skip the limit", async () => {
+      const h = await harness();
+      await onPro(h);
+      await asleep(h);
+      expect((await h.api("PUT", `/v1/apps/${h.appId}/always-on`, { always_on: true })).status).toBe(200);
+      await h.settle();
+      // Back on Free. Billing's downgrade clears the flag holding only the owner's lock: modelled as happening just
+      // before setAlwaysOn takes that lock (after it read the app as always on).
+      const alice = await h.alice();
+      await h.store.quotas.setPlan(alice.id, "free", "ops@easier.test", "downgrade");
+      const lock = h.store.quotas.lock.bind(h.store.quotas);
+      h.store.quotas.lock = async (tx, userId) => {
+        await tx.run("UPDATE apps SET always_on = 0 WHERE id = ?", h.appId);
+        return lock(tx, userId);
+      };
+      try {
+        const res = await h.api("PUT", `/v1/apps/${h.appId}/always-on`, { always_on: true });
+        const body = (await res.json()) as any;
+        expect([res.status, body.limit, body.max]).toEqual([402, "always_on_apps", 0]);
+      } finally {
+        h.store.quotas.lock = lock;
+      }
+    });
+
     test("always on is refused (and stays off) while the app can't wake: a maintenance hold", async () => {
       const h = await harness();
       await asleep(h);

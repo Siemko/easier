@@ -71,6 +71,8 @@ export interface BillingSummary {
   readonly interval: "" | "month" | "year";
   /** The intervals checkout offers ("year" only when a yearly product is configured). */
   readonly intervals: readonly ("month" | "year")[];
+  /** Pro's limits (`PLANS.pro`), for the upgrade offer; present while billing is on. */
+  readonly pro?: { readonly name: string; readonly limits: PlanLimits };
 }
 
 export interface UsageReport {
@@ -113,11 +115,17 @@ export function upgradeUrl(): string | undefined {
 }
 
 /**
- * Where an account on `plan` raises its limits: on Free with billing on (`EASIER_POLAR`), the dashboard's upgrade to
- * Pro (`checkout`); on any other plan, or with billing off, `upgradeUrl()` (asking for a higher limit).
+ * Where an account on `plan` raises its limits: with billing on (`EASIER_POLAR`), on Free or on Pro whose subscription
+ * ended (its grace period: subscribing again keeps Pro), the dashboard's upgrade to Pro (`checkout`); on any other
+ * plan, or with billing off, `upgradeUrl()` (asking for a higher limit).
  */
-export function upgradeFor(plan: PlanId): { readonly url: string | undefined; readonly checkout: boolean } {
-  if (plan === "free" && billingConfigured()) return { url: billingPageUrl(), checkout: true };
+export function upgradeFor(
+  plan: PlanId,
+  billingStatus = "",
+): { readonly url: string | undefined; readonly checkout: boolean } {
+  if (billingConfigured() && (plan === "free" || (plan === "pro" && billingStatus === "ended"))) {
+    return { url: billingPageUrl(), checkout: true };
+  }
   return { url: upgradeUrl(), checkout: false };
 }
 
@@ -142,13 +150,21 @@ export function quotaExceeded(input: {
   readonly plan: PlanId;
   readonly message: string;
   readonly extra?: Record<string, unknown>;
+  /** Who is refused: only the account's owner can upgrade it (someone else is told to ask them). */
+  readonly who?: Requester;
 }): DomainError {
-  const { url, checkout } = upgradeFor(input.plan);
+  const upgrade = upgradeFor(input.plan);
+  // An editor deploying to someone's app can't upgrade that account: no checkout link for them.
+  const owner = input.who?.self !== false;
+  const checkout = upgrade.checkout && owner;
+  const url = upgrade.checkout && !owner ? undefined : upgrade.url;
   const how = checkout
     ? ` Pro has higher limits: upgrade in Settings, ${url}`
-    : url
-      ? ` To raise the limit, request a higher one: ${url}`
-      : " To raise the limit, ask the Easier team.";
+    : upgrade.checkout
+      ? " Pro has higher limits: ask the app's owner to upgrade."
+      : url
+        ? ` To raise the limit, request a higher one: ${url}`
+        : " To raise the limit, ask the Easier team.";
   return new DomainError("quota_exceeded", LIMIT_INFO[input.limit].status, `${input.message}${how}`, {
     limit: input.limit,
     used: input.used,
@@ -173,6 +189,7 @@ export function awakeContainersExceeded(used: number, max: number, plan: PlanId,
     plan,
     message: `${who.self ? "You already have" : "This app's owner already has"} ${used} of ${max} database apps awake on the ${PLANS[plan].name} plan; let one sleep or pause it first.`,
     extra: { scope: "owner" },
+    who,
   });
 }
 
@@ -415,8 +432,8 @@ export class Quotas {
       always_on_apps:
         "Apps with a database you keep awake (they never sleep). Apps kept always on before this limit existed keep it.",
     };
-    const { url, checkout } = upgradeFor(account.plan);
     const billing = await this.billingSummary(userId);
+    const { url, checkout } = upgradeFor(account.plan, billing?.status ?? "");
     return {
       plan: { id: account.plan, name: PLANS[account.plan].name },
       limits: QUOTA_LIMITS.map((name) => ({
@@ -457,6 +474,7 @@ export class Quotas {
       grace_until: at(row?.["billing_grace_until"]),
       interval: interval === "month" || interval === "year" ? interval : "",
       intervals: enabled ? (yearly ? ["month", "year"] : ["month"]) : [],
+      ...(enabled ? { pro: { name: PLANS.pro.name, limits: PLANS.pro.limits } } : {}),
     };
   }
 
@@ -515,6 +533,7 @@ export class Quotas {
         used: deploys.count,
         max: maxDeploys,
         plan: account.plan,
+        who,
         message: `${who.self ? "You" : "This app's owner"} deployed ${plural(deploys.count, "time")} in the last 24 hours, the most the ${planName} plan allows. ${who.self ? "You can deploy" : "Deploys can resume"} again ${humanizeIn(retryAt - now)}.`,
         extra: { retry_after_s: Math.max(1, Math.ceil((retryAt - now) / 1000)), resets_at: new Date(retryAt).toISOString() },
       });
@@ -527,6 +546,7 @@ export class Quotas {
         used: stored,
         max: maxBytes,
         plan: account.plan,
+        who,
         message: `This release (${formatQuantity("storage_bytes", release.bytes)}) would take ${who.self ? "your" : "this app's owner's"} storage to ${formatQuantity("storage_bytes", stored + release.bytes)}, over the ${formatQuantity("storage_bytes", maxBytes)} of the ${planName} plan. Each app keeps its last 10 releases; delete apps you no longer need to free space.`,
         extra: { requested: release.bytes },
       });
@@ -549,6 +569,7 @@ export class Quotas {
           used: minutes,
           max: maxMinutes,
           plan: account.plan,
+          who,
           message: thisMonth
             ? `${who.self ? "Your" : "This app's owner's"} server app builds used ${minutes} of ${maxMinutes} build minutes this month on the ${planName} plan, and a build needs ${needed} free. Static deploys still work; build minutes reset ${humanizeIn(to - now)} (${new Date(to).toISOString().slice(0, 10)}).`
             : `${who.self ? "Your" : "This app's owner's"} server app builds already have ${minutes} of ${maxMinutes} build minutes of next month (from ${new Date(from).toISOString().slice(0, 10)}) on the ${planName} plan, and a build starting now needs ${needed} of them. Static deploys still work.`,
@@ -595,6 +616,7 @@ export class Quotas {
       used,
       max,
       plan: account.plan,
+      who,
       message: preview
         ? `${whose} ${used} open pull request previews and the ${planName} plan allows ${max}; only the ${max} oldest can be deployed. Close or merge older pull requests first. Nothing was deleted.`
         : `${whose} ${used} active apps and the ${planName} plan allows ${max}; only the ${max} oldest can be deployed, and this app is newer. Delete apps you no longer need first. Nothing was deleted: this app keeps serving its current release.`,
@@ -620,6 +642,7 @@ export class Quotas {
       used,
       max,
       plan: account.plan,
+      who,
       message:
         max === 0
           ? `The ${planName} plan doesn't keep apps always on: they sleep when idle and wake on the next visit.`
@@ -651,6 +674,7 @@ export class Quotas {
       used,
       max,
       plan: account.plan,
+      who,
       message: `${who.self ? "You have" : "This app's owner has"} ${used} of ${plural(max, "public app")} on the ${PLANS[account.plan].name} plan. Make one of them private (or share it with the organization or specific people) first.`,
     });
   }

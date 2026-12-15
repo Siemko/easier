@@ -219,19 +219,51 @@ export interface BillingSummary {
   readonly interval: "" | "month" | "year";
   /** What checkout offers ("year" only when a yearly price is set up). */
   readonly intervals: readonly ("month" | "year")[];
+  /** Pro's limits, from the API's plan data (present while billing is on). */
+  readonly pro?: { readonly name: string; readonly limits: Readonly<Record<string, number>> };
 }
 
 export interface UsageReport {
   readonly plan: { readonly id: string; readonly name: string };
   readonly limits: readonly UsageLimit[];
   readonly upgrade_url?: string;
-  /** "pro": the account can upgrade itself (billing on, on Free). */
+  /** "pro": the account can upgrade itself (billing on; on Free, or on Pro whose subscription ended). */
   readonly upgrade_plan?: "pro";
   readonly billing?: BillingSummary;
 }
 
-/** Pro's monthly price (the owner's decision; Polar is the merchant of record and adds VAT where due). */
-export const PRO_MONTHLY_PRICE = "$12";
+/**
+ * Pro's prices, for display only (the API doesn't provide them; Polar's products charge them): the one place to change
+ * when the Polar products' prices change. The yearly one is shown only when a yearly product is configured.
+ */
+export const PRO_PRICES = { month: "$12", year: "$120" } as const;
+
+/** The tax line wherever a price is shown (Polar, the merchant of record, adds VAT depending on the buyer's country). */
+export const VAT_NOTE = "VAT may be added at checkout depending on your country.";
+
+/** Whether the person can start a checkout: billing on and Free, or Pro whose subscription ended (its grace period). */
+export function canUpgrade(report: Pick<UsageReport, "plan" | "billing">): boolean {
+  const b = report.billing;
+  if (!b?.enabled) return false;
+  return report.plan.id === "free" || (report.plan.id === "pro" && b.status === "ended");
+}
+
+const count = (n: number, one: string, many = `${one}s`) =>
+  n === 1 ? `one ${one}` : `${n.toLocaleString("en-US")} ${many}`;
+
+/** Pro's limits in a sentence, from the API's plan data: "100 apps, 200 deploys a day, … and one always-on app." */
+export function proLimitsText(limits: Readonly<Record<string, number>>): string {
+  const parts: string[] = [];
+  const has = (k: string) => typeof limits[k] === "number";
+  if (has("active_apps")) parts.push(count(limits["active_apps"]!, "app"));
+  if (has("deploys_per_day")) parts.push(`${count(limits["deploys_per_day"]!, "deploy")} a day`);
+  if (has("build_minutes_per_month")) parts.push(count(limits["build_minutes_per_month"]!, "build minute"));
+  if (has("storage_bytes")) parts.push(amount("bytes", limits["storage_bytes"]!));
+  if (has("public_apps")) parts.push(count(limits["public_apps"]!, "public app"));
+  if (has("always_on_apps") && limits["always_on_apps"]! > 0) parts.push(count(limits["always_on_apps"]!, "always-on app"));
+  if (parts.length === 0) return "";
+  return parts.length === 1 ? `${parts[0]}.` : `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)}.`;
+}
 
 const longDate = (iso: string, locale?: string) => new Date(iso).toLocaleDateString(locale, { dateStyle: "long" });
 

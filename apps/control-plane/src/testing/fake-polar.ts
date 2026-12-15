@@ -39,6 +39,11 @@ export class FakePolar implements PolarApi {
   readonly portalSessions: Array<Parameters<PolarApi["createPortalSession"]>[0]> = [];
   /** Makes the API fail (an outage): listing and getting subscriptions throw. */
   down = false;
+  /** Subscriptions per page of the list (Polar's `limit`); the list is fetched page by page, like the SDK's iterator. */
+  pageSize = 100;
+  /** Pages of the subscription list served, and the subscriptions fetched one by one (by id), for tests to check. */
+  listPages = 0;
+  readonly fetched: string[] = [];
   private customers = new Map<string, string>();
 
   constructor(
@@ -84,8 +89,31 @@ export class FakePolar implements PolarApi {
     return this.deliver(type, structuredClone(sub));
   }
 
+  /**
+   * A delivery of the subscription's state with `patch` and an exact `modified_at` (Polar's have microseconds, e.g.
+   * `2026-12-01T12:00:00.123900Z`); the subscription itself is left as it is (an old state redelivered, a race).
+   */
+  stateAt(id: string, type: string, patch: Partial<FakeSubscription>, modifiedAt: string): Delivery {
+    return this.deliver(type, { ...structuredClone(this.get(id)), ...patch, modified_at: modifiedAt });
+  }
+
+  /** Any status change (`trialing`, `unpaid`, `incomplete`, `paused`…), as `subscription.updated`. */
+  setStatus(id: string, status: string, type = "subscription.updated"): Delivery {
+    return this.change(this.get(id), type, { status });
+  }
+
+  /** Polar forgets the subscription (its API answers 404). */
+  forget(id: string): void {
+    this.subscriptions.delete(id);
+  }
+
   /** A paid checkout: an active subscription (`subscription.created` then `subscription.active` in Polar). */
-  subscribe(userId: string, email: string, productId: string, options: { readonly externalId?: boolean } = {}): {
+  subscribe(
+    userId: string,
+    email: string,
+    productId: string,
+    options: { readonly externalId?: boolean; readonly status?: string } = {},
+  ): {
     readonly sub: FakeSubscription;
     readonly created: Delivery;
     readonly active: Delivery;
@@ -108,7 +136,7 @@ export class FakePolar implements PolarApi {
       modified_at: null,
     };
     this.subscriptions.set(sub.id, sub);
-    const created = this.change(sub, "subscription.created", { status: "active" });
+    const created = this.change(sub, "subscription.created", { status: options.status ?? "active" });
     const active = this.change(sub, "subscription.active", {});
     return { sub, created, active };
   }
@@ -128,14 +156,29 @@ export class FakePolar implements PolarApi {
     return this.change(this.get(id), "subscription.revoked", { status: "canceled", ended_at: now });
   }
 
-  /** A renewal payment failed. */
-  pastDue(id: string): Delivery {
-    return this.change(this.get(id), "subscription.past_due", { status: "past_due", past_due_at: this.iso(this.clock()) });
+  /** A renewal payment failed (`keepPastDueAt`: Polar's `past_due_at` stays the earlier failure's, if any). */
+  pastDue(id: string, options: { readonly keepPastDueAt?: boolean } = {}): Delivery {
+    const sub = this.get(id);
+    const pastDueAt = options.keepPastDueAt && sub.past_due_at ? sub.past_due_at : this.iso(this.clock());
+    return this.change(sub, "subscription.past_due", { status: "past_due", past_due_at: pastDueAt });
   }
 
-  /** A retried payment went through. */
-  recover(id: string): Delivery {
-    return this.change(this.get(id), "subscription.active", { status: "active", past_due_at: null });
+  /**
+   * A retried payment went through. `keepPastDueAt`: Polar leaves the failure's `past_due_at` on the recovered
+   * subscription (a stale one, from before the recovery).
+   */
+  recover(id: string, options: { readonly keepPastDueAt?: boolean } = {}): Delivery {
+    const sub = this.get(id);
+    return this.change(sub, "subscription.active", {
+      status: "active",
+      past_due_at: options.keepPastDueAt ? sub.past_due_at : null,
+    });
+  }
+
+  /** The customer's external id changes in Polar (e.g. support linked the customer to another account). */
+  reassign(id: string, userId: string): Delivery {
+    const sub = this.get(id);
+    return this.change(sub, "subscription.updated", { customer: { ...sub.customer, external_id: userId } });
   }
 
   /** A renewal: the next period. */
@@ -171,18 +214,30 @@ export class FakePolar implements PolarApi {
     return { url: `https://sandbox.polar.test/portal/${encodeURIComponent(input.externalCustomerId)}` };
   }
 
-  async *listActiveSubscriptions(productIds: readonly string[]): AsyncIterable<unknown> {
+  /** One page (1-based) of the active subscriptions of the products, with Polar's pagination block. */
+  listPage(productIds: readonly string[], page: number) {
     if (this.down) throw new Error("Polar is down");
-    for (const sub of this.subscriptions.values()) {
-      // Polar's `active` filter: active and past due ones (not ended).
-      if (productIds.includes(sub.product_id) && ["active", "trialing", "past_due"].includes(sub.status)) {
-        yield structuredClone(sub);
-      }
+    this.listPages++;
+    // Polar's `active` filter: active and past due ones (not ended).
+    const all = [...this.subscriptions.values()].filter(
+      (sub) => productIds.includes(sub.product_id) && ["active", "trialing", "past_due"].includes(sub.status),
+    );
+    const items = all.slice((page - 1) * this.pageSize, page * this.pageSize).map((sub) => structuredClone(sub));
+    return { items, pagination: { total_count: all.length, max_page: Math.max(1, Math.ceil(all.length / this.pageSize)) } };
+  }
+
+  async *listActiveSubscriptions(productIds: readonly string[]): AsyncIterable<unknown> {
+    // Page by page, as the SDK's iterator does (`page` until `max_page`).
+    for (let page = 1; ; page++) {
+      const { items, pagination } = this.listPage(productIds, page);
+      yield* items;
+      if (page >= pagination.max_page) return;
     }
   }
 
   async getSubscription(id: string): Promise<unknown | null> {
     if (this.down) throw new Error("Polar is down");
+    this.fetched.push(id);
     const sub = this.subscriptions.get(id);
     return sub ? structuredClone(sub) : null;
   }

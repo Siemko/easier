@@ -31,14 +31,25 @@ export interface SubscriptionSnapshot {
   /** When it went past due (Polar's `past_due_at`; else when we first saw it past due). */
   readonly pastDueAt: number;
   readonly endedAt: number;
-  /** Polar's `modified_at` (else `created_at`): newer states replace older ones, never the other way round. */
+  /** Polar's `modified_at` (else `created_at`) in ms, for time arithmetic (a grace period's start). */
   readonly modifiedAt: number;
+  /**
+   * The same in microseconds, Polar's full precision: the version. A state replaces the recorded one only if it's
+   * strictly newer (an older or equal one changes nothing).
+   */
+  readonly modifiedUs: number;
 }
 
-/** The products that give Pro (EASIER_POLAR), and which interval each is. */
+/** The products that give Pro (EASIER_POLAR), and which interval each is; `legacy`: former Pro products (no interval). */
 export interface ProProducts {
   readonly month: string;
   readonly year?: string;
+  readonly legacy?: readonly string[];
+}
+
+/** Every product that gives Pro. */
+export function proProductIds(products: ProProducts): string[] {
+  return [products.month, ...(products.year ? [products.year] : []), ...(products.legacy ?? [])];
 }
 
 export type BillingStatus = "" | "active" | "past_due" | "ended";
@@ -57,6 +68,18 @@ export interface DerivedBilling {
 const GOOD = new Set(["active", "trialing"]);
 const UNPAID = new Set(["past_due", "unpaid"]);
 const OVER = new Set(["canceled", "paused"]);
+/** Polar's statuses after which a subscription can't charge again (Polar reports a revoked one as `canceled`). */
+const TERMINAL = new Set(["canceled", "revoked", "incomplete_expired"]);
+
+/** A subscription that isn't over in Polar's terms: it may still charge (or charge again once its payment is fixed). */
+export function isOpenSubscription(sub: Pick<SubscriptionSnapshot, "status">): boolean {
+  return !TERMINAL.has(sub.status);
+}
+
+/** Whether a subscription is paid for now (active or trialing). */
+export function isPaidSubscription(sub: Pick<SubscriptionSnapshot, "status">): boolean {
+  return GOOD.has(sub.status);
+}
 
 /**
  * The account's plan from its subscriptions at `now`. Pro while a Pro subscription is active; for `GRACE_MS` after one
@@ -64,8 +87,15 @@ const OVER = new Set(["canceled", "paused"]);
  * then Free (`ended`). Subscriptions that were never paid (incomplete) and other products count for nothing.
  */
 export function deriveBilling(subs: readonly SubscriptionSnapshot[], products: ProProducts, now: number): DerivedBilling {
-  const intervalOf = (productId: string): "month" | "year" | null =>
-    productId === products.month ? "month" : products.year && productId === products.year ? "year" : null;
+  // null: not a Pro product; '': a legacy one (it gives Pro; its interval isn't known).
+  const intervalOf = (productId: string): "month" | "year" | "" | null =>
+    productId === products.month
+      ? "month"
+      : products.year && productId === products.year
+        ? "year"
+        : products.legacy?.includes(productId)
+          ? ""
+          : null;
   const pro = subs.filter((s) => intervalOf(s.productId) !== null);
   const active = pro.filter((s) => GOOD.has(s.status));
   if (active.length > 0) {
@@ -77,14 +107,15 @@ export function deriveBilling(subs: readonly SubscriptionSnapshot[], products: P
       periodEnd: latest.currentPeriodEnd,
       cancelAtPeriodEnd: active.every((s) => s.cancelAtPeriodEnd),
       graceUntil: 0,
-      interval: intervalOf(latest.productId)!,
+      interval: intervalOf(latest.productId) ?? "",
     };
   }
   let best: { sub: SubscriptionSnapshot; until: number; unpaid: boolean } | null = null;
   for (const s of pro) {
     const unpaid = UNPAID.has(s.status);
     if (!unpaid && !OVER.has(s.status)) continue;
-    // A payment that failed before the end starts the grace period: the end doesn't extend it.
+    // A payment that failed before the end starts the grace period: the end doesn't extend it (`record` keeps the
+    // failure's time on the ended state unless a recovery was recorded after it).
     const from = s.pastDueAt || (unpaid ? s.modifiedAt : s.endedAt || s.modifiedAt);
     const until = from + GRACE_MS;
     if (!best || until > best.until) best = { sub: s, until, unpaid };
@@ -96,7 +127,7 @@ export function deriveBilling(subs: readonly SubscriptionSnapshot[], products: P
       periodEnd: best.sub.currentPeriodEnd,
       cancelAtPeriodEnd: best.sub.cancelAtPeriodEnd,
       graceUntil: best.until,
-      interval: intervalOf(best.sub.productId)!,
+      interval: intervalOf(best.sub.productId) ?? "",
     };
   }
   const hadPro = pro.some((s) => GOOD.has(s.status) || UNPAID.has(s.status) || OVER.has(s.status));
@@ -125,7 +156,8 @@ function snapshotFrom(row: Record<string, unknown>): SubscriptionSnapshot {
     currentPeriodEnd: Number(row["current_period_end"] ?? 0),
     pastDueAt: Number(row["past_due_at"] ?? 0),
     endedAt: Number(row["ended_at"] ?? 0),
-    modifiedAt: Number(row["modified_at"] ?? 0),
+    modifiedAt: Math.floor(Number(row["modified_us"] ?? 0) / 1000),
+    modifiedUs: Number(row["modified_us"] ?? 0),
   };
 }
 
@@ -191,38 +223,62 @@ export class BillingStore {
     return row ? snapshotFrom(row) : null;
   }
 
-  /** Subscriptions recorded as not over yet (the reconcile asks Polar about each one it didn't list as active). */
-  async openSubscriptionIds(): Promise<string[]> {
-    const rows = await this.db.all<{ id: string }>(
-      "SELECT id FROM billing_subscriptions WHERE status NOT IN ('canceled', 'incomplete_expired') ORDER BY id",
-    );
-    return rows.map((r) => r.id);
+  /** The user's subscriptions that aren't over in Polar's terms (checkout refuses a second one while there is any). */
+  async openSubscriptions(userId: string, q: DbQueries = this.db): Promise<SubscriptionSnapshot[]> {
+    return (await this.subscriptions(userId, q)).filter(isOpenSubscription);
   }
 
   /**
-   * Records `sub` for `userId` (inside the caller's transaction, after `Quotas.lock` of that user) unless the recorded
-   * state is newer (`modified_at`): Polar's deliveries can arrive out of order, and a retry can bring an old state
-   * back. A past-due time once seen is kept while it stays unpaid. Returns whether it was recorded.
+   * Subscriptions recorded as not over yet that the reconcile asks Polar about when its active list doesn't have them.
+   * Not: ones Polar answered 404 for (`polar_gone_at`, until a webhook brings them back), and unpaid ones whose grace
+   * period ended more than `staleAfterMs` before `now` (a paid one is always asked about: a missed end matters).
+   */
+  async subscriptionsToRecheck(now: number, staleAfterMs: number): Promise<string[]> {
+    const rows = await this.db.all<Record<string, unknown>>(
+      `SELECT * FROM billing_subscriptions WHERE status NOT IN ('canceled', 'revoked', 'incomplete_expired')
+         AND polar_gone_at = 0 ORDER BY id`,
+    );
+    return rows
+      .map(snapshotFrom)
+      .filter((s) => GOOD.has(s.status) || (s.pastDueAt || s.modifiedAt) + GRACE_MS + staleAfterMs > now)
+      .map((s) => s.id);
+  }
+
+  /** Polar answered 404 for the subscription: the reconcile stops asking (a later webhook of it clears this). */
+  async markGone(id: string, now: number): Promise<void> {
+    await this.db.run("UPDATE billing_subscriptions SET polar_gone_at = ? WHERE id = ?", now, id);
+  }
+
+  /**
+   * Records `sub` for `userId` (inside the caller's transaction, after `Quotas.lock` of that user and of the user it
+   * was recorded for before, if another) unless it isn't strictly newer than the recorded state (`modified_us`, full
+   * precision): Polar's deliveries can arrive out of order, a retry can bring an old state back, and the same version
+   * again changes nothing. Returns whether it was recorded.
    */
   async record(tx: DbQueries, userId: string, sub: SubscriptionSnapshot, now: number): Promise<boolean> {
     const existing = await this.subscription(sub.id, tx);
-    if (existing && existing.modifiedAt > sub.modifiedAt) return false;
-    // When it stopped being paid, while that matters: unpaid, Polar's `past_due_at` (else the time first seen unpaid);
-    // ending, the one recorded while it was unpaid (its grace started then; a past `past_due_at` Polar keeps after a
-    // recovered payment doesn't count); a paid state clears it.
+    if (existing && existing.modifiedUs >= sub.modifiedUs) return false;
+    // When it stopped being paid, while that matters. Polar keeps a `past_due_at` after a recovered payment, so one
+    // that isn't after the recorded paid state's modification is from before that recovery: stale.
+    const recoveredSince = (t: number) => !!existing && GOOD.has(existing.status) && t <= existing.modifiedAt;
+    const failedAt = sub.pastDueAt && !recoveredSince(sub.pastDueAt) ? sub.pastDueAt : 0;
+    // Unpaid: the failure's time (Polar's, else the one recorded while unpaid, else this state's: first seen unpaid).
+    // Ended: the failure's time if no recovery was recorded after it, so the grace runs from it and the end doesn't
+    // extend it. Paid: none.
     const pastDueAt = UNPAID.has(sub.status)
-      ? sub.pastDueAt || existing?.pastDueAt || sub.modifiedAt
+      ? failedAt || existing?.pastDueAt || sub.modifiedAt
       : OVER.has(sub.status)
-        ? (existing?.pastDueAt ?? 0)
+        ? existing?.pastDueAt || failedAt
         : 0;
     await tx.run(
       `INSERT INTO billing_subscriptions (id, user_id, customer_id, product_id, status, cancel_at_period_end,
-         current_period_end, past_due_at, ended_at, modified_at, received_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         current_period_end, past_due_at, ended_at, modified_us, received_at, polar_gone_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
        ON CONFLICT (id) DO UPDATE SET user_id = excluded.user_id, customer_id = excluded.customer_id,
          product_id = excluded.product_id, status = excluded.status, cancel_at_period_end = excluded.cancel_at_period_end,
          current_period_end = excluded.current_period_end, past_due_at = excluded.past_due_at,
-         ended_at = excluded.ended_at, modified_at = excluded.modified_at, received_at = excluded.received_at`,
+         ended_at = excluded.ended_at, modified_us = excluded.modified_us, received_at = excluded.received_at,
+         polar_gone_at = 0`,
       sub.id,
       userId,
       sub.customerId,
@@ -232,7 +288,7 @@ export class BillingStore {
       sub.currentPeriodEnd,
       pastDueAt,
       sub.endedAt,
-      sub.modifiedAt,
+      sub.modifiedUs,
       now,
     );
     if (sub.customerId) {

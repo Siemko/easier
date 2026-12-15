@@ -2,12 +2,13 @@ import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Billing, snapshotFromPolar } from "./billing.ts";
+import { Billing, isoMicros, snapshotFromPolar } from "./billing.ts";
 import { billingCases, TEST_POLAR } from "./billing.cases.ts";
 import { parsePolarConfig } from "./billing-config.ts";
 import { migrate } from "./db/migrate.ts";
 import { createControlPlaneHandler } from "./server.ts";
 import { IapSseHub } from "./sse.ts";
+import { PLANS } from "./plans.ts";
 import { deriveBilling, GRACE_MS, type SubscriptionSnapshot } from "./store/billing.ts";
 import { ControlPlaneStore } from "./store/index.ts";
 import { FakePolar } from "./testing/fake-polar.ts";
@@ -16,6 +17,7 @@ const DAY = 24 * 60 * 60 * 1000;
 const NOW = Date.UTC(2026, 11, 15);
 const products = { month: "prod_m", year: "prod_y" };
 const sub = (patch: Partial<SubscriptionSnapshot>): SubscriptionSnapshot => ({
+  modifiedUs: (patch.modifiedAt ?? NOW - DAY) * 1000,
   id: "sub_1",
   userId: "usr_1",
   customerId: "cus_1",
@@ -68,6 +70,12 @@ describe("deriveBilling", () => {
     ).toMatchObject({ plan: "free", status: "ended" });
   });
 
+  test("legacy products give Pro (interval unknown); other products nothing", () => {
+    const withLegacy = { ...products, legacy: ["prod_old"] };
+    expect(deriveBilling([sub({ productId: "prod_old" })], withLegacy, NOW)).toMatchObject({ plan: "pro", interval: "" });
+    expect(deriveBilling([sub({ productId: "prod_old" })], products, NOW).plan).toBe("free");
+  });
+
   test("an active subscription wins over an ended one", () => {
     const subs = [sub({ id: "a", status: "canceled", endedAt: NOW - DAY }), sub({ id: "b", productId: "prod_y" })];
     expect(deriveBilling(subs, products, NOW)).toMatchObject({ plan: "pro", status: "active", interval: "year" });
@@ -90,6 +98,16 @@ describe("snapshotFromPolar", () => {
     expect(snapshotFromPolar(null)).toBeNull();
     expect(snapshotFromPolar({ id: "x", status: "active", product_id: "p" })).toBeNull();
   });
+
+  test("keeps Polar's microseconds as the version", () => {
+    expect(isoMicros("2026-12-01T12:00:00.123900Z")).toBe(Date.UTC(2026, 11, 1, 12) * 1000 + 123_900);
+    expect(isoMicros("2026-12-01T12:00:00.123100Z")).toBe(Date.UTC(2026, 11, 1, 12) * 1000 + 123_100);
+    expect(isoMicros("2026-12-01T12:00:00Z")).toBe(Date.UTC(2026, 11, 1, 12) * 1000);
+    expect(isoMicros("2026-12-01T13:00:00.5+01:00")).toBe(Date.UTC(2026, 11, 1, 12) * 1000 + 500_000);
+    expect(isoMicros("nope")).toBe(0);
+    const snap = snapshotFromPolar({ id: "s", status: "active", product_id: "p", modified_at: "2026-12-01T12:00:00.123900Z" })!;
+    expect([snap.modifiedUs, snap.modifiedAt]).toEqual([Date.UTC(2026, 11, 1, 12) * 1000 + 123_900, Date.UTC(2026, 11, 1, 12) + 123]);
+  });
 });
 
 describe("EASIER_POLAR", () => {
@@ -110,6 +128,14 @@ describe("EASIER_POLAR", () => {
         JSON.stringify({ server: "live", access_token: "t", webhook_secret: "w", pro_monthly_product_id: "m" }),
       ),
     ).toThrow('server must be "sandbox" or "production"');
+    const base = { access_token: "t", webhook_secret: "w", pro_monthly_product_id: "m2" };
+    expect(parsePolarConfig(JSON.stringify({ ...base, legacy_product_ids: ["m1", " m0 ", "m2", "m1"] }))!.products).toEqual({
+      month: "m2",
+      legacy: ["m1", "m0"],
+    });
+    expect(() => parsePolarConfig(JSON.stringify({ ...base, legacy_product_ids: "m1" }))).toThrow(
+      "legacy_product_ids must be a list",
+    );
   });
 });
 
@@ -282,6 +308,37 @@ describe("billing over the API", () => {
     // Monthly only: the yearly interval isn't offered, and checkout refuses it.
     configure({ ...TEST_POLAR, products: { month: TEST_POLAR.products.month } });
     expect((await call("GET", "/v1/me/usage")).body["billing"]["intervals"]).toEqual(["month"]);
+  });
+
+  test("after a cancel, in the grace period: the upgrade is offered again and checkout allowed", async () => {
+    configure();
+    const { user, call } = await signIn();
+    const { sub, active } = polar.subscribe(user.id, user.email, TEST_POLAR.products.month);
+    await post(active);
+    await post(polar.cancel(sub.id));
+    await post(polar.revoke(sub.id));
+    const usage = (await call("GET", "/v1/me/usage")).body;
+    expect(usage["plan"]).toEqual({ id: "pro", name: "Pro" });
+    expect(usage["billing"]).toMatchObject({ status: "ended" });
+    expect([usage["upgrade_plan"], usage["upgrade_url"]]).toEqual(["pro", "https://easier.test/settings#plan"]);
+    expect(usage["billing"]["pro"]).toEqual({ name: "Pro", limits: PLANS.pro.limits });
+    expect((await call("POST", "/v1/billing/checkout", { interval: "month" })).res.status).toBe(200);
+  });
+
+  test("a refusal on someone else's app doesn't offer them the upgrade: they're told to ask the owner", async () => {
+    configure();
+    const { user } = await signIn();
+    await store.quotas.setOverrides(user.id, { deploys_per_day: 0 }, "ops@easier.test", "test");
+    const refused = (self: boolean) =>
+      store.quotas
+        .assertCanDeploy(store.db, user.id, { bytes: 0, needsBuild: false }, { self })
+        .then(() => null, (e: unknown) => e as { message: string; details: Record<string, unknown> });
+    const editor = (await refused(false))!;
+    expect(editor.details["upgrade_plan"]).toBeUndefined();
+    expect(editor.details["upgrade_url"]).toBeUndefined();
+    expect(editor.message).toEndWith("Pro has higher limits: ask the app's owner to upgrade.");
+    const owner = (await refused(true))!;
+    expect(owner.details).toMatchObject({ upgrade_plan: "pro", upgrade_url: "https://easier.test/settings#plan" });
   });
 
   test("billing off: no billing block until an account had a subscription", async () => {

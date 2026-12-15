@@ -32,7 +32,9 @@ export async function billingOps(
     const r = await billing.reconcile();
     return {
       ok: true,
-      message: `${r.updated} subscription(s) updated, ${r.planChanges} plan change(s), ${r.unknownCustomers} of unknown customers`,
+      message:
+        `${r.updated} subscription(s) updated, ${r.planChanges} plan change(s), ${r.unknownCustomers} of unknown customers` +
+        (r.gone ? `, ${r.gone} unknown to Polar (404; no longer asked about)` : ""),
     };
   }
   const user = await store.users.getByEmail(args.account);

@@ -794,8 +794,10 @@ async function migrateSchema(db: DbAdapter, options: { readonly defaultEnvId: st
   // subscribed), 'active', 'past_due' or 'ended'; when the paid period ends; until when Pro limits stay after a failed
   // payment or the end of the subscription (the grace period; 0: none); whether it cancels at the period's end; the
   // interval ('month' | 'year'); Polar's customer id. `billing_subscriptions`: the latest state of each Polar
-  // subscription as received (webhooks and the reconcile), `modified_at` (ms) ordering out-of-order deliveries.
-  // `billing_events`: the webhook deliveries processed (Polar's `webhook-id`), so a replay changes nothing.
+  // subscription as received (webhooks and the reconcile), `modified_us` (Polar's `modified_at` in microseconds, its
+  // full precision) ordering out-of-order deliveries; `polar_gone_at`: when Polar answered 404 for it (the reconcile
+  // stops asking). `billing_events`: the webhook deliveries processed (Polar's `webhook-id`), so a replay changes
+  // nothing. The customer id is indexed: a customer without our external id is found by it.
   await ensureColumn(db, "users", "billing_status", "TEXT NOT NULL DEFAULT ''");
   await ensureColumn(db, "users", "billing_period_end", "BIGINT NOT NULL DEFAULT 0");
   await ensureColumn(db, "users", "billing_grace_until", "BIGINT NOT NULL DEFAULT 0");
@@ -814,10 +816,12 @@ async function migrateSchema(db: DbAdapter, options: { readonly defaultEnvId: st
       current_period_end BIGINT NOT NULL DEFAULT 0,
       past_due_at BIGINT NOT NULL DEFAULT 0,
       ended_at BIGINT NOT NULL DEFAULT 0,
-      modified_at BIGINT NOT NULL,
-      received_at BIGINT NOT NULL
+      modified_us BIGINT NOT NULL,
+      received_at BIGINT NOT NULL,
+      polar_gone_at BIGINT NOT NULL DEFAULT 0
     );
     CREATE INDEX IF NOT EXISTS billing_subscriptions_user_idx ON billing_subscriptions (user_id);
+    CREATE INDEX IF NOT EXISTS users_billing_customer_idx ON users (billing_customer_id);
 
     CREATE TABLE IF NOT EXISTS billing_events (
       id TEXT PRIMARY KEY,

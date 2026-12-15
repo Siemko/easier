@@ -764,11 +764,14 @@ export class ContainerRuntime {
         capacity,
         this.now(),
       );
-      if (!res.reserved) return capacityRefusal(res, capacity);
+      const who = { self: actor.id === app.owner_user_id };
+      if (!res.reserved) return capacityRefusal(res, capacity, who);
       // The plan's `always_on_apps`, under the owner's lock (taken after the capacity lock, as reserving does). A
-      // refusal throws: the slot reserved just above rolls back with it.
+      // refusal throws: the slot reserved just above rolls back with it. Whether the app is already always on is read
+      // again under that lock: a downgrade (billing) turns it off holding only the owner's lock, so `cur` may be stale.
       await this.store.quotas.lock(tx, app.owner_user_id);
-      if (Number(cur.always_on) !== 1) await this.store.quotas.assertCanKeepAlwaysOn(tx, cur);
+      const flag = await tx.get<{ always_on: number | string }>("SELECT always_on FROM apps WHERE id = ?", app.id);
+      if (Number(flag?.always_on ?? 0) !== 1) await this.store.quotas.assertCanKeepAlwaysOn(tx, cur, who);
       await tx.run(
         "UPDATE apps SET always_on = 1, always_on_at = CASE WHEN always_on = 1 THEN always_on_at ELSE ? END WHERE id = ?",
         this.now(),

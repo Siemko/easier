@@ -3,7 +3,12 @@ import type { BillingInterval, PolarConfig } from "./billing-config.ts";
 import { DomainError } from "./errors.ts";
 import { isBilledPlan } from "./plans.ts";
 import { verifyPolarWebhook, type PolarApi } from "./polar.ts";
-import type { AccountChange, SubscriptionSnapshot } from "./store/billing.ts";
+import {
+  isPaidSubscription,
+  proProductIds,
+  type AccountChange,
+  type SubscriptionSnapshot,
+} from "./store/billing.ts";
 import type { ControlPlaneStore, UserRecord } from "./store/index.ts";
 
 /**
@@ -14,13 +19,15 @@ import type { ControlPlaneStore, UserRecord } from "./store/index.ts";
  *   id our user id; the dashboard sends the person there. Paying doesn't change anything by itself: the webhook does.
  * - **Webhook** (`POST /v1/billing/polar/webhook`): verified by the SDK (Standard Webhooks signatures), each delivery
  *   processed once (its `webhook-id` recorded in the transaction that applies it), each subscription's state applied
- *   only if it's newer than the recorded one (`modified_at`): replays and out-of-order deliveries change nothing.
+ *   only if it's strictly newer than the recorded one (`modified_at`, to the microsecond): replays and out-of-order
+ *   deliveries change nothing.
  *   The plan changes in the same transaction, so limits follow at the next request.
  * - **Customer portal** (`POST /v1/billing/portal`): cancel, invoices, payment method, at Polar.
  * - **Sweep** (every minute, every task): accounts whose grace period ended go to Free (idempotent).
  * - **Reconcile** (hourly, one task: a `scheduled_reports` claim per hour): every active Pro subscription from Polar's
- *   API, and every one recorded as open that Polar didn't list, applied like webhooks; then every billed account is
- *   derived again. Fixes drift from missed or failed deliveries.
+ *   API, and every one recorded as open that Polar didn't list, applied like webhooks (except ones Polar answered 404
+ *   for, and unpaid ones whose grace ended long ago); then every billed account is derived again. Fixes drift from
+ *   missed or failed deliveries.
  */
 
 const MINUTE = 60_000;
@@ -32,12 +39,30 @@ const RECONCILE_RETRY_MS = 10 * MINUTE;
 const RECONCILE_CLAIM_MS = 15 * MINUTE;
 /** Processed webhook ids are kept this long (Polar retries a delivery for well under a day). */
 const EVENT_RETENTION_MS = 30 * 24 * HOUR;
+/** The reconcile stops asking Polar about an unpaid subscription this long after its grace period ended. */
+const RECHECK_AFTER_GRACE_MS = 30 * 24 * HOUR;
 
 const ms = (value: unknown): number => {
   if (typeof value !== "string" || !value) return 0;
   const t = Date.parse(value);
   return Number.isFinite(t) ? t : 0;
 };
+
+/**
+ * An ISO time in microseconds since the epoch, keeping Polar's full precision (`Date.parse` drops everything after
+ * the millisecond): `2026-12-01T12:00:00.123900Z` and `…123100Z` stay apart. 0 when it isn't a time.
+ */
+export function isoMicros(value: unknown): number {
+  if (typeof value !== "string" || !value) return 0;
+  const m = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})?$/i.exec(value.trim());
+  if (!m) {
+    const t = ms(value);
+    return t * 1000;
+  }
+  const whole = Date.parse(`${m[1]}${m[3] ?? "Z"}`);
+  if (!Number.isFinite(whole)) return 0;
+  return whole * 1000 + Number(`${m[2] ?? ""}000000`.slice(0, 6));
+}
 
 /** A subscription from Polar (webhook `data`, or the API), checked field by field: null when it isn't one. */
 export function snapshotFromPolar(raw: unknown): SubscriptionSnapshot | null {
@@ -52,8 +77,8 @@ export function snapshotFromPolar(raw: unknown): SubscriptionSnapshot | null {
     string,
     unknown
   >;
-  const modifiedAt = ms(o["modified_at"]) || ms(o["created_at"]);
-  if (!modifiedAt) return null;
+  const modifiedUs = isoMicros(o["modified_at"]) || isoMicros(o["created_at"]);
+  if (!modifiedUs) return null;
   return {
     id,
     userId: typeof customer["external_id"] === "string" ? customer["external_id"] : "",
@@ -64,7 +89,8 @@ export function snapshotFromPolar(raw: unknown): SubscriptionSnapshot | null {
     currentPeriodEnd: ms(o["current_period_end"]),
     pastDueAt: ms(o["past_due_at"]),
     endedAt: ms(o["ended_at"]),
-    modifiedAt,
+    modifiedAt: Math.floor(modifiedUs / 1000),
+    modifiedUs,
   };
 }
 
@@ -79,6 +105,8 @@ export interface ReconcileReport {
   /** Accounts whose plan changed. */
   readonly planChanges: number;
   readonly unknownCustomers: number;
+  /** Recorded subscriptions Polar answered 404 for (no longer asked about). */
+  readonly gone: number;
 }
 
 export interface BillingOptions {
@@ -86,11 +114,14 @@ export interface BillingOptions {
   /** Where Polar sends people back to (the dashboard's origin, `WEB_ORIGIN`). */
   readonly webOrigin: string;
   readonly log?: (line: string) => void;
+  /** Error-level lines (default `console.error`). */
+  readonly error?: (line: string) => void;
 }
 
 export class Billing {
   private readonly now: () => number;
   private readonly log: (line: string) => void;
+  private readonly error: (line: string) => void;
 
   constructor(
     private readonly store: ControlPlaneStore,
@@ -100,6 +131,7 @@ export class Billing {
   ) {
     this.now = options.now ?? Date.now;
     this.log = options.log ?? ((line) => console.log(line));
+    this.error = options.error ?? ((line) => console.error(line));
   }
 
   private get products() {
@@ -107,7 +139,7 @@ export class Billing {
   }
 
   private productIds(): string[] {
-    return [this.products.month, ...(this.products.year ? [this.products.year] : [])];
+    return proProductIds(this.products);
   }
 
   private settingsUrl(query = ""): string {
@@ -122,7 +154,12 @@ export class Billing {
     sub: SubscriptionSnapshot,
     reason: string,
     claim?: { readonly id: string; readonly type: string },
-  ): Promise<{ readonly outcome: "duplicate" | "unknown_customer" | "stale" | "applied"; readonly change?: AccountChange }> {
+  ): Promise<{
+    readonly outcome: "duplicate" | "unknown_customer" | "stale" | "applied";
+    readonly change?: AccountChange;
+    /** The account the subscription was recorded for before, when it moved to another one. */
+    readonly previousChange?: AccountChange;
+  }> {
     return this.store.db.transaction(async (tx) => {
       const now = this.now();
       if (claim && !(await this.store.billing.claimEvent(tx, claim.id, claim.type, now))) {
@@ -133,13 +170,32 @@ export class Billing {
         if (claim) await this.store.billing.setEventOutcome(tx, claim.id, "unknown_customer");
         return { outcome: "unknown_customer" as const };
       }
-      await this.store.quotas.lock(tx, userId);
+      // The user it was recorded for, if another (the customer's external id changed in Polar): its account is derived
+      // again in this transaction too. Both accounts are locked in id order, so two such moves can't deadlock.
+      const recordedFor = async () =>
+        (await tx.get<{ user_id: string }>("SELECT user_id FROM billing_subscriptions WHERE id = ?", sub.id))?.user_id;
+      const locked = new Set<string>();
+      const lockAll = async (ids: readonly (string | undefined)[]) => {
+        for (const id of [...new Set(ids)].filter((x): x is string => !!x && !locked.has(x)).sort()) {
+          await this.store.quotas.lock(tx, id);
+          locked.add(id);
+        }
+      };
+      await lockAll([userId, await recordedFor()]);
+      // Read again under the locks: another delivery may have moved it in between.
+      const previous = await recordedFor();
+      await lockAll([previous]);
       const recorded = await this.store.billing.record(tx, userId, sub, now);
       // Derived either way: the plan also depends on the time (a grace period), and deriving is idempotent.
       const change = await this.store.billing.apply(tx, userId, this.products, reason, now);
+      let previousChange: AccountChange | undefined;
+      if (recorded && previous && previous !== userId) {
+        const moved = `${reason} (moved to another account)`;
+        previousChange = (await this.store.billing.apply(tx, previous, this.products, moved, now)) ?? undefined;
+      }
       const outcome = recorded ? ("applied" as const) : ("stale" as const);
       if (claim) await this.store.billing.setEventOutcome(tx, claim.id, outcome);
-      return { outcome, ...(change ? { change } : {}) };
+      return { outcome, ...(change ? { change } : {}), ...(previousChange ? { previousChange } : {}) };
     });
   }
 
@@ -151,6 +207,18 @@ export class Billing {
     if (change.alwaysOnOff.length > 0) {
       this.log(`[billing] account ${change.userId}: always on cleared on ${change.alwaysOnOff.join(", ")} (over the plan's limit)`);
     }
+  }
+
+  /**
+   * A subscription whose customer is none of ours (no external id of ours, and a customer id no account has): only the
+   * delivery's outcome is kept (`unknown_customer`), the subscription isn't. An error: someone paid and has no Pro. The
+   * line names Polar's ids only (no email: billing.md's support steps look the customer up in Polar).
+   */
+  private unknownCustomer(where: string, sub: SubscriptionSnapshot): void {
+    this.error(
+      `[billing] ${where}: subscription ${sub.id} of Polar customer ${sub.customerId || "(none)"} matches no account ` +
+        "(no external id of ours); not recorded, no plan changed",
+    );
   }
 
   /** A webhook delivery (raw body, headers): see the class comment. Never throws for what Polar sent. */
@@ -171,13 +239,9 @@ export class Billing {
       return { status: 202, body: { ok: true, ignored: "malformed_subscription" } };
     }
     const result = await this.applySubscription(sub, `${event.type} ${sub.id}`, { id, type: event.type });
-    if (result.outcome === "unknown_customer") {
-      this.log(
-        `[billing] webhook ${id} (${event.type}): subscription ${sub.id} of customer ${sub.customerId} matches no account ` +
-          "(no external id of ours); recorded, nothing changed",
-      );
-    }
+    if (result.outcome === "unknown_customer") this.unknownCustomer(`webhook ${id} (${event.type})`, sub);
     this.report(result.change);
+    this.report(result.previousChange);
     return { status: 200, body: { ok: true, outcome: result.outcome } };
   }
 
@@ -189,20 +253,21 @@ export class Billing {
     if (!isBilledPlan(account.plan)) {
       throw new DomainError("plan_not_billed", 409, `Your account is on the ${account.plan} plan, set by the Easier team.`);
     }
-    const billing = await this.store.quotas.billingSummary(user.id);
-    if (billing?.status === "active") {
+    // A second subscription would charge twice: while any recorded one isn't over in Polar's terms (active, trialing,
+    // past due, unpaid, incomplete, paused…), it's changed or fixed in the customer portal instead.
+    const open = await this.store.billing.openSubscriptions(user.id);
+    if (open.some(isPaidSubscription)) {
       throw new DomainError(
         "already_subscribed",
         409,
         "You already have Pro. Change or cancel it in the billing portal (Settings → Plan and usage → Manage billing).",
       );
     }
-    if (billing?.status === "past_due") {
-      // A second subscription would charge twice; the failed one is fixed in the portal.
+    if (open.length > 0) {
       throw new DomainError(
         "already_subscribed",
         409,
-        "A payment of your Pro subscription failed: update your payment method in the billing portal (Settings → Plan and usage).",
+        "Your subscription's payment isn't complete: update your payment method in the billing portal (Settings → Plan and usage) instead of subscribing again.",
       );
     }
     const { url } = await this.api.createCheckout({
@@ -244,6 +309,7 @@ export class Billing {
     let updated = 0;
     let planChanges = 0;
     let unknownCustomers = 0;
+    let gone = 0;
     const seen = new Set<string>();
     const take = async (raw: unknown) => {
       const sub = snapshotFromPolar(raw);
@@ -251,16 +317,26 @@ export class Billing {
       seen.add(sub.id);
       const result = await this.applySubscription(sub, `reconcile ${sub.id}`);
       if (result.outcome === "applied") updated++;
-      if (result.outcome === "unknown_customer") unknownCustomers++;
-      if (result.change && result.change.from !== result.change.to) planChanges++;
-      this.report(result.change);
+      if (result.outcome === "unknown_customer") {
+        unknownCustomers++;
+        this.unknownCustomer("reconcile", sub);
+      }
+      for (const change of [result.change, result.previousChange]) {
+        if (change && change.from !== change.to) planChanges++;
+        this.report(change);
+      }
     };
     for await (const raw of this.api.listActiveSubscriptions(this.productIds())) await take(raw);
-    for (const id of await this.store.billing.openSubscriptionIds()) {
+    for (const id of await this.store.billing.subscriptionsToRecheck(this.now(), RECHECK_AFTER_GRACE_MS)) {
       if (seen.has(id)) continue;
       const raw = await this.api.getSubscription(id);
       if (raw === null) {
-        this.log(`[billing] reconcile: Polar doesn't know subscription ${id} (recorded as open); left as it is`);
+        // A tombstone: not asked about again (a webhook of it would bring it back).
+        await this.store.billing.markGone(id, this.now());
+        gone++;
+        this.error(
+          `[billing] reconcile: Polar answers 404 for subscription ${id} (recorded as open); left as it is, not asked again`,
+        );
         continue;
       }
       await take(raw);
@@ -275,7 +351,7 @@ export class Billing {
       this.report(change ?? undefined);
     }
     await this.store.billing.pruneEvents(this.now() - EVENT_RETENTION_MS);
-    return { updated, planChanges, unknownCustomers };
+    return { updated, planChanges, unknownCustomers, gone };
   }
 
   /**

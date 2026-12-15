@@ -26,8 +26,14 @@ Code: [`billing.ts`](../../apps/control-plane/src/billing.ts) (the service, the 
 - **Checkout.** Settings → Plan and usage → **Upgrade to Pro** (or **Upgrade yearly**), and the **Upgrade to Pro**
   link on a plan-limit refusal's toast, call `POST /v1/billing/checkout`. That creates a Polar checkout session for the
   Pro product with the Polar customer's **external id set to our user id**, and the dashboard sends the person there.
-  Only people can do this, not agent tokens. Coming back (`/settings?checkout=success`) changes nothing by itself: the
-  card checks every few seconds until the webhook has moved the account to Pro.
+  Only people can do this, not agent tokens, and only for their own account: a refusal on someone else's app (an
+  editor deploying) tells them to ask the app's owner to upgrade. It's offered on Free, and on Pro whose subscription
+  ended (its grace period). It's **refused while any recorded subscription of the account isn't over** in Polar's terms
+  (active, trialing, past due, unpaid, incomplete, paused; anything but canceled/revoked/incomplete expired), pointing
+  at the customer portal instead, so nobody pays twice. Coming back (`/settings?checkout=success`) changes nothing by
+  itself: the card checks every few seconds until the webhook has moved the account to Pro, with the upgrade buttons
+  disabled meanwhile. The prices shown are display constants (`PRO_PRICES` in `apps/web/src/dashboard/model.ts`, $12
+  and $120): change them there when the Polar products' prices change. The limits shown come from the API (`PLANS.pro`).
 - **Customer portal.** **Manage billing** (or **Update payment method** after a failed payment) calls
   `POST /v1/billing/portal`, which creates a short-lived Polar customer session for that external id. People cancel,
   switch monthly/yearly, download invoices and change their card there.
@@ -35,24 +41,32 @@ Code: [`billing.ts`](../../apps/control-plane/src/billing.ts) (the service, the 
   (Standard Webhooks: HMAC-SHA256 over `webhook-id.webhook-timestamp.body`, at most 5 minutes of clock skew), and a bad
   one gets 403. A delivery is processed once: its `webhook-id` is recorded (`billing_events`) in the same transaction
   that applies it, so retries and redeliveries answer `{"outcome":"duplicate"}` and change nothing. A subscription's
-  state is applied only if it's newer than the recorded one (Polar's `modified_at`), so out-of-order deliveries can't
-  roll it back (`{"outcome":"stale"}`). Only `subscription.*` events matter; the others are acknowledged (202).
+  state is applied only if it's strictly newer than the recorded one (Polar's `modified_at`, kept to the microsecond),
+  so out-of-order deliveries can't roll it back and the same version again is a no-op (`{"outcome":"stale"}`). Only
+  `subscription.*` events matter; the others are acknowledged (202). If a subscription's customer now carries another
+  user's external id, it moves to that account, and the account it left is derived again in the same transaction.
 - **The plan** is derived from the account's recorded subscriptions of the configured Pro products, in the same
   transaction as the webhook and under the account's quota lock, so limits change at the next request:
   - an `active` subscription: **Pro** (`active`; renews or, if canceled, ends at the period's end);
   - a failed payment (`past_due`/`unpaid`): **Pro for 7 days from the failure** (`past_due`, the grace period); a
-    recovered payment ends it;
+    recovered payment ends it. Polar keeps a `past_due_at` after a recovery: one that isn't after the recorded paid
+    state is stale, and a new failure's grace starts when it's received;
   - an ended subscription (`canceled` after its period, or revoked): **Pro for 7 days from the end** (`ended`), or
-    from the failed payment that preceded it (the end doesn't extend that grace);
+    from the failed payment that preceded it, if no recovery was recorded after that failure (the end doesn't extend
+    that grace);
   - after the grace period, or never subscribed: **Free**.
 
   Billing only moves accounts between `free` and `pro`. An account on an operator's plan (`internal`) keeps it; its
   subscription is still recorded (`account.billing.changed` in its audit log).
 - **The minutely sweep** (every task) moves accounts whose grace period ended to Free.
 - **The hourly reconcile** (one task per hour, claimed through `scheduled_reports` like the weekly funnel email)
-  lists every active Pro subscription from Polar's API, asks Polar about each subscription recorded as open that it
-  didn't list, applies them like webhooks, and derives every billed account again. A delivery that never arrived (an
-  outage, an endpoint Polar disabled) is fixed within the hour. It needs only read access to subscriptions.
+  lists every active Pro subscription from Polar's API (page by page), asks Polar about each subscription recorded as
+  open that it didn't list, applies them like webhooks, and derives every billed account again. A delivery that never
+  arrived (an outage, an endpoint Polar disabled) is fixed within the hour. It needs only read access to
+  subscriptions. It stops asking about a subscription Polar answers 404 for (`billing_subscriptions.polar_gone_at`,
+  logged as an error; a later webhook of it clears that) and about an unpaid one whose grace ended more than 30 days
+  ago. It only derives accounts that have a recorded subscription: **an operator-set `pro` without a subscription is
+  not reverted** (set it back with `scripts/ops/quota.ts`).
 - **Every plan change** is audited under `account:<user id>` (`account.plan.changed`, actor `billing@polar`, type
   `billing`).
 
@@ -80,9 +94,17 @@ test cards), then repeat it in production. Sandbox and production have separate 
 2. **Products** (Products → New product):
    - `Easier Pro`, recurring **monthly**, fixed price **$12**, no trial, no benefits needed (the plan comes from the
      subscription itself). Copy its product id.
-   - Optional: `Easier Pro (yearly)`, recurring **yearly**, the price the owner decides. Without it the dashboard offers
-     only monthly. For people to switch between them in the customer portal, check that Polar's subscription settings
-     allow customers to change plans.
+   - Optional: `Easier Pro (yearly)`, recurring **yearly**, the price the owner decides (the dashboard shows
+     `PRO_PRICES.year`, $120 today: keep them the same). Without it the dashboard offers only monthly. For people to
+     switch between them in the customer portal, check that Polar's subscription settings allow customers to change
+     plans.
+   - **Tax behaviour: an owner decision.** Choose deliberately whether the prices are tax-**inclusive** ($12 is what
+     the buyer pays, VAT taken out of it) or tax-**exclusive** ($12 plus VAT where due), in Polar's product/organization
+     tax settings. The dashboard says "VAT may be added at checkout depending on your country", which is true for
+     exclusive prices; with inclusive prices, change `VAT_NOTE` in `apps/web/src/dashboard/model.ts` to say so.
+   - **Never change the product ids lightly.** A new product (a new price) means new ids in the secret: list the old
+     ones in `legacy_product_ids`, or **everyone subscribed to them is moved to Free** at the next webhook or
+     reconcile of their account, at once and with no grace period (their subscriptions no longer count as Pro).
 3. **Organization access token** (organization settings, developers section → new token), name
    `easier-control-plane-<env>`, an expiry with a reminder to rotate (or none), scopes: `checkouts:write`,
    `customer_sessions:write`, `subscriptions:read`.
@@ -98,11 +120,13 @@ test cards), then repeat it in production. Sandbox and production have separate 
      "access_token": "polar_oat_…",
      "webhook_secret": "…",
      "pro_monthly_product_id": "…",
-     "pro_yearly_product_id": "…"
+     "pro_yearly_product_id": "…",
+     "legacy_product_ids": []
    }'
    ```
 
-   `pro_yearly_product_id` is optional. `server` is `sandbox` or `production` and must match the token's.
+   `pro_yearly_product_id` is optional. `legacy_product_ids` (optional) lists former Pro products whose subscriptions
+   still count as Pro (never offered at checkout). `server` is `sandbox` or `production` and must match the token's.
 6. **The stack**: set the control-plane stack's `PolarSecretArn` to the secret's full ARN (with its 6-character
    suffix), once a control plane with this template is deployed. Like `GoogleOAuthSecretArn`, it changes the execution
    role's policy, so an admin makes the change set by hand with the admin service role: follow
@@ -122,6 +146,11 @@ doesn't follow redirects).
 1. **Deploy the control plane with this change** (billing still off). The migration adds the billing columns and
    tables and grandfathers every app that is always on at that moment. From then on Free accounts can't turn on new
    always-on apps (`always_on_apps` 0) and Pro has no subscribers yet. Nothing else changes for anyone.
+   **The rolling-deploy window:** while ECS replaces the tasks, old tasks (without the limit) still serve requests
+   after the new one ran the migration, so an app turned always on through an old task in those minutes is on but
+   not grandfathered. The next downgrade check turns it off. After the deployment, list them with
+   `SELECT id, owner_user_id FROM apps WHERE always_on = 1 AND always_on_grandfathered = 0 AND state != 'deleted'`
+   and decide case by case (grandfather by hand, or let it be).
 2. **Sandbox on the hosted environment** (steps 1–6 with sandbox values). Everyone on Free now sees **Upgrade to Pro**
    (to the sandbox checkout, where only test cards work), so do this before announcing pricing, and keep it short.
    Run the checks below.
@@ -150,8 +179,10 @@ With an account of your own (not an operator's `internal` one: billing leaves th
 Failed payments are hard to trigger in the sandbox (they need a renewal on a card that then declines, e.g.
 `4000 0000 0000 0341`); the fake-Polar tests cover them (`apps/control-plane/src/billing.cases.ts`, on SQLite and
 Postgres): subscribe, upgrade, cancel, downgrade after the grace period, failed payment and recovery, replays,
-out-of-order and concurrent deliveries, unknown customers, operator plans, the reconcile fixing drift and its hourly
-claim.
+out-of-order (to the microsecond) and concurrent deliveries, trialing and unpaid subscriptions, several at once, a
+stale `past_due_at` after a recovery, a subscription moving to another account, legacy products, checkout refused
+while a subscription is open, unknown customers, operator plans, the reconcile fixing drift (paging through Polar's
+list, stopping at 404s) and its hourly claim.
 
 ## Support and operations
 
@@ -166,16 +197,17 @@ In production run them as one-off tasks of the control plane's task definition (
 
 - **"I paid but I'm still on Free."** `--account`: no subscription recorded means the webhook didn't reach us. Check
   the endpoint's deliveries in Polar (a 403 is a wrong `webhook_secret`; a 404 means billing is off on that control
-  plane), then `--reconcile`. A subscription recorded with `unknown_customer` in `billing_events` was bought without
-  our external id (not through our checkout): link it by setting the customer's external id to the user id in Polar,
+  plane), then `--reconcile`. A delivery with outcome `unknown_customer` in `billing_events` (and an error line
+  `[billing] … Polar customer cus_… matches no account`) is a subscription bought without our external id (not
+  through our checkout); it isn't recorded. Link it by setting that customer's external id to the user id in Polar,
   then `--reconcile`.
 - **Refunds** are made in Polar (Orders → Refund). A refund doesn't end the subscription: revoke it in Polar too if Pro
   should end (then the 7-day grace applies, as for any end).
 - **Chargebacks and disputes** are Polar's (merchant of record); a revoked subscription arrives as a webhook.
 - **Comping an account** (a workshop, a partner): don't create a fake subscription. Raise single limits with
   `scripts/ops/quota.ts --set`, or move the account to an operator plan (`--plan internal`), which billing leaves
-  alone. An operator-set `pro` without a subscription is moved back to Free by the next webhook or reconcile of that
-  account.
+  alone. An operator-set `pro` without a subscription is **not** reverted by the reconcile (it only derives accounts
+  with a recorded subscription); a webhook of a subscription of that account would derive it.
 - **A disabled endpoint**: Polar disables an endpoint after 10 failed deliveries in a row and emails the organization.
   Fix the cause, re-enable it in Polar; the hourly reconcile already applied what was missed.
 - **Rotating** the access token or webhook secret: create the new one in Polar, put it in the secret, force a new

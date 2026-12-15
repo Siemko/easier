@@ -19,13 +19,28 @@ async function withBilling(page: Page) {
       grace_until: null as string | null,
       interval: "",
       intervals: ["month", "year"],
+      // Pro's limits as the API sends them (PLANS.pro).
+      pro: {
+        name: "Pro",
+        limits: {
+          active_apps: 100,
+          deploys_per_day: 200,
+          build_minutes_per_month: 3000,
+          storage_bytes: 20 * 1024 ** 3,
+          public_apps: 100,
+          awake_containers: 10,
+          previews: 20,
+          always_on_apps: 1,
+        },
+      },
     },
   };
   const requests: Array<{ path: string; body: unknown }> = [];
   await page.route("**/v1/me/usage", async (route) => {
     const response = await route.fetch();
     const body = (await response.json()) as Record<string, unknown>;
-    const free = state.plan.id === "free";
+    // The API offers the upgrade on Free, and on Pro whose subscription ended (its grace period).
+    const free = state.plan.id === "free" || state.billing.status === "ended";
     await route.fulfill({
       response,
       json: {
@@ -65,11 +80,14 @@ test("Free with billing on: Settings offers Pro (monthly and yearly) and sends t
   const card = planCard(page);
   await expect(card).toContainText("You're on the Free plan.");
   await expect(card).toContainText("Pro: $12 a month");
+  // The limits come from the API's plan data; one VAT wording.
+  await expect(card).toContainText("100 apps, 200 deploys a day, 3,000 build minutes, 20 GB, 100 public apps and one always-on app.");
+  await expect(card).toContainText("VAT may be added at checkout depending on your country.");
   await expect(card.getByRole("meter", { name: "Always-on apps" })).toHaveAttribute("aria-valuetext", "0 of 0");
   await expect(card.getByText("Limit reached.")).toHaveCount(0);
   // The upgrade replaces the "Request a higher limit" link on Free.
   await expect(card.getByRole("link", { name: "Request a higher limit" })).toHaveCount(0);
-  await expect(card.getByRole("button", { name: "Upgrade yearly" })).toBeVisible();
+  await expect(card.getByRole("button", { name: "Upgrade yearly ($120 a year)" })).toBeVisible();
   await expectAccessible(page);
 
   await card.getByRole("button", { name: "Upgrade to Pro" }).click();
@@ -82,6 +100,9 @@ test("back from checkout: the card waits for Polar's confirmation, then shows Pr
   await page.goto("/settings?checkout=success#plan");
   const card = planCard(page);
   await expect(card.getByText("Thanks for upgrading")).toBeVisible();
+  // While it waits, no second checkout can be started.
+  await expect(card.getByRole("button", { name: "Upgrade to Pro" })).toBeDisabled();
+  await expect(card.getByRole("button", { name: "Upgrade yearly" })).toBeDisabled();
   await expectAccessible(page);
 
   // The webhook arrived: the next check shows Pro.
@@ -113,9 +134,24 @@ test("a failed payment: the card says until when Pro limits stay and how to fix 
   const card = planCard(page);
   await expect(card).toContainText("A payment failed. Pro limits stay until");
   await expect(card.getByText("A payment failed", { exact: true })).toBeVisible();
+  await expect(card).toContainText("If it isn't paid by January 21, 2027, Free limits apply");
   await expect(card.getByRole("button", { name: "Update payment method" })).toBeVisible();
   await expect(card.getByRole("button", { name: "Manage billing" })).toHaveCount(0);
   await expectAccessible(page);
+});
+
+test("canceled and ended, still in the grace period: the card offers Pro again", async ({ page }) => {
+  const { state, requests } = await withBilling(page);
+  state.plan = { id: "pro", name: "Pro" };
+  state.billing = { ...state.billing, status: "ended", grace_until: "2027-01-21T12:00:00.000Z", interval: "month" };
+  await page.goto("/settings");
+  const card = planCard(page);
+  await expect(card).toContainText("Your subscription ended. Pro limits stay until");
+  await expect(card.getByRole("button", { name: "Manage billing" })).toBeVisible();
+  await expectAccessible(page);
+  await card.getByRole("button", { name: "Upgrade to Pro" }).click();
+  await expect(page).toHaveURL(`${POLAR}/checkout/test`);
+  expect(requests).toEqual([{ path: "/v1/billing/checkout", body: { interval: "month" } }]);
 });
 
 test("a deploy refused by a plan limit offers the upgrade in its toast", async ({ page }) => {

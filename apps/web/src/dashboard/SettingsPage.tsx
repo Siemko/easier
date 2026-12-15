@@ -2,7 +2,17 @@ import Bot from "lucide-solid/icons/bot";
 import Terminal from "lucide-solid/icons/terminal";
 import { createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import { useUi } from "./Dashboard.tsx";
-import { billingStatusText, PRO_MONTHLY_PRICE, type UsageReport, usageAdvice, usageAmount, usageTone } from "./model.ts";
+import {
+  billingStatusText,
+  canUpgrade,
+  PRO_PRICES,
+  proLimitsText,
+  type UsageReport,
+  usageAdvice,
+  usageAmount,
+  usageTone,
+  VAT_NOTE,
+} from "./model.ts";
 import { type IssuedToken, type TokenSummary, useStore } from "./store.ts";
 import {
   Badge,
@@ -32,22 +42,30 @@ export function SettingsPage() {
   const load = async () => setTokens((await store.listTokens()) ?? tokens() ?? []);
   const loadUsage = async () => setUsage((await store.getUsage()) ?? usage());
   // Back from Polar's checkout: the plan changes once Polar confirms the payment (its webhook, usually seconds), so
-  // the card checks again every few seconds for two minutes.
+  // the card checks again every few seconds for two minutes. The upgrade buttons stay disabled meanwhile (a second
+  // checkout would be a second subscription).
   const [fromCheckout] = createSignal(new URLSearchParams(window.location.search).get("checkout") === "success");
+  const [polling, setPolling] = createSignal(false);
   let checkoutPoll: ReturnType<typeof setInterval> | undefined;
+  const stopPolling = () => {
+    clearInterval(checkoutPoll);
+    setPolling(false);
+  };
   onMount(() => {
     void load();
     void loadUsage();
     if (fromCheckout()) {
       const until = Date.now() + 2 * 60_000;
+      setPolling(true);
       checkoutPoll = setInterval(() => {
-        if (usage()?.plan.id !== "free" || Date.now() > until) clearInterval(checkoutPoll);
+        // Done once usage has loaded and shows a paid plan (not while it's still loading), or after two minutes.
+        if ((usage() && usage()!.plan.id !== "free") || Date.now() > until) stopPolling();
         else void loadUsage();
       }, 3_000);
     }
     if (window.location.hash === "#plan") document.getElementById("plan")?.scrollIntoView();
   });
-  onCleanup(() => clearInterval(checkoutPoll));
+  onCleanup(stopPolling);
   const billingAction = async (action: () => Promise<boolean>) => {
     setBillingBusy(true);
     // On success the page leaves for Polar; the button stays busy until it does.
@@ -99,27 +117,37 @@ export function SettingsPage() {
                   }
                 >
                   <p>
-                    Update your payment method to keep Pro. If it isn't paid by then, Free limits apply: apps over them
-                    can't be deployed until you remove some, and nothing is deleted.
+                    Update your payment method to keep Pro.{" "}
+                    {report().billing?.grace_until
+                      ? `If it isn't paid by ${new Date(report().billing!.grace_until!).toLocaleDateString(undefined, { dateStyle: "long" })}, Free limits apply`
+                      : "If it isn't paid soon, Free limits apply"}
+                    : apps over them can't be deployed until you remove some, and nothing is deleted.
                   </p>
                 </Callout>
               </Show>
-              <Show when={report().billing?.enabled && report().upgrade_plan === "pro"}>
+              <Show when={canUpgrade(report())}>
                 <div class="plan-upgrade">
                   <span class="plan-upgrade-text">
-                    <strong>Pro: {PRO_MONTHLY_PRICE} a month</strong>
+                    <strong>Pro: {PRO_PRICES.month} a month</strong>
                     <span class="ui-muted">
-                      100 apps, 200 deploys a day, 3,000 build minutes, 20 GB, 100 public apps and one always-on app.
-                      Payments by Polar (VAT included where due); cancel any time.
+                      <Show when={report().billing?.pro}>{(pro) => <>{proLimitsText(pro().limits)} </>}</Show>
+                      Payments by Polar. {VAT_NOTE} Cancel any time.
                     </span>
                   </span>
                   <span class="ui-row">
                     <Show when={report().billing?.intervals.includes("year")}>
-                      <Button disabled={billingBusy()} onClick={() => void billingAction(() => store.startCheckout("year"))}>
-                        Upgrade yearly
+                      <Button
+                        disabled={billingBusy() || polling()}
+                        onClick={() => void billingAction(() => store.startCheckout("year"))}
+                      >
+                        Upgrade yearly ({PRO_PRICES.year} a year)
                       </Button>
                     </Show>
-                    <Button variant="primary" disabled={billingBusy()} onClick={() => void billingAction(() => store.startCheckout("month"))}>
+                    <Button
+                      variant="primary"
+                      disabled={billingBusy() || polling()}
+                      onClick={() => void billingAction(() => store.startCheckout("month"))}
+                    >
                       Upgrade to Pro
                     </Button>
                   </span>
