@@ -167,13 +167,29 @@ export function makeId(prefix: string): string {
 /** Slugs are DNS labels of at most this many characters (the first label of the app's hostname). */
 export const MAX_SLUG_LENGTH = 42;
 
+/**
+ * The name a deleted app moves to when a new app of its owner takes its slug (`releasedSlug`): `released--<short id>-<id>`.
+ * Every DNS label of at most `MAX_SLUG_LENGTH` characters is a slug `slugify` can make, so a label can't be kept out of
+ * reach by its alphabet or length; the reserved shape (a double hyphen after `released`) is, instead, one `slugify`
+ * never returns: it writes such an input with a single hyphen.
+ */
+const RELEASED_SLUG = /^released--([a-z0-9]{1,8}-[a-z0-9]{1,22})$/;
+
+/** At most 41 characters (10 + 8 + 1 + 22), so it fits wherever a slug does, under the longest app domain too. */
+export function releasedSlug(app: { readonly short_id: string; readonly id: string }): string {
+  const part = (s: string, max: number) => s.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, max) || "0";
+  return `released--${part(app.short_id, 8)}-${part(app.id, 22)}`;
+}
+
 export function slugify(input: string): string {
   const cleaned = input
     .toLowerCase()
     .replace(/[^a-z0-9-]+/g, "-")
     .replace(/^-+|-+$/g, "")
     .slice(0, MAX_SLUG_LENGTH)
-    .replace(/-+$/, "");
+    .replace(/-+$/, "")
+    // Never a released app's placeholder name.
+    .replace(RELEASED_SLUG, "released-$1");
   return cleaned || `app-${randomBytes(3).toString("hex")}`;
 }
 

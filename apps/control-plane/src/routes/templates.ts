@@ -51,7 +51,7 @@ export function registerTemplateRoutes(router: AppRouter, ctx: AppContext): void
   ): Promise<AppRecord> => {
     const create = (slug: string) =>
       store.db.transaction(async (tx) => {
-        const result = await store.apps.createOrGet(session.user, slug, tx, { admit });
+        const result = await store.apps.createOrGet(session.user, slug, tx, { admit, actorType: session.actorType });
         if (result.created) await publishAppChangeInTx(store, sse, tx, result.app.id, { acl: true, secrets: false });
         return result;
       });

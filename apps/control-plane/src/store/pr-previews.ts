@@ -192,7 +192,7 @@ export class PrPreviews {
         return { kind: "ready", app: restored, created: false, restored: true };
       }
 
-      const { app, created } = await this.apps.createOrGet(owner, slug, tx, { preview: true, admit });
+      const { app, created } = await this.apps.createOrGet(owner, slug, tx, { preview: true, admit, actorType: "git" });
       if (!created) return { kind: "slug_taken" };
       // Made by this release: its deploy's copy is a full sync, so the one-time reconcile can skip it.
       await tx.run(`UPDATE pr_previews SET preview_app_id = ?, grants_synced = 1 ${this.where}`, app.id, ...this.keyArgs(key));

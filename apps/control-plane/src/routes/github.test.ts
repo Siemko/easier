@@ -65,6 +65,8 @@ beforeAll(async () => {
   gh.grant("alice-gh", 1001);
   gh.grant("alice-gh", 1003, "read");
   gh.grant("alice-gh", 1005);
+  gh.addRepo({ id: 1006, installationId: INSTALLATION, fullName: "acme/reborn", private: true, defaultBranch: "main" }, html("reborn"));
+  gh.grant("alice-gh", 1006);
   gh.grant("bob-gh", 1001);
   gh.grant("mallory-gh", 2001);
 });
@@ -325,7 +327,7 @@ describe("connecting GitHub", () => {
     const state = await githubState(aliceCookie);
     expect(state.connection?.login).toBe("alice-gh");
     // acme/secret is in the same installation, but alice can't access it on GitHub: not hers to link.
-    expect(state.repositories.map((r) => r.full_name)).toEqual(["acme/docs", "acme/order", "acme/site"]);
+    expect(state.repositories.map((r) => r.full_name)).toEqual(["acme/docs", "acme/order", "acme/reborn", "acme/site"]);
   });
 
   test("a callback is refused without the flow's cookie, from another user's session, or replayed", async () => {
@@ -340,7 +342,7 @@ describe("connecting GitHub", () => {
     const flow = cookiePair(flowCookieOf(started)!);
     const otherSession = await handle(new Request(callback, { headers: { Cookie: `${aliceCookie}; ${flow}` } }));
     expect(otherSession.headers.get("location")).toBe(`${WEB}/settings?github=signin`);
-    expect((await githubState(aliceCookie)).repositories.map((r) => r.full_name)).toEqual(["acme/docs", "acme/order", "acme/site"]);
+    expect((await githubState(aliceCookie)).repositories.map((r) => r.full_name)).toEqual(["acme/docs", "acme/order", "acme/reborn", "acme/site"]);
     expect((await githubState(malloryCookie)).connection).toBeNull();
     // The flow was spent by that attempt: its rightful owner starts again.
     const replay = await handle(new Request(callback, { headers: { Cookie: `${malloryCookie}; ${flow}` } }));
@@ -378,6 +380,40 @@ describe("linking an app and deploying from GitHub", () => {
     const mine = (await store.apps.createOrGet(mallory, "mine")).app;
     const stolen = await api(`/v1/apps/${mine.id}/github`, malloryCookie, { method: "PUT", body: JSON.stringify({ repository_id: 1001 }) });
     expect(stolen.status).toBe(404);
+  });
+
+  test("an app created again under a deleted app's name (issue #59) links and deploys; the deleted one stays gone", async () => {
+    const pushed = "c0de".repeat(10);
+    const create = async () => api("/v1/apps", aliceCookie, { method: "POST", body: JSON.stringify({ name: "reborn" }) });
+    const link = (id: string) =>
+      api(`/v1/apps/${id}/github`, aliceCookie, { method: "PUT", body: JSON.stringify({ repository_id: 1006 }) });
+    const first = (await (await create()).json()) as { app: AppRecord; created: boolean };
+    expect(first.created).toBe(true);
+    expect((await link(first.app.id)).status).toBe(202);
+    await until(async () => (await store.releases.list(first.app.id)).length === 1, "the first app's deploy");
+    expect((await api(`/v1/apps/${first.app.id}`, aliceCookie, { method: "DELETE" })).status).toBe(200);
+
+    const again = await create();
+    expect(again.status).toBe(201);
+    const second = (await again.json()) as { app: AppRecord; created: boolean };
+    expect(second.created).toBe(true);
+    expect(second.app).toMatchObject({ slug: "reborn", state: "active" });
+    expect(second.app.id).not.toBe(first.app.id);
+
+    // The new app links the repository the deleted one was linked to, and deploys from it.
+    const linked = await link(second.app.id);
+    expect(linked.status).toBe(202);
+    expect(((await linked.json()) as { link: { full_name: string } }).link.full_name).toBe("acme/reborn");
+    await until(async () => (await store.releases.list(second.app.id)).length === 1, "the new app's deploy");
+    expect((await store.apps.getById(second.app.id))!.active_release_id).not.toBe("");
+
+    // The deleted app can't be linked again, and nothing deploys into it.
+    expect((await link(first.app.id)).status).toBe(404);
+    expect((await store.apps.getById(first.app.id))!.state).toBe("deleted");
+    gh.commit(1006, "main", pushed, html("pushed to reborn"));
+    await handle(webhook("push", pushPayload("refs/heads/main", pushed, { id: 1006, full_name: "acme/reborn", private: true })));
+    await until(async () => (await store.releases.list(second.app.id)).length === 2, "the push deploy");
+    expect(await store.releases.list(first.app.id)).toHaveLength(0);
   });
 
   test("linking deploys the branch's head; a push to the branch deploys its commit", async () => {
