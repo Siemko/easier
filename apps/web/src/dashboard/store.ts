@@ -16,7 +16,7 @@ import {
   type UserSummary,
   waitForBuild,
 } from "../apps.ts";
-import { type DeployProblem, explainDeployError } from "./deploy-errors.ts";
+import { type DeployProblem, explainDeployError, explainLinkError } from "./deploy-errors.ts";
 import { type UsageReport, withGrantKeys } from "./model.ts";
 import type { DeployFiles } from "../files.ts";
 import { notify, type ToastAction } from "./ui.tsx";
@@ -50,12 +50,23 @@ export type DeploySource =
   | { readonly kind: "zip"; readonly zip: ArrayBuffer }
   | { readonly kind: "github"; readonly repoUrl: string };
 
-/** Where a deploy is: the app is being created, then its files are sent (and, for a server app, built). */
-export type DeployStep = "creating" | "uploading";
+/**
+ * Where a deploy is: the app is being created, then its files are sent (and, for a server app, built), or for a
+ * connected repository, the app is linked to it.
+ */
+export type DeployStep = "creating" | "uploading" | "linking";
 
 export type DeployResult =
   | { readonly ok: true; readonly app: AppSummary }
   | { readonly ok: false; readonly problem: DeployProblem };
+
+/** `app` on a failure: the app was created but isn't linked (empty), so the caller can say so and retry onto it. */
+export type CreateFromGithubResult =
+  | { readonly ok: true; readonly app: AppSummary }
+  | { readonly ok: false; readonly problem: DeployProblem; readonly app?: AppSummary };
+
+/** Creating an app answered 200: the name was already one of the person's apps. */
+class ExistingAppError extends Error {}
 
 const ALWAYS_ON_REFUSALS: Readonly<Record<string, string>> = {
   only_owner_can_set_always_on: "Only the app's owner can keep it awake.",
@@ -220,6 +231,65 @@ export function createDashboardStore(initialUser: UserSummary, hooks: { readonly
       // An app created before its release failed stays (empty) under that name: deploying again reuses it.
       void refresh();
       return { ok: false, problem: explainDeployError(err, source.kind) };
+    }
+  };
+
+  /**
+   * Creates a private app and links it to a repository of the person's connected GitHub account
+   * (`PUT /v1/apps/:id/github`), which deploys the branch's head in the background; pushes deploy from then on. The one
+   * flow behind both "Create app" entry points (the New app dialog and Settings → GitHub).
+   *
+   * When linking fails the app stays, empty: it is never deleted here, since the name may have been an app the person
+   * already had. The result then carries it (`app`), so a retry under the same name links it instead of making another.
+   * Pass it back as `existing`. A name that is already one of the person's apps is refused up front, not linked over.
+   */
+  const createFromGithub = async (
+    slug: string,
+    repo: { readonly id: number; readonly full_name: string },
+    branch: string,
+    existing: AppSummary | null,
+    onStep?: (step: DeployStep) => void,
+  ): Promise<CreateFromGithubResult> => {
+    let app = existing;
+    try {
+      app = await mutate(async () => {
+        if (existing) return existing;
+        onStep?.("creating");
+        const res = await apiRequest<{ app: AppSummary; created?: boolean }>("/v1/apps", {
+          method: "POST",
+          body: JSON.stringify({ name: slug }),
+        });
+        if (res.created === false) throw new ExistingAppError();
+        return res.app;
+      });
+    } catch (err) {
+      void refresh();
+      if (err instanceof ExistingAppError) {
+        return {
+          ok: false,
+          problem: {
+            title: "You already have an app with that name",
+            fix: "Pick another name, or link that app to the repository from its Settings tab.",
+            field: "name",
+          },
+        };
+      }
+      return { ok: false, problem: explainDeployError(err) };
+    }
+    const target = app;
+    try {
+      await mutate(async () => {
+        onStep?.("linking");
+        await apiRequest(`/v1/apps/${target.id}/github`, {
+          method: "PUT",
+          body: JSON.stringify({ repository_id: repo.id, branch }),
+        });
+      });
+      await refresh();
+      return { ok: true, app: target };
+    } catch (err) {
+      void refresh();
+      return { ok: false, problem: explainLinkError(err), app: target };
     }
   };
 
@@ -435,6 +505,7 @@ export function createDashboardStore(initialUser: UserSummary, hooks: { readonly
     refresh,
     run,
     deploy,
+    createFromGithub,
     deployTemplate,
     setVisibility,
     grant,

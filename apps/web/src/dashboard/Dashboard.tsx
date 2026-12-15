@@ -26,7 +26,7 @@ import { ApprovalsPage } from "./ApprovalsPage.tsx";
 import { ConnectorsPage } from "./ConnectorsPage.tsx";
 import "./dashboard.css";
 import { EnvironmentsPage } from "./EnvironmentsPage.tsx";
-import { landingRedirect } from "./model.ts";
+import { type GithubRepository, landingRedirect } from "./model.ts";
 import { type DroppedFiles, NewAppDialog } from "./NewAppDialog.tsx";
 import { OpsAbusePage } from "./OpsAbusePage.tsx";
 import { createOperatorFlag, OpsFunnelPage } from "./OpsFunnelPage.tsx";
@@ -43,6 +43,8 @@ interface DashboardUi {
    * dropped on the page, opens it with them picked.
    */
   readonly openNewApp: (from?: Event | HTMLElement, dropped?: DroppedFiles) => void;
+  /** Opens New app on its GitHub tab with one of the person's connected repositories chosen (Settings → GitHub). */
+  readonly openNewAppFromRepository: (repository: GithubRepository, from?: Event | HTMLElement) => void;
   /**
    * How many times New app has been opened. A page drop read in the background compares it before opening the dialog:
    * once the dialog was opened since (and files maybe picked or dropped there), the late read is stale.
@@ -73,6 +75,7 @@ export function Dashboard(props: {
   const confirm = createConfirm();
   const [newAppOpen, setNewAppOpen] = createSignal(false);
   const [newAppDropped, setNewAppDropped] = createSignal<DroppedFiles | null>(null);
+  const [newAppRepository, setNewAppRepository] = createSignal<GithubRepository | null>(null);
   // The share dialog stays mounted and closes (rather than unmounting), so focus returns to the button that opened
   // it; it follows the live app because grants change while it is open.
   const [sharingId, setSharingId] = createSignal<string | null>(null);
@@ -92,6 +95,14 @@ export function Dashboard(props: {
       newAppOpenings++;
       newAppOpener = openerOf(from);
       setNewAppDropped(dropped ?? null);
+      setNewAppRepository(null);
+      setNewAppOpen(true);
+    },
+    openNewAppFromRepository: (repository, from) => {
+      newAppOpenings++;
+      newAppOpener = openerOf(from);
+      setNewAppDropped(null);
+      setNewAppRepository(repository);
       setNewAppOpen(true);
     },
     newAppOpenings: () => newAppOpenings,
@@ -116,6 +127,7 @@ export function Dashboard(props: {
         onOpenChange={setNewAppOpen}
         returnFocusTo={() => newAppOpener}
         dropped={newAppDropped()}
+        repository={newAppRepository()}
       />
       <Show when={sharingApp()}>
         {(app) => <ShareDialog app={app()} open={shareOpen()} onOpenChange={setShareOpen} returnFocusTo={() => shareOpener} />}

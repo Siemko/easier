@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { ApiError, toApiError } from "../api.ts";
-import { explainDeployError } from "./deploy-errors.ts";
+import { explainDeployError, explainLinkError } from "./deploy-errors.ts";
 
 /** The Control Plane's error body for a code, as `apiFetch` turns it into an ApiError. */
 const apiError = (status: number, body: Record<string, unknown>): ApiError => toApiError(status, body);
@@ -77,5 +77,35 @@ describe("deploy errors in plain words", () => {
       expect(p.fix).toContain("can't tell whether the deploy went through");
       expect(p.fix).toContain("releases");
     }
+  });
+});
+
+describe("linking an app to a connected repository", () => {
+  test("no write access on GitHub says what permission is needed, with the server's reason", () => {
+    const p = explainLinkError(apiError(403, { error: "github_access_lost", message: "Can't link: you only have read access to acme/site." }));
+    expect(p).toMatchObject({ title: "You need write access to that repository", field: "repo" });
+    expect(p.fix).toContain("write or admin");
+    expect(p.details).toEqual(["Can't link: you only have read access to acme/site."]);
+  });
+
+  test("a repository Easier can't reach points at Settings → GitHub", () => {
+    const p = explainLinkError(apiError(404, { error: "github_repository_not_connected", message: "Connect GitHub …" }));
+    expect(p.title).toBe("Easier can't reach that repository");
+    expect(p.fix).toContain("Settings");
+  });
+
+  test("GitHub being down, a bad branch and a person-only action are told apart", () => {
+    expect(explainLinkError(apiError(503, { error: "github_unavailable" })).title).toBe("GitHub didn't answer");
+    expect(explainLinkError(apiError(400, { error: "invalid_branch" })).field).toBe("branch");
+    expect(explainLinkError(apiError(403, { error: "human_required", message: "Only a person can…" })).title).toBe(
+      "Only a person can link a repository",
+    );
+    expect(explainLinkError(apiError(404, { error: "github_app_not_configured" })).title).toBe("GitHub deploys aren't enabled here");
+  });
+
+  test("anything else is generic, and a lost connection says so", () => {
+    expect(explainLinkError(apiError(500, { error: "internal_error" })).title).toBe("Something went wrong on our side");
+    expect(explainLinkError(apiError(418, { error: "teapot", message: "I am a teapot" })).fix).toBe("I am a teapot");
+    expect(explainLinkError(new TypeError("Failed to fetch")).title).toBe("Can't reach Easier");
   });
 });

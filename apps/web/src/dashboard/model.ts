@@ -223,6 +223,42 @@ export function slugFromRepoUrl(url: string): string {
   return slugify(last.replace(/\.git$/, ""));
 }
 
+/** A repository the person can link (`GET /v1/github`). */
+export interface GithubRepository {
+  readonly id: number;
+  readonly full_name: string;
+  readonly private: boolean;
+  readonly default_branch: string;
+}
+
+/** `GET /v1/github`: whether GitHub deploys are on here, the person's connection and the repositories they can link. */
+export interface GithubState {
+  readonly enabled: boolean;
+  readonly install_url?: string;
+  readonly connect_url?: string;
+  readonly connection: { readonly login: string; readonly connected_at: string } | null;
+  readonly repositories: readonly GithubRepository[];
+}
+
+/** The slug a connected repository suggests ("acme/kpi-board" → "kpi-board"). */
+export function slugFromRepository(fullName: string): string {
+  return slugify(fullName.split("/").pop() ?? "");
+}
+
+/**
+ * The repositories matching a search, for the New app dialog's list: every word of `query` must appear in
+ * "owner/name" (case-insensitive). At most `limit` are returned; `total` counts all the matches.
+ */
+export function filterRepositories<T extends { readonly full_name: string }>(
+  repos: readonly T[],
+  query: string,
+  limit = 50,
+): { readonly shown: readonly T[]; readonly total: number } {
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+  const matches = words.length ? repos.filter((r) => words.every((w) => r.full_name.toLowerCase().includes(w))) : repos;
+  return { shown: matches.slice(0, limit), total: matches.length };
+}
+
 export function isGithubRepoUrl(url: string): boolean {
   return /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/?$/.test(url.trim().replace(/\.git$/, ""));
 }

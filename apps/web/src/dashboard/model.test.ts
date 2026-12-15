@@ -11,12 +11,14 @@ import {
   cronScheduleBadge,
   containerStateHint,
   filterApps,
+  filterRepositories,
   isDashboardPath,
   isGithubRepoUrl,
   landingRedirect,
   parseAppTab,
   signedOutReturnPath,
   slugFromRepoUrl,
+  slugFromRepository,
   slugify,
   billingStatusText,
   canManageBilling,
@@ -454,5 +456,35 @@ describe("cron runs and schedules", () => {
       label: "Not scheduled: over plan",
       detail: "Over plan: it runs every 5 minutes.",
     });
+  });
+});
+
+describe("connected repositories", () => {
+  const repos = [
+    { id: 1, full_name: "acme/site", private: true, default_branch: "main" },
+    { id: 2, full_name: "acme/docs", private: false, default_branch: "trunk" },
+    { id: 3, full_name: "Octo/Site-Tools", private: false, default_branch: "main" },
+  ];
+
+  test("a repository suggests its name as the app name", () => {
+    expect(slugFromRepository("acme/KPI_Board.v2")).toBe("kpi-board-v2");
+    expect(slugFromRepository("acme/site")).toBe("site");
+    expect(slugFromRepository("")).toBe("");
+  });
+
+  test("search matches every word in owner/name, ignoring case", () => {
+    expect(filterRepositories(repos, "").shown).toEqual(repos);
+    expect(filterRepositories(repos, "  ").total).toBe(3);
+    expect(filterRepositories(repos, "SITE").shown.map((r) => r.id)).toEqual([1, 3]);
+    expect(filterRepositories(repos, "octo site").shown.map((r) => r.id)).toEqual([3]);
+    expect(filterRepositories(repos, "acme/d").shown.map((r) => r.id)).toEqual([2]);
+    expect(filterRepositories(repos, "nothing")).toEqual({ shown: [], total: 0 });
+  });
+
+  test("the list is capped, and says how many matched", () => {
+    const many = Array.from({ length: 120 }, (_, i) => ({ full_name: `acme/repo-${i}` }));
+    expect(filterRepositories(many, "", 50)).toMatchObject({ total: 120 });
+    expect(filterRepositories(many, "", 50).shown).toHaveLength(50);
+    expect(filterRepositories(many, "repo-11", 50).total).toBe(11);
   });
 });

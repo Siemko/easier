@@ -1,4 +1,5 @@
-import { API_URL, createStaticApp, expect, expectAccessible, test } from "./fixtures.ts";
+import type { Page } from "@playwright/test";
+import { API_URL, createStaticApp, expect, expectAccessible, test, uniqueSlug } from "./fixtures.ts";
 
 /**
  * The GitHub cards (GithubPanel.tsx). The e2e control plane has no GitHub App, so its GitHub answers are stubbed: what
@@ -71,4 +72,224 @@ test("an app links to a repository and branch from its Settings tab", async ({ p
   expect(sent).toEqual([{ repository_id: 12, branch: "trunk" }]);
   await card.getByRole("button", { name: "Stop deploying from GitHub" }).click();
   await expect(card.getByRole("button", { name: "Link and deploy" })).toBeVisible();
+});
+
+/**
+ * Creating an app from a connected repository: the New app dialog (and Settings → GitHub, which opens it) creates the
+ * app through the real control plane, and links it with `PUT /v1/apps/:id/github`, which is stubbed (the e2e control
+ * plane has no GitHub App) and records what it was sent.
+ */
+interface LinkStub {
+  readonly puts: { id: string; body: { repository_id: number; branch: string } }[];
+  readonly creates: string[];
+  /** Answers the next PUTs with these statuses/bodies before succeeding. */
+  failWith: { status: number; json: Record<string, unknown> }[];
+}
+
+async function stubGithub(page: Page, state: object = connected): Promise<LinkStub> {
+  const stub: LinkStub = { puts: [], creates: [], failWith: [] };
+  const links = new Map<string, unknown>();
+  await page.route("**/v1/github", (route) => route.fulfill({ json: state }));
+  page.on("request", (req) => {
+    if (req.method() === "POST" && new URL(req.url()).pathname === "/v1/apps") stub.creates.push(req.postData() ?? "");
+  });
+  await page.route("**/v1/apps/*/github", async (route) => {
+    const id = new URL(route.request().url()).pathname.split("/")[3]!;
+    const method = route.request().method();
+    if (method === "PUT") {
+      const failure = stub.failWith.shift();
+      if (failure) return route.fulfill(failure);
+      const body = route.request().postDataJSON() as { repository_id: number; branch: string };
+      stub.puts.push({ id, body });
+      const repo = connected.repositories.find((r) => r.id === body.repository_id)!;
+      const link = { repository_id: repo.id, full_name: repo.full_name, branch: body.branch, linked_at: "2026-12-01T00:00:00Z" };
+      links.set(id, link);
+      return route.fulfill({ status: 202, json: { link, queued: 1 } });
+    }
+    if (method === "GET") return route.fulfill({ json: { enabled: true, link: links.get(id) ?? null } });
+    return route.continue();
+  });
+  return stub;
+}
+
+test("New app creates an app from a connected repository, links it, and opens it deploying", async ({ page }) => {
+  const stub = await stubGithub(page);
+  const slug = uniqueSlug("from-repo");
+  await page.goto("/apps");
+  await page.getByRole("button", { name: "New app" }).first().click();
+  const dialog = page.getByRole("dialog", { name: "New app" });
+  await dialog.getByRole("tab", { name: "GitHub" }).click();
+
+  const repos = dialog.getByRole("radio");
+  await expect(repos).toHaveCount(2);
+  await expect(dialog.getByRole("group", { name: "Repository" })).toContainText("acme/site");
+  await expect(dialog.getByRole("group", { name: "Repository" })).toContainText("Private");
+  await expect(dialog).toContainText("can't deploy in production");
+  // Search narrows the list; Enter in it doesn't submit the form.
+  await dialog.getByLabel("Search your repositories").fill("DOC");
+  await expect(repos).toHaveCount(1);
+  await dialog.getByLabel("Search your repositories").press("Enter");
+  expect(stub.creates).toEqual([]);
+  await dialog.getByLabel("Search your repositories").fill("");
+  await expect(repos).toHaveCount(2);
+  // The list is a radio group: arrow keys move the choice.
+  await repos.first().focus();
+  await page.keyboard.press("ArrowDown");
+  await expect(repos.nth(1)).toBeChecked();
+
+  await dialog.getByText("acme/docs", { exact: true }).click();
+  await expect(dialog.getByLabel("Branch")).toHaveValue("trunk");
+  await expect(dialog.getByLabel("App name")).toHaveValue("docs");
+  await dialog.getByLabel("App name").fill(slug);
+  await expectAccessible(page);
+  await dialog.getByRole("button", { name: "Create and deploy" }).click();
+
+  await expect(page).toHaveURL(/\/apps\/[^/?]+$/);
+  const id = new URL(page.url()).pathname.split("/").pop()!;
+  expect(stub.creates).toHaveLength(1);
+  expect(stub.puts).toEqual([{ id, body: { repository_id: 12, branch: "trunk" } }]);
+  // The app opens showing its link, and that its first deploy is on its way.
+  await expect(page.getByRole("heading", { name: slug })).toBeVisible();
+  const notice = page.getByRole("status").filter({ hasText: "Deploying from GitHub" });
+  await expect(notice).toContainText("trunk");
+  await expect(notice).toContainText("acme/docs");
+  await expectAccessible(page);
+});
+
+test("Settings → GitHub has a Create app button per repository that opens New app with it chosen", async ({ page }) => {
+  const stub = await stubGithub(page);
+  const slug = uniqueSlug("from-settings");
+  await page.goto("/settings");
+  const card = page.locator("section", { has: page.getByRole("heading", { name: "GitHub" }) });
+  await expect(card.getByRole("listitem")).toHaveCount(2);
+  await card.getByRole("button", { name: "Create app from acme/site" }).click();
+
+  const dialog = page.getByRole("dialog", { name: "New app" });
+  await expect(dialog.getByRole("tab", { name: "GitHub" })).toHaveAttribute("aria-selected", "true");
+  await expect(dialog.getByRole("radio", { name: /acme\/site/ })).toBeChecked();
+  await expect(dialog.getByLabel("Branch")).toHaveValue("main");
+  await expect(dialog.getByLabel("App name")).toHaveValue("site");
+  await dialog.getByLabel("App name").fill(slug);
+  await dialog.getByRole("button", { name: "Create and deploy" }).click();
+
+  await expect(page).toHaveURL(/\/apps\/[^/?]+$/);
+  expect(stub.puts).toHaveLength(1);
+  expect(stub.puts[0]!.body).toEqual({ repository_id: 11, branch: "main" });
+  await expect(page.getByRole("status").filter({ hasText: "Deploying from GitHub" })).toContainText("acme/site");
+
+  // Opened afresh, New app doesn't keep the repository chosen from Settings.
+  await page.goto("/apps");
+  await page.getByRole("button", { name: "New app" }).first().click();
+  await expect(page.getByRole("dialog", { name: "New app" }).getByRole("tab", { name: "Upload" })).toHaveAttribute("aria-selected", "true");
+});
+
+test("a link that fails keeps the empty app, says why, and a retry links it without creating another", async ({ page }) => {
+  const stub = await stubGithub(page);
+  stub.failWith.push({
+    status: 403,
+    json: { error: "github_access_lost", message: "Can't link: you only have read access to acme/site." },
+  });
+  const slug = uniqueSlug("no-write");
+  await page.goto("/apps");
+  await page.getByRole("button", { name: "New app" }).first().click();
+  const dialog = page.getByRole("dialog", { name: "New app" });
+  await dialog.getByRole("tab", { name: "GitHub" }).click();
+  await dialog.getByText("acme/site", { exact: true }).click();
+  await dialog.getByLabel("App name").fill(slug);
+  await dialog.getByRole("button", { name: "Create and deploy" }).click();
+
+  const problem = dialog.getByRole("alert");
+  await expect(problem).toContainText("You need write access to that repository");
+  await expect(problem).toContainText("only have read access");
+  await expect(problem).toContainText(`The app ${slug} was created without a repository`);
+  await expect(dialog).toBeVisible();
+  await expectAccessible(page);
+  expect(stub.creates).toHaveLength(1);
+  // The app exists (empty), and was not deleted.
+  const apps = (await page.request.get(`${API_URL}/v1/apps`)).json();
+  expect(((await apps) as { apps: { slug: string }[] }).apps.map((a) => a.slug)).toContain(slug);
+
+  await dialog.getByRole("button", { name: "Create and deploy" }).click();
+  await expect(page).toHaveURL(/\/apps\/[^/?]+$/);
+  expect(stub.creates).toHaveLength(1);
+  expect(stub.puts).toHaveLength(1);
+});
+
+test("a name that is already one of your apps isn't linked over", async ({ page }) => {
+  const stub = await stubGithub(page);
+  const existing = await createStaticApp(page, "already-mine");
+  await page.goto("/apps");
+  await page.getByRole("button", { name: "New app" }).first().click();
+  const dialog = page.getByRole("dialog", { name: "New app" });
+  await dialog.getByRole("tab", { name: "GitHub" }).click();
+  await dialog.getByText("acme/site", { exact: true }).click();
+  await dialog.getByLabel("App name").fill(existing.slug);
+  await dialog.getByRole("button", { name: "Create and deploy" }).click();
+  await expect(dialog).toContainText("You already have an app with that name");
+  expect(stub.puts).toEqual([]);
+});
+
+test("without a GitHub connection, New app offers Connect GitHub and the public address", async ({ page }) => {
+  await page.route("**/v1/github", (route) => route.fulfill({ json: { ...connected, connection: null, repositories: [] } }));
+  await page.goto("/apps");
+  await page.getByRole("button", { name: "New app" }).first().click();
+  const dialog = page.getByRole("dialog", { name: "New app" });
+  await dialog.getByRole("tab", { name: "GitHub" }).click();
+  const connect = dialog.getByRole("button", { name: "Connect GitHub" });
+  await expect(connect).toBeVisible();
+  // The button submits a form outside the dialog's own (forms can't nest): a post to the API.
+  const form = page.locator("form#github-connect");
+  await expect(form).toHaveAttribute("action", `${API_URL}/github/connect`);
+  await expect(form).toHaveAttribute("method", "post");
+  expect(await connect.evaluate((b: HTMLButtonElement) => b.form?.id)).toBe("github-connect");
+  await expect(dialog.getByRole("heading", { name: "Or deploy a public repository once" })).toBeVisible();
+  await expect(dialog.getByLabel("Public GitHub repository")).toBeVisible();
+  await expect(dialog).toContainText("can't deploy in production");
+  await expectAccessible(page);
+});
+
+test("connected people can still deploy a public repository by its address once", async ({ page }) => {
+  await page.route("**/v1/github", (route) => route.fulfill({ json: connected }));
+  const slug = uniqueSlug("public-once");
+  const deployed: unknown[] = [];
+  await page.route("**/v1/apps/*/deploy-github", async (route) => {
+    if (route.request().method() !== "POST") return route.continue();
+    deployed.push(route.request().postDataJSON());
+    await route.fulfill({ status: 200, json: { release: { id: "rel_stub", seq_num: 1 } } });
+  });
+  await page.goto("/apps");
+  await page.getByRole("button", { name: "New app" }).first().click();
+  const dialog = page.getByRole("dialog", { name: "New app" });
+  await dialog.getByRole("tab", { name: "GitHub" }).click();
+  await dialog.getByRole("button", { name: "Deploy a public repository by its address once" }).click();
+  await dialog.getByLabel("Public GitHub repository").fill("https://github.com/acme/open-site");
+  await expect(dialog.getByLabel("App name")).toHaveValue("open-site");
+  await dialog.getByLabel("App name").fill(slug);
+  await dialog.getByRole("button", { name: "Deploy", exact: true }).click();
+  await expect(page).toHaveURL(/\/apps\/[^/?]+$/);
+  expect(deployed).toEqual([{ repo_url: "https://github.com/acme/open-site" }]);
+});
+
+test("without GitHub deploys on this Easier, the GitHub tab keeps the public address and says what a private repository needs", async ({ page }) => {
+  const slug = uniqueSlug("public-only");
+  const deployed: unknown[] = [];
+  await page.route("**/v1/apps/*/deploy-github", async (route) => {
+    if (route.request().method() !== "POST") return route.continue();
+    deployed.push(route.request().postDataJSON());
+    await route.fulfill({ status: 200, json: { release: { id: "rel_stub", seq_num: 1 } } });
+  });
+  await page.goto("/apps");
+  await page.getByRole("button", { name: "New app" }).first().click();
+  const dialog = page.getByRole("dialog", { name: "New app" });
+  await dialog.getByRole("tab", { name: "GitHub" }).click();
+  await expect(dialog.getByLabel("Public GitHub repository")).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "Connect GitHub" })).toHaveCount(0);
+  await expect(dialog).toContainText("For a private repository, use the CLI");
+  await expect(dialog).toContainText("can't deploy in production");
+  await expectAccessible(page);
+  await dialog.getByLabel("Public GitHub repository").fill("https://github.com/acme/open-site");
+  await dialog.getByLabel("App name").fill(slug);
+  await dialog.getByRole("button", { name: "Deploy", exact: true }).click();
+  await expect(page).toHaveURL(/\/apps\/[^/?]+$/);
+  expect(deployed).toEqual([{ repo_url: "https://github.com/acme/open-site" }]);
 });

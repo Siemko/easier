@@ -11,23 +11,12 @@ import GitBranch from "lucide-solid/icons/git-branch";
 import { createSignal, For, onMount, Show } from "solid-js";
 import { apiRequest, describeError } from "../api.ts";
 import type { AppSummary } from "../apps.ts";
+import { useUi } from "./Dashboard.tsx";
+import type { GithubRepository, GithubState } from "./model.ts";
 import { useStore } from "./store.ts";
-import { Badge, Button, Card, Field, notify, SelectField, Spinner } from "./ui.tsx";
+import { Badge, Button, Callout, Card, Field, notify, SelectField, Spinner } from "./ui.tsx";
 
-export interface GithubRepository {
-  readonly id: number;
-  readonly full_name: string;
-  readonly private: boolean;
-  readonly default_branch: string;
-}
-
-export interface GithubState {
-  readonly enabled: boolean;
-  readonly install_url?: string;
-  readonly connect_url?: string;
-  readonly connection: { readonly login: string; readonly connected_at: string } | null;
-  readonly repositories: readonly GithubRepository[];
-}
+export type { GithubRepository, GithubState };
 
 interface GithubLink {
   readonly repository_id: number;
@@ -38,7 +27,7 @@ interface GithubLink {
 
 /** What the API's redirect back to Settings (`?github=<outcome>`) tells the person. */
 export const CONNECT_OUTCOMES: Readonly<Record<string, { readonly ok: boolean; readonly title: string; readonly detail?: string }>> = {
-  connected: { ok: true, title: "GitHub connected", detail: "Link an app to a repository from the app's Settings tab." },
+  connected: { ok: true, title: "GitHub connected", detail: "Create an app from one of your repositories, or link an existing app from its Settings tab." },
   cancelled: { ok: false, title: "GitHub wasn't connected", detail: "The authorization was cancelled on GitHub." },
   expired: { ok: false, title: "GitHub wasn't connected", detail: "That took too long or was already used. Try again." },
   signin: { ok: false, title: "Sign in first", detail: "Then connect GitHub from Settings." },
@@ -46,7 +35,8 @@ export const CONNECT_OUTCOMES: Readonly<Record<string, { readonly ok: boolean; r
   off: { ok: false, title: "GitHub deploys aren't enabled here" },
 };
 
-const loadGithub = async (): Promise<GithubState | null> => {
+/** `GET /v1/github`, or null when it can't be asked (an API without GitHub deploys answers 404). */
+export const loadGithub = async (): Promise<GithubState | null> => {
   try {
     return await apiRequest<GithubState>("/v1/github");
   } catch {
@@ -67,6 +57,7 @@ function ConnectForm(props: { readonly action: string; readonly label: string; r
 
 /** Settings: the person's GitHub connection and the repositories they can link. */
 export function GithubCard() {
+  const ui = useUi();
   const [state, setState] = createSignal<GithubState | null>(null);
   const [loaded, setLoaded] = createSignal(false);
   const [params, setParams] = useSearchParams<{ github?: string }>();
@@ -100,7 +91,7 @@ export function GithubCard() {
               fallback={
                 <>
                   <p class="ui-muted">
-                    Deploy apps from your GitHub repositories, private ones included: pushes deploy, and pull requests
+                    Create apps from your GitHub repositories, private ones included: pushes deploy, and pull requests
                     get a preview link.
                   </p>
                   <div class="ui-row">
@@ -129,6 +120,9 @@ export function GithubCard() {
                             <Show when={repo.private}>
                               <Badge tone="muted">Private</Badge>
                             </Show>
+                            <Button size="sm" variant="secondary" onClick={(e) => ui.openNewAppFromRepository(repo, e)}>
+                              Create app<span class="ui-sr-only"> from {repo.full_name}</span>
+                            </Button>
                           </li>
                         )}
                       </For>
@@ -149,6 +143,50 @@ export function GithubCard() {
           </Card>
         )}
       </Show>
+    </Show>
+  );
+}
+
+/**
+ * An app's Overview: where it deploys from, and while its first deploy from a just-linked repository is still on its
+ * way (the link deploys the branch's head in the background), a note that says so instead of an app with nothing in it.
+ */
+export function GithubDeployNotice(props: { readonly app: AppSummary }) {
+  const [link, setLink] = createSignal<GithubLink | null>(null);
+  onMount(() => {
+    void apiRequest<{ link: GithubLink | null }>(`/v1/apps/${props.app.id}/github`)
+      .then((res) => setLink(res.link ?? null))
+      .catch(() => undefined);
+  });
+  return (
+    <Show when={link()}>
+      {(current) => (
+        <Show
+          when={props.app.active_release_id}
+          fallback={
+            <Callout
+              tone="info"
+              role="status"
+              title="Deploying from GitHub"
+              actions={
+                <A href={`/apps/${props.app.id}?tab=logs`} class="ui-btn ui-btn-secondary ui-btn-sm">
+                  Logs
+                </A>
+              }
+            >
+              <p>
+                Deploying the latest commit of <code>{current().branch}</code> in <code>{current().full_name}</code>.
+                The first release appears here within a minute or two. If it doesn't, the logs say why: a repository
+                with a <code>build</code> script can't deploy in production yet.
+              </p>
+            </Callout>
+          }
+        >
+          <p class="ui-muted">
+            Deploys from <code>{current().full_name}</code>, branch <code>{current().branch}</code>, on every push.
+          </p>
+        </Show>
+      )}
     </Show>
   );
 }

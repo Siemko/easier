@@ -2282,6 +2282,96 @@ div.ui-dialog-body.ui-dialog-desc {
   gap: 0.6rem;
 }
 
+/* GitHub tab: pick a connected repository, or connect GitHub first */
+
+.newapp-github,
+.newapp-connect {
+  display: grid;
+  gap: 0.8rem;
+}
+
+.newapp-connect {
+  justify-items: start;
+  padding: 0.9rem 1rem;
+  border: 1px solid var(--ui-line-strong);
+  border-radius: var(--ui-radius);
+}
+
+.newapp-connect p {
+  margin: 0;
+}
+
+.newapp-or {
+  margin: 0.2rem 0 0;
+  font-size: 0.9rem;
+  font-weight: 650;
+}
+
+.newapp-repos {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+  display: grid;
+  gap: 0.6rem;
+}
+
+.newapp-repos legend {
+  margin-bottom: 0.4rem;
+  padding: 0;
+}
+
+.newapp-repolist {
+  display: grid;
+  gap: 0.4rem;
+  max-height: 14rem;
+  overflow-y: auto;
+  padding: 0.15rem;
+}
+
+.ui-choice.newapp-repo {
+  align-items: center;
+  padding: 0.6rem 0.8rem;
+  min-width: 0;
+}
+
+.ui-choice > .newapp-repo-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.2rem 0.6rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* A button that reads as a link (it changes the dialog, it doesn't leave the page). */
+.newapp-textbtn {
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: var(--ui-text);
+  text-decoration: underline;
+  text-decoration-color: var(--ui-pink-line);
+  text-underline-offset: 3px;
+  cursor: pointer;
+  border-radius: 4px;
+}
+
+.newapp-textbtn:hover {
+  text-decoration-color: var(--ui-pink);
+}
+
+.newapp-textbtn:focus-visible {
+  box-shadow: var(--ui-focus);
+  outline: none;
+}
+
+.newapp-build-note code {
+  font-family: var(--ui-mono);
+  font-size: 0.95em;
+}
+
 .newapp-foot {
   display: grid;
   gap: 1rem;
