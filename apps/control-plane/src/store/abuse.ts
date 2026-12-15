@@ -13,6 +13,7 @@ import {
 import { isOperator } from "../operators.ts";
 import { appendOutboxEvent } from "../sse.ts";
 import type { AuditLog } from "./audit.ts";
+import { lockAppRow, type TxGuard } from "./deploy-fence.ts";
 import { listEnvIds } from "./dataplane.ts";
 import { requireActivityLocks, withActivityLocks } from "./iap-activity.ts";
 import { pendingFlaggedRelease } from "./releases.ts";
@@ -386,17 +387,29 @@ export class AbuseStore {
    * - `refused`: the app is public-like now. The release must not go live; the app isn't flagged (the live release
    *   didn't change) but keeps the findings for an operator's clearance, and the caller files a report.
    * - otherwise the app is flagged with these findings, so it can't be widened while they may be live.
+   * With `guard` (a static build's output: the build must still be the current one), nothing changes when it doesn't
+   * hold inside the transaction: `superseded`, and the caller drops the release. The guard's first lock (a preview's PR
+   * row) is taken before the owner's and the app's rows, in the fence's order (store/deploy-fence.ts).
    */
   async flagReleaseBeforePublish(
     appId: string,
     finding: { readonly summary: string; readonly fingerprint: string },
     actorEmail: string,
-  ): Promise<{ readonly app: AppRecord; readonly cleared: boolean; readonly refused: boolean }> {
+    guard?: TxGuard,
+  ): Promise<{
+    readonly app: AppRecord;
+    readonly cleared: boolean;
+    readonly refused: boolean;
+    readonly superseded?: boolean;
+  }> {
     return this.db.transaction(async (tx) => {
+      await guard?.lockFirst(tx);
       const owner = await tx.get<{ owner_user_id: string }>("SELECT owner_user_id FROM apps WHERE id = ?", appId);
       if (!owner) throw new DomainError("app_not_found", 404);
       await this.quotas.lock(tx, owner.owner_user_id);
+      if (guard) await lockAppRow(tx, appId);
       const app = mapAppRow((await tx.get<Record<string, unknown>>("SELECT * FROM apps WHERE id = ?", appId))!);
+      if (guard && !(await guard.holds(tx))) return { app, cleared: false, refused: false, superseded: true };
       if (isClearedFor(app, finding.fingerprint)) return { app, cleared: true, refused: false };
       if (isPublicLikeVisibility(app.visibility, app.org_domain)) {
         // Not flagged (nothing changes on the live app), but the findings are kept as the app's latest: what an

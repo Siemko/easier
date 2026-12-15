@@ -14,7 +14,7 @@ import { contentFlaggedError, isPublicLikeVisibility } from "./guardrails.ts";
 import { isClearedFor } from "./store/abuse.ts";
 import { deploySuperseded, type DeployFence } from "./store/deploy-fence.ts";
 import type { ContainerRuntime } from "./container-runtime.ts";
-import type { LambdaRuntime } from "./lambda-runtime.ts";
+import { BuildMayStillRun, LambdaRuntime } from "./lambda-runtime.ts";
 import { runCommand } from "./process.ts";
 import { ReleasePruner, s3ReleaseArtifacts } from "./release-pruning.ts";
 import type { IapSseHub } from "./sse.ts";
@@ -91,11 +91,96 @@ export async function cloneRepo(repoUrl: string, destDir: string, branch?: strin
   }
 }
 
+/** Whether the files' root `package.json` has a `build` script. */
+export function hasBuildScript(files: DeployFiles): boolean {
+  const pkg = files["package.json"];
+  if (!pkg) return false;
+  try {
+    return Boolean((JSON.parse(fileText(pkg) ?? "{}") as { scripts?: Record<string, string> }).scripts?.["build"]);
+  } catch {
+    return false;
+  }
+}
+
+/** Builds run in this process only in development (EASIER_ALLOW_INPROCESS_BUILD=true). */
+export function inProcessBuildsAllowed(): boolean {
+  return process.env["EASIER_ALLOW_INPROCESS_BUILD"] === "true";
+}
+
+export const BUILDS_REFUSED_MESSAGE =
+  "In-process builds are disabled in production for security, and isolated static builds (CodeBuild) aren't " +
+  "available for this app in this environment. Upload the prebuilt output (e.g. the dist/ folder) instead.";
+
+/** A build was asked for (`build = true`, or a request with `build: true`) but this app can't be built here. */
+export const BUILD_UNAVAILABLE_MESSAGE =
+  "Building on Easier isn't available for this app in this environment. Deploy the prebuilt output (e.g. the dist/ " +
+  "folder) instead, or remove `build` from the request and from easier.toml.";
+
+/** Most static builds an owner may have running at once (across their apps); more are refused until one ends. */
+export const MAX_STATIC_BUILDS_PER_OWNER = 2;
+
 /**
- * Runs `bun install && bun run build` for repos with a build script (dev only; production uses
- * isolated CodeBuild) and returns the directory to publish.
+ * Where a deploy's files come from, and what it asked for: a git source (a linked repository, a push, a pull request's
+ * preview, `deploy-github`) is built unless its easier.toml says `build = false`; an upload (dashboard, CLI, MCP,
+ * API) is published as it is unless `build` is true (the request's, else easier.toml's `build = true`).
  */
-export async function buildProjectIfNeeded(repoDir: string): Promise<string> {
+export interface BuildChoice {
+  readonly source?: "git" | "upload";
+  readonly build?: boolean;
+}
+
+/** The files' easier.toml, or none when it is missing or invalid (publish refuses an invalid one itself). */
+function manifestOrNone(files: DeployFiles): EasierManifest | undefined {
+  try {
+    return parseManifest(files);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether `choice` asks for the files' build script to run (before any check of whether it can here). */
+export function wantsBuild(files: DeployFiles, choice: BuildChoice = {}): boolean {
+  const manifest = manifestOrNone(files);
+  if (choice.source === "git") return manifest?.build !== false;
+  return choice.build ?? manifest?.build === true;
+}
+
+/**
+ * What a repository's files need before `publish`: `publish` when they have no build script or easier.toml says
+ * `build = false` (published as they are), `codebuild` when `publish` builds them in isolated CodeBuild, and `local`
+ * otherwise (`buildProjectIfNeeded`: built in this process in development, refused in production).
+ */
+export function gitBuildMode(
+  deploys: Pick<DeployPipeline, "needsBuild">,
+  app: Pick<AppRecord, "env_id" | "owner_email">,
+  files: DeployFiles,
+): "publish" | "codebuild" | "local" {
+  if (!hasBuildScript(files) || manifestOrNone(files)?.build === false) return "publish";
+  return deploys.needsBuild(app, files, { source: "git" }) ? "codebuild" : "local";
+}
+
+/** The folder easier.toml's `[static] output` names, normalised; null when it names none or isn't a plain relative folder. */
+export function staticOutputDir(manifest: EasierManifest | undefined): string | null {
+  const raw = manifest?.static?.output?.trim();
+  if (!raw) return null;
+  const dir = raw.replace(/^(\.\/)+/, "").replace(/\/+$/, "");
+  // Any `..` is refused, not only a `..` segment: the buildspec's check (`*..*`, easier-dataplane.yaml) is the same rule.
+  if (!/^[A-Za-z0-9._@+-]+(\/[A-Za-z0-9._@+-]+)*$/.test(dir) || dir.includes("..") || dir.split("/").some((part) => part === ".")) {
+    throw new DomainError(
+      "invalid_manifest",
+      422,
+      "easier.toml's [static] output must be a folder inside the project, like dist or build/client.",
+    );
+  }
+  return dir;
+}
+
+/**
+ * Runs `bun install && bun run build` for repos with a build script (dev only) and returns the directory to publish.
+ * In production a build runs in isolated CodeBuild instead (`codeBuild`: the pipeline builds the source it is given, see
+ * `DeployPipeline.publish`), so the repository itself is returned; without CodeBuild the build is refused.
+ */
+export async function buildProjectIfNeeded(repoDir: string, options: { readonly codeBuild?: boolean } = {}): Promise<string> {
   const pkgPath = join(repoDir, "package.json");
   if (!existsSync(pkgPath)) return repoDir;
   let pkg: { scripts?: Record<string, string> };
@@ -107,12 +192,9 @@ export async function buildProjectIfNeeded(repoDir: string): Promise<string> {
   if (!pkg.scripts?.["build"]) return repoDir;
 
   // Never run untrusted builds inside the production Control Plane.
-  if (process.env["EASIER_ALLOW_INPROCESS_BUILD"] !== "true") {
-    throw new DomainError(
-      "build_failed",
-      422,
-      "In-process builds are disabled in production for security. Use isolated CodeBuild or upload prebuilt dist/.",
-    );
+  if (!inProcessBuildsAllowed()) {
+    if (options.codeBuild) return repoDir;
+    throw new DomainError("build_failed", 422, BUILDS_REFUSED_MESSAGE);
   }
 
   // Zero-secret build env: never expose Control Plane secrets to user builds.
@@ -140,7 +222,10 @@ export async function buildProjectIfNeeded(repoDir: string): Promise<string> {
 export interface PublishResult {
   readonly app: AppRecord;
   readonly release: ReleaseRecord;
-  /** Set when the release is being built for the server runtime; it goes live once the build is deployed. */
+  /**
+   * Set when the release is being built (a server release for its runtime, or a static site in CodeBuild); it goes
+   * live once the build is deployed or its output published.
+   */
   readonly build?: BuildRecord;
 }
 
@@ -157,10 +242,21 @@ export interface DeployPipeline {
        * (`deploy_superseded`).
        */
       readonly fence?: DeployFence;
-    },
+    } & BuildChoice,
   ): Promise<PublishResult>;
   /** Keeps each app's last releases (release-pruning.ts); also run after an app is deleted. */
   readonly pruner: ReleasePruner;
+  /**
+   * Whether a static site of `app` with a build script is built in isolated CodeBuild here (in production: a static
+   * build project is configured). Callers that fetch a repository then hand its source to `publish` unbuilt
+   * (`buildProjectIfNeeded`'s `codeBuild`); `needsBuild` says which files `publish` builds.
+   */
+  buildsStatically(app: Pick<AppRecord, "env_id" | "owner_email">): boolean;
+  /**
+   * Whether `publish` builds `files` (a static site's source with a build script) rather than publishing them as they
+   * are, for a deploy with `choice` (`BuildChoice`).
+   */
+  needsBuild(app: Pick<AppRecord, "env_id" | "owner_email">, files: DeployFiles, choice?: BuildChoice): boolean;
   /**
    * Which releases apps owned by `ownerEmail` may deploy here, by the same rules `publish` refuses with: `server`
    * (a server entrypoint) and `sqlite` (a server app using SQLite). Lets a caller say so before creating anything
@@ -183,7 +279,7 @@ function rejectOnAbort(signal: AbortSignal): Promise<never> {
 }
 
 /** Comma-separated owner emails; `*` is everyone, empty or unset is nobody. */
-function ownerAllowlist(raw: string | undefined): (app: Pick<AppRecord, "owner_email">) => boolean {
+export function ownerAllowlist(raw: string | undefined): (app: Pick<AppRecord, "owner_email">) => boolean {
   const allowed = new Set(
     (raw ?? "")
       .split(",")
@@ -201,6 +297,13 @@ function ownerAllowlist(raw: string | undefined): (app: Pick<AppRecord, "owner_e
 class FlaggedAtActivation extends Error {
   constructor(readonly app: AppRecord) {
     super("content_flagged");
+  }
+}
+
+/** The static build being published was superseded (failed by a newer deploy or a rollback) before it went live. */
+class BuildSuperseded extends Error {
+  constructor() {
+    super("build_superseded");
   }
 }
 
@@ -227,6 +330,8 @@ export function createDeployPipeline(
     process.env["EASIER_DYNAMIC_RUNTIME"] === "true" || process.env["NODE_ENV"] !== "production";
   // App owners allowed to deploy server releases, and (among them) SQLite apps on ECS.
   const lambdaAllowed = ownerAllowlist(process.env["EASIER_DYNAMIC_RUNTIME_ALLOWLIST"]);
+  // Owners whose static sites are built on Easier while that rolls out (empty or unset: nobody).
+  const staticBuildAllowed = ownerAllowlist(process.env["EASIER_STATIC_BUILD_ALLOWLIST"]);
   const containerAllowed = ownerAllowlist(process.env["EASIER_CONTAINER_RUNTIME_ALLOWLIST"]);
   const pruner = new ReleasePruner(store, s3 ? s3ReleaseArtifacts(s3, s3Bucket) : null);
 
@@ -268,8 +373,86 @@ export function createDeployPipeline(
     }
   };
 
+  /**
+   * Static sites with a build script build in isolated CodeBuild where the runtime has a static build project and the
+   * app's owner is on the rollout allowlist, unless builds may run in this process (development).
+   */
+  const buildsStatically = (app: Pick<AppRecord, "env_id" | "owner_email">): boolean =>
+    Boolean(lambdaRuntime?.canBuildStatic(app)) && !inProcessBuildsAllowed() && staticBuildAllowed(app);
+  const needsBuild = (app: Pick<AppRecord, "env_id" | "owner_email">, files: DeployFiles, choice: BuildChoice = {}): boolean =>
+    buildsStatically(app) && !isDynamicRelease(files) && hasBuildScript(files) && wantsBuild(files, choice);
+
+  // A finished static build's output goes through the same publishing as an upload (LambdaRuntime.publishStaticBuild
+  // calls this under the app's lease): the secret and phishing scans, the release limits (already applied to the
+  // archive), the owner's storage, the upload, the GitHub fence and the activation. The output is never trusted more
+  // than uploaded files; whatever refuses it fails the build and nothing goes live.
+  lambdaRuntime?.setStaticBuildPublisher(async ({ app, release, files, actor, actorType, finishBuild, guard }) => {
+    scanFilesForSecrets(files);
+    const scan = scanForPhishing(files);
+    const finding = scan.flagged ? { summary: describeScan(scan), fingerprint: scanFingerprint(scan) } : null;
+    const refuseFlagged = async (flaggedApp: AppRecord, summary: string) => {
+      const reportId = await hooks?.onContentFlagged?.(flaggedApp, summary);
+      return contentFlaggedError({ summary, context: "deploy", reportId });
+    };
+    // The build may be superseded at any moment (a newer deploy, a rollback, a newer push): every change to the app or
+    // the release below is made only while `guard` holds, checked inside the transaction that makes it. A
+    // superseded build's output changes nothing (it never flags an app that serves a newer, clean release).
+    if (finding) {
+      const flag = await store.abuse.flagReleaseBeforePublish(app.id, finding, actor.email, guard);
+      if (flag.superseded) return;
+      if (flag.refused) throw await refuseFlagged(flag.app, finding.summary);
+      const staged = await store.releases.setContentFlag(release, finding, guard).catch(async (err: unknown) => {
+        if (err instanceof DomainError && err.code === "content_flagged") {
+          throw await refuseFlagged((await store.apps.getById(app.id)) ?? app, finding.summary);
+        }
+        throw err;
+      });
+      if (!staged) return;
+    }
+    const built = await store.releases.replaceFiles(app, release, files, actor, guard);
+    if (!built) return;
+    try {
+      await store.releases.markUploading(built.id);
+      let uploaded = false;
+      try {
+        await uploadRelease(app.id, built, files);
+        uploaded = true;
+      } finally {
+        await store.releases.markUploadSettled(built.id, uploaded);
+      }
+      if (!(await store.releases.fenceHolds(store.db, built))) throw deploySuperseded();
+      // An older release still building must not go live after this one.
+      await lambdaRuntime!.supersedeOlder(app.id, Number(built.seq_num));
+      const updated = await store.releases.activate(app, built, actor, actorType, "deployed", async (tx) => {
+        // The build itself ends first: superseded meanwhile, nothing goes live (the activation rolls back, and no
+        // report is filed for output that was never going to be served).
+        if (!(await finishBuild(tx))) throw new BuildSuperseded();
+        if (!(await store.releases.fenceHolds(tx, built))) throw deploySuperseded();
+        if (finding) {
+          const now = await store.apps.getById(app.id, tx);
+          if (now && !isClearedFor(now, finding.fingerprint) && isPublicLikeVisibility(now.visibility, now.org_domain)) {
+            throw new FlaggedAtActivation(now);
+          }
+        }
+        await containerRuntime?.leaveTierInTx(tx, app.id, actor);
+        await publishAppChangeInTx(store, sse, tx, app.id, { acl: true, secrets: false });
+      });
+      containerRuntime?.kick();
+      sse.broadcast({ type: "app.secrets", app_id: updated.id }, updated.env_id);
+    } catch (err) {
+      if (err instanceof BuildSuperseded) return;
+      if (err instanceof FlaggedAtActivation && finding) throw await refuseFlagged(err.app, finding.summary);
+      throw err;
+    } finally {
+      // Published, or its files (if any went up) are cleaned up as a pruned release's.
+      pruner.pruneLater(app.id);
+    }
+  });
+
   return {
     pruner,
+    buildsStatically,
+    needsBuild,
     runtimeSupport(ownerEmail) {
       const owner = { owner_email: ownerEmail };
       // Mirrors publish's refusals below: with Lambda, the allowlists decide (SQLite also needs the container runtime);
@@ -280,9 +463,21 @@ export function createDeployPipeline(
     },
     async publish(app, actor, actorType, files, options = {}) {
       scanFilesForSecrets(files);
-      const scan = scanForPhishing(files);
-      const finding = scan.flagged ? { summary: describeScan(scan), fingerprint: scanFingerprint(scan) } : null;
+      // A static site's source that is built here isn't scanned for phishing: what it builds is (below, and again
+      // when its output is published), which is what gets served.
+      const choice: BuildChoice = { ...(options.source ? { source: options.source } : {}), ...(options.build !== undefined ? { build: options.build } : {}) };
+      const building = needsBuild(app, files, choice);
+      const scan = building ? null : scanForPhishing(files);
+      const finding = scan?.flagged ? { summary: describeScan(scan), fingerprint: scanFingerprint(scan) } : null;
       const manifest = parseManifest(files);
+      // A build an upload asked for (not a git source's default) that can't run here is refused, never skipped. That
+      // holds in development too: an upload isn't built in this process (only a git checkout is, `buildProjectIfNeeded`),
+      // so with in-process builds allowed it is refused all the same, not published unbuilt.
+      const asked = choice.source !== "git" && (choice.build ?? manifest?.build) === true;
+      if (asked && !building && hasBuildScript(files) && !isDynamicRelease(files)) {
+        throw new DomainError("build_unavailable", 422, BUILD_UNAVAILABLE_MESSAGE);
+      }
+      const outputDir = building ? staticOutputDir(manifest) : null;
       // Checked before anything else changes; counted against the plan when the release is created.
       const crons = hooks?.cronsScheduled ? checkCrons(manifest?.crons) : null;
       const dynamic = isDynamicRelease(files);
@@ -312,6 +507,45 @@ export function createDeployPipeline(
       const envSchemaFile = files[".env.schema"];
       const envSchemaText = envSchemaFile ? fileText(envSchemaFile) : null;
       const parsedEnvSchema = envSchemaText ? parseEnvSchema(envSchemaText) : undefined;
+
+      if (building) {
+        // The site's source is built in CodeBuild; its output is published when the build succeeds (the app keeps
+        // serving its current release until then). The release is created with its build: its minutes are reserved.
+        const staticRelease = await store.releases.create(app, actor, files, {
+          actorType,
+          parsedEnvSchema,
+          manifest,
+          staticBuild: {
+            outputKey: LambdaRuntime.staticBuildKeys(app.id).output,
+            maxInFlightOfOwner: MAX_STATIC_BUILDS_PER_OWNER,
+          },
+          ...(options.fence ? { fence: options.fence } : {}),
+          ...(crons
+            ? {
+                crons: {
+                  count: crons.length,
+                  shortestMinutes: crons.length ? Math.min(...crons.map((c) => c.schedule.minIntervalMinutes)) : null,
+                },
+              }
+            : {}),
+        });
+        try {
+          const build = await lambdaRuntime!.startStaticBuild(app, staticRelease, files, actor, actorType, {
+            outputDir,
+          });
+          pruner.pruneLater(app.id);
+          return { app: (await store.apps.getById(app.id)) ?? app, release: staticRelease, build };
+        } catch (err) {
+          // A build that may still be running with nothing stopping it keeps its release: its build row tracks it
+          // (and its reservation) until the reconcile loop fails it as stuck.
+          if (!(err instanceof BuildMayStillRun)) {
+            await store.releases
+              .discard(staticRelease)
+              .catch((cleanupErr) => console.error("[deploy] discard failed:", cleanupErr));
+          }
+          throw err;
+        }
+      }
 
       // Stage → upload → activate: the app never points at a release whose artifacts are missing. Creating the release
       // admits the deploy (the owner's quotas, under their account's lock); a refused one changes nothing.

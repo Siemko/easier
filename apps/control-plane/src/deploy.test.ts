@@ -151,7 +151,7 @@ describe("the deploy pipeline prunes old releases only once a deploy is admitted
       published.push(release.id);
     }
     // Server apps on Lambda, SQLite apps on ECS: whose capacity is full.
-    const lambda = { supersedeOlder: async () => {} } as unknown as LambdaRuntime;
+    const lambda = { supersedeOlder: async () => {}, setStaticBuildPublisher: () => {}, canBuildStatic: () => false } as unknown as LambdaRuntime;
     const containers = {
       reserveCapacity: async () => {
         throw awakeContainersExceeded(3, 3, "free");
@@ -367,7 +367,7 @@ describe("runtimeSupport says what publish would refuse", () => {
       }
     }
   }
-  const lambda = {} as LambdaRuntime;
+  const lambda = { setStaticBuildPublisher: () => {}, canBuildStatic: () => false } as unknown as LambdaRuntime;
   const containers = {} as ContainerRuntime;
 
   test("without Lambda: everything in dev, static only in production unless the dynamic runtime is on", () => {

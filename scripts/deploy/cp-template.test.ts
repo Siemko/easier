@@ -344,3 +344,158 @@ describe("control-plane template: scheduled crons (docs/operations/crons.md)", (
     expect(resource(template, "CronRunsQueue")).toContain("      VisibilityTimeout: 300\n");
   });
 });
+
+describe("static builds (docs/operations/lambda.md#static-sites-with-a-build-script)", () => {
+  const staticResources = ["StaticBuildServiceRole", "StaticBuilderProject"];
+  const noComments = (text: string) => text.replace(/^\s*#.*$/gm, "");
+  const role = () => noComments(resource(dataPlane, "StaticBuildServiceRole"));
+  const project = () => noComments(resource(dataPlane, "StaticBuilderProject"));
+  const buildSpec = () => project().slice(project().indexOf("BuildSpec: |"));
+  const buildSpecWithComments = () => {
+    const raw = resource(dataPlane, "StaticBuilderProject");
+    return raw.slice(raw.indexOf("BuildSpec: |"));
+  };
+
+  // A CI change set leaves a new parameter out, so the defaults must change nothing (and so need no admin).
+  test("off by default: the data plane's new resources, grant and output follow StaticBuilds", () => {
+    expect(dataPlane).toContain('  StaticBuilds:\n    Type: String\n    Default: disabled\n    AllowedValues: ["enabled", "disabled"]\n');
+    expect(dataPlane).toContain('  EnableStaticBuilds: !Equals [!Ref StaticBuilds, "enabled"]\n');
+    for (const name of staticResources) expect(resource(dataPlane, name)).toContain("    Condition: EnableStaticBuilds\n");
+    expect(block(dataPlane, "CodeBuildStaticProjectName")).toContain("    Condition: EnableStaticBuilds\n");
+    // The control plane's role gets its statement only while enabled, so the disabled policy document is today's.
+    const grant = resource(dataPlane, "ControlPlaneRole");
+    expect(grant).toContain(
+      "              - !If\n                - EnableStaticBuilds\n                - Sid: ManageEnvStaticBuilds\n",
+    );
+    expect(grant).toContain("                - !Ref AWS::NoValue\n");
+    const statement = grant.slice(grant.indexOf("Sid: ManageEnvStaticBuilds"), grant.indexOf("Sid: CreateAppRolesOnlyWithBoundary"));
+    expect(statement).toContain("                    - codebuild:StartBuild\n                    - codebuild:StopBuild\n                    - codebuild:BatchGetBuilds\n");
+    expect(statement).toContain("                  Resource: !GetAtt StaticBuilderProject.Arn\n");
+    // The app builder's statement is untouched.
+    expect(grant).toContain("                Resource: !GetAtt AppBuilderProject.Arn\n");
+  });
+
+  test("the builder's role reads and writes only the staging prefix of static builds, and can't list or reach images", () => {
+    const text = role();
+    expect(text).toContain('                Resource: !Sub "${DataBucket.Arn}/_staging/static-builds/*"\n');
+    expect(text).toContain("                  - s3:GetObject\n                  - s3:PutObject\n");
+    // Its log permissions cover its own streams only (`static/…`), not the server builder's in the same group.
+    expect(text).toContain(
+      'Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:${BuildsLogGroup}:log-stream:static/*"',
+    );
+    expect(text).not.toContain("BuildsLogGroup.Arn");
+    // Everything it may do: its own prefix, KMS through S3, its own log streams.
+    const actions = [...text.matchAll(/^\s+- ((?:s3|kms|logs|ecr|iam|sts|ec2|secretsmanager|ssm|codebuild|lambda|ecs):[A-Za-z*]+)$/gm)].map((m) => m[1]);
+    expect(actions.sort()).toEqual(["kms:Decrypt", "kms:GenerateDataKey", "logs:CreateLogStream", "logs:PutLogEvents", "s3:GetObject", "s3:PutObject"]);
+    expect(text).not.toContain("ListBucket");
+    expect(text).not.toContain("AppsEcrRepository");
+    expect(text).not.toContain('Resource: "*"');
+    expect(text).toContain('"kms:ViaService": !Sub "s3.${AWS::Region}.amazonaws.com"');
+    // Not under the server builder's prefix: it can't read their sources.
+    expect(text).not.toContain("_staging/builds");
+  });
+
+  test("the builder project has no Docker, no secrets and no network to the VPC, and its own log lines are the build's", () => {
+    const text = project();
+    expect(text).toContain("      PrivilegedMode: false\n");
+    expect(text).not.toContain("PrivilegedMode: true");
+    expect(text).not.toContain("VpcConfig");
+    expect(text).not.toContain("SECRETS_MANAGER");
+    expect(text).not.toContain("PARAMETER_STORE");
+    // Only these environment variables (StartBuild adds APP_ID, RELEASE_ID and the two keys).
+    const names = [...text.matchAll(/- Name: ([A-Z_]+)\n\s+Value:/g)].map((m) => m[1]);
+    expect(names).toEqual(["DATA_BUCKET", "CI"]);
+    expect(text).toContain('      Name: !Sub "easier-${EnvId}-static-builder"\n');
+    expect(text).toContain("          GroupName: !Ref BuildsLogGroup\n");
+    expect(text).toContain("      ServiceRole: !GetAtt StaticBuildServiceRole.Arn\n");
+    // The timeout is what the control plane reserves per build (BUILD_RESERVATION_MINUTES), and builds are capped.
+    expect(text).toContain("      TimeoutInMinutes: 10\n");
+    // A build that can't start (the project's concurrency is used up) is dropped after 15 minutes, not CodeBuild's 8 hours.
+    expect(text).toContain("      QueuedTimeoutInMinutes: 15\n");
+    expect(text).toContain("      ConcurrentBuildLimit: !Ref StaticBuildConcurrency\n");
+    expect(text).toContain("          StreamName: static\n");
+    expect(dataPlane).toContain("  StaticBuildConcurrency:\n    Type: Number\n    Default: 5\n");
+  });
+
+  test("the buildspec installs by lockfile, builds with NODE_ENV=production, and uploads only a successful build's output", () => {
+    const spec = buildSpec();
+    expect(spec).not.toContain("docker");
+    for (const lock of ["bun.lock", "bun.lockb", "pnpm-lock.yaml", "yarn.lock", "package-lock.json"]) expect(spec).toContain(lock);
+    expect(spec).toContain("bun) bun install ;;");
+    expect(spec).toContain("npm) npm ci ;;");
+    for (const pm of ["bun", "pnpm", "yarn", "npm"]) expect(spec).toContain(`${pm}) NODE_ENV=production ${pm} run build ;;`);
+    // NODE_ENV only for the build: the install keeps the dev dependencies the build needs.
+    expect(spec.match(/NODE_ENV/g)).toHaveLength(4);
+    // The same output folders as the in-process build, the first with an index.html.
+    expect(spec).toContain("for d in dist build out .output/public public; do");
+    // A folder named by easier.toml's [static] output (OUTPUT_DIR) wins, and can't leave the project.
+    expect(spec).toContain('if [ -n "${OUTPUT_DIR:-}" ]; then');
+    // Any `..` (the control plane's staticOutputDir refuses the same: one rule on both sides).
+    expect(spec).toContain("/*|*..*) echo");
+    // The comments say what the in-container hardening is worth: nothing against the site's own code.
+    expect(buildSpecWithComments()).toContain("defence in depth only");
+    expect(spec).toContain('if [ -f "$d/index.html" ]; then');
+    // The site's scripts don't see the project's AWS credentials.
+    expect(spec).toContain("unset AWS_CONTAINER_CREDENTIALS_RELATIVE_URI AWS_CONTAINER_CREDENTIALS_FULL_URI");
+    expect(spec).toContain("AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN");
+    // Links aren't archived; the archive is written only after a build that didn't fail.
+    expect(spec).toContain("if not os.path.islink(path):");
+    expect(spec).toContain("              on-failure: ABORT\n");
+    const post = spec.slice(spec.indexOf("post_build:"));
+    expect(post).toContain('aws s3 cp /tmp/output.zip "s3://${DATA_BUCKET}/${OUTPUT_S3_KEY}"');
+    expect(spec.indexOf("OUTPUT_S3_KEY")).toBeGreaterThan(spec.indexOf("post_build:"));
+    expect(spec).toContain('aws s3 cp "s3://${DATA_BUCKET}/${SOURCE_S3_KEY}" /tmp/source.zip');
+  });
+
+  test("the buildspec is valid YAML whose every command is valid shell, and its archiver is valid Python", () => {
+    const text = project();
+    const raw = text.slice(text.indexOf("BuildSpec: |\n") + "BuildSpec: |\n".length, text.indexOf("      Tags:"));
+    const spec = Bun.YAML.parse(raw.replace(/^ {10}/gm, "")) as {
+      version: number | string;
+      phases: Record<string, { commands: string[]; "on-failure"?: string }>;
+    };
+    expect(Object.keys(spec.phases)).toEqual(["install", "pre_build", "build", "post_build"]);
+    for (const phase of Object.values(spec.phases)) {
+      for (const command of phase.commands) {
+        const check = Bun.spawnSync(["bash", "-n"], { stdin: new TextEncoder().encode(command) });
+        expect({ command: command.slice(0, 60), ok: check.exitCode === 0, err: check.stderr.toString() }).toEqual({
+          command: command.slice(0, 60),
+          ok: true,
+          err: "",
+        });
+      }
+    }
+    // The archiver: the python between the heredoc markers compiles.
+    const archiver = spec.phases["build"]!.commands.find((c) => c.includes("python3 -"))!;
+    const py = archiver.slice(archiver.indexOf("<<'PY'\n") + "<<'PY'\n".length, archiver.lastIndexOf("PY"));
+    const compiled = Bun.spawnSync(["python3", "-c", "import sys; compile(sys.stdin.read(), 'archiver', 'exec')"], {
+      stdin: new TextEncoder().encode(py),
+    });
+    expect(compiled.exitCode).toBe(0);
+  });
+
+  test("the control-plane template: off by default, and only with the Lambda runtime does the task get the project", () => {
+    expect(template).toContain('  StaticBuilds:\n    Type: String\n    Default: disabled\n    AllowedValues: ["disabled", "enabled"]\n');
+    expect(template).toContain("  EnableStaticBuilds: !And\n    - !Condition EnableLambdaRuntime\n    - !Equals [!Ref StaticBuilds, \"enabled\"]\n");
+    expect(template).toContain(
+      '            - !If\n              - EnableStaticBuilds\n              - Name: EASIER_STATIC_BUILD_PROJECT\n                Value: !Sub "easier-${EnvId}-static-builder"\n              - !Ref AWS::NoValue\n',
+    );
+    // The name the data plane gives its project.
+    expect(dataPlane).toContain('      Name: !Sub "easier-${EnvId}-static-builder"\n');
+    expect(block(template, "StaticBuildsNeedLambdaRuntime")).toContain('Assert: !Equals [!Ref DynamicRuntime, "lambda"]');
+    // Only the data plane's parameter creates anything: this stack adds no IAM for it.
+    expect(template).not.toContain("EasierStaticBuildRole");
+  });
+
+  test("the control-plane template: who is built is an allowlist, empty (nobody) by default, set only with static builds", () => {
+    expect(template).toContain('  StaticBuildsAllowlist:\n    Type: String\n    Default: ""\n');
+    expect(template).toContain(
+      "  EnableStaticBuildsAllowlist: !And\n    - !Condition EnableStaticBuilds\n    - !Not [!Equals [!Ref StaticBuildsAllowlist, \"\"]]\n",
+    );
+    expect(template).toContain(
+      "            - !If\n              - EnableStaticBuildsAllowlist\n              - Name: EASIER_STATIC_BUILD_ALLOWLIST\n                Value: !Ref StaticBuildsAllowlist\n              - !Ref AWS::NoValue\n",
+    );
+    // Enabling builds without an allowlist is valid: it builds for nobody (unlike the Lambda runtime's, which needs one).
+    expect(template).not.toContain("StaticBuildsNeedAllowlist");
+  });
+});

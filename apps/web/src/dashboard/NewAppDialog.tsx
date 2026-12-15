@@ -649,9 +649,24 @@ export function NewAppDialog(props: {
                 </Match>
               </Switch>
               <p class="ui-help newapp-build-note">
-                A repository whose <code>package.json</code> has a <code>build</code> script can't deploy in production
-                yet, even with a <code>dist/</code> folder committed. Deploy the built output with Upload, or link a
-                branch whose root holds the files to serve and has no <code>build</code> script.
+                <Show
+                  when={github()?.static_builds}
+                  fallback={
+                    <>
+                      A repository whose <code>package.json</code> has a <code>build</code> script can't deploy here yet,
+                      even with a <code>dist/</code> folder committed. Deploy the built output with Upload, or link a
+                      branch whose root holds the files to serve and has no <code>build</code> script.
+                    </>
+                  }
+                >
+                  A repository whose <code>package.json</code> has a <code>build</code> script is built on Easier first,
+                  in an isolated build that takes a minute or two and uses your plan's build minutes. What's served is
+                  the first of <code>dist</code>, <code>build</code>, <code>out</code>, <code>.output/public</code> and{" "}
+                  <code>public</code> that has an <code>index.html</code> (or the folder <code>[static] output</code> in{" "}
+                  <code>easier.toml</code> names). The build doesn't see your app's environment variables. A repository
+                  without a <code>build</code> script, or whose <code>easier.toml</code> says <code>build = false</code>,
+                  is served as it is.
+                </Show>
               </p>
             </Show>
           </Tabs.Content>

@@ -1,8 +1,10 @@
+import { randomBytes } from "node:crypto";
 import type { ContainerBuildStatus } from "@easier/aws-reconciler";
 import { publishAppChangeInTx } from "./app-events.ts";
 import type { DbQueries } from "./db/adapter.ts";
 import { DomainError } from "./errors.ts";
-import type { DeployFiles } from "./files.ts";
+import { ReleaseBudget, type DeployFiles } from "./files.ts";
+import { LIMITS } from "./limits.ts";
 import { lambdaEnvironment, redact, redactSecrets } from "./lambda-env.ts";
 import type { IapSseHub } from "./sse.ts";
 import {
@@ -14,8 +16,9 @@ import {
   type ReleaseRecord,
   type UserRecord,
 } from "./store/index.ts";
-import { createZip } from "./zip.ts";
-import { STALE_FENCE_MESSAGE } from "./store/deploy-fence.ts";
+import { createZip, extractZip } from "./zip.ts";
+import { STALE_FENCE_MESSAGE, type TxGuard } from "./store/deploy-fence.ts";
+import { ORPHAN_DEADLINE_MS } from "./store/quotas.ts";
 
 /** The activation found the deploy's fence stale (store/deploy-fence.ts). */
 const STALE_FENCE = Symbol("stale-fence");
@@ -29,6 +32,11 @@ export interface LambdaRuntimeConfig {
   readonly envRoleArn: string;
   readonly envExternalId: string;
   readonly buildProject: string;
+  /**
+   * EASIER_STATIC_BUILD_PROJECT: the CodeBuild project that builds static sites with a build script ('' leaves them
+   * refused in production, as before it existed). It is a project of its own: its role can't touch app images.
+   */
+  readonly staticBuildProject: string;
   readonly ecrRepositoryUri: string;
   readonly dataBucket: string;
   readonly appBoundaryArn: string;
@@ -69,6 +77,7 @@ export function loadLambdaRuntimeConfig(env: Record<string, string | undefined>)
     envRoleArn: roleArn,
     envExternalId: env["EASIER_ENV_EXTERNAL_ID"]!,
     buildProject: env["EASIER_BUILD_PROJECT"]!,
+    staticBuildProject: env["EASIER_STATIC_BUILD_PROJECT"] ?? "",
     ecrRepositoryUri,
     dataBucket: env["EASIER_S3_BUCKET"]!,
     appBoundaryArn: env["EASIER_APP_BOUNDARY_ARN"]!,
@@ -88,6 +97,27 @@ export interface FunctionSpec {
   readonly logGroupName: string;
 }
 
+/**
+ * What a finished static build's output goes through to go live: the deploy pipeline's own publishing (its scans, limits,
+ * upload and activation), plugged in by `createDeployPipeline`. `finishBuild` marks the build succeeded in the
+ * activation's transaction and answers false when the build was superseded meanwhile (then nothing goes live).
+ */
+export type StaticBuildPublisher = (input: {
+  readonly app: AppRecord;
+  readonly release: ReleaseRecord;
+  readonly files: DeployFiles;
+  readonly actor: UserRecord;
+  readonly actorType: "human" | "agent" | "git";
+  readonly finishBuild: (tx: DbQueries) => Promise<boolean>;
+  /**
+   * Whether the build is still the one being published (not superseded by a newer deploy or a rollback, its deploy
+   * fence still holding), read inside the transaction of each change the publisher makes to the app or the release
+   * before activation: a superseded build's output changes nothing. Each such transaction takes the guard's first lock
+   * (`lockFirst`: a preview's PR row) before the owner's and the app's rows, as the fence's lock order requires.
+   */
+  readonly guard: TxGuard;
+}) => Promise<void>;
+
 /** Called right before every AWS write; throws when the caller no longer holds the app's function lease. */
 export type Fence = () => Promise<void>;
 
@@ -102,6 +132,23 @@ export interface RuntimeAws {
   }): Promise<{
     readonly buildId: string;
   }>;
+  /**
+   * Builds a static site in its own CodeBuild project (absent: this environment has none, and static sites with a build
+   * script are refused): reads the source archive at `sourceS3Key` and writes the built site's archive to `outputS3Key`.
+   * `outputDir` names the folder to publish (default: the first of the usual ones with an index.html).
+   */
+  startStaticBuild?(input: {
+    readonly appId: string;
+    readonly releaseId: string;
+    readonly sourceS3Key: string;
+    readonly outputS3Key: string;
+    readonly outputDir?: string;
+  }): Promise<{ readonly buildId: string }>;
+  /**
+   * The archive a static build wrote (null: none), refused when larger than `maxBytes`. Always available (it only needs
+   * the environment role's S3 access), so builds in flight when static builds are turned off still finish.
+   */
+  readBuildOutput(key: string, maxBytes: number): Promise<Uint8Array | null>;
   stopBuild(buildId: string): Promise<void>;
   getBuilds(buildIds: readonly string[]): Promise<readonly ContainerBuildStatus[]>;
   /** The last lines of a finished build's log (oldest first); [] when it has none. */
@@ -131,6 +178,18 @@ function describeError(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+/** A refusal's message with what it names (the files of a scan finding, never their contents), capped for the build's error. */
+function describeDomainError(err: unknown): string {
+  const message = describeError(err);
+  const findings = err instanceof DomainError ? err.details?.["findings"] : undefined;
+  if (!Array.isArray(findings) || findings.length === 0) return message;
+  const listed = findings
+    .slice(0, 5)
+    .map((f: { file?: unknown; pattern?: unknown; line?: unknown }) => `${String(f.file)} (${String(f.pattern)}, line ${String(f.line)})`)
+    .join("; ");
+  return `${message} Found in: ${listed}`;
+}
+
 export interface LambdaRuntimeOptions {
   /** How long to wait before re-reading an empty failed-build log once (CloudWatch delivery lag). */
   readonly logRetryDelayMs?: number;
@@ -146,6 +205,26 @@ class LeaseLost extends Error {
     super("lost the function lease");
   }
 }
+
+/**
+ * A static build was started in CodeBuild but couldn't be tracked, and stopping it failed too: it may still be running,
+ * so its release and build row stay, marked `may_still_run` with its CodeBuild id: its reservation holds (even if a
+ * newer deploy supersedes the row) until the reconcile loop sees it end or its deadline passes.
+ */
+export class BuildMayStillRun extends DomainError {
+  constructor() {
+    super("build_start_failed", 502, "Could not start the build. Try again in a moment.");
+  }
+}
+
+/** A static build's output that can never be published (too large, no files, not an archive): fails the build. */
+class StaticOutputRefused extends Error {}
+
+/** What a build whose output couldn't be published after all its attempts says (details are in the logs only). */
+const PUBLISH_FAILED_MESSAGE = "Publishing the build output failed. Deploy again in a moment.";
+
+/** How long before a build that may still be running unseen is asked to stop again. */
+const STOP_RETRY_MS = 2 * 60_000;
 
 /** The rollout was overtaken (a rollback or newer activation changed the live release); nothing to commit. */
 class Overtaken extends Error {}
@@ -199,6 +278,8 @@ export class LambdaRuntime {
    * retries the read once more.
    */
   private readonly emptyLogSince = new Map<string, number>();
+  /** When each unseen build (by CodeBuild id) was last asked to stop (`settleUnseenBuilds`). */
+  private readonly stopAskedAt = new Map<string, number>();
   /** Per-app operations running in this process (at most one per app). */
   private readonly ops = new Map<string, Promise<void>>();
   private ticking: Promise<void> | null = null;
@@ -225,9 +306,35 @@ export class LambdaRuntime {
     return `easier-${this.config.envId}-app-${app.short_id}`;
   }
 
+  /**
+   * Where a static site's build reads its source and writes its output: under `_staging/static-builds/` (expires after
+   * a day), in a folder named by 128 random bits. The static builder's role can read and write that prefix but never
+   * list it, so one build can't reach another's objects without knowing their key.
+   */
+  static staticBuildKeys(appId: string): { readonly source: string; readonly output: string } {
+    const dir = `_staging/static-builds/${appId}/${randomBytes(16).toString("hex")}`;
+    return { source: `${dir}/source.zip`, output: `${dir}/output.zip` };
+  }
+
+  private static staticSourceKey(outputKey: string): string {
+    return outputKey.replace(/output\.zip$/, "source.zip");
+  }
+
   /** Under `_staging/builds/`, which the builder may read and which expires after a day. */
   static buildSourceKey(appId: string, releaseId: string): string {
     return `_staging/builds/${appId}/${releaseId}.zip`;
+  }
+
+  private staticPublisher: StaticBuildPublisher | null = null;
+
+  /** The deploy pipeline plugs in how a finished static build's output is published (createDeployPipeline). */
+  setStaticBuildPublisher(publisher: StaticBuildPublisher): void {
+    this.staticPublisher = publisher;
+  }
+
+  /** Whether a static site of `app` with a build script can be built here (a static build project is configured). */
+  canBuildStatic(app: Pick<AppRecord, "env_id">): boolean {
+    return Boolean(this.aws.startStaticBuild) && app.env_id === this.config.envId;
   }
 
   private logGroupName(appId: string): string {
@@ -286,6 +393,68 @@ export class LambdaRuntime {
       { release_id: release.id },
     );
     return (await this.store.builds.get(release.id))!;
+  }
+
+  /**
+   * Starts the CodeBuild build of a static release created with its build (`Releases.create` with `staticBuild`),
+   * `files` being the site's source. On failure the caller discards the release (its build row goes with it). The app
+   * keeps serving its current release until the output is published.
+   */
+  async startStaticBuild(
+    app: AppRecord,
+    release: ReleaseRecord,
+    files: DeployFiles,
+    actor: UserRecord,
+    actorType: "human" | "agent" | "git",
+    options: { readonly outputDir?: string | null } = {},
+  ): Promise<BuildRecord> {
+    const build = await this.store.builds.get(release.id);
+    if (!this.aws.startStaticBuild || !build?.output_key) {
+      throw new DomainError("build_start_failed", 502, "Could not start the build. Try again in a moment.");
+    }
+    const sourceS3Key = LambdaRuntime.staticSourceKey(build.output_key);
+    let marked: { readonly started: boolean; readonly superseded: readonly string[] };
+    let buildId: string | undefined;
+    try {
+      await this.aws.uploadBuildSource(sourceS3Key, createZip(files));
+      buildId = (
+        await this.aws.startStaticBuild({
+          appId: app.id,
+          releaseId: release.id,
+          sourceS3Key,
+          outputS3Key: build.output_key,
+          ...(options.outputDir ? { outputDir: options.outputDir } : {}),
+        })
+      ).buildId;
+      marked = await this.store.builds.markBuilding(release, buildId);
+    } catch (err) {
+      console.error(`[lambda-runtime] could not start the static build of ${release.id}:`, err);
+      // CodeBuild accepted it but it isn't tracked: it must not run on unseen. When it can't be stopped, the release and
+      // its build row stay (the caller keeps them), and the reservation holds until the loop sees the build end, or its
+      // deadline passes.
+      if (buildId && !(await this.stopOrRetain(release.id, buildId))) throw new BuildMayStillRun();
+      throw new DomainError("build_start_failed", 502, "Could not start the build. Try again in a moment.");
+    }
+    // From here on the build is tracked: nothing below may make the caller discard its release.
+    if (marked.started) {
+      await this.stopBuilds(marked.superseded);
+    } else {
+      // A newer deploy superseded this build's row while it was starting: stop it, and when that fails it keeps its
+      // reservation like any untracked build (its row is no longer queued, so only the mark says it may run).
+      await this.stopOrRetain(release.id, buildId);
+    }
+    await this.store.audit
+      .record(
+        app.id,
+        actor.email,
+        actorType,
+        "app.build.started",
+        `Building release #${release.seq_num} (static site)`,
+        { release_id: release.id },
+      )
+      .catch((err: unknown) => console.error(`[lambda-runtime] recording the build start failed:`, describeError(err)));
+    const tracked = await this.store.builds.get(release.id).catch(() => null);
+    return tracked ?? { ...build, status: marked.started ? "building" : build.status, build_id: buildId };
   }
 
   /** Fails and stops every in-flight build of the app (a rollback decides what goes live). */
@@ -408,12 +577,17 @@ export class LambdaRuntime {
 
   private async buildSteps(): Promise<void> {
     await this.step("build timeouts", () => this.expireStuckBuilds());
+    await this.step("unseen builds", () => this.settleUnseenBuilds());
     await this.step("build polling", () => this.pollBuilds());
     await this.step("deploys", async () => {
       const now = Date.now();
       // Container releases are rolled out by the ContainerRuntime.
       for (const build of await this.store.builds.listDeploying("serverless")) {
-        if (build.next_attempt_at <= now) this.launch(build.app_id, () => this.deployBuild(build.release_id));
+        if (build.next_attempt_at > now) continue;
+        // A static site's output is published (scanned, uploaded, activated); a server image is rolled out to Lambda.
+        this.launch(build.app_id, () =>
+          build.output_key ? this.publishStaticBuild(build.release_id) : this.deployBuild(build.release_id),
+        );
       }
     });
   }
@@ -432,6 +606,28 @@ export class LambdaRuntime {
       .catch((err: unknown) => console.error(`[lambda-runtime] operation on ${appId} failed:`, err))
       .finally(() => this.ops.delete(appId));
     this.ops.set(appId, run);
+  }
+
+  /**
+   * Stops a static build that isn't tracked (or whose row was superseded while it started). Its id and the fact that it
+   * may still run go on the row first (a minimal write, whatever made tracking fail), so a supersession can't release
+   * its reservation while it runs and the reconcile loop can find and stop it (`settleUnseenBuilds`); the mark is
+   * dropped once the stop succeeded. Returns whether it did.
+   */
+  private async stopOrRetain(releaseId: string, buildId: string): Promise<boolean> {
+    await this.store.builds
+      .markMayStillRun(releaseId, buildId)
+      .catch((err: unknown) =>
+        console.error(`[lambda-runtime] recording the untracked build ${buildId} failed:`, describeError(err)),
+      );
+    try {
+      await this.aws.stopBuild(buildId);
+    } catch (err) {
+      console.error(`[lambda-runtime] stopping the untracked build ${buildId} failed:`, describeError(err));
+      return false;
+    }
+    await this.store.builds.clearMayStillRun(releaseId).catch(() => {});
+    return true;
   }
 
   /** Best-effort: a build we no longer want only wastes builder time if it keeps running. */
@@ -454,6 +650,42 @@ export class LambdaRuntime {
     }
   }
 
+  /**
+   * Static builds CodeBuild accepted that couldn't be tracked, and whose stop failed (`may_still_run`): each is stopped
+   * again while it runs, and once CodeBuild reports it ended (or no longer knows it) its reservation follows its row
+   * again; a row still queued then is failed (nothing tracks that build's output). After `ORPHAN_DEADLINE_MS` (its queue
+   * wait and timeout in CodeBuild, plus a margin) the mark is dropped whatever CodeBuild says (even when it can't be
+   * asked). The stop is asked again at most every `STOP_RETRY_MS`, not on every pass.
+   */
+  private async settleUnseenBuilds(): Promise<void> {
+    const now = Date.now();
+    const unseen: BuildRecord[] = [];
+    for (const build of await this.store.builds.listMayStillRun()) {
+      if (now - Date.parse(build.created_at) < ORPHAN_DEADLINE_MS) {
+        unseen.push(build);
+        continue;
+      }
+      await this.store.builds.clearMayStillRun(build.release_id);
+      await this.failBuild(build, ["queued"], "The build could not be tracked and was stopped.");
+    }
+    for (const id of this.stopAskedAt.keys()) {
+      if (!unseen.some((b) => b.build_id === id)) this.stopAskedAt.delete(id);
+    }
+    if (unseen.length === 0) return;
+    // When CodeBuild can't be asked the marks stay (the step logs it); the deadline above still ends them.
+    const statuses = new Map((await this.aws.getBuilds(unseen.map((b) => b.build_id))).map((s) => [s.id, s]));
+    for (const build of unseen) {
+      if (statuses.get(build.build_id)?.status === "IN_PROGRESS") {
+        if (now - (this.stopAskedAt.get(build.build_id) ?? 0) < STOP_RETRY_MS) continue;
+        this.stopAskedAt.set(build.build_id, now);
+        await this.stopBuilds([build.build_id]); // confirmed ended on a later pass
+        continue;
+      }
+      await this.store.builds.clearMayStillRun(build.release_id);
+      await this.failBuild(build, ["queued"], "The build could not be tracked and was stopped.");
+    }
+  }
+
   private async isContainerRelease(build: BuildRecord): Promise<boolean> {
     return (await this.store.releases.get(build.app_id, build.release_id))?.runtime_tier === "container";
   }
@@ -470,7 +702,8 @@ export class LambdaRuntime {
       const status = statuses.get(build.build_id);
       if (!status || status.status === "IN_PROGRESS") continue;
       if (status.status === "SUCCEEDED") {
-        await this.store.builds.markImageReady(build.release_id, this.imageUri(build));
+        // A static site's build has no image: its output is picked up next (`publishStaticBuild`).
+        await this.store.builds.markImageReady(build.release_id, build.output_key ? "" : this.imageUri(build));
         continue;
       }
       const logTail = await this.buildLogTail(build, status);
@@ -704,6 +937,110 @@ export class LambdaRuntime {
       }
       if (updated) await this.store.appConfig.writeRuntimeConfig(updated);
     });
+  }
+
+  /**
+   * A finished static build's output goes live through the deploy pipeline's publishing (`StaticBuildPublisher`),
+   * under the app's lease like a server rollout: whichever scans, limits or fence refuse it fail the build with their
+   * reason, and nothing goes live. The output is never trusted more than an upload.
+   */
+  private async publishStaticBuild(releaseId: string): Promise<void> {
+    const build = await this.store.builds.get(releaseId);
+    if (build?.status !== "deploying" || !build.output_key) return;
+    const app = await this.store.apps.getById(build.app_id);
+    if (!app || app.state === "deleted") {
+      await this.failBuild(build, ["deploying"], "The app was deleted");
+      return;
+    }
+    await this.store.lambdaFunctions.ensure(app.id);
+    await this.withLease(app.id, async (lease) => {
+      const current = await this.store.builds.get(releaseId);
+      const release = await this.store.releases.get(app.id, releaseId);
+      if (current?.status !== "deploying" || !release) return;
+      const fail = (reason: string) => this.failBuild(current, ["deploying"], reason, lease.owner);
+      // A failure that may pass (S3, the database, the network) is tried again with backoff, as a server rollout's is;
+      // after the last attempt the build fails with a generic message. What went wrong is in the logs only.
+      const retryLater = async (what: string, err: unknown) => {
+        console.error(`[lambda-runtime] ${what} of the static build ${releaseId} failed:`, describeError(err));
+        const attempts = current.deploy_attempts + 1;
+        if (attempts >= MAX_DEPLOY_ATTEMPTS) {
+          await fail(PUBLISH_FAILED_MESSAGE);
+          return;
+        }
+        // 10s, 20s, 40s, 80s
+        await this.store.builds.markDeployRetry(release.id, attempts, Date.now() + 10_000 * 2 ** (attempts - 1));
+      };
+      if (!this.staticPublisher) {
+        await fail("Publishing static builds isn't configured");
+        return;
+      }
+      // A deploy from GitHub replaced (or unlinked) while it built: its output is never read, let alone published.
+      if (!(await this.store.releases.fenceHolds(this.store.db, release))) {
+        await fail(`Not activated: ${STALE_FENCE_MESSAGE}`);
+        return;
+      }
+      let files: DeployFiles;
+      try {
+        files = await this.readStaticOutput(current);
+      } catch (err) {
+        if (err instanceof LeaseLost) throw err;
+        if (err instanceof StaticOutputRefused) await fail(err.message);
+        else await retryLater("reading the output", err);
+        return;
+      }
+      const actor = (await this.store.users.getById(release.created_by)) ?? SYSTEM_ACTOR;
+      try {
+        await this.staticPublisher({
+          app,
+          release,
+          files,
+          actor,
+          actorType: release.actor_type as "human" | "agent" | "git",
+          finishBuild: (tx) => this.store.builds.markSucceeded(tx, release.id, "", 0),
+          guard: {
+            lockFirst: (tx) => this.store.releases.lockFenceHead(tx, release),
+            holds: async (tx) =>
+              (await this.store.builds.isDeploying(tx, release.id)) && (await this.store.releases.fenceHolds(tx, release)),
+          },
+        });
+      } catch (err) {
+        if (err instanceof LeaseLost) throw err;
+        if (err instanceof DomainError && err.code === "deploy_superseded") {
+          await fail(`Not activated: ${STALE_FENCE_MESSAGE}`);
+        } else if (err instanceof DomainError && err.status < 500) {
+          await fail(`Build output refused: ${describeDomainError(err)}`);
+        } else {
+          // Not a refusal of the output: an upload that timed out, or something unexpected.
+          await retryLater("publishing the output", err);
+        }
+      }
+    });
+  }
+
+  /** The build's output archive as files, within the same release limits as an upload (zip.ts's budget). */
+  private async readStaticOutput(build: BuildRecord): Promise<DeployFiles> {
+    let bytes: Uint8Array | null;
+    try {
+      bytes = await this.aws.readBuildOutput(build.output_key, LIMITS.releaseBytes);
+    } catch (err) {
+      if (describeError(err).includes("BuildOutputTooLarge")) {
+        throw new StaticOutputRefused(
+          `The build's output is larger than the ${LIMITS.releaseBytes / 1024 / 1024} MB a release may be`,
+        );
+      }
+      throw err; // S3 or credentials: may pass, tried again
+    }
+    if (!bytes) throw new StaticOutputRefused("The build finished but wrote no output.");
+    let files: DeployFiles;
+    try {
+      files = extractZip(bytes, new ReleaseBudget());
+    } catch (err) {
+      throw new StaticOutputRefused(
+        `The build's output is unusable: ${err instanceof DomainError ? describeDomainError(err) : "it isn't a valid archive"}`,
+      );
+    }
+    if (Object.keys(files).length === 0) throw new StaticOutputRefused("The build's output has no files.");
+    return files;
   }
 
   private async syncFunction(appId: string): Promise<void> {

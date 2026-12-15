@@ -9,13 +9,22 @@ linking to it. The control plane talks to GitHub with [Octokit](https://github.c
 (the user authorization) and `@octokit/webhooks-methods` (webhook signatures). GitHub deploys are **off until the App is
 configured**: without it the dashboard shows no GitHub cards and the webhook answers 503.
 
-**Repositories with a `build` script don't deploy in production.** If the repository's `package.json` has a `build`
-script, the deploy is refused and the app's log says `In-process builds are disabled in production`. The control plane
-won't run untrusted build steps itself ([`buildProjectIfNeeded`](../../apps/control-plane/src/deploy.ts)): builds run
-in-process only in development (`EASIER_ALLOW_INPROCESS_BUILD=true`). Committing a built `dist/` doesn't help while
-`package.json` still has `scripts.build`: the script is what is refused. In production, either deploy the built output
-with **Upload** (or the CLI), or link a branch whose root holds the files to serve (plain static files, or a built
-output committed at the root) and whose `package.json` has no `build` script.
+**Repositories with a `build` script are built in CodeBuild** (for the owners the rollout allowlist names;
+[Static sites with a build script](lambda.md#static-sites-with-a-build-script) has the controls). A git source is built by
+default; `build = false` in its `easier.toml` publishes the files as they are instead (uploads, by contrast, are never
+built unless they ask). If the repository's `package.json` has a `build`
+script (a Vite, Astro or Create React App site), the control plane never runs it itself. It hands the commit's source
+to the isolated static builder ([Static sites with a build script](lambda.md#static-sites-with-a-build-script)), which
+installs the dependencies and runs the script, and publishes the output folder (`dist`, `build`, `out`,
+`.output/public` or `public`: the first with an `index.html`, or the folder `[static] output` in `easier.toml` names) once
+the build succeeds, through the same scans and limits as an upload. The build doesn't see the app's environment variables
+(`VITE_*` and the like). The deploy answers like a server app's: the app keeps its current release until the build is
+done, the dashboard shows "Building #n", and a failed build's log tail is in the app's build status. The build counts
+against the owner's `build_minutes_per_month` and `deploys_per_day`. Where no static builder is set up (the
+environment's `StaticBuilds` is off, or the owner isn't on its allowlist), the deploy is refused as before and the app's log says `In-process builds are
+disabled in production`; then deploy the built output with **Upload** (or the CLI), or link a branch whose root holds
+the files to serve and whose `package.json` has no `build` script. A repository with a server entrypoint
+(`server.ts`, `app.py`, …) is a server app and is built from its Dockerfile on deploy, never by its `build` script.
 
 **Creating an app from a repository.** Two entry points run the same flow. In **New app → GitHub**, a connected
 person gets a searchable list of the repositories they can link (private ones marked), a branch field that defaults to
@@ -180,8 +189,8 @@ because the old template doesn't have it.
   plane downloads GitHub's zip archive of that commit (`/zipball/<sha>`, at most 50 MB, read as a stream and cut off
   beyond that) with an **installation token scoped to that one repository**. Tokens are minted with the App's JWT,
   cached in memory for 59 of their 60 minutes, and never written anywhere. The archive is extracted within the
-  release limits. As with every git deploy, a repository with a `build` script is refused in production (builds run
-  in-process only in development). Submodules and Git LFS objects aren't in GitHub's archives. GitHub answers the
+  release limits. A repository with a `build` script is built in CodeBuild in production (above; in-process only in
+  development), and its release is fenced like any other: its output goes live only while its claim is still the latest. Submodules and Git LFS objects aren't in GitHub's archives. GitHub answers the
   archive request with a redirect to a signed URL on `codeload.github.com`; the control plane follows it itself,
   without the installation token, and the whole download has a time limit. A deploy that fails (quota, the content
   scan, a too-large archive, lost access, GitHub not answering: `github_unavailable`) says why in the app's log.
@@ -271,4 +280,7 @@ considered:
   the linker's authority is checked as for a push. The preview's release carries the PR update it was made for, and goes live only
   while that update is still the PR's latest, the PR is open and the parent is still linked the same way.
   Redelivering a pull request event can build the preview a second time: the earlier build's publish is fenced out, so
-  the only cost is one extra build.
+  the only cost is one extra build. A preview of a repository with a `build` script is built in CodeBuild too (and counts
+  its build minutes against the owner); it goes live when the build is published, and a PR that closes meanwhile deletes
+  the preview, so the output is never published. The PR comment says the preview is building and that the preview app's logs
+  show the build's progress and any error; it is not edited when the build ends.

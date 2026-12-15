@@ -253,6 +253,7 @@ describe.skipIf(!databaseUrl)("ControlPlaneStore on Postgres", () => {
       const deploys: FunctionSpec[] = [];
       const aws: RuntimeAws = {
         uploadBuildSource: async () => {},
+        readBuildOutput: async () => null,
         startBuild: async ({ releaseId }) => ({ buildId: `b:${releaseId}` }),
         getBuilds: async (ids) => ids.map((id): ContainerBuildStatus => ({ id, status: "SUCCEEDED" })),
         getBuildLogTail: async () => [],

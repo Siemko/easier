@@ -236,6 +236,8 @@ export interface GithubState {
   readonly enabled: boolean;
   readonly install_url?: string;
   readonly connect_url?: string;
+  /** Whether a repository with a `build` script is built on Easier (in an isolated build); else it is refused. */
+  readonly static_builds?: boolean;
   readonly connection: { readonly login: string; readonly connected_at: string } | null;
   readonly repositories: readonly GithubRepository[];
 }

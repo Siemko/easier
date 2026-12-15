@@ -17,7 +17,7 @@ moves accounts between `free` and `pro` ($12/month) as their Polar subscriptions
 | `active_apps` | The owner's apps that aren't deleted (paused ones too), PR previews excepted | 10 | 100 | 100 | 402 |
 | `previews` | The owner's open pull request previews (a PR's close deletes its preview) | 5 | 20 | 50 | 402 |
 | `deploys_per_day` | Releases created for the owner's apps in the last 24 hours (rolling), by anyone and any channel: dashboard, CLI, MCP, API, GitHub push, PR previews | 50 | 200 | 1,000 | 429 + `Retry-After` |
-| `build_minutes_per_month` | Builds of server releases (Lambda and ECS) of the owner's apps in the calendar month (UTC), see below | 300 | 3,000 | 3,000 | 402 |
+| `build_minutes_per_month` | Builds of the owner's apps in the calendar month (UTC): server releases (Lambda and ECS) and static sites with a build script, see below | 300 | 3,000 | 3,000 | 402 |
 | `storage_bytes` | Bytes of the owner's releases whose files are kept (each app keeps its last 10 releases), see below | 1 GiB | 20 GiB | 50 GiB | 402 |
 | `public_apps` | The owner's apps with `visibility = public` (not deleted); a PR preview mirroring a public parent doesn't count; one made public on its own (only possible before [#24](https://github.com/Siemko/easier/issues/24) refused sharing changes on previews) does. Previews mirror their parent: narrowing or deleting the parent narrows them with it. Organization-wide and per-person sharing don't count (wording for org sharing on consumer domains comes with issue #4). | 3 | 100 | 100 | 402 |
 | `awake_containers` | "Database apps awake at once": the owner's apps with persistent storage holding a capacity slot (running, starting, or always on; sleeping apps don't count), across every environment | 3 | 10 | 10 | 402 |
@@ -80,7 +80,7 @@ the usage report count the same way. **Reservation:** admitting a server deploy 
 it's refused unless, in each month that reservation falls in, the minutes used there plus its part there fit (at
 23:59 on the 31st, 1 minute counts in the old month and 9 in the new one; a refusal about the new month says so and
 carries `month`). A build that hasn't started yet or is still running counts at least its 10 minutes until it ends. So concurrent deploys see each other, and together they can only go over the month's
-minutes by what a build runs past its 10 minutes (builds take 1–3 minutes; 60 at most). Static deploys use none.
+minutes by what a build runs past its 10 minutes (builds take 1–3 minutes; 60 at most). A static site with a build script is built in CodeBuild ([Static sites with a build script](lambda.md#static-sites-with-a-build-script)) and counts the same way, from its creation until its build ended (the output is published after that, outside the count); static files deployed without a build use none. Where no static builder is configured, a build script is refused and nothing is counted.
 
 ### Storage and release pruning
 

@@ -98,7 +98,7 @@ describe("easier init (issue #14)", () => {
           return Response.json({ token: "t", user: { email: "alice@acme.com", display_name: "Alice" } });
         }
         if (url.endsWith("/v1/apps")) return Response.json({ app: { id: "app_1", slug: body.name } }, { status: 201 });
-        if (url.endsWith("/deploy-static")) {
+        if (url.endsWith("/deploy")) {
           return Response.json({
             app: { slug: "my-proto", url: "https://my-proto.example.test", visibility: "restricted" },
             release: { id: "rel_1", seq_num: 1, file_count: 2 },
@@ -113,7 +113,7 @@ describe("easier init (issue #14)", () => {
       expect(res.output).toContain("Live (restricted): https://my-proto.example.test");
       expect(res.output).toContain("Next:");
       expect(calls.find((c) => c.url.endsWith("/v1/apps"))?.body).toEqual({ name: "my-proto" });
-      const deployed = calls.find((c) => c.url.endsWith("/deploy-static"))?.body.files;
+      const deployed = calls.find((c) => c.url.endsWith("/deploy"))?.body.files;
       expect(Object.keys(deployed).sort()).toEqual(["easier.toml", "index.html"]);
       // The CLI remembers the app the folder created, in its own config dir (no token in that record), not the folder.
       expect(deployedApp(cfg, join(dir, "proto"), cfg.apiUrl)).toMatchObject({
@@ -182,7 +182,7 @@ describe("easier deploy: which app it deploys to", () => {
         apps.add(body.name);
         return Response.json({ app: { id: `app_${body.name}`, slug: body.name }, created }, { status: created ? 201 : 200 });
       }
-      if (url.endsWith("/deploy-static")) {
+      if (url.endsWith("/deploy")) {
         const slug = url.split("/").at(-2)!.replace(/^app_/, "");
         return Response.json({
           app: { slug, url: `https://${slug}.example.test`, visibility: "restricted" },
@@ -205,7 +205,7 @@ describe("easier deploy: which app it deploys to", () => {
       writeFileSync(join(path, "easier.toml"), toml);
       return path;
     };
-    const deploys = () => calls.filter((c) => c.url.endsWith("/deploy-static")).map((c) => c.url);
+    const deploys = () => calls.filter((c) => c.url.endsWith("/deploy")).map((c) => c.url);
     return { dir, cfg, calls, folder, deploys, progress, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
   }
 
@@ -225,7 +225,7 @@ describe("easier deploy: which app it deploys to", () => {
       // --yes accepts easier.toml's name.
       const yes = await runCli(["deploy", copy, "--yes"], t.cfg);
       expect(yes.exitCode).toBe(0);
-      expect(t.deploys()).toEqual(["http://localhost:4000/v1/apps/app_team-dash/deploy-static"]);
+      expect(t.deploys()).toEqual(["http://localhost:4000/v1/apps/app_team-dash/deploy"]);
       expect(t.progress.at(-1)).toContain("Deploying to team-dash (an existing app");
     } finally {
       t.cleanup();
@@ -239,7 +239,7 @@ describe("easier deploy: which app it deploys to", () => {
       const res = await runCli(["deploy", copy, "--name", "team-dash"], t.cfg);
       expect(res.exitCode).toBe(0);
       expect(res.output).toContain("Deployed team-dash");
-      expect(t.deploys()).toEqual(["http://localhost:4000/v1/apps/app_team-dash/deploy-static"]);
+      expect(t.deploys()).toEqual(["http://localhost:4000/v1/apps/app_team-dash/deploy"]);
       expect(t.progress).toContain("Deploying to team-dash (an existing app: this replaces its live release), named by --name…");
     } finally {
       t.cleanup();
@@ -252,7 +252,7 @@ describe("easier deploy: which app it deploys to", () => {
       const fresh = t.folder("fresh", 'name = "brand-new"\n');
       const res = await runCli(["deploy", fresh], t.cfg);
       expect(res.exitCode).toBe(0);
-      expect(t.deploys()).toEqual(["http://localhost:4000/v1/apps/app_brand-new/deploy-static"]);
+      expect(t.deploys()).toEqual(["http://localhost:4000/v1/apps/app_brand-new/deploy"]);
       expect(t.progress).toContain("Deploying to brand-new (a new app), named by easier.toml…");
       // Deploying the same folder again updates the app it created (the CLI remembers it).
       const again = await runCli(["deploy", fresh], t.cfg);
@@ -291,8 +291,8 @@ describe("easier deploy: which app it deploys to", () => {
         "Deploying to my-proto (an existing app: this replaces its live release), named by easier.toml (this folder deployed it before)…",
       );
       expect(t.deploys()).toEqual([
-        "http://localhost:4000/v1/apps/app_my-proto/deploy-static",
-        "http://localhost:4000/v1/apps/app_my-proto/deploy-static",
+        "http://localhost:4000/v1/apps/app_my-proto/deploy",
+        "http://localhost:4000/v1/apps/app_my-proto/deploy",
       ]);
       // The same folder reached through a symlink is the same folder (its real path).
       const link = join(t.dir, "proto-link");

@@ -126,7 +126,7 @@ test("New app creates an app from a connected repository, links it, and opens it
   await expect(repos).toHaveCount(2);
   await expect(dialog.getByRole("group", { name: "Repository" })).toContainText("acme/site");
   await expect(dialog.getByRole("group", { name: "Repository" })).toContainText("Private");
-  await expect(dialog).toContainText("can't deploy in production");
+  await expect(dialog).toContainText("can't deploy here yet");
   // Search narrows the list; Enter in it doesn't submit the form.
   await dialog.getByLabel("Search your repositories").fill("DOC");
   await expect(repos).toHaveCount(1);
@@ -162,6 +162,29 @@ test("New app creates an app from a connected repository, links it, and opens it
   const idle = page.getByRole("status").filter({ hasText: "Nothing deployed from GitHub yet" });
   await expect(idle).toContainText("Otherwise push a commit to");
   await expect(page.getByText("Deploying the latest commit")).toHaveCount(0);
+});
+
+test("where builds run on Easier, the GitHub tab says a build script is built first; elsewhere it says such a repository can't deploy", async ({ page }) => {
+  await stubGithub(page, { ...connected, static_builds: true });
+  await page.goto("/apps");
+  await page.getByRole("button", { name: "New app" }).first().click();
+  const dialog = page.getByRole("dialog", { name: "New app" });
+  await dialog.getByRole("tab", { name: "GitHub" }).click();
+  await expect(dialog.getByRole("radio")).toHaveCount(2);
+  await expect(dialog).toContainText("is built on Easier first");
+  await expect(dialog).toContainText("build = false");
+  await expect(dialog).not.toContainText("can't deploy");
+  await expectAccessible(page);
+
+  // Without builds (an owner it isn't rolled out to, or an environment without them) the same repository is refused.
+  await page.unroute("**/v1/github");
+  await page.route("**/v1/github", (route) => route.fulfill({ json: { ...connected, static_builds: false } }));
+  await page.reload();
+  await page.getByRole("button", { name: "New app" }).first().click();
+  const again = page.getByRole("dialog", { name: "New app" });
+  await again.getByRole("tab", { name: "GitHub" }).click();
+  await expect(again).toContainText("can't deploy here yet");
+  await expect(again).not.toContainText("is built on Easier first");
 });
 
 test("Settings → GitHub has a Create app button per repository that opens New app with it chosen", async ({ page }) => {
@@ -428,7 +451,7 @@ test("without a GitHub connection, New app offers Connect GitHub and the public 
   expect(await connect.evaluate((b: HTMLButtonElement) => b.form?.id)).toBe("github-connect");
   await expect(dialog.getByRole("heading", { name: "Or deploy a public repository once" })).toBeVisible();
   await expect(dialog.getByLabel("Public GitHub repository")).toBeVisible();
-  await expect(dialog).toContainText("can't deploy in production");
+  await expect(dialog).toContainText("can't deploy here yet");
   await expect(dialog).toContainText("Deploy the built output with Upload");
   await expectAccessible(page);
 });
@@ -470,7 +493,7 @@ test("without GitHub deploys on this Easier, the GitHub tab keeps the public add
   await expect(dialog.getByLabel("Public GitHub repository")).toBeVisible();
   await expect(dialog.getByRole("button", { name: "Connect GitHub" })).toHaveCount(0);
   await expect(dialog).toContainText("For a private repository, use the CLI");
-  await expect(dialog).toContainText("can't deploy in production");
+  await expect(dialog).toContainText("can't deploy here yet");
   await expectAccessible(page);
   await dialog.getByLabel("Public GitHub repository").fill("https://github.com/acme/open-site");
   await dialog.getByLabel("App name").fill(slug);

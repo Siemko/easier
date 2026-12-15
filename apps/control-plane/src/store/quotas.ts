@@ -28,6 +28,12 @@ const MAX_BUILD_MS = 60 * MINUTE_MS;
  */
 export const BUILD_RESERVATION_MINUTES = 10;
 const BUILD_RESERVATION_MS = BUILD_RESERVATION_MINUTES * MINUTE_MS;
+/**
+ * How long a static build that may still be running in CodeBuild unseen (`release_builds.may_still_run`) counts as
+ * running whatever its row says: its CodeBuild queue wait and timeout (15 + 10 minutes, easier-dataplane.yaml) and a
+ * margin. After it, its reservation follows the row again.
+ */
+export const ORPHAN_DEADLINE_MS = 30 * MINUTE_MS;
 /** A server release whose build row doesn't exist yet (being started) holds its reservation this long at most. */
 const PENDING_BUILD_MS = 15 * MINUTE_MS;
 
@@ -332,7 +338,9 @@ export class Quotas {
    * Build minutes of the account's server releases in the calendar month (UTC) of `now`, rounded up. Each build counts
    * the part of [its creation, the moment its image was ready (else its end)] that falls in the month, so a build
    * running over midnight on the 1st is split between both months. A build in progress, and a server release whose
-   * build is being started, count at least `BUILD_RESERVATION_MINUTES` (their reservation) until they end.
+   * build is being started, count at least `BUILD_RESERVATION_MINUTES` (their reservation) until they end. A static
+   * build that may still be running unseen (accepted by CodeBuild, never tracked, not stopped: `may_still_run`) counts as
+   * running, even if a newer deploy superseded its row, until the reconcile loop sees it end or `ORPHAN_DEADLINE_MS`.
    */
   async buildMinutes(q: DbQueries, userId: string, now: number): Promise<number> {
     return Math.ceil((await this.buildMs(q, userId, startOfMonth(now), startOfNextMonth(now), now)) / MINUTE_MS);
@@ -347,10 +355,12 @@ export class Quotas {
       built_at: string | null;
       finished_at: string | null;
       updated_at: string | null;
+      may_still_run: number | string | null;
     }>(
-      `SELECT r.created_at AS release_at, b.status, b.created_at, b.built_at, b.finished_at, b.updated_at
+      `SELECT r.created_at AS release_at, b.status, b.created_at, b.built_at, b.finished_at, b.updated_at, b.may_still_run
        FROM releases r JOIN apps a ON a.id = r.app_id LEFT JOIN release_builds b ON b.release_id = r.id
-       WHERE a.owner_user_id = ? AND r.runtime_tier IN ('serverless', 'container') AND r.created_at >= ?`,
+       WHERE a.owner_user_id = ? AND r.created_at >= ?
+         AND (r.runtime_tier IN ('serverless', 'container') OR b.output_key != '')`,
       userId,
       new Date(from - MAX_BUILD_MS - PENDING_BUILD_MS).toISOString(),
     );
@@ -365,9 +375,13 @@ export class Quotas {
         end = start + BUILD_RESERVATION_MS;
       } else {
         start = Date.parse(r.created_at);
-        const running = r.status === "queued" || r.status === "building";
-        const endIso = r.built_at || (running ? null : r.finished_at || r.updated_at);
+        // Possibly still running in CodeBuild unseen: running, whatever the row says (a newer deploy superseding it only
+        // ends its row), until its deadline.
+        const unseen = Number(r.may_still_run ?? 0) === 1 && now - start < ORPHAN_DEADLINE_MS;
+        const running = unseen || r.status === "queued" || r.status === "building";
+        const endIso = unseen ? null : r.built_at || (running ? null : r.finished_at || r.updated_at);
         end = endIso ? Date.parse(endIso) : Math.max(now, start + BUILD_RESERVATION_MS);
+        if (unseen) end = Math.min(end, start + ORPHAN_DEADLINE_MS);
       }
       if (!Number.isFinite(start) || !Number.isFinite(end)) continue;
       end = Math.min(end, start + MAX_BUILD_MS);
@@ -389,6 +403,29 @@ export class Quotas {
       userId,
     );
     return Number(row?.n ?? 0);
+  }
+
+  /**
+   * After a release's recorded size changed (a built static site: its output replaced its source): refuses (402
+   * `storage_bytes`) when the account's stored bytes, this release's new size included, exceed its plan. Run in the
+   * transaction that updated the size, under the account's lock, so the refusal undoes the change.
+   */
+  async assertStorageWithin(q: DbQueries, userId: string, releaseBytes: number, who: Requester = SELF): Promise<void> {
+    const account = await this.account(userId, q);
+    const stored = await this.storageBytes(q, userId);
+    const maxBytes = account.limits.storage_bytes;
+    if (stored <= maxBytes) return;
+    const planName = PLANS[account.plan].name;
+    throw quotaExceeded({
+      limit: "storage_bytes",
+      used: stored - releaseBytes,
+      max: maxBytes,
+      plan: account.plan,
+      billingStatus: account.billingStatus,
+      who,
+      message: `The built site (${formatQuantity("storage_bytes", releaseBytes)}) would take ${who.self ? "your" : "this app's owner's"} storage to ${formatQuantity("storage_bytes", stored)}, over the ${formatQuantity("storage_bytes", maxBytes)} of the ${planName} plan. Each app keeps its last 10 releases; delete apps you no longer need to free space.`,
+      extra: { requested: releaseBytes },
+    });
   }
 
   /**
@@ -484,7 +521,7 @@ export class Quotas {
       active_apps: "Pull request previews don't count here; they have their own limit.",
       storage_bytes:
         "Files of your apps' releases. Each app keeps its last 10 releases; older ones are removed. Data in apps' databases isn't counted.",
-      build_minutes_per_month: `Builds of server apps. A build in progress counts at least ${BUILD_RESERVATION_MINUTES} minutes until it ends. Static deploys don't use build minutes.`,
+      build_minutes_per_month: `Builds of server apps and of static sites with a build script. A build in progress counts at least ${BUILD_RESERVATION_MINUTES} minutes until it ends. Static files deployed without a build don't use build minutes.`,
       public_apps: "Apps anyone with the link can open. A pull request preview of a public app doesn't count.",
       awake_containers: "Apps with a database (persistent storage) that are running now; sleeping apps don't count.",
       previews: "Preview apps of open pull requests; a preview is deleted when its pull request closes.",
@@ -575,7 +612,7 @@ export class Quotas {
   }
 
   /**
-   * Before a release of `bytes` bytes is created for an app of the account (`needsBuild`: a server release, which
+   * Before a release of `bytes` bytes is created for an app of the account (`needsBuild`: a server release or a static site that is built, which
    * reserves `BUILD_RESERVATION_MINUTES` of the month's build minutes).
    */
   async assertCanDeploy(
@@ -642,8 +679,8 @@ export class Quotas {
         billingStatus: account.billingStatus,
           who,
           message: thisMonth
-            ? `${who.self ? "Your" : "This app's owner's"} server app builds used ${minutes} of ${maxMinutes} build minutes this month on the ${planName} plan, and a build needs ${needed} free. Static deploys still work; build minutes reset ${humanizeIn(to - now)} (${new Date(to).toISOString().slice(0, 10)}).`
-            : `${who.self ? "Your" : "This app's owner's"} server app builds already have ${minutes} of ${maxMinutes} build minutes of next month (from ${new Date(from).toISOString().slice(0, 10)}) on the ${planName} plan, and a build starting now needs ${needed} of them. Static deploys still work.`,
+            ? `${who.self ? "Your" : "This app's owner's"} builds used ${minutes} of ${maxMinutes} build minutes this month on the ${planName} plan, and a build needs ${needed} free. Deploys without a build still work; build minutes reset ${humanizeIn(to - now)} (${new Date(to).toISOString().slice(0, 10)}).`
+            : `${who.self ? "Your" : "This app's owner's"} builds already have ${minutes} of ${maxMinutes} build minutes of next month (from ${new Date(from).toISOString().slice(0, 10)}) on the ${planName} plan, and a build starting now needs ${needed} of them. Deploys without a build still work.`,
           extra: {
             resets_at: new Date(to).toISOString(),
             reservation: BUILD_RESERVATION_MINUTES,

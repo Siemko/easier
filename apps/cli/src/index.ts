@@ -158,7 +158,8 @@ export function formatHelp(): string {
     "  easier tokens list                                 Your sessions and tokens (prefix, kind, expiry, last use)",
     "  easier tokens revoke <prefix>                      Revoke one token by its prefix",
     "  easier init [template] [dir] [--name <slug>] [--deploy]  Start from a template (no template: list them)",
-    "  easier deploy [dir|file] [--name <slug>] [--yes]   Varlock scan + deploy (static, or a server app) (Private by default)",
+    "  easier deploy [dir|file] [--name <slug>] [--yes] [--build]   Varlock scan + deploy (static, or a server app) (Private by default)",
+    "                                     --build runs the folder's package.json build script on Easier first",
     "  easier apps                                        List your apps and shared apps",
     "  easier whoami                                      Who you're signed in as, your plan and its usage",
     "  easier usage                                       Your plan's limits and how much of each you use",
@@ -927,10 +928,13 @@ async function runAuthenticated(
       `Deploying to ${app.slug}${created === false ? " (an existing app: this replaces its live release)" : created ? " (a new app)" : ""}, named by ${nameSource}${why}…`,
     );
 
-    const depRes = await doFetch(`${apiUrl}/v1/apps/${app.id}/deploy-static`, {
+    // /deploy decides what to build: --build asks for a static site's `build` script to run on Easier, else the server
+    // reads the manifest (`build = true` in easier.toml asks too) and publishes the files as they are when it doesn't.
+    const build = rest.includes("--build");
+    const depRes = await doFetch(`${apiUrl}/v1/apps/${app.id}/deploy`, {
       method: "POST",
       headers: authHeaders,
-      body: JSON.stringify({ files }),
+      body: JSON.stringify(build ? { files, build: true } : { files }),
     });
     if (!depRes.ok) {
       return {
@@ -943,10 +947,17 @@ async function runAuthenticated(
       release: { id: string; seq_num: number; file_count: number; runtime_tier?: string };
       build?: BuildState;
     };
-    // Server apps are built first (202); the previous release stays live until the new one is deployed.
+    // Server apps, and static sites with a build script, are built first (202); the previous release stays live until
+    // the new one is deployed.
     if (depData.build && depData.build.status !== "succeeded") {
-      const target = depData.release.runtime_tier === "container" ? "Amazon ECS" : "AWS Lambda";
-      cfg.onProgress?.(`Building release #${depData.release.seq_num} for ${target}…`);
+      const tier = depData.release.runtime_tier;
+      // A static site with a build script is built, then published (no runtime to deploy to).
+      const target = tier === "container" ? "Amazon ECS" : tier === "static" ? "static hosting" : "AWS Lambda";
+      cfg.onProgress?.(
+        tier === "static"
+          ? `Building release #${depData.release.seq_num} (static site)…`
+          : `Building release #${depData.release.seq_num} for ${target}…`,
+      );
       const outcome = await waitForBuild(
         doFetch,
         `${apiUrl}/v1/apps/${app.id}/status`,

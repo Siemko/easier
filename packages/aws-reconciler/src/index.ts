@@ -24,7 +24,7 @@ import {
 } from "@aws-sdk/client-lambda";
 import { ECSClient } from "@aws-sdk/client-ecs";
 import { EFSClient } from "@aws-sdk/client-efs";
-import { PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
+import { GetObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { PutSecretValueCommand, SecretsManagerClient } from "@aws-sdk/client-secrets-manager";
 import { ServiceDiscoveryClient } from "@aws-sdk/client-servicediscovery";
 import { AssumeRoleCommand, STSClient } from "@aws-sdk/client-sts";
@@ -111,6 +111,10 @@ export interface TriggerContainerBuildInput {
   readonly sourceS3Key: string;
   /** Overrides the project's SHIM_IMAGE (the runtime shim image every app image is wrapped with). */
   readonly shimImage?: string;
+  /** A static site's build (its own project): the bucket key the project writes the built site's archive to. */
+  readonly outputS3Key?: string;
+  /** A static site's build: the folder to publish (validated by the control plane; default: the usual ones). */
+  readonly outputDir?: string;
 }
 
 export interface GetContainerBuildsInput {
@@ -146,6 +150,14 @@ export interface UploadBuildSourceInput {
   readonly bucketName: string;
   readonly key: string;
   readonly body: Uint8Array;
+}
+
+export interface ReadBuildOutputInput {
+  readonly env: EnvironmentCredentials;
+  readonly bucketName: string;
+  readonly key: string;
+  /** Larger objects are refused (`BuildOutputTooLarge`) before their body is read. */
+  readonly maxBytes: number;
 }
 
 export interface EnsureAppExecutionRoleInput {
@@ -218,6 +230,14 @@ export interface AwsReconcilerService {
   readonly uploadBuildSource: (
     input: UploadBuildSourceInput,
   ) => Effect.Effect<void, ReconcileError | StsAssumeRoleError>;
+
+  /**
+   * A finished static build's output archive, or null when the build wrote none. Fails (reason `BuildOutputTooLarge`)
+   * for one over `maxBytes`, without reading it.
+   */
+  readonly readBuildOutput: (
+    input: ReadBuildOutputInput,
+  ) => Effect.Effect<Uint8Array | null, ReconcileError | StsAssumeRoleError>;
 
   /** Creates (or verifies) the app's Lambda execution role under the permissions boundary, plus its log group. */
   readonly ensureAppExecutionRole: (
@@ -423,6 +443,39 @@ function envClients(env: EnvironmentCredentials): EnvClients {
     envClientCache.set(key, clients);
   }
   return clients;
+}
+
+/**
+ * A static build's output archive from the bucket: null when there is none (`NoSuchKey`), `BuildOutputTooLarge` when its
+ * declared length, or the bytes actually streamed, exceed `maxBytes` (the declared length is not trusted either).
+ */
+export async function readBuildOutputWith(
+  s3: Pick<S3Client, "send">,
+  input: { readonly bucketName: string; readonly key: string; readonly maxBytes: number },
+): Promise<Uint8Array | null> {
+  let res;
+  try {
+    res = await s3.send(new GetObjectCommand({ Bucket: input.bucketName, Key: input.key }));
+  } catch (err) {
+    if (errorName(err) === "NoSuchKey") return null;
+    throw err;
+  }
+  if ((res.ContentLength ?? 0) > input.maxBytes) throw new Error("BuildOutputTooLarge");
+  if (!res.Body) return null;
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for await (const chunk of res.Body as AsyncIterable<Uint8Array>) {
+    total += chunk.byteLength;
+    if (total > input.maxBytes) throw new Error("BuildOutputTooLarge");
+    chunks.push(chunk);
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
 }
 
 function errorName(err: unknown): string | undefined {
@@ -819,6 +872,10 @@ export const AwsReconcilerLive = Layer.succeed(AwsReconciler, {
             { name: "APP_ID", value: input.appId, type: "PLAINTEXT" },
             { name: "RELEASE_ID", value: input.releaseId, type: "PLAINTEXT" },
             { name: "SOURCE_S3_KEY", value: input.sourceS3Key, type: "PLAINTEXT" },
+            ...(input.outputS3Key
+              ? [{ name: "OUTPUT_S3_KEY", value: input.outputS3Key, type: "PLAINTEXT" as const }]
+              : []),
+            ...(input.outputDir ? [{ name: "OUTPUT_DIR", value: input.outputDir, type: "PLAINTEXT" as const }] : []),
             ...(input.shimImage ? [{ name: "SHIM_IMAGE", value: input.shimImage, type: "PLAINTEXT" as const }] : []),
           ],
         }),
@@ -879,6 +936,8 @@ export const AwsReconcilerLive = Layer.succeed(AwsReconciler, {
         }),
       );
     }),
+
+  readBuildOutput: (input) => awsCall("", () => readBuildOutputWith(envClients(input.env).s3, input)),
 
   ensureAppExecutionRole: (input) =>
     awsCall(input.appId, async () => ({ roleArn: await ensureAppExecutionRole(input) })),
@@ -969,6 +1028,7 @@ export const AwsReconcilerStubLive = Layer.succeed(AwsReconciler, {
   getContainerBuilds: (input) => Effect.succeed(input.buildIds.map((id) => ({ id, status: "SUCCEEDED" as const }))),
   getBuildLogTail: () => Effect.succeed([]),
   uploadBuildSource: () => Effect.void,
+  readBuildOutput: () => Effect.succeed(null),
   ensureAppExecutionRole: (input) =>
     Effect.succeed({ roleArn: `arn:aws:iam::${input.env.accountId}:role/${input.roleName}` }),
   deployLambdaImage: (input) =>
