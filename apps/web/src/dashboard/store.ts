@@ -331,25 +331,32 @@ export function createDashboardStore(initialUser: UserSummary, hooks: { readonly
       });
     } catch (err) {
       void refresh();
-      if (err instanceof ApiError) return { ok: false, problem: explainLinkError(err), app: target, state: "unlinked" };
-      // The request was sent and its answer lost: the link may exist. Look at it rather than guess.
+      // Whatever the outcome (refused, gateway error, lost answer), the link is read again: nothing is assumed.
+      const problem = explainLinkError(err);
       const current = await readLink(target.id);
-      if (current.ok && current.link?.repository_id === repo.id && current.link.branch === branch) {
+      if (!current.ok) return { ok: false, app: target, state: "unknown", problem: unknownOutcome(target.slug, settings) };
+      if (current.link?.repository_id === repo.id && current.link.branch === branch) {
+        // Linked as asked, but a queued deploy is not confirmed (the server may have queued nothing): success without
+        // the "Deploying…" expectation.
         await refresh();
-        expectGithubDeploy(target.id);
         return { ok: true, app: target };
       }
-      if (current.ok && !current.link) {
-        return { ok: false, problem: explainLinkError(err), app: target, state: "unlinked" };
-      }
-      if (current.ok && current.link?.repository_id === repo.id) {
-        // Linked to this repository, but still to the branch it had: the change didn't land.
-        return { ok: false, problem: explainLinkError(err), app: target, state: "linked" };
-      }
-      return { ok: false, app: target, state: "unknown", problem: unknownOutcome(target.slug, settings) };
+      if (!current.link) return { ok: false, problem, app: target, state: "unlinked" };
+      // Still linked to what it was linked to: say so next to the error.
+      return {
+        ok: false,
+        app: target,
+        state: "linked",
+        problem: {
+          ...problem,
+          fix: `${problem.fix} The app ${target.slug} is still linked to ${current.link.full_name}@${current.link.branch}.`,
+          action: settings,
+        },
+      };
     }
     await refresh();
     if (queued === 0) {
+      clearGithubDeploy(target.id);
       // Linked, but the branch has no head to deploy: saying "created" would leave an empty app behind a success.
       return {
         ok: false,
@@ -387,6 +394,12 @@ export function createDashboardStore(initialUser: UserSummary, hooks: { readonly
   /** Remembers that linking `appId` queued a deploy, so its page says "Deploying…" only while one is expected. */
   const expectGithubDeploy = (appId: string) =>
     setGithubDeploys((d) => ({ ...d, [appId]: Date.now() + GITHUB_DEPLOY_WINDOW_MS }));
+  /** Forgets the expectation: the link queued nothing, or was removed. */
+  const clearGithubDeploy = (appId: string) =>
+    setGithubDeploys((d) => {
+      const { [appId]: _gone, ...rest } = d;
+      return rest;
+    });
   /** When the deploy a link queued for `appId` stops being expected (ms since the epoch), or undefined if none was. */
   const githubDeployUntil = (appId: string): number | undefined => githubDeploys()[appId];
 
@@ -604,6 +617,7 @@ export function createDashboardStore(initialUser: UserSummary, hooks: { readonly
     deploy,
     createFromGithub,
     expectGithubDeploy,
+    clearGithubDeploy,
     githubDeployUntil,
     deployTemplate,
     setVisibility,

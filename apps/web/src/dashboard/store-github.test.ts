@@ -199,11 +199,12 @@ describe("createFromGithub", () => {
         if (c.method === "GET") return current();
       });
 
-    test("linked to the chosen repository: it went through", async () => {
+    test("linked to the chosen repository: it went through, deploy unconfirmed", async () => {
       lost(() => Response.json({ link: link() }));
       await withStore(async (store) => {
         expect(await store.createFromGithub("docs", REPO, "main", null)).toEqual({ ok: true, app: app() });
-        expect(store.githubDeployUntil("app_1")).toBeGreaterThan(Date.now());
+        // Linked, but a queued deploy is not confirmed: no "Deploying…" expectation.
+        expect(store.githubDeployUntil("app_1")).toBeUndefined();
       });
     });
 
@@ -218,16 +219,15 @@ describe("createFromGithub", () => {
       });
     });
 
-    test("linked to another repository: the outcome is unknown, and the Settings tab is pointed to", async () => {
+    test("linked to another repository: says so, never 'created without a repository'", async () => {
       lost(() => Response.json({ link: link({ repository_id: 99, full_name: "acme/other" }) }));
       await withStore(async (store) => {
         const result = await store.createFromGithub("docs", REPO, "main", null);
         expect(result.ok).toBe(false);
         if (result.ok) return;
-        expect(result.state).toBe("unknown");
-        expect(result.problem.title).toContain("can't tell");
+        expect(result.state).toBe("linked");
+        expect(result.problem.fix).toContain("still linked to acme/other@main");
         expect(result.problem.fix).not.toContain("without a repository");
-        expect(result.problem.action?.href).toBe("/apps/app_1?tab=settings");
       });
     });
 
@@ -239,6 +239,89 @@ describe("createFromGithub", () => {
         if (result.ok) return;
         expect(result.state).toBe("unknown");
       });
+    });
+  });
+
+  describe("a PUT that isn't a clean 202 re-reads the link", () => {
+    test("403 after a queued-0 link: still linked to the previous branch", async () => {
+      let puts = 0;
+      const calls = fakeApi((c) => {
+        if (c.method === "POST") return Response.json({ app: app(), created: true }, { status: 201 });
+        if (c.method === "PUT") {
+          puts += 1;
+          return puts === 1
+            ? Response.json({ link: link({ branch: "typo" }), queued: 0 }, { status: 202 })
+            : Response.json({ error: "github_access_lost" }, { status: 403 });
+        }
+        if (c.method === "GET") return Response.json({ link: link({ branch: "typo" }) });
+      });
+      await withStore(async (store) => {
+        const first = await store.createFromGithub("docs", REPO, "typo", null);
+        expect(first.ok).toBe(false);
+        expect(store.githubDeployUntil("app_1")).toBeUndefined();
+        const result = await store.createFromGithub("docs", REPO, "main", app());
+        expect(result.ok).toBe(false);
+        if (result.ok) return;
+        expect(result.state).toBe("linked");
+        expect(result.problem.fix).toContain("still linked to acme/docs@typo");
+        expect(store.githubDeployUntil("app_1")).toBeUndefined();
+      });
+      expect(calls.filter((c) => c.method === "GET" && c.path.endsWith("/github")).length).toBeGreaterThan(0);
+    });
+
+    test("a 403 with no link: created without a repository", async () => {
+      fakeApi((c) => {
+        if (c.method === "POST") return Response.json({ app: app(), created: true }, { status: 201 });
+        if (c.method === "PUT") return Response.json({ error: "github_access_lost" }, { status: 403 });
+        if (c.method === "GET") return Response.json({ link: null });
+      });
+      await withStore(async (store) => {
+        const result = await store.createFromGithub("docs", REPO, "main", null);
+        expect(result.ok).toBe(false);
+        if (result.ok) return;
+        expect(result.state).toBe("unlinked");
+      });
+    });
+
+    test("502: the link is re-read, and a matching link is success without a deploy expectation", async () => {
+      const calls = fakeApi((c) => {
+        if (c.method === "POST") return Response.json({ app: app(), created: true }, { status: 201 });
+        if (c.method === "PUT") return Response.json({ error: "bad_gateway" }, { status: 502 });
+        if (c.method === "GET") return Response.json({ link: link() });
+      });
+      await withStore(async (store) => {
+        expect(await store.createFromGithub("docs", REPO, "main", null)).toEqual({ ok: true, app: app() });
+        expect(store.githubDeployUntil("app_1")).toBeUndefined();
+      });
+      expect(calls.some((c) => c.method === "GET" && c.path === "/v1/apps/app_1/github")).toBe(true);
+      expect(calls.filter((c) => c.method === "PUT")).toHaveLength(1);
+    });
+
+    test("an unreadable link after a 502 is an unknown outcome", async () => {
+      fakeApi((c) => {
+        if (c.method === "POST") return Response.json({ app: app(), created: true }, { status: 201 });
+        if (c.method === "PUT") return Response.json({ error: "bad_gateway" }, { status: 502 });
+        if (c.method === "GET") return Response.json({ error: "boom" }, { status: 500 });
+      });
+      await withStore(async (store) => {
+        const result = await store.createFromGithub("docs", REPO, "main", null);
+        expect(result.ok).toBe(false);
+        if (result.ok) return;
+        expect(result.state).toBe("unknown");
+      });
+    });
+  });
+
+  test("clearGithubDeploy (unlink) drops the deploy expectation", async () => {
+    fakeApi((c) => {
+      if (c.method === "POST") return Response.json({ app: app(), created: true }, { status: 201 });
+      if (c.method === "PUT") return Response.json({ link: link(), queued: 1 }, { status: 202 });
+    });
+    await withStore(async (store) => {
+      await store.createFromGithub("docs", REPO, "main", null);
+      expect(store.githubDeployUntil("app_1")).toBeGreaterThan(Date.now());
+      store.clearGithubDeploy("app_1");
+      expect(store.githubDeployUntil("app_1")).toBeUndefined();
     });
   });
 });

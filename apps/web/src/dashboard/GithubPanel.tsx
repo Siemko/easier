@@ -189,8 +189,10 @@ export function GithubDeployNotice(props: { readonly app: AppSummary }) {
               <Callout tone="info" role="status" title="Nothing deployed from GitHub yet" actions={logs}>
                 <p>
                   <code>{current().full_name}</code> is linked, but branch <code>{current().branch}</code> has no release
-                  here. Push a commit to that branch, or change the branch in this app's Settings tab. If a deploy
-                  failed, the logs say why.
+                  here. If this repository was linked a moment ago, its first release may still be deploying — the logs
+                  show its progress. Otherwise push a commit to <code>{current().branch}</code>, or change the branch in
+                  Settings. A repository whose <code>package.json</code> has a <code>build</code> script can't deploy in
+                  production yet.
                 </p>
               </Callout>
             }
@@ -239,21 +241,28 @@ export function AppGithubCard(props: { readonly app: AppSummary }) {
     e.preventDefault();
     const repo = selected();
     if (!repo) return;
+    let nothingQueued = false;
     const ok = await store.run(`Could not link ${repo.full_name}`, async () => {
       const name = branch().trim() || repo.default_branch;
       const res = await apiRequest<{ queued?: number }>(`/v1/apps/${props.app.id}/github`, {
         method: "PUT",
         body: JSON.stringify({ repository_id: repo.id, branch: name }),
       });
-      if (res?.queued === 0) return `Linked ${repo.full_name}, but branch ${name} doesn't exist or has no commits: nothing deployed yet`;
+      if (res?.queued === 0) {
+        nothingQueued = true;
+        store.clearGithubDeploy(props.app.id);
+        notify.info(`Linked ${repo.full_name}, nothing deployed`, `Branch ${name} doesn't exist or has no commits. Push a commit to it, or pick another branch.`);
+        return;
+      }
       store.expectGithubDeploy(props.app.id);
       return `Deploying ${repo.full_name} to ${props.app.slug}`;
     });
-    if (ok) await load();
+    if (ok || nothingQueued) await load();
   };
   const unlink = async () => {
     const ok = await store.run("Could not stop deploying from GitHub", async () => {
       await apiRequest(`/v1/apps/${props.app.id}/github`, { method: "DELETE" });
+      store.clearGithubDeploy(props.app.id);
       return `${props.app.slug} no longer deploys from GitHub`;
     });
     if (ok) await load();

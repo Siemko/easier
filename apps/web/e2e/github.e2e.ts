@@ -160,7 +160,7 @@ test("New app creates an app from a connected repository, links it, and opens it
   // Once nothing is expected (a reload; the stub never makes a release), the page doesn't keep promising a deploy.
   await page.reload();
   const idle = page.getByRole("status").filter({ hasText: "Nothing deployed from GitHub yet" });
-  await expect(idle).toContainText("Push a commit to that branch");
+  await expect(idle).toContainText("Otherwise push a commit to");
   await expect(page.getByText("Deploying the latest commit")).toHaveCount(0);
 });
 
@@ -330,7 +330,7 @@ test("a lost answer to the link request checks the app's link instead of claimin
   expect(stub.creates).toHaveLength(1);
 });
 
-test("a lost answer with the app linked to another repository says the outcome is unknown, and a retry never replaces that link", async ({ page }) => {
+test("a lost answer with the app linked to another repository says it is still linked there, and a retry never replaces that link", async ({ page }) => {
   const stub = await stubGithub(page);
   const id = { value: "" };
   // The first PUT's answer is lost, and reading the app's link then says it is linked to another repository.
@@ -355,7 +355,7 @@ test("a lost answer with the app linked to another repository says the outcome i
   await dialog.getByRole("button", { name: "Create and deploy" }).click();
 
   const problem = dialog.getByRole("alert");
-  await expect(problem).toContainText("We can't tell whether the repository was linked");
+  await expect(problem).toContainText("still linked to acme/docs@trunk");
   await expect(problem).not.toContainText("created without a repository");
   await expect(problem.getByRole("link", { name: "Open the app's Settings tab" })).toBeVisible();
   // Retrying with the repository that isn't the linked one never re-PUTs.
