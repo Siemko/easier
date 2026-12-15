@@ -265,3 +265,26 @@ func TestPagesForUpdatingRestartingAndFailedApps(t *testing.T) {
 		}
 	}
 }
+
+// End to end through the container proxy: naming the identity headers in Connection doesn't remove them before the
+// app sees the request.
+func TestConnectionHeaderCannotStripIdentityHeaders(t *testing.T) {
+	seen := make(chan http.Header, 1)
+	app := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen <- r.Header.Clone()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer app.Close()
+	srv := containerServer(t, strings.TrimPrefix(app.URL, "http://"), "running")
+
+	rec := send(srv, http.MethodGet, "/answers.csv", http.Header{
+		"Connection": {"X-Easier-App-Id, X-Easier-User-Role, X_Easier_Assertion"},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+	}
+	got := <-seen
+	if got.Get("X-Easier-App-Id") != "app_c" || got.Get("X-Easier-User-Role") != "public" {
+		t.Fatalf("identity headers stripped: app=%q role=%q", got.Get("X-Easier-App-Id"), got.Get("X-Easier-User-Role"))
+	}
+}
