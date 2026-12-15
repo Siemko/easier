@@ -7,6 +7,7 @@ import { buildProjectIfNeeded, createDeployPipeline, gitBuildMode, BUILDS_REFUSE
 import type { DeployFiles } from "./files.ts";
 import { BuildMayStillRun, LambdaRuntime } from "./lambda-runtime.ts";
 import { createRuntimeAws } from "./runtime-aws.ts";
+import { ORPHAN_DEADLINE_MS } from "./store/quotas.ts";
 import { IapSseHub } from "./sse.ts";
 import { ControlPlaneStore, type AppRecord, type UserRecord } from "./store/index.ts";
 import { FakeBuilder } from "./testing/fake-ecs.ts";
@@ -443,8 +444,16 @@ describe("where builds aren't available", () => {
     expect(h.pipeline.buildsStatically(h.app)).toBe(false);
     expect(h.pipeline.needsBuild(h.app, source(), { source: "git" })).toBe(false);
     expect(h.pipeline.needsBuild(h.app, source(), { build: true })).toBe(false);
-    const upload = await h.publish(source());
-    expect(upload.build).toBeUndefined();
+    // An upload that asks for a build is refused here too (an upload isn't built in this process), never published
+    // unbuilt; one that doesn't ask is published as it is.
+    expect(await rejected(h.publish(source()))).toMatchObject({ code: "build_unavailable", status: 422 });
+    expect(await rejected(h.pipeline.publish(h.app, h.owner, "human", source({ "easier.toml": "build = true\n" })))).toMatchObject({
+      code: "build_unavailable",
+    });
+    expect((await h.fresh()).active_release_id).toBe("");
+    const plain = await h.pipeline.publish(h.app, h.owner, "human", source());
+    expect(plain.build).toBeUndefined();
+    expect((await h.fresh()).active_release_id).toBe(plain.release.id);
     expect(h.builder.staticStarted).toHaveLength(0);
   });
 
@@ -520,7 +529,7 @@ describe("which deploys build", () => {
     const plain = await h.publish(source());
     expect(h.builder.staticStarted.find((s) => s.releaseId === plain.release.id)?.outputDir).toBeUndefined();
     const before = (await h.store.releases.list(h.app.id)).length;
-    for (const output of ["../secrets", "/etc", "a/../../b", "a b", "dist;rm"]) {
+    for (const output of ["../secrets", "/etc", "a/../../b", "foo..bar", "a b", "dist;rm"]) {
       const err = await rejected(h.publish(source({ "easier.toml": `[static]\noutput = ${JSON.stringify(output)}\n` })));
       expect(err).toMatchObject({ code: "invalid_manifest", status: 422 });
     }
@@ -675,7 +684,12 @@ describe("a build that can't be tracked", () => {
     const [release] = await h.store.releases.list(h.app.id);
     expect(release).toBeDefined();
     const row = (await h.store.builds.get(release!.id))!;
-    expect(row).toMatchObject({ status: "queued", build_id: "" });
+    // CodeBuild's id is on the row (a minimal write, though tracking failed), and it is marked as possibly running.
+    expect(row).toMatchObject({
+      status: "queued",
+      build_id: `easier-test-env-static-builder:${release!.id}`,
+      may_still_run: 1,
+    });
     // Its minutes stay reserved.
     expect(await h.store.quotas.buildMinutes(h.store.db, h.owner.id, Date.now())).toBeGreaterThanOrEqual(10);
 
@@ -685,6 +699,78 @@ describe("a build that can't be tracked", () => {
     await runtime.tick();
     await runtime.idle();
     expect((await h.store.builds.get(release!.id))!.status).toBe("failed");
+  });
+
+  /** A build CodeBuild accepted that couldn't be tracked, nor stopped: the harness's retained orphan. */
+  async function orphan(h: Awaited<ReturnType<typeof harness>>) {
+    const markBuilding = h.store.builds.markBuilding.bind(h.store.builds);
+    const stopBuild = h.builder.stopBuild.bind(h.builder);
+    h.store.builds.markBuilding = async () => {
+      throw new Error("database is locked");
+    };
+    h.builder.stopBuild = async () => {
+      throw new Error("AccessDenied");
+    };
+    expect(await rejected(h.publish(source()))).toBeInstanceOf(BuildMayStillRun);
+    const [release] = await h.store.releases.list(h.app.id);
+    const buildId = `easier-test-env-static-builder:${release!.id}`;
+    // The database and the stop recover; CodeBuild still runs the build.
+    h.store.builds.markBuilding = markBuilding;
+    h.builder.stopBuild = stopBuild;
+    return { release: release!, buildId, minutes: (now = Date.now()) => h.store.quotas.buildMinutes(h.store.db, h.owner.id, now) };
+  }
+
+  test("a newer deploy superseding the orphan doesn't release its reservation while CodeBuild may still run it", async () => {
+    const h = await harness();
+    const o = await orphan(h);
+    expect(await o.minutes()).toBe(10);
+
+    // The next deploy supersedes the orphan's row (failed, finished now) and tries to stop it: this time the stop works
+    // (CodeBuild is still running it until the loop sees it end).
+    const next = await h.publish(source());
+    expect(await h.store.builds.get(o.release.id)).toMatchObject({ status: "failed", superseded: 1, may_still_run: 1 });
+    expect(h.builder.stopped).toContain(o.buildId);
+    // Both builds' minutes count: before this fix the superseded orphan dropped to its row's ~0 minutes (10 -> 1).
+    expect(await o.minutes()).toBe(20);
+    // It also counts against the owner's builds running at once.
+    const other = (await h.store.apps.createOrGet(h.owner, "other")).app;
+    expect(await rejected(h.pipeline.publish(other, h.owner, "human", source(), { build: true }))).toMatchObject({
+      code: "too_many_builds",
+    });
+
+    // CodeBuild still reports it running: the loop stops it again and keeps the reservation.
+    h.builder.stopped.length = 0;
+    await h.reconcile();
+    expect(h.builder.stopped).toContain(o.buildId);
+    expect(await o.minutes()).toBe(20);
+    expect((await h.store.builds.get(o.release.id))!.may_still_run).toBe(1);
+
+    // Termination confirmed (CodeBuild reports it ended): the orphan's row alone decides again.
+    h.builder.builds.set(o.buildId, { id: o.buildId, status: "FAILED" });
+    await h.reconcile();
+    expect((await h.store.builds.get(o.release.id))!.may_still_run).toBe(0);
+    expect(await o.minutes()).toBe(11);
+    expect((await h.store.builds.get(next.release.id))!.status).toBe("building");
+    expect(await rejected(h.pipeline.publish(other, h.owner, "human", source(), { build: true }))).toBeNull();
+  });
+
+  test("a retained orphan that was never superseded is failed once CodeBuild reports it ended", async () => {
+    const h = await harness();
+    const o = await orphan(h);
+    h.builder.builds.set(o.buildId, { id: o.buildId, status: "SUCCEEDED" });
+    await h.reconcile();
+    expect(await h.store.builds.get(o.release.id)).toMatchObject({ status: "failed", may_still_run: 0 });
+    expect((await h.fresh()).active_release_id).toBe(""); // its output was never tracked, so never published
+    expect(await o.minutes()).toBeLessThanOrEqual(1);
+  });
+
+  test("an orphan's reservation ends at its deadline even if CodeBuild never reports it", async () => {
+    const h = await harness();
+    const o = await orphan(h);
+    await h.store.builds.markFailed(o.release.id, ["queued"], "Superseded by release #2");
+    expect(await o.minutes()).toBe(10);
+    // Past the deadline (queue wait + timeout + margin) the row decides: it ended when it was failed.
+    expect(await o.minutes(Date.now() + ORPHAN_DEADLINE_MS + 60_000)).toBeLessThanOrEqual(1);
   });
 
   test("a failure after the build is tracked (recording its audit event) never discards it", async () => {
@@ -800,5 +886,38 @@ describe("turning static builds off while builds are running", () => {
     expect(off.startStaticBuild).toBeUndefined();
     expect(typeof on.readBuildOutput).toBe("function");
     expect(typeof on.startStaticBuild).toBe("function");
+  });
+});
+
+describe("the owner's cap on builds running at once, within one app", () => {
+  const withBuild = (h: Awaited<ReturnType<typeof harness>>, app: AppRecord = h.app) =>
+    h.store.releases.create(app, h.owner, source(), {
+      actorType: "human",
+      staticBuild: { outputKey: `_staging/static-builds/${app.id}/${Math.random().toString(16).slice(2)}/output.zip`, maxInFlightOfOwner: 2 },
+    });
+
+  test("a burst of parallel deploys to one app counts its queued siblings: only the cap's worth are admitted", async () => {
+    const h = await harness();
+    const results = await Promise.allSettled(Array.from({ length: 6 }, () => withBuild(h)));
+    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(2);
+    for (const r of results.filter((r) => r.status === "rejected")) {
+      expect((r as PromiseRejectedResult).reason).toMatchObject({ code: "too_many_builds", status: 429 });
+    }
+    expect((await h.store.releases.list(h.app.id)).length).toBe(2);
+  });
+
+  test("its builds already running are left out: the new deploy supersedes them", async () => {
+    const h = await harness();
+    for (let i = 0; i < 3; i++) {
+      const release = await withBuild(h);
+      await h.store.builds.markBuilding(release, `cb-${i}`); // started: the next deploy will supersede it
+    }
+    expect((await h.store.builds.listByStatus(["building"])).length).toBe(1);
+    // Another app's running build still counts.
+    const other = (await h.store.apps.createOrGet(h.owner, "elsewhere")).app;
+    const otherRelease = await withBuild(h, other);
+    await h.store.builds.markBuilding(otherRelease, "cb-other");
+    await withBuild(h); // 1 other app's build running: below the cap
+    expect(await rejected(withBuild(h))).toMatchObject({ code: "too_many_builds" });
   });
 });

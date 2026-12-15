@@ -928,9 +928,10 @@ async function runAuthenticated(
       `Deploying to ${app.slug}${created === false ? " (an existing app: this replaces its live release)" : created ? " (a new app)" : ""}, named by ${nameSource}${why}…`,
     );
 
-    // As it is, unless --build asks for a static site's `build` script to run on Easier (then /deploy, which builds).
+    // /deploy decides what to build: --build asks for a static site's `build` script to run on Easier, else the server
+    // reads the manifest (`build = true` in easier.toml asks too) and publishes the files as they are when it doesn't.
     const build = rest.includes("--build");
-    const depRes = await doFetch(`${apiUrl}/v1/apps/${app.id}/${build ? "deploy" : "deploy-static"}`, {
+    const depRes = await doFetch(`${apiUrl}/v1/apps/${app.id}/deploy`, {
       method: "POST",
       headers: authHeaders,
       body: JSON.stringify(build ? { files, build: true } : { files }),

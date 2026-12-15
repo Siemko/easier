@@ -75,27 +75,41 @@ not affected: an app with a server entrypoint is built from its Dockerfile as ab
 | --- | --- |
 | GitHub link (push, PR preview) and `deploy-github` | by default; `build = false` in `easier.toml` opts out (the files are published as they are) |
 | Dashboard upload, `POST /v1/apps/:id/deploy`, `deploy-zip`, CLI, MCP | only on an explicit opt-in: `build = true` in `easier.toml`, or `build: true` in the `/deploy` request (`easier deploy --build`, the MCP `deploy_app` tool's `build` parameter) |
-| `POST /v1/apps/:id/deploy-static` (the CLI's and MCP's default) | never |
+| `POST /v1/apps/:id/deploy-static` (older clients; the CLI and MCP always use `/deploy`) | never: `build: true` is answered 400 `build_not_supported` rather than ignored; `build = true` in the manifest is ignored |
 
-An upload that asks for a build where none can run (no static builder, or the owner isn't on the allowlist below) is
-refused with 422 `build_unavailable` rather than published unbuilt. A build answers `202` with `build.status` `queued` /
+The CLI and MCP send the upload to `/deploy` and add `build: true` only for `--build` / the `build` parameter: with neither,
+the server reads `easier.toml` (`build = true` builds, as for a dashboard upload), and publishes the files as they are when
+it says nothing. An upload that asks for a build where none can run (no static builder, or the owner isn't on the allowlist
+below, or in development, where an upload is never built in-process) is refused with 422 `build_unavailable` rather than
+published unbuilt. A build answers `202` with `build.status` `queued` /
 `building`: the release is **not live** until the build succeeded and its output was published (the previous release keeps
 serving); clients poll `GET /v1/apps/:id/status` for `build`. `[static] output = "<dir>"` in `easier.toml` picks the folder to
-publish instead of the first of `dist`, `build`, `out`, `.output/public`, `public` that has an `index.html`. **A build does
+publish instead of the first of `dist`, `build`, `out`, `.output/public`, `public` that has an `index.html` (a relative folder with no `..` anywhere in it: the control plane and the buildspec refuse the same names). **A build does
 not see the app's environment variables** (`VITE_*` and the like): nothing of the app's config or secrets is passed to it, so
 values a site needs at build time must be in its source.
 
 **Rollout controls.** Builds are on only for the owners in the control-plane stack's `StaticBuildsAllowlist`
 (`EASIER_STATIC_BUILD_ALLOWLIST`: comma-separated owner emails, `*` for everyone; empty, the default, is nobody, so enabling
 `StaticBuilds` builds nothing until owners are added). An owner can have **2 static builds running at once** across their
-apps (429 `too_many_builds`; deploys of an app that supersede its own older build don't count against it), the project's
-`ConcurrentBuildLimit` is the data-plane stack's `StaticBuildConcurrency` (5), and a build's CodeBuild timeout (10 minutes)
-equals what the owner's build minutes reserve for it (`BUILD_RESERVATION_MINUTES`): keep the two equal.
+apps (429 `too_many_builds`). A new deploy doesn't count the app's own builds that are already running (it supersedes and
+stops them), but does count the app's queued ones (so a burst of parallel deploys to one app is capped too) and any build
+that may still be running unseen (below). The project's `ConcurrentBuildLimit` is the data-plane stack's
+`StaticBuildConcurrency` (5), a build's CodeBuild timeout (10 minutes) equals what the owner's build minutes reserve for it
+(`BUILD_RESERVATION_MINUTES`): keep the two equal. A build waiting for a free slot is dropped by CodeBuild after
+`QueuedTimeoutInMinutes` (15), not its 8-hour default.
+
+**A build that couldn't be tracked.** If CodeBuild accepted a build but recording it failed, the build is stopped. When
+stopping fails too, the release and its build row stay, with the CodeBuild id recorded and `release_builds.may_still_run`
+set. Its minutes stay reserved, and it counts against the owner's running builds, whatever happens to the row (a newer
+deploy superseding it ends the row, not the reservation), until the reconcile loop sees CodeBuild report it ended
+(it is stopped again on each pass until then) or 30 minutes (`ORPHAN_DEADLINE_MS`: queue wait, timeout and a margin)
+pass. A row still queued when CodeBuild reports its build ended is failed.
 
 **What happens.** Any deploy path calls `DeployPipeline.publish`. When the files have a root `package.json` with
 `scripts.build`, no server entrypoint, the source asks for a build (above), the owner is allowed, the runtime has a static
 builder (`EASIER_STATIC_BUILD_PROJECT`), and builds aren't allowed in-process (they are only with
-`EASIER_ALLOW_INPROCESS_BUILD=true`, development), publish:
+`EASIER_ALLOW_INPROCESS_BUILD=true`, development, where a git checkout is built in the process and an upload that asks
+for a build is refused with `build_unavailable`), publish:
 
 1. scans the source for hardcoded secrets (the phishing scan runs on the output, which is what gets served);
 2. creates the release **and its build row** (`release_builds`, `output_key` set) in one transaction, so the owner's

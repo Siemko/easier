@@ -31,7 +31,7 @@ export function registerDeployRoutes(router: AppRouter, ctx: AppContext): void {
 
   // Deploy from a files map (auto-detects static vs. dynamic; Varlock scan, manifest + .env.schema extraction). An upload
   // is published as it is, as always: `/deploy` builds a static site's `build` script only when asked (`build: true` in
-  // the request, or `build = true` in its easier.toml); `/deploy-static` never builds.
+  // the request, or `build = true` in its easier.toml); `/deploy-static` never builds (and refuses `build: true`).
   for (const pattern of ["/v1/apps/:id/deploy", "/v1/apps/:id/deploy-static"]) {
     const never = pattern.endsWith("-static");
     router.post(pattern, "session", async ({ req, params, session }) => {
@@ -42,6 +42,12 @@ export function registerDeployRoutes(router: AppRouter, ctx: AppContext): void {
       if ("error" in files) return jsonResponse({ error: files.error }, 400);
       if (body?.build !== undefined && typeof body.build !== "boolean") {
         return jsonResponse({ error: "invalid_build", message: "`build` must be true or false" }, 400);
+      }
+      if (never && body?.build === true) {
+        return jsonResponse(
+          { error: "build_not_supported", message: "`/deploy-static` never builds; send the request to `/deploy` to build." },
+          400,
+        );
       }
       const wanted = never ? false : body?.build;
 

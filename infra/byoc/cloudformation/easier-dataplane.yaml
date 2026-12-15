@@ -794,6 +794,8 @@ Resources:
       # As long as the control plane reserves per build (BUILD_RESERVATION_MINUTES in store/quotas.ts): a build never
       # runs past what the owner's build minutes were held for. Keep the two equal.
       TimeoutInMinutes: 10
+      # A build waiting for a free slot (ConcurrentBuildLimit) is dropped after this, not after CodeBuild's 8 hours.
+      QueuedTimeoutInMinutes: 15
       ConcurrentBuildLimit: !Ref StaticBuildConcurrency
       Artifacts:
         Type: NO_ARTIFACTS

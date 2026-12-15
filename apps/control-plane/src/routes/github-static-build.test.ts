@@ -302,16 +302,22 @@ describe("uploads are published as they are unless they ask to be built", () => 
   const manifest = (build: boolean) => ({ "easier.toml": `build = ${build}\n` });
   const before = () => builder.staticStarted.length;
 
-  test("/deploy-static serves a site with a build script as it is, whatever the manifest or the request says", async () => {
+  test("/deploy-static serves a site with a build script as it is, whatever the manifest says, and refuses `build: true`", async () => {
     const upload = (await store.apps.createOrGet(alice, "static-upload")).app;
     const started = before();
-    for (const body of [filesBody(), filesBody(manifest(true)), filesBody(manifest(true), { build: true })]) {
+    for (const body of [filesBody(), filesBody(manifest(true)), filesBody(manifest(true), { build: false })]) {
       const res = await api(`/v1/apps/${upload.id}/deploy-static`, { method: "POST", body });
       expect(res.status).toBe(200);
       const json = (await res.json()) as { build?: unknown; release: { id: string } };
       expect(json.build).toBeUndefined();
       expect((await fresh(upload)).active_release_id).toBe(json.release.id);
     }
+    // An explicit `build: true` is an error here, never silently ignored: nothing is published or built.
+    const live = (await fresh(upload)).active_release_id;
+    const asked = await api(`/v1/apps/${upload.id}/deploy-static`, { method: "POST", body: filesBody({}, { build: true }) });
+    expect(asked.status).toBe(400);
+    expect(((await asked.json()) as { error: string }).error).toBe("build_not_supported");
+    expect((await fresh(upload)).active_release_id).toBe(live);
     expect(builder.staticStarted).toHaveLength(started);
   });
 

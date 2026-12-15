@@ -149,7 +149,7 @@ describe("@easier/cli", () => {
             return Response.json({ token: "t", user: { email: "alice@acme.com", display_name: "Alice" } });
           }
           if (url.endsWith("/v1/apps")) return Response.json({ app: { id: "app_1", slug: "srv" } }, { status: 201 });
-          if (url.endsWith("/deploy-static")) {
+          if (url.endsWith("/deploy")) {
             return Response.json(
               {
                 app: { slug: "srv", url: "https://srv.example.test", visibility: "restricted" },
@@ -207,7 +207,7 @@ describe("@easier/cli", () => {
     }
   });
 
-  test("deploy sends the files as they are (/deploy-static); --build asks /deploy to run the build script", async () => {
+  test("deploy always posts to /deploy: --build asks for the build script, easier.toml `build = true` is read by the server", async () => {
     const dir = mkdtempSync(join(tmpdir(), "easier-cli-build-flag-"));
     try {
       writeFileSync(join(dir, "package.json"), JSON.stringify({ scripts: { build: "vite build" } }));
@@ -234,14 +234,25 @@ describe("@easier/cli", () => {
         const res = await runCli(["deploy", dir, "--name", "site", ...args], cfg);
         return { res, posts };
       };
+      const deployUrl = ["https://cp.example.test/v1/apps/app_1/deploy"];
+      // No manifest, no flag: as it is (the request asks for nothing, so the server publishes the files unbuilt).
       const plain = await run([]);
       expect(plain.res.exitCode).toBe(0);
-      expect(plain.posts.map((p) => p.url)).toEqual(["https://cp.example.test/v1/apps/app_1/deploy-static"]);
+      expect(plain.posts.map((p) => p.url)).toEqual(deployUrl);
       expect(plain.posts[0]!.body["build"]).toBeUndefined();
+      expect(Object.keys(plain.posts[0]!.body["files"] as object)).not.toContain("easier.toml");
       const asked = await run(["--build"]);
       expect(asked.res.exitCode).toBe(0);
-      expect(asked.posts.map((p) => p.url)).toEqual(["https://cp.example.test/v1/apps/app_1/deploy"]);
+      expect(asked.posts.map((p) => p.url)).toEqual(deployUrl);
       expect(asked.posts[0]!.body["build"]).toBe(true);
+      // `build = true` in easier.toml and no flag: the files (manifest included) go to /deploy, which reads it and
+      // builds (the old /deploy-static never does), so the CLI must not use that.
+      writeFileSync(join(dir, "easier.toml"), 'name = "site"\nbuild = true\n');
+      const fromManifest = await run([]);
+      expect(fromManifest.res.exitCode).toBe(0);
+      expect(fromManifest.posts.map((p) => p.url)).toEqual(deployUrl);
+      expect(fromManifest.posts[0]!.body["build"]).toBeUndefined();
+      expect((fromManifest.posts[0]!.body["files"] as Record<string, string>)["easier.toml"]).toContain("build = true");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -260,7 +271,7 @@ describe("@easier/cli", () => {
             return Response.json({ token: "t", user: { email: "alice@acme.com", display_name: "Alice" } });
           }
           if (url.endsWith("/v1/apps")) return Response.json({ app: { id: "app_1", slug: "db" } }, { status: 201 });
-          if (url.endsWith("/deploy-static")) {
+          if (url.endsWith("/deploy")) {
             return Response.json(
               {
                 app: { slug: "db", url: "https://db.example.test", visibility: "restricted" },
@@ -545,7 +556,7 @@ describe("@easier/cli", () => {
         const url = String(input);
         if (url.endsWith("/v1/me")) return Response.json({ user: { email: "alice@acme.com" }, actor_type: "human" });
         if (url.endsWith("/v1/apps")) return Response.json({ app: { id: "app_1", slug: "site", url: "", visibility: "restricted" } });
-        if (url.endsWith("/v1/apps/app_1/deploy-static")) {
+        if (url.endsWith("/v1/apps/app_1/deploy")) {
           return Response.json({ error: "upload_timed_out", message }, { status: 504 });
         }
         throw new Error(`Unexpected network call: ${url}`);

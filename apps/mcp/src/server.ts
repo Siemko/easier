@@ -325,10 +325,11 @@ export function createEasierMcpServer(client: EasierMcpClient): McpServer {
         return jsonResult(createRes.data, true);
       }
 
-      // As they are (/deploy-static never builds), unless a build was asked for (/deploy builds then).
+      // /deploy decides what to build: `build: true` asks for it, else the server reads the manifest (`build = true` in
+      // easier.toml asks too) and publishes the files as they are when it doesn't.
       const depRes = await client.request(
         "POST",
-        `/v1/apps/${encodeURIComponent(createRes.data.app.id)}/${build ? "deploy" : "deploy-static"}`,
+        `/v1/apps/${encodeURIComponent(createRes.data.app.id)}/deploy`,
         build ? { files, build: true } : { files },
       );
       return jsonResult(depRes.data, !depRes.ok);

@@ -164,7 +164,8 @@ export function staticOutputDir(manifest: EasierManifest | undefined): string | 
   const raw = manifest?.static?.output?.trim();
   if (!raw) return null;
   const dir = raw.replace(/^(\.\/)+/, "").replace(/\/+$/, "");
-  if (!/^[A-Za-z0-9._@+-]+(\/[A-Za-z0-9._@+-]+)*$/.test(dir) || dir.split("/").some((part) => part === "." || part === "..")) {
+  // Any `..` is refused, not only a `..` segment: the buildspec's check (`*..*`, easier-dataplane.yaml) is the same rule.
+  if (!/^[A-Za-z0-9._@+-]+(\/[A-Za-z0-9._@+-]+)*$/.test(dir) || dir.includes("..") || dir.split("/").some((part) => part === ".")) {
     throw new DomainError(
       "invalid_manifest",
       422,
@@ -385,7 +386,7 @@ export function createDeployPipeline(
   // calls this under the app's lease): the secret and phishing scans, the release limits (already applied to the
   // archive), the owner's storage, the upload, the GitHub fence and the activation. The output is never trusted more
   // than uploaded files; whatever refuses it fails the build and nothing goes live.
-  lambdaRuntime?.setStaticBuildPublisher(async ({ app, release, files, actor, actorType, finishBuild, stillCurrent }) => {
+  lambdaRuntime?.setStaticBuildPublisher(async ({ app, release, files, actor, actorType, finishBuild, guard }) => {
     scanFilesForSecrets(files);
     const scan = scanForPhishing(files);
     const finding = scan.flagged ? { summary: describeScan(scan), fingerprint: scanFingerprint(scan) } : null;
@@ -394,13 +395,13 @@ export function createDeployPipeline(
       return contentFlaggedError({ summary, context: "deploy", reportId });
     };
     // The build may be superseded at any moment (a newer deploy, a rollback, a newer push): every change to the app or
-    // the release below is made only while `stillCurrent` holds, checked inside the transaction that makes it. A
+    // the release below is made only while `guard` holds, checked inside the transaction that makes it. A
     // superseded build's output changes nothing (it never flags an app that serves a newer, clean release).
     if (finding) {
-      const flag = await store.abuse.flagReleaseBeforePublish(app.id, finding, actor.email, stillCurrent);
+      const flag = await store.abuse.flagReleaseBeforePublish(app.id, finding, actor.email, guard);
       if (flag.superseded) return;
       if (flag.refused) throw await refuseFlagged(flag.app, finding.summary);
-      const staged = await store.releases.setContentFlag(release, finding, stillCurrent).catch(async (err: unknown) => {
+      const staged = await store.releases.setContentFlag(release, finding, guard).catch(async (err: unknown) => {
         if (err instanceof DomainError && err.code === "content_flagged") {
           throw await refuseFlagged((await store.apps.getById(app.id)) ?? app, finding.summary);
         }
@@ -408,7 +409,7 @@ export function createDeployPipeline(
       });
       if (!staged) return;
     }
-    const built = await store.releases.replaceFiles(app, release, files, actor, stillCurrent);
+    const built = await store.releases.replaceFiles(app, release, files, actor, guard);
     if (!built) return;
     try {
       await store.releases.markUploading(built.id);
@@ -469,9 +470,11 @@ export function createDeployPipeline(
       const scan = building ? null : scanForPhishing(files);
       const finding = scan?.flagged ? { summary: describeScan(scan), fingerprint: scanFingerprint(scan) } : null;
       const manifest = parseManifest(files);
-      // A build an upload asked for (not a git source's default) that can't run here is refused, never skipped.
+      // A build an upload asked for (not a git source's default) that can't run here is refused, never skipped. That
+      // holds in development too: an upload isn't built in this process (only a git checkout is, `buildProjectIfNeeded`),
+      // so with in-process builds allowed it is refused all the same, not published unbuilt.
       const asked = choice.source !== "git" && (choice.build ?? manifest?.build) === true;
-      if (asked && !building && hasBuildScript(files) && !isDynamicRelease(files) && !inProcessBuildsAllowed()) {
+      if (asked && !building && hasBuildScript(files) && !isDynamicRelease(files)) {
         throw new DomainError("build_unavailable", 422, BUILD_UNAVAILABLE_MESSAGE);
       }
       const outputDir = building ? staticOutputDir(manifest) : null;

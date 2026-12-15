@@ -48,7 +48,9 @@ export type FenceDialect = "sqlite" | "postgres";
  * A PR event (store/pr-previews.ts) locks its PR's row and then the preview's app row; linking (`GithubStore.setLink`)
  * updates the app's row and then the link; unlinking and claiming a branch deploy touch only the link. An activation or
  * a fenced release's creation calls `lockFenceHead` first, then locks the app's row, then reads the fence with
- * `fenceHolds`. SQLite serializes write transactions, so this only matters on Postgres.
+ * `fenceHolds`. A static build's output is published in guarded transactions (`TxGuard`: `replaceFiles`,
+ * `setContentFlag`, `flagReleaseBeforePublish`) that take the guard's first lock, then the owner's row, then the app's,
+ * and only then read the fence. SQLite serializes write transactions, so this only matters on Postgres.
  *
  * The container runtime's rows (`container_services`) come last, after the app's row, whatever the operation:
  *
@@ -120,6 +122,17 @@ export async function fenceHolds(q: DbQueries, raw: string | null | undefined, d
     );
   }
   return false;
+}
+
+/**
+ * A condition a transaction makes its changes under (a static build's output: the build is still the current one and
+ * its deploy fence still holds). The transaction calls `lockFirst` before taking any other lock (the preview's PR row
+ * comes first in the order above, before the owner's and the app's rows), then, with the app's row locked, `holds`
+ * (which reads the fence's rows). Nothing changes when `holds` answers false.
+ */
+export interface TxGuard {
+  readonly lockFirst: (tx: DbQueries) => Promise<void>;
+  readonly holds: (tx: DbQueries) => Promise<boolean>;
 }
 
 /** Why a fenced release was not created or activated, for the app's log. */

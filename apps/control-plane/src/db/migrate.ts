@@ -678,6 +678,9 @@ async function migrateSchema(db: DbAdapter, options: { readonly defaultEnvId: st
   await ensureColumn(db, "release_builds", "built_at", "TEXT");
   // A static site's build (its release is `static`): where its output archive goes in the bucket ('' for server builds).
   await ensureColumn(db, "release_builds", "output_key", "TEXT NOT NULL DEFAULT ''");
+  // 1 while CodeBuild accepted a static build that couldn't be tracked (and stopping it failed): it may still be running,
+  // so its minutes stay reserved and it counts against the owner's builds until the reconcile loop sees it end.
+  await ensureColumn(db, "release_builds", "may_still_run", "INTEGER NOT NULL DEFAULT 0");
   // Release pruning (release-pruning.ts): when a release stopped being kept (no rollback to it), and when its artifacts
   // were removed (from then on it no longer counts as storage).
   await ensureColumn(db, "releases", "pruned_at", "BIGINT NOT NULL DEFAULT 0");

@@ -17,7 +17,8 @@ import {
   type UserRecord,
 } from "./store/index.ts";
 import { createZip, extractZip } from "./zip.ts";
-import { STALE_FENCE_MESSAGE } from "./store/deploy-fence.ts";
+import { STALE_FENCE_MESSAGE, type TxGuard } from "./store/deploy-fence.ts";
+import { ORPHAN_DEADLINE_MS } from "./store/quotas.ts";
 
 /** The activation found the deploy's fence stale (store/deploy-fence.ts). */
 const STALE_FENCE = Symbol("stale-fence");
@@ -111,9 +112,10 @@ export type StaticBuildPublisher = (input: {
   /**
    * Whether the build is still the one being published (not superseded by a newer deploy or a rollback, its deploy
    * fence still holding), read inside the transaction of each change the publisher makes to the app or the release
-   * before activation: a superseded build's output changes nothing.
+   * before activation: a superseded build's output changes nothing. Each such transaction takes the guard's first lock
+   * (`lockFirst`: a preview's PR row) before the owner's and the app's rows, as the fence's lock order requires.
    */
-  readonly stillCurrent: (tx: DbQueries) => Promise<boolean>;
+  readonly guard: TxGuard;
 }) => Promise<void>;
 
 /** Called right before every AWS write; throws when the caller no longer holds the app's function lease. */
@@ -206,7 +208,8 @@ class LeaseLost extends Error {
 
 /**
  * A static build was started in CodeBuild but couldn't be tracked, and stopping it failed too: it may still be running,
- * so its release and build row stay (the row holds its reservation until the reconcile loop fails it as stuck).
+ * so its release and build row stay, marked `may_still_run` with its CodeBuild id: its reservation holds (even if a
+ * newer deploy supersedes the row) until the reconcile loop sees it end or its deadline passes.
  */
 export class BuildMayStillRun extends DomainError {
   constructor() {
@@ -422,14 +425,23 @@ export class LambdaRuntime {
     } catch (err) {
       console.error(`[lambda-runtime] could not start the static build of ${release.id}:`, err);
       if (buildId) {
-        // CodeBuild accepted it but it isn't tracked: it must not run on unseen. When it can't be stopped, the release
-        // and its build row stay (the caller keeps them), so the reservation holds until the row is failed as stuck.
+        // CodeBuild accepted it but it isn't tracked: it must not run on unseen. Its id and the fact that it may still
+        // run go on the row first (a minimal write, whatever made `markBuilding` fail), so a supersession can't release
+        // its reservation while it runs, and the reconcile loop can find and stop it (`settleUnseenBuilds`).
+        await this.store.builds
+          .markMayStillRun(release.id, buildId)
+          .catch((markErr: unknown) =>
+            console.error(`[lambda-runtime] recording the untracked build ${buildId} failed:`, describeError(markErr)),
+          );
+        // When it can't be stopped, the release and its build row stay (the caller keeps them), and the reservation
+        // holds until the loop sees the build end, or its deadline passes.
         try {
           await this.aws.stopBuild(buildId);
         } catch (stopErr) {
           console.error(`[lambda-runtime] stopping the untracked build ${buildId} failed:`, describeError(stopErr));
           throw new BuildMayStillRun();
         }
+        await this.store.builds.clearMayStillRun(release.id).catch(() => {});
       }
       throw new DomainError("build_start_failed", 502, "Could not start the build. Try again in a moment.");
     }
@@ -569,6 +581,7 @@ export class LambdaRuntime {
 
   private async buildSteps(): Promise<void> {
     await this.step("build timeouts", () => this.expireStuckBuilds());
+    await this.step("unseen builds", () => this.settleUnseenBuilds());
     await this.step("build polling", () => this.pollBuilds());
     await this.step("deploys", async () => {
       const now = Date.now();
@@ -616,6 +629,27 @@ export class LambdaRuntime {
       if (build.status === "deploying" && (await this.isContainerRelease(build))) continue;
       const failed = await this.failBuild(build, [build.status], `Build timed out after ${minutes} minutes`);
       if (failed && build.status !== "deploying" && build.build_id) await this.stopBuilds([build.build_id]);
+    }
+  }
+
+  /**
+   * Static builds CodeBuild accepted that couldn't be tracked, and whose stop failed (`may_still_run`): each is stopped
+   * again while it runs, and once CodeBuild reports it ended (or no longer knows it) its reservation follows its row
+   * again; a row still queued then is failed (nothing tracks that build's output). After `ORPHAN_DEADLINE_MS` (its queue
+   * wait and timeout in CodeBuild, plus a margin) the mark is dropped whatever CodeBuild says.
+   */
+  private async settleUnseenBuilds(): Promise<void> {
+    const unseen = await this.store.builds.listMayStillRun();
+    if (unseen.length === 0) return;
+    const statuses = new Map((await this.aws.getBuilds(unseen.map((b) => b.build_id))).map((s) => [s.id, s]));
+    for (const build of unseen) {
+      const pastDeadline = Date.now() - Date.parse(build.created_at) >= ORPHAN_DEADLINE_MS;
+      if (statuses.get(build.build_id)?.status === "IN_PROGRESS" && !pastDeadline) {
+        await this.stopBuilds([build.build_id]); // confirmed ended on a later pass
+        continue;
+      }
+      await this.store.builds.clearMayStillRun(build.release_id);
+      await this.failBuild(build, ["queued"], "The build could not be tracked and was stopped.");
     }
   }
 
@@ -930,8 +964,11 @@ export class LambdaRuntime {
           actor,
           actorType: release.actor_type as "human" | "agent" | "git",
           finishBuild: (tx) => this.store.builds.markSucceeded(tx, release.id, "", 0),
-          stillCurrent: async (tx) =>
-            (await this.store.builds.isDeploying(tx, release.id)) && (await this.store.releases.fenceHolds(tx, release)),
+          guard: {
+            lockFirst: (tx) => this.store.releases.lockFenceHead(tx, release),
+            holds: async (tx) =>
+              (await this.store.builds.isDeploying(tx, release.id)) && (await this.store.releases.fenceHolds(tx, release)),
+          },
         });
       } catch (err) {
         if (err instanceof LeaseLost) throw err;

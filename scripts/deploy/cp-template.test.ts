@@ -410,6 +410,8 @@ describe("static builds (docs/operations/lambda.md#static-sites-with-a-build-scr
     expect(text).toContain("      ServiceRole: !GetAtt StaticBuildServiceRole.Arn\n");
     // The timeout is what the control plane reserves per build (BUILD_RESERVATION_MINUTES), and builds are capped.
     expect(text).toContain("      TimeoutInMinutes: 10\n");
+    // A build that can't start (the project's concurrency is used up) is dropped after 15 minutes, not CodeBuild's 8 hours.
+    expect(text).toContain("      QueuedTimeoutInMinutes: 15\n");
     expect(text).toContain("      ConcurrentBuildLimit: !Ref StaticBuildConcurrency\n");
     expect(text).toContain("          StreamName: static\n");
     expect(dataPlane).toContain("  StaticBuildConcurrency:\n    Type: Number\n    Default: 5\n");
@@ -428,6 +430,7 @@ describe("static builds (docs/operations/lambda.md#static-sites-with-a-build-scr
     expect(spec).toContain("for d in dist build out .output/public public; do");
     // A folder named by easier.toml's [static] output (OUTPUT_DIR) wins, and can't leave the project.
     expect(spec).toContain('if [ -n "${OUTPUT_DIR:-}" ]; then');
+    // Any `..` (the control plane's staticOutputDir refuses the same: one rule on both sides).
     expect(spec).toContain("/*|*..*) echo");
     // The comments say what the in-container hardening is worth: nothing against the site's own code.
     expect(buildSpecWithComments()).toContain("defence in depth only");

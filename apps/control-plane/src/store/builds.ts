@@ -35,6 +35,12 @@ export interface BuildRecord {
    * (unguessable, under `_staging/static-builds/`); '' for a server build.
    */
   readonly output_key: string;
+  /**
+   * 1 while CodeBuild accepted this (static) build but it couldn't be tracked and stopping it failed: it may still be
+   * running whatever the row's status says (a newer deploy may have superseded it), so its minutes stay reserved until
+   * the reconcile loop sees it end or its hard deadline passes (`ORPHAN_DEADLINE_MS`).
+   */
+  readonly may_still_run: number;
   /** Rollouts of this build abandoned because the function changed concurrently. */
   readonly deploy_attempts: number;
   /** Epoch ms before which a deploying build isn't rolled out again (backoff after a concurrent change). */
@@ -56,6 +62,7 @@ function mapBuild(row: Record<string, unknown>): BuildRecord {
     ...(row as unknown as BuildRecord),
     version_env_gen: Number(row["version_env_gen"] ?? 0),
     superseded: Number(row["superseded"] ?? 0),
+    may_still_run: Number(row["may_still_run"] ?? 0),
     deploy_attempts: Number(row["deploy_attempts"] ?? 0),
     next_attempt_at: Number(row["next_attempt_at"] ?? 0),
   };
@@ -79,12 +86,18 @@ export async function createStaticBuild(
   limit?: { readonly ownerId: string; readonly maxInFlight?: number },
 ): Promise<void> {
   if (limit?.maxInFlight !== undefined) {
-    // Builds of the owner's other apps that are running CodeBuild now (queued or building; a published-in-progress
-    // build uses none). This app's own are superseded by this release, so they aren't counted.
+    // The owner's builds that are running CodeBuild now, or are about to (queued or building; a published-in-progress
+    // build uses none), plus any that may still run unseen (`may_still_run`). Of this app's own, the ones already
+    // building are left out: this release supersedes (and stops) them when it starts. Its queued ones aren't: they
+    // haven't started, so nothing is superseded yet, and a burst of deploys to one app counts together.
     const running = await q.get<{ n: number | string }>(
       `SELECT COUNT(*) AS n FROM release_builds b JOIN apps a ON a.id = b.app_id
-       WHERE a.owner_user_id = ? AND a.id != ? AND b.output_key != '' AND b.status IN ('queued', 'building')`,
+       WHERE a.owner_user_id = ? AND b.output_key != '' AND (
+         b.may_still_run = 1
+         OR (a.id != ? AND b.status IN ('queued', 'building'))
+         OR (a.id = ? AND b.status = 'queued'))`,
       limit.ownerId,
+      appId,
       appId,
     );
     if (Number(running?.n ?? 0) >= limit.maxInFlight) {
@@ -140,12 +153,40 @@ export class Builds {
     );
   }
 
-  /** Whether any build is queued, building or deploying (the reconcile loop's cheap check while idle). */
+  /**
+   * Whether any build is queued, building or deploying, or may still be running in CodeBuild unseen (the reconcile
+   * loop's cheap check while idle).
+   */
   async anyInFlight(): Promise<boolean> {
     const row = await this.db.get<{ found: unknown }>(
-      "SELECT 1 AS found FROM release_builds WHERE status IN ('queued', 'building', 'deploying') LIMIT 1",
+      "SELECT 1 AS found FROM release_builds WHERE status IN ('queued', 'building', 'deploying') OR may_still_run = 1 LIMIT 1",
     );
     return row !== null;
+  }
+
+  /**
+   * CodeBuild accepted `buildId` for the release but the build couldn't be tracked: records the id (so a later stop or
+   * supersession can find it) and that it may still be running. A minimal write, tried even when `markBuilding` failed.
+   */
+  async markMayStillRun(releaseId: string, buildId: string): Promise<void> {
+    await this.db.run(
+      "UPDATE release_builds SET build_id = CASE WHEN build_id = '' THEN ? ELSE build_id END, may_still_run = 1 WHERE release_id = ?",
+      buildId,
+      releaseId,
+    );
+  }
+
+  /** Termination of the build's CodeBuild run was confirmed (or its deadline passed): its reservation follows its status again. */
+  async clearMayStillRun(releaseId: string): Promise<void> {
+    await this.db.run("UPDATE release_builds SET may_still_run = 0 WHERE release_id = ? AND may_still_run = 1", releaseId);
+  }
+
+  /** Builds that may still be running in CodeBuild unseen (see `markMayStillRun`), with the CodeBuild id recorded. */
+  async listMayStillRun(): Promise<BuildRecord[]> {
+    const rows = await this.db.all<Record<string, unknown>>(
+      "SELECT * FROM release_builds WHERE may_still_run = 1 AND build_id != '' ORDER BY created_at",
+    );
+    return rows.map(mapBuild);
   }
 
   async listByStatus(statuses: readonly BuildStatus[]): Promise<BuildRecord[]> {

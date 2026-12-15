@@ -193,6 +193,18 @@ describe("@easier/mcp", () => {
       const asked = await client.callTool({ name: "deploy_app", arguments: { name: "as-is-site", files, build: true } });
       expect(asked.isError).toBe(true);
       expect(parseToolText(asked)["error"]).toBe("build_unavailable");
+      // `build = true` in easier.toml and no `build` param asks for a build too (the server reads the manifest: the
+      // tool must not post to /deploy-static, which never builds), `build = false` doesn't.
+      const manifestFiles = { ...files, "easier.toml": 'build = true\n' };
+      const fromManifest = await client.callTool({ name: "deploy_app", arguments: { name: "manifest-site", files: manifestFiles } });
+      expect(fromManifest.isError).toBe(true);
+      expect(parseToolText(fromManifest)["error"]).toBe("build_unavailable");
+      const optedOut = await client.callTool({
+        name: "deploy_app",
+        arguments: { name: "manifest-site", files: { ...files, "easier.toml": "build = false\n" } },
+      });
+      expect(optedOut.isError).toBeFalsy();
+      expect(parseToolText(optedOut)["build"]).toBeUndefined();
     } finally {
       await cleanup();
     }

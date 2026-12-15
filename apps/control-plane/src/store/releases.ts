@@ -8,7 +8,15 @@ import { DomainError } from "../errors.ts";
 import { contentFlaggedError, isPublicLikeVisibility } from "../guardrails.ts";
 import { fileText, type DeployFiles } from "../files.ts";
 import { currentRequestChannel } from "../request-channel.ts";
-import { deploySuperseded, fenceHolds, lockFenceHead, serializeFence, type DeployFence } from "./deploy-fence.ts";
+import {
+  deploySuperseded,
+  fenceHolds,
+  lockAppRow,
+  lockFenceHead,
+  serializeFence,
+  type DeployFence,
+  type TxGuard,
+} from "./deploy-fence.ts";
 import type { AppConfig } from "./app-config.ts";
 import type { Apps } from "./apps.ts";
 import type { AuditLog } from "./audit.ts";
@@ -255,13 +263,15 @@ export class Releases {
    * hash, and the files on disk. The owner's storage is checked again with the new size (402 `storage_bytes`; nothing
    * changes then). Only for a release not published or pruned yet. With `guard`, only while it holds inside the
    * transaction (else nothing changes and the answer is null): the build the output came from was superseded meanwhile.
+   * Its locks are taken in the fence's order (store/deploy-fence.ts): the guard's first (a preview's PR row), the
+   * owner's, the app's, then the guard reads its fence.
    */
   async replaceFiles(
     app: AppRecord,
     release: ReleaseRecord,
     files: DeployFiles,
     actor: UserRecord,
-    guard?: (tx: DbQueries) => Promise<boolean>,
+    guard?: TxGuard,
   ): Promise<ReleaseRecord | null> {
     const hash = createHash("sha256");
     const entries = Object.entries(files).sort(([a], [b]) => a.localeCompare(b));
@@ -272,8 +282,12 @@ export class Releases {
     }
     const bytes = entries.reduce((sum, [, content]) => sum + content.byteLength, 0);
     const replaced = await this.db.transaction(async (tx) => {
+      await guard?.lockFirst(tx);
       await this.quotas?.lock(tx, app.owner_user_id);
-      if (guard && !(await guard(tx))) return false;
+      if (guard) {
+        await lockAppRow(tx, app.id);
+        if (!(await guard.holds(tx))) return false;
+      }
       const { changes } = await tx.run(
         `UPDATE releases SET bytes = ?, file_count = ?, source_hash = ?
          WHERE id = ? AND pruned_at = 0 AND activated_at IS NULL`,
@@ -309,17 +323,19 @@ export class Releases {
   /**
    * The scan's findings on a release already created (a built site's output): kept on it and applied to the app under
    * the owner's lock, as when the release is created with them. Throws `content_flagged` for an app that is public-like.
-   * With `guard`, only while it holds inside the transaction; false when it didn't (nothing changed).
+   * With `guard`, only while it holds inside the transaction; false when it didn't (nothing changed). The guard's first
+   * lock (a preview's PR row) comes before the app's row, as everywhere (store/deploy-fence.ts).
    */
   async setContentFlag(
     release: ReleaseRecord,
     flag: { readonly summary: string; readonly fingerprint: string },
-    guard?: (tx: DbQueries) => Promise<boolean>,
+    guard?: TxGuard,
   ): Promise<boolean> {
     return this.db.transaction(async (tx) => {
-      await tx.run("UPDATE apps SET release_seq = release_seq WHERE id = ?", release.app_id);
+      await guard?.lockFirst(tx);
+      await lockAppRow(tx, release.app_id);
       // Superseded meanwhile (`guard`): the app is left as it is, whatever the output holds.
-      if (guard && !(await guard(tx))) return false;
+      if (guard && !(await guard.holds(tx))) return false;
       await this.stageContentFlag(tx, release.app_id, release.id, flag);
       return true;
     });
@@ -487,7 +503,11 @@ export class Releases {
     await q.run("UPDATE apps SET release_seq = release_seq WHERE id = ?", release.app_id);
   }
 
-  private async lockFenceHead(q: DbQueries, release: ReleaseRecord): Promise<void> {
+  /**
+   * Takes the first lock of `release`'s deploy fence (a preview's PR row; nothing for another fence or on SQLite): a
+   * transaction that reads the fence takes it before the owner's and the app's rows (store/deploy-fence.ts).
+   */
+  async lockFenceHead(q: DbQueries, release: ReleaseRecord): Promise<void> {
     if (this.db.kind !== "postgres") return;
     await lockFenceHead(q, await this.storedFence(q, release), this.db.kind);
   }
