@@ -43,10 +43,19 @@ export function FirstRunChecklist() {
   const [info, { refetch }] = createResource(() =>
     apiRequest<FirstRunInfo>("/v1/me/first-run").catch((): FirstRunInfo | null => null),
   );
-  const state = createMemo(() => firstRunState(store.myApps(), info() ?? null));
+  /**
+   * What the last check said, read without suspending: calling `info()` while it loads (first, then on every poll)
+   * suspends the dashboard's Suspense, which swaps the whole dashboard out for its loading screen and back, behind an
+   * open dialog too (one that then never un-hides it, #45).
+   */
+  const known = (): FirstRunInfo | null => (info.state === "ready" || info.state === "refreshing" ? (info.latest ?? null) : null);
+  /** The first check has finished (it always does: a failed request resolves to null), so no half-known progress shows. */
+  const settled = () => info.state === "ready" || info.state === "refreshing";
+  const state = createMemo(() => firstRunState(store.myApps(), known()));
   const visible = () =>
     store.loaded() &&
-    showFirstRun({ state: state(), myAppCount: store.myApps().length, info: info() ?? null, dismissed: dismissed(), now: Date.now() });
+    settled() &&
+    showFirstRun({ state: state(), myAppCount: store.myApps().length, info: known(), dismissed: dismissed(), now: Date.now() });
 
   const timer = setInterval(() => {
     if (visible() && state().current === "view" && document.visibilityState === "visible") void refetch();

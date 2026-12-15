@@ -130,6 +130,11 @@ export class Releases {
        * kept on the release, whose activation checks it again (`fenceHolds`).
        */
       readonly fence?: DeployFence;
+      /**
+       * While crons are scheduled: the release's crons (how many, the shortest interval), checked against the owner's
+       * plan with the other quotas (`scheduled_crons`, `cron_min_interval_minutes`).
+       */
+      readonly crons?: { readonly count: number; readonly shortestMinutes: number | null };
     },
   ): Promise<ReleaseRecord> {
     const runtimeTier: AppRecord["runtime_tier"] = isDynamicRelease(files)
@@ -169,14 +174,19 @@ export class Releases {
       await this.db.transaction(async (tx) => {
         // A preview's PR row first, like a PR event (store/deploy-fence.ts has the lock order).
         if (options.fence) await lockFenceHead(tx, serializeFence(options.fence), this.db.kind);
-        // The owner's quotas (deploys per day, storage, build minutes) are checked under their account's lock and commit
-        // with the release, so concurrent deploys can't both pass the limit.
+        // The owner's quotas (deploys per day, storage, build minutes; the app within the plan's apps after a downgrade)
+        // are checked under their account's lock and commit with the release, so concurrent deploys can't both pass.
         await this.quotas?.lock(tx, app.owner_user_id);
         await this.quotas?.assertCanDeploy(
           tx,
           app.owner_user_id,
-          { bytes, needsBuild: runtimeTier !== "static" },
+          {
+            bytes,
+            needsBuild: runtimeTier !== "static",
+            ...(options.crons ? { crons: { appId: app.id, ...options.crons } } : {}),
+          },
           { self: actor.id === app.owner_user_id },
+          app,
         );
         // Atomic per-app counter: the row update serializes concurrent deploys on both SQLite and Postgres.
         const seq = await tx.get<{ release_seq: number | string }>(

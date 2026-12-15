@@ -439,7 +439,7 @@ export function ShareDialog(props: {
                   {access() === "org"
                     ? `Sharing with everyone at ${props.app.org_domain} opens the app to anyone with a ${props.app.org_domain} address. `
                     : ""}
-                  New accounts on the Free plan need a quick operator review before sharing this widely. Share with
+                  New accounts need a quick operator review before sharing this widely. Share with
                   specific people by email in the meantime, or request a review below.
                 </p>
                 <div class="ui-row ui-row-bottom" style={{ "margin-top": "0.5rem" }}>

@@ -61,7 +61,10 @@ code {
 
 /* ───────────────────────── Landing page ───────────────────────── */
 
-.lp {
+/* The landing page's tokens and type. Also on the design-partner dialog's positioner: Kobalte portals the dialog to
+   the end of <body>, outside .lp, and it needs them too (but not the page's background or height). */
+.lp,
+.lp-dialog-positioner {
   --lp-bg: #050505;
   --lp-surface: #0b0b0d;
   --lp-surface-2: #111114;
@@ -80,24 +83,31 @@ code {
   --lp-pink-line: rgba(255, 79, 155, 0.38);
   --lp-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 
-  min-height: 100vh;
-  background: var(--lp-bg);
   color: var(--lp-text);
   font-family: "Inter", -apple-system, BlinkMacSystemFont, sans-serif;
+}
+
+.lp {
+  min-height: 100vh;
+  background: var(--lp-bg);
   overflow-x: clip;
 }
 
-.lp ::selection {
+.lp ::selection,
+.lp-dialog-positioner ::selection {
   background: rgba(255, 79, 155, 0.35);
   color: #fff;
 }
 
 .lp a,
-.lp button {
+.lp button,
+.lp-dialog-positioner a,
+.lp-dialog-positioner button {
   -webkit-tap-highlight-color: transparent;
 }
 
-.lp :focus-visible {
+.lp :focus-visible,
+.lp-dialog-positioner :focus-visible {
   outline: 2px solid var(--lp-pink);
   outline-offset: 2px;
 }
@@ -1082,6 +1092,56 @@ code {
   color: var(--lp-dim);
 }
 
+.lp-tier-note {
+  margin: 0.9rem 0 0;
+  font-size: 0.78rem;
+  line-height: 1.45;
+  color: var(--lp-dim);
+}
+
+.lp-tiers-note {
+  margin: 1.25rem 0 0;
+  text-align: center;
+  font-size: 0.85rem;
+  line-height: 1.45;
+  color: var(--lp-dim);
+}
+
+.lp-tier-alt {
+  margin: -0.2rem 0 0.6rem;
+  font-size: 0.8rem;
+  color: var(--lp-dim);
+}
+
+.lp-tier-actions {
+  display: grid;
+  gap: 0.6rem;
+  justify-items: center;
+}
+
+.lp-tier-link {
+  font-size: 0.82rem;
+  color: var(--lp-muted);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.lp-tier-link:hover {
+  color: #fff;
+}
+
+/* An outline button in the brand color: the Company card's call to action. */
+.lp-btn-outline.lp-btn-outline-pink {
+  border-color: var(--lp-pink-line);
+  color: var(--lp-pink-soft);
+}
+
+.lp-btn-outline.lp-btn-outline-pink:hover {
+  border-color: var(--lp-pink);
+  background: var(--lp-pink-tint);
+  color: #fff;
+}
+
 .lp-ul {
   list-style: none;
   padding: 0;
@@ -1251,6 +1311,109 @@ code {
 .lp-input:focus {
   border-color: var(--lp-pink);
   box-shadow: 0 0 0 3px rgba(255, 79, 155, 0.2);
+}
+
+.lp-input[aria-invalid="true"] {
+  border-color: #f87171;
+}
+
+/* The design-partner dialog (Kobalte): overlay and positioner like the dashboard's, the box like the sign-in one. */
+
+.lp-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  background: rgba(0, 0, 0, 0.72);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+}
+
+.lp-dialog-positioner {
+  position: fixed;
+  inset: 0;
+  z-index: 51;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  place-items: center;
+  padding: 1rem;
+  pointer-events: none;
+}
+
+.lp-modal-scroll {
+  pointer-events: auto;
+  max-width: 100%;
+  max-height: calc(100vh - 2rem);
+  max-height: calc(100dvh - 2rem);
+  overflow-y: auto;
+}
+
+.lp-modal-scroll:focus {
+  outline: none;
+}
+
+.lp-dp-form {
+  display: flex;
+  flex-direction: column;
+}
+
+.lp-label {
+  margin: 0 0 0.35rem;
+  font-size: 0.82rem;
+  font-weight: 500;
+  color: #d4d4d8;
+}
+
+.lp-dp-form .lp-input {
+  flex: none;
+  width: 100%;
+  margin-bottom: 0.9rem;
+  font-family: inherit;
+  /* 16px or more, or iOS Safari zooms the page in when a field gets focus. */
+  font-size: 1rem;
+}
+
+.lp-req {
+  color: var(--lp-pink-soft);
+  font-weight: 600;
+}
+
+.lp-dp-required-note {
+  margin: -0.5rem 0 1rem;
+  color: var(--lp-muted);
+  font-size: 0.8rem;
+}
+
+.lp-select {
+  appearance: auto;
+  color-scheme: dark;
+}
+
+.lp-textarea {
+  resize: vertical;
+  min-height: 5.5rem;
+  line-height: 1.45;
+}
+
+.lp-dp-submit {
+  margin-top: 0.25rem;
+}
+
+.lp-dp-submit:disabled {
+  opacity: 0.6;
+  cursor: progress;
+}
+
+.lp-dp-outcome:focus {
+  outline: none;
+}
+
+/* The honeypot field: off-screen, never shown. */
+.lp-hp {
+  position: absolute;
+  left: -10000px;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
 }
 
 .lp-tier-name {

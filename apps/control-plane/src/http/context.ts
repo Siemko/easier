@@ -1,6 +1,10 @@
 import type { AclGrant } from "@easier/schema";
 import { notifyOperatorsOfAbuseReport, type EmailSender } from "../abuse-email.ts";
+import type { Billing } from "../billing.ts";
+import type { RateLimits } from "../contact.ts";
 import type { ContainerRuntime } from "../container-runtime.ts";
+import { cronSecretFromEnv, type CronRunnerDeps } from "../cron-runner.ts";
+import type { CronScheduler } from "../cron-scheduler.ts";
 import { createDeployPipeline, type DeployPipeline } from "../deploy.ts";
 import type { LambdaRuntime } from "../lambda-runtime.ts";
 import type { IapSseHub } from "../sse.ts";
@@ -75,6 +79,15 @@ export interface ControlPlaneConfig {
   readonly google?: GoogleSignInConfig;
   /** The GitHub App deploys and PR previews come from (`EASIER_GITHUB_APP`); absent: they are off. */
   readonly githubApp?: GithubAppConfig;
+  /** Overrides the design-partner form's rate limits (tests; default `DESIGN_PARTNER_RATE_LIMITS`). */
+  readonly designPartnerRateLimits?: RateLimits;
+  /** Billing with Polar (`EASIER_POLAR`; billing.ts); absent: billing is off. */
+  readonly billing?: Billing;
+  /**
+   * Scheduled crons (`EASIER_CRON_SCHEDULER=enabled`, cron-scheduler.ts): asked to catch up after changes to apps'
+   * crons, and deploys check crons against the plan. Absent: crons only run with "Run now".
+   */
+  readonly cronScheduler?: CronScheduler;
   /** The "Shared with Easier" line on the pages shared-app visitors see (`EASIER_SHARE_PROMO`; default on). */
   readonly sharePromo?: boolean;
 }
@@ -128,6 +141,8 @@ export interface AppContext {
   readonly lambdaRuntime?: LambdaRuntime;
   /** Present when SQLite apps run on ECS Fargate + EFS (`EASIER_CONTAINER_RUNTIME=ecs`). */
   readonly containerRuntime?: ContainerRuntime;
+  /** What a cron run needs ("Run now"; the scheduler gets the same, see index.ts). */
+  readonly cronRunner: CronRunnerDeps;
   readonly config: ControlPlaneConfig;
   readonly isProduction: boolean;
   /** Browser origins allowed to make credentialed CORS requests and cookie-authenticated mutations. */
@@ -199,6 +214,29 @@ export interface AppContext {
   reportContentFlag(app: AppRecord, summary: string): Promise<string>;
 }
 
+/** An app's origin: `https://<hostname>`, or the local IAP's port for `*.localhost` (development). */
+export function appOrigin(hostname: string, iapPort: number): string {
+  return hostname.endsWith(".localhost") ? `http://${hostname}:${iapPort}` : `https://${hostname}`;
+}
+
+/** A cron run's dependencies; the cron secret is read at each run (`EASIER_CRON_SECRET`). */
+export function cronRunnerDeps(
+  store: ControlPlaneStore,
+  containerRuntime: ContainerRuntime | undefined,
+  appUrl: (hostname: string) => string,
+  timeoutMs?: number,
+): CronRunnerDeps {
+  return {
+    store,
+    ...(containerRuntime ? { containerRuntime } : {}),
+    appUrl,
+    get cronSecret() {
+      return cronSecretFromEnv();
+    },
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+  };
+}
+
 export function createAppContext(
   store: ControlPlaneStore,
   sse: IapSseHub,
@@ -207,8 +245,7 @@ export function createAppContext(
   containerRuntime?: ContainerRuntime,
 ): AppContext {
   const isProduction = process.env["NODE_ENV"] === "production";
-  const appUrl = (hostname: string) =>
-    hostname.endsWith(".localhost") ? `http://${hostname}:${config.iapPort}` : `https://${hostname}`;
+  const appUrl = (hostname: string) => appOrigin(hostname, config.iapPort);
 
   const publicCpOrigin = () =>
     (
@@ -275,7 +312,9 @@ export function createAppContext(
     sse,
     deploys: createDeployPipeline(store, sse, lambdaRuntime, containerRuntime, undefined, {
       onContentFlagged: reportContentFlag,
+      cronsScheduled: Boolean(config.cronScheduler),
     }),
+    cronRunner: cronRunnerDeps(store, containerRuntime, appUrl, config.runNowTimeoutMs),
     lambdaRuntime,
     containerRuntime,
     config,

@@ -45,9 +45,31 @@
         "sameAs": ["https://github.com/Siemko/easier"],
         "description": "Deploy internal tools built by you or your AI agent to AWS in one command, with sign-in built in, and share them like a Google Doc.",
         "offers": [
-          { "@type": "Offer", "name": "Hobby", "price": "0", "priceCurrency": "USD" },
-          { "@type": "Offer", "name": "Pro", "price": "15", "priceCurrency": "USD" },
-          { "@type": "Offer", "name": "Team BYOC", "price": "25", "priceCurrency": "USD" }
+          { "@type": "Offer", "name": "Free", "price": "0", "priceCurrency": "USD" },
+          {
+            "@type": "Offer",
+            "name": "Pro (monthly)",
+            "price": "12",
+            "priceCurrency": "USD",
+            "priceSpecification": {
+              "@type": "UnitPriceSpecification",
+              "price": "12",
+              "priceCurrency": "USD",
+              "referenceQuantity": { "@type": "QuantitativeValue", "value": 1, "unitCode": "MON" }
+            }
+          },
+          {
+            "@type": "Offer",
+            "name": "Pro (yearly)",
+            "price": "120",
+            "priceCurrency": "USD",
+            "priceSpecification": {
+              "@type": "UnitPriceSpecification",
+              "price": "120",
+              "priceCurrency": "USD",
+              "referenceQuantity": { "@type": "QuantitativeValue", "value": 1, "unitCode": "ANN" }
+            }
+          }
         ]
       }
     </script>

@@ -160,7 +160,7 @@ function capacityRefusal(
   capacity: CapacityLimits,
   who: { readonly self: boolean } = { self: true },
 ): DomainError {
-  if (res.reason === "owner") return awakeContainersExceeded(res.used, res.max, res.plan, who);
+  if (res.reason === "owner") return awakeContainersExceeded(res.used, res.max, res.plan, who, res.billingStatus);
   return new DomainError(
     "container_capacity_reached",
     409,
@@ -720,7 +720,8 @@ export class ContainerRuntime {
    * like the sleep transaction and report ingestion, then the capacity lock), so a sleep can't commit around it: the
    * app must be active and not held, its capacity slot is reserved (409 when the caps are full), the flag set, and, if
    * it sleeps (read under the lock), a wake queued (the owner's explicit action ends a failed-wake cooldown, as a
-   * deploy does). Any refusal leaves it off. Off restores the normal sleep rule.
+   * deploy does); the plan's `always_on_apps` is checked under the owner's lock (402 `quota_exceeded`). Any refusal
+   * leaves it off. Off restores the normal sleep rule.
    */
   async setAlwaysOn(app: AppRecord, on: boolean, actor: UserRecord): Promise<AppRecord> {
     const audit = (tx: DbQueries) =>
@@ -737,7 +738,8 @@ export class ContainerRuntime {
       );
     if (!on) {
       await this.store.db.transaction(async (tx) => {
-        await tx.run("UPDATE apps SET always_on = 0 WHERE id = ?", app.id);
+        // Turning it off ends a grandfathered always on (from before the `always_on_apps` limit) too.
+        await tx.run("UPDATE apps SET always_on = 0, always_on_grandfathered = 0 WHERE id = ?", app.id);
         await audit(tx);
       });
       return (await this.store.apps.getById(app.id))!;
@@ -766,8 +768,19 @@ export class ContainerRuntime {
         capacity,
         this.now(),
       );
-      if (!res.reserved) return capacityRefusal(res, capacity);
-      await tx.run("UPDATE apps SET always_on = 1 WHERE id = ?", app.id);
+      const who = { self: actor.id === app.owner_user_id };
+      if (!res.reserved) return capacityRefusal(res, capacity, who);
+      // The plan's `always_on_apps`, under the owner's lock (taken after the capacity lock, as reserving does). A
+      // refusal throws: the slot reserved just above rolls back with it. Whether the app is already always on is read
+      // again under that lock: a downgrade (billing) turns it off holding only the owner's lock, so `cur` may be stale.
+      await this.store.quotas.lock(tx, app.owner_user_id);
+      const flag = await tx.get<{ always_on: number | string }>("SELECT always_on FROM apps WHERE id = ?", app.id);
+      if (Number(flag?.always_on ?? 0) !== 1) await this.store.quotas.assertCanKeepAlwaysOn(tx, cur, who);
+      await tx.run(
+        "UPDATE apps SET always_on = 1, always_on_at = CASE WHEN always_on = 1 THEN always_on_at ELSE ? END WHERE id = ?",
+        this.now(),
+        app.id,
+      );
       if (row.state === "asleep") {
         await tx.run(
           "UPDATE container_services SET wake_failures = 0, wake_failed_until = 0, wake_class = '' WHERE app_id = ?",

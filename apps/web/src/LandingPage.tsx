@@ -1,5 +1,7 @@
 import { createMemo, createSignal, For, Show } from "solid-js";
 import { writeClipboard } from "./clipboard.ts";
+import { SETUP_GUIDE_URL } from "./design-partner.ts";
+import { DesignPartnerDialog } from "./DesignPartnerDialog.tsx";
 import { FAQ } from "./faq.ts";
 import { buildHarnesses, isHarnessId, type HarnessId } from "./mcp-install.ts";
 import { closeOnEscape } from "./modal.ts";
@@ -366,24 +368,27 @@ export function LandingPage(props: {
             <div class="lp-num">PRICING</div>
             <h2 class="lp-h2">Viewers are always free.</h2>
             <p class="lp-p lp-section-lead">
-              The data plane and CLI are open source. You pay per builder, so sharing a link with teammates never costs
-              extra.
+              Share with as many people as you like on every plan. You pay only when the tools you share start to
+              matter. The data plane and CLI are open source.
             </p>
           </div>
 
+          {/* Limits match apps/control-plane/src/plans.ts. List only what ships today; upcoming features go in a
+              note (the Company tier's, or the plan-neutral one below the tiers) until they're live. */}
           <div class="lp-tiers">
             <div class="lp-tier">
               <div>
-                <h3 class="lp-num lp-tier-name">Hobby</h3>
+                <h3 class="lp-num lp-tier-name">Free</h3>
                 <div class="lp-tier-price">
                   $0 <span>/ month</span>
                 </div>
-                <p class="lp-p">Personal tools and weekend builds.</p>
+                <p class="lp-p">Make tools and share them with your team.</p>
                 <ul class="lp-ul">
-                  <li>Up to 5 hosted apps</li>
-                  <li>Magic-link sign-in &amp; identity-aware proxy</li>
-                  <li>MCP server &amp; CLI</li>
-                  <li>Secret scanning on every deploy</li>
+                  <li>10 apps, shared with unlimited people</li>
+                  <li>Share by email or company domain; public links after a quick review (3 public apps)</li>
+                  <li>SQLite apps that sleep when idle, backed up daily</li>
+                  <li>Deploy from any agent (MCP), the CLI or the browser</li>
+                  <li>Google and magic-link sign-in, secret and phishing scan on every deploy</li>
                 </ul>
               </div>
               <button class="lp-btn-outline lp-btn-block" onClick={openAuth}>
@@ -395,43 +400,50 @@ export function LandingPage(props: {
               <div>
                 <div class="lp-tier-top">
                   <h3 class="lp-num lp-tier-name">Pro</h3>
-                  <span class="lp-pill">Best for teams</span>
+                  <span class="lp-pill">For tools people rely on</span>
                 </div>
                 <div class="lp-tier-price">
-                  $15 <span>/ builder / mo</span>
+                  $12 <span>/ month</span>
                 </div>
-                <p class="lp-p">For builders sharing tools across a team.</p>
+                <p class="lp-tier-alt">or $120 / year</p>
+                <p class="lp-p">Everything in Free, with room for tools your team uses every day.</p>
                 <ul class="lp-ul">
-                  <li>Unlimited hosted apps</li>
-                  <li>Unlimited free viewers</li>
-                  <li>Full-stack SQLite + backups</li>
-                  <li>Webhooks, cron jobs &amp; custom domains</li>
+                  <li>100 apps, every one can be public</li>
+                  <li>10 database apps awake at once, 1 always on</li>
+                  <li>3,000 build minutes a month and 20 GB of storage</li>
+                  <li>Viewers still free, however many</li>
                 </ul>
               </div>
               <button class="lp-btn-primary lp-btn-block" onClick={openAuth}>
-                Start Pro
+                Start with Free, upgrade anytime
               </button>
             </div>
 
             <div class="lp-tier">
               <div>
-                <h3 class="lp-num lp-tier-name">Team BYOC</h3>
+                <h3 class="lp-num lp-tier-name">Company</h3>
                 <div class="lp-tier-price">
-                  $25 <span>/ builder / mo</span>
+                  Your AWS <span>/ design partners</span>
                 </div>
-                <p class="lp-p">Runs inside your company's AWS account.</p>
+                <p class="lp-p">Easier inside your company's own AWS account.</p>
                 <ul class="lp-ul">
-                  <li>CloudFormation setup, no NAT gateway</li>
-                  <li>Managed HTTP &amp; database connectors</li>
-                  <li>Okta / Google / Entra SAML + SCIM</li>
-                  <li>Admin kill switch &amp; audit logs</li>
+                  <li>One CloudFormation stack, no NAT gateway</li>
+                  <li>Apps and their data stay in your AWS account; our hosted control plane runs deploys and sign-in</li>
+                  <li>Any agent your teams already use</li>
+                  <li>Open source, no lock-in</li>
                 </ul>
+                <p class="lp-tier-note">On the roadmap with design partners: SSO + SCIM, custom domains, managed connectors.</p>
               </div>
-              <button class="lp-btn-outline lp-btn-block" onClick={openAuth}>
-                Connect AWS
-              </button>
+              <div class="lp-tier-actions">
+                <DesignPartnerDialog />
+                <a class="lp-tier-link" href={SETUP_GUIDE_URL} target="_blank" rel="noreferrer">
+                  Read the setup guide
+                </a>
+              </div>
             </div>
           </div>
+          {/* Built but off in production, and not decided per plan: so under no plan. */}
+          <p class="lp-tiers-note">Coming soon: scheduled cron jobs, deploys from GitHub with PR previews.</p>
         </section>
 
         <section id="faq" class="lp-container lp-block" aria-labelledby="lp-faq-title">

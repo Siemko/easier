@@ -230,7 +230,7 @@ export interface CapacityLimits {
 export type CapacityReservation =
   | { readonly reserved: true }
   | { readonly reserved: false; readonly reason: "environment" }
-  | { readonly reserved: false; readonly reason: "owner"; readonly used: number; readonly max: number; readonly plan: PlanId };
+  | { readonly reserved: false; readonly reason: "owner"; readonly used: number; readonly max: number; readonly plan: PlanId; readonly billingStatus?: string };
 
 export class ContainerServices {
   constructor(
@@ -502,11 +502,18 @@ export class ContainerServices {
       );
       const plan = this.quotas
         ? await this.quotas.awakeContainerLimit(tx, ownerEmail)
-        : { plan: DEFAULT_PLAN, max: PLANS[DEFAULT_PLAN].limits.awake_containers };
+        : { plan: DEFAULT_PLAN, max: PLANS[DEFAULT_PLAN].limits.awake_containers, billingStatus: "" };
       const ownerMax = Math.min(plan.max, limits.perOwner ?? Number.POSITIVE_INFINITY);
       const ownerCount = Number(owner?.owner_count ?? 0);
       if (ownerCount >= ownerMax) {
-        return { reserved: false, reason: "owner", used: ownerCount, max: ownerMax, plan: plan.plan };
+        return {
+          reserved: false,
+          reason: "owner",
+          used: ownerCount,
+          max: ownerMax,
+          plan: plan.plan,
+          ...(plan.billingStatus ? { billingStatus: plan.billingStatus } : {}),
+        };
       }
       await tx.run(
         "UPDATE container_services SET capacity_reserved = 1, capacity_reserved_at = ?, updated_at = ? WHERE app_id = ?",

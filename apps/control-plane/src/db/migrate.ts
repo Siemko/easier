@@ -838,6 +838,109 @@ async function migrateSchema(db: DbAdapter, options: { readonly defaultEnvId: st
   // The fence a deploy from GitHub claimed (store/deploy-fence.ts), checked again when its release is created and when it
   // goes live: '' for every other release.
   await ensureColumn(db, "releases", "deploy_fence", "TEXT NOT NULL DEFAULT ''");
+  // Billing with Polar (issue #7; billing.ts, store/billing.ts, docs/operations/billing.md). On the user row, what the
+  // account's subscriptions add up to (derived; `users.plan` holds the plan it gives): `billing_status` '' (never
+  // subscribed), 'active', 'past_due' or 'ended'; when the paid period ends; until when Pro limits stay after a failed
+  // payment or the end of the subscription (the grace period; 0: none); whether it cancels at the period's end; the
+  // interval ('month' | 'year'); Polar's customer id. `billing_subscriptions`: the latest state of each Polar
+  // subscription as received (webhooks and the reconcile), `modified_us` (Polar's `modified_at` in microseconds, its
+  // full precision) ordering out-of-order deliveries; `polar_gone_at`: when Polar answered 404 for it (the reconcile
+  // stops asking). `billing_events`: the webhook deliveries processed (Polar's `webhook-id`), so a replay changes
+  // nothing. The customer id is indexed: a customer without our external id is found by it.
+  await ensureColumn(db, "users", "billing_status", "TEXT NOT NULL DEFAULT ''");
+  await ensureColumn(db, "users", "billing_period_end", "BIGINT NOT NULL DEFAULT 0");
+  await ensureColumn(db, "users", "billing_grace_until", "BIGINT NOT NULL DEFAULT 0");
+  await ensureColumn(db, "users", "billing_cancel_at_period_end", "INTEGER NOT NULL DEFAULT 0");
+  await ensureColumn(db, "users", "billing_interval", "TEXT NOT NULL DEFAULT ''");
+  await ensureColumn(db, "users", "billing_customer_id", "TEXT NOT NULL DEFAULT ''");
+  await ensureColumn(db, "users", "billing_updated_at", "BIGINT NOT NULL DEFAULT 0");
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS billing_subscriptions (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      customer_id TEXT NOT NULL DEFAULT '',
+      product_id TEXT NOT NULL,
+      status TEXT NOT NULL,
+      cancel_at_period_end INTEGER NOT NULL DEFAULT 0,
+      current_period_end BIGINT NOT NULL DEFAULT 0,
+      past_due_at BIGINT NOT NULL DEFAULT 0,
+      ended_at BIGINT NOT NULL DEFAULT 0,
+      modified_us BIGINT NOT NULL,
+      received_at BIGINT NOT NULL,
+      polar_gone_at BIGINT NOT NULL DEFAULT 0,
+      recovered_at BIGINT NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS billing_subscriptions_user_idx ON billing_subscriptions (user_id);
+    CREATE INDEX IF NOT EXISTS users_billing_customer_idx ON users (billing_customer_id);
+
+    CREATE TABLE IF NOT EXISTS billing_events (
+      id TEXT PRIMARY KEY,
+      type TEXT NOT NULL,
+      outcome TEXT NOT NULL DEFAULT '',
+      received_at BIGINT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS billing_events_received_idx ON billing_events (received_at);
+  `);
+  // The `always_on_apps` limit (Free 0, Pro 1): apps kept always on before it existed keep it (grandfathered: they
+  // count, but a downgrade never turns them off; turning one off ends it). `always_on_at`: when it was turned on (ms),
+  // so a downgrade turns the most recent ones off first. The marker makes the grandfathering run once, only on the
+  // database that predates the column (a run stopping in between retries it).
+  const grandfatherPending = "always_on_grandfather_pending";
+  if (!(await columnExists(db, "apps", "always_on_grandfathered"))) {
+    await db.run(
+      "INSERT INTO migration_markers (name, done_at) VALUES (?, 0) ON CONFLICT (name) DO NOTHING",
+      grandfatherPending,
+    );
+  }
+  await ensureColumn(db, "apps", "always_on_grandfathered", "INTEGER NOT NULL DEFAULT 0");
+  await ensureColumn(db, "apps", "always_on_at", "BIGINT NOT NULL DEFAULT 0");
+  await db.transaction(async (tx) => {
+    if (!(await tx.get("SELECT 1 AS x FROM migration_markers WHERE name = ?", grandfatherPending))) return;
+    await tx.run("UPDATE apps SET always_on_grandfathered = 1 WHERE always_on = 1");
+    await tx.run("DELETE FROM migration_markers WHERE name = ?", grandfatherPending);
+  });
+  // Scheduled crons (issue #12; cron-scheduler.ts, docs/operations/crons.md). `cron_schedules`: the EventBridge
+  // schedules this control plane manages, one per (app, cron), recorded before each is created so none is ever
+  // unknown to it; `applied` is the signature of what EventBridge has ('' unknown: written again), `state` 'pending',
+  // 'active' or 'error' (`last_error`, retried after `retry_at`). No foreign key: a row outlives its app until its
+  // schedule is deleted. `cron_runs`: each run, scheduled or "Run now", with its outcome ('running', 'succeeded',
+  // 'failed' or 'missed': nothing ran); `run_key` makes a scheduled time run once however often it is delivered.
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS cron_schedules (
+      schedule_name TEXT PRIMARY KEY,
+      app_id TEXT NOT NULL,
+      cron_name TEXT NOT NULL,
+      expression TEXT NOT NULL DEFAULT '',
+      timezone TEXT NOT NULL DEFAULT 'UTC',
+      applied TEXT NOT NULL DEFAULT '',
+      state TEXT NOT NULL DEFAULT 'pending',
+      last_error TEXT NOT NULL DEFAULT '',
+      attempts INTEGER NOT NULL DEFAULT 0,
+      retry_at BIGINT NOT NULL DEFAULT 0,
+      claimed_until BIGINT NOT NULL DEFAULT 0,
+      applied_at BIGINT NOT NULL DEFAULT 0,
+      created_at BIGINT NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS cron_schedules_app_idx ON cron_schedules (app_id, cron_name);
+
+    CREATE TABLE IF NOT EXISTS cron_runs (
+      id TEXT PRIMARY KEY,
+      app_id TEXT NOT NULL,
+      cron_name TEXT NOT NULL,
+      run_trigger TEXT NOT NULL,
+      run_key TEXT NOT NULL UNIQUE,
+      scheduled_at BIGINT NOT NULL DEFAULT 0,
+      started_at BIGINT NOT NULL,
+      finished_at BIGINT NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'running',
+      http_status INTEGER NOT NULL DEFAULT 0,
+      duration_ms INTEGER NOT NULL DEFAULT 0,
+      detail TEXT NOT NULL DEFAULT '',
+      actor_email TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX IF NOT EXISTS cron_runs_app_idx ON cron_runs (app_id, cron_name, started_at);
+    CREATE INDEX IF NOT EXISTS cron_runs_status_idx ON cron_runs (status, started_at);
+  `);
 
   // Rows created before env scoping defaulted to 'local'; adopt them into this deployment's environment.
   if (options.defaultEnvId !== "local") {

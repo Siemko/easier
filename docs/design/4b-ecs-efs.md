@@ -598,8 +598,9 @@ wake:
 
   The whole call is bounded at 120 s (CP ALB idle timeout 130 s). If the app isn't running by then, the answer is 504
   `app_starting`: "The app didn't start in time; nothing ran. Try again." The IAP ALB idle timeout stays at 60 s.
-- **Signed crons from a future scheduler** must use the same wake → wait → POST sequence. Today only "Run Now" signs
-  cron requests.
+- **Scheduled crons** (EventBridge Scheduler, issue #12, `docs/operations/crons.md`) use the same wake → wait → POST
+  sequence (`cron-runner.ts`, shared with "Run Now"), with wake trigger `cron`; a run whose app doesn't start in time
+  is recorded as missed.
 
 **Holds, a later option** (not in 4b.2). Only GET, HEAD and OPTIONS would be held, with these constraints:
 - the handler re-runs on release, so authentication, quarantine, ACL and identity headers are evaluated fresh;

@@ -41,14 +41,14 @@ built in the cloud; `deploy` waits for the build and prints its log tail if it f
 | `easier init [template] [dir] [--name <slug>] [--deploy]` | Write a starter template (prototype page, CSV dashboard, form → SQLite, webhook logger) into a folder; `--deploy` deploys it too. No template: list them |
 | `easier deploy [dir\|file] [--name <slug>] [--yes]` | Secret scan and deploy (static or server app), private by default. The app's name: `--name`, else `name` in `easier.toml`, else the folder's name. It says which app before deploying; a name only `easier.toml` gives deploys over an app that already exists only if this folder deployed it before (remembered in the CLI's config dir, by the folder's real path and the API), with `--name <that app>` or with `--yes` |
 | `easier apps` | Your apps and the apps shared with you |
-| `easier whoami` / `easier usage` | Who you're signed in as; your plan's limits and how much of each you use |
+| `easier whoami` / `easier usage` | Who you're signed in as; your plan (and subscription: renews, canceled, payment failed), its limits and how much of each you use |
 | `easier share <app> <email> [--role user\|editor]` | Share with a colleague |
 | `easier share <app> --org\|--public\|--private` | Change general access |
 | `easier unshare <app> <email>` | Revoke a colleague's access |
 | `easier logs <app>` | Redacted runtime and audit logs |
 | `easier env set <app> KEY=VAL` | Store a secret for the app |
 | `easier rollback <app> [release_id]` | Roll back to the previous (or a given) release |
-| `easier always-on <app> [on\|off]` | Keep an app with a database awake (it never sleeps, and counts toward your plan's database apps awake at once), or let it sleep when idle again; without `on`/`off`, show which. Owner only, not with an agent token |
+| `easier always-on <app> [on\|off]` | Keep an app with a database awake (it never sleeps; it counts toward your plan's always-on apps, none on Free and one on Pro, and its database apps awake at once), or let it sleep when idle again; without `on`/`off`, show which. Owner only, not with an agent token |
 | `easier quarantine <app>` / `easier resume <app>` | Kill switch: take an app offline and bring it back |
 | `easier version` | Print the CLI version |
 

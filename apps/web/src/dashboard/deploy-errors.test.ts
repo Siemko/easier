@@ -29,6 +29,9 @@ describe("deploy errors in plain words", () => {
     const message = "You have 10 of 10 active apps on the Free plan. Delete an app you no longer need first.";
     const p = explainDeployError(apiError(402, { error: "quota_exceeded", message, limit: "active_apps" }));
     expect(p).toEqual({ title: "You've reached a limit of your plan", fix: message });
+    // Billing on, on Free: the refusal offers the upgrade (the plan card in Settings).
+    const free = explainDeployError(apiError(402, { error: "quota_exceeded", message, upgrade_plan: "pro" }));
+    expect(free.upgrade).toEqual({ label: "Upgrade to Pro", href: "/settings#plan" });
   });
 
   test("upload problems say what to change", () => {

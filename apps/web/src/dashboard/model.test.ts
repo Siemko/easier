@@ -4,6 +4,11 @@ import { deployBodyBytes, planUpload, UPLOAD_LIMITS, uploadBudgetError } from ".
 import {
   accessLabel,
   appStatus,
+  type CronRun,
+  cronRunStatus,
+  cronRunSummary,
+  cronRunTime,
+  cronScheduleBadge,
   containerStateHint,
   filterApps,
   isDashboardPath,
@@ -13,6 +18,11 @@ import {
   signedOutReturnPath,
   slugFromRepoUrl,
   slugify,
+  billingStatusText,
+  canManageBilling,
+  canUpgrade,
+  proLimitsText,
+  type BillingSummary,
   type UsageLimit,
   usageAdvice,
   usageAmount,
@@ -329,5 +339,120 @@ describe("plan usage", () => {
     expect(usageAdvice(deploys, "en-GB")).toContain("You can deploy again at 11 Dec 2026");
     const minutes = limit({ name: "build_minutes_per_month", used: 120, max: 120, resets_at: "2027-01-01T00:00:00.000Z" });
     expect(usageAdvice(minutes, "en-GB")).toContain("static deploys still work");
+  });
+
+  test("a limit the plan doesn't include (always on, on Free) isn't shown as reached until something uses it", () => {
+    const alwaysOn = limit({ name: "always_on_apps", used: 0, max: 0 });
+    expect([usageTone(alwaysOn), usageAdvice(alwaysOn)]).toEqual(["ok", null]);
+    // A grandfathered always-on app on Free: reached.
+    const grandfathered = limit({ name: "always_on_apps", used: 1, max: 0 });
+    expect(usageTone(grandfathered)).toBe("err");
+    expect(usageAdvice(grandfathered)).toContain("Turn always on off");
+  });
+
+  test("the subscription in plain words", () => {
+    const billing = (over: Partial<BillingSummary>): BillingSummary => ({
+      enabled: true,
+      status: "active",
+      period_end: "2027-01-14T12:00:00.000Z",
+      cancel_at_period_end: false,
+      grace_until: null,
+      interval: "month",
+      intervals: ["month"],
+      ...over,
+    });
+    const pro = { id: "pro", name: "Pro" };
+    expect(billingStatusText({ plan: pro, billing: billing({}) }, "en-GB")).toBe("Billed monthly; renews on 14 January 2027.");
+    expect(billingStatusText({ plan: pro, billing: billing({ cancel_at_period_end: true }) }, "en-GB")).toBe(
+      "Canceled: Pro ends on 14 January 2027.",
+    );
+    expect(
+      billingStatusText({ plan: pro, billing: billing({ status: "past_due", grace_until: "2027-01-21T12:00:00.000Z" }) }, "en-GB"),
+    ).toBe("A payment failed. Pro limits stay until 21 January 2027; update your payment method to keep Pro.");
+    expect(
+      billingStatusText({ plan: pro, billing: billing({ status: "ended", grace_until: "2027-01-21T12:00:00.000Z" }) }, "en-GB"),
+    ).toBe("Your subscription ended. Pro limits stay until 21 January 2027.");
+    expect(billingStatusText({ plan: { id: "free", name: "Free" }, billing: billing({ status: "ended" }) })).toBe(
+      "Your Pro subscription ended.",
+    );
+    expect(billingStatusText({ plan: { id: "free", name: "Free" }, billing: billing({ status: "" }) })).toBeNull();
+    expect(billingStatusText({ plan: { id: "free", name: "Free" } })).toBeNull();
+  });
+
+  test("the upgrade is offered on Free and on Pro whose subscription ended; Pro's limits in a sentence", () => {
+    const billing = { enabled: true, status: "", period_end: null, cancel_at_period_end: false, grace_until: null, interval: "", intervals: ["month"] } as const;
+    const free = { id: "free", name: "Free" };
+    const pro = { id: "pro", name: "Pro" };
+    expect(canUpgrade({ plan: free, billing })).toBe(true);
+    expect(canUpgrade({ plan: free, billing: { ...billing, enabled: false } })).toBe(false);
+    expect(canUpgrade({ plan: free })).toBe(false);
+    expect(canUpgrade({ plan: pro, billing: { ...billing, status: "ended" } })).toBe(true);
+    expect(canUpgrade({ plan: pro, billing: { ...billing, status: "active" } })).toBe(false);
+    expect(canUpgrade({ plan: pro, billing: { ...billing, status: "past_due" } })).toBe(false);
+    expect(canUpgrade({ plan: { id: "internal", name: "Internal" }, billing: { ...billing, status: "ended" } })).toBe(false);
+    // The billing portal: for a Polar customer of ours in any state (an incomplete subscription's payment is fixed
+    // there), not while a payment failed (its own button), never with billing off.
+    expect(canManageBilling({ billing })).toBe(false);
+    expect(canManageBilling({ billing: { ...billing, customer: true } })).toBe(true);
+    expect(canManageBilling({ billing: { ...billing, status: "ended" } })).toBe(true);
+    expect(canManageBilling({ billing: { ...billing, customer: true, status: "past_due" } })).toBe(false);
+    expect(canManageBilling({ billing: { ...billing, customer: true, enabled: false } })).toBe(false);
+    expect(
+      proLimitsText({
+        active_apps: 100,
+        deploys_per_day: 200,
+        build_minutes_per_month: 3000,
+        storage_bytes: 20 * 1024 ** 3,
+        public_apps: 100,
+        awake_containers: 10,
+        previews: 20,
+        always_on_apps: 1,
+      }),
+    ).toBe("100 apps, 200 deploys a day, 3,000 build minutes, 20 GB, 100 public apps and one always-on app.");
+  });
+});
+
+describe("cron runs and schedules", () => {
+  const run = (over: Partial<CronRun>): CronRun => ({
+    trigger: "schedule",
+    status: "succeeded",
+    scheduled_at: "2026-12-15T09:00:00.000Z",
+    started_at: "2026-12-15T09:00:01.000Z",
+    finished_at: "2026-12-15T09:00:02.000Z",
+    http_status: 200,
+    duration_ms: 120,
+    detail: null,
+    actor_email: null,
+    ...over,
+  });
+
+  test("status words and tones; missed runs stand out from failures", () => {
+    expect(cronRunStatus(run({}))).toEqual({ tone: "ok", label: "Succeeded" });
+    expect(cronRunStatus(run({ status: "failed" }))).toEqual({ tone: "err", label: "Failed" });
+    expect(cronRunStatus(run({ status: "missed" }))).toEqual({ tone: "warn", label: "Missed" });
+  });
+
+  test("summaries say who ran it and how it answered", () => {
+    expect(cronRunSummary(run({}))).toBe("Scheduled · HTTP 200 · 120 ms");
+    expect(cronRunSummary(run({ trigger: "manual", actor_email: "a@b.co", http_status: 500, duration_ms: 2100 }))).toBe(
+      "Run now by a@b.co · HTTP 500 · 2.1 s",
+    );
+    expect(cronRunSummary(run({ status: "missed", http_status: null, duration_ms: 5 }))).toBe("Scheduled");
+  });
+
+  test("a run's time is its scheduled time, else when it started", () => {
+    expect(cronRunTime(run({}))).toBe("2026-12-15T09:00:00.000Z");
+    expect(cronRunTime(run({ scheduled_at: null }))).toBe("2026-12-15T09:00:01.000Z");
+  });
+
+  test("schedule badges explain why a cron doesn't run on its own", () => {
+    expect(cronScheduleBadge({ state: "active" }).label).toBe("Scheduled");
+    expect(cronScheduleBadge({ state: "error", error: "AccessDenied" })).toMatchObject({ tone: "err", detail: "Scheduling failed (retried): AccessDenied" });
+    expect(cronScheduleBadge({ state: "not_scheduled", reason: "The app is quarantined." }).detail).toBe("The app is quarantined.");
+    expect(cronScheduleBadge({ state: "not_scheduled", reason: "Over plan: it runs every 5 minutes.", over_plan: true })).toEqual({
+      tone: "warn",
+      label: "Not scheduled: over plan",
+      detail: "Over plan: it runs every 5 minutes.",
+    });
   });
 });

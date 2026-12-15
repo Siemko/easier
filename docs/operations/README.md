@@ -18,11 +18,14 @@ profiles are that deployment's; adapt them for your own.
 | [Agent evaluation](agent-eval.md) | The nightly first-try deploy evaluation through MCP (`scripts/eval`): prompts, success, results and weekly trend, cost bounds, the eval service account and its secrets. |
 | [Server apps on AWS Lambda](lambda.md) | `DynamicRuntime=lambda`: builds, ECR repositories, the runtime shim, build isolation, known gaps. |
 | [SQLite apps on ECS Fargate + EFS](containers.md) | `ContainerRuntime=ecs`: the reconciler, sleep and wake, kill switches, maintenance hold, restoring data, DNS check. |
+| [Scheduled crons](crons.md) | `CronScheduler=enabled`: EventBridge Scheduler → SQS → the control plane, how schedules follow releases, runs and missed runs, limits, enabling it with an admin change set, turning it off. |
 | [Wake alarms](wake-alarms.md) | The failed-wake and slow-wake alarms and first steps when they fire. |
 | [Activation funnel](funnel.md) | Sign-up → deploy → share → viewer → day 7, `GET /v1/ops/funnel`, `scripts/ops/funnel.ts`, the weekly email, operators, the "Shared with Easier" line's clicks (`/go/easier`). |
 | [Templates and the first-run checklist](templates.md) | Starter templates (`@easier/templates`, `/v1/templates`, `easier init`, MCP), who can deploy which, adding one, the checklist, reading the 60-second goal from the funnel. |
-| [Quotas and plans](quotas.md) | Per-account limits (apps, previews, deploys, build minutes, storage, public and awake apps), release pruning, the refusal, `scripts/ops/quota.ts` for exceptions and plans, `scripts/ops/releases.ts`. |
+| [Quotas and plans](quotas.md) | Per-account limits (apps, previews, deploys, build minutes, storage, public, awake and always-on apps), release pruning, the refusal, `scripts/ops/quota.ts` for exceptions and plans, `scripts/ops/releases.ts`. |
+| [Billing with Polar](billing.md) | Free and Pro, checkout and the customer portal, the webhook, grace periods and downgrades, the hourly reconcile, setup (sandbox first), release order, support (`scripts/ops/billing.ts`). |
 | [Abuse and public-sharing guardrails](abuse.md) | Public-sharing guardrails for new accounts, deploy-time phishing scan, abuse reporting (`/report`, `X-Easier-Report-Abuse`), `/ops/abuse` and `scripts/ops/abuse.ts`, quarantine and account suspension. |
+| [Design-partner form](contact-form.md) | The landing page's contact form: the `ContactEmail` parameter (`EASIER_CONTACT_EMAIL`, never committed), SES, the endpoint's checks and in-memory rate limits. |
 | [Costs](costs.md) | The baseline, the monthly budget, cost allocation tags per app and account, and `scripts/ops/usage-estimate.ts`. |
 | [One load balancer](load-balancer.md) | The API on the IAP's ALB (`SharedAlbListenerArn`, `DedicatedAlb`): design, the cutover with DNS, alarms, rollback. |
 | [Control-plane database](database.md) | Aurora Serverless v2 → RDS `db.t4g.micro` (`RdsDatabase`, `DatabaseEngine`, `AuroraDatabase`): the copy task, the maintenance window, rollback, removing Aurora. |

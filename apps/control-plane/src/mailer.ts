@@ -24,6 +24,8 @@ export class EmailRejectedError extends Error {
     readonly provider: "ses" | "resend" | "none",
     readonly status: number,
     message: string,
+    /** The provider's error name (SES's exception name, Resend's `name`), safe to log unlike the message. */
+    readonly code?: string,
   ) {
     super(message);
     this.name = "EmailRejectedError";
@@ -38,6 +40,8 @@ export interface Email {
   readonly subject: string;
   readonly html: string;
   readonly text: string;
+  /** Where replies go instead of the From address (e.g. a contact form's visitor). */
+  readonly replyTo?: readonly string[];
 }
 
 /**
@@ -64,6 +68,7 @@ export async function sendEmail(
     const command = new SendEmailCommand({
       FromEmailAddress: fromEmail,
       Destination: { ToAddresses: [...msg.to] },
+      ...(msg.replyTo?.length ? { ReplyToAddresses: [...msg.replyTo] } : {}),
       Content: {
         Simple: {
           Subject: { Data: msg.subject, Charset: "UTF-8" },
@@ -80,7 +85,8 @@ export async function sendEmail(
       // A 4xx answer is SES refusing the email; anything else (5xx, no answer) may or may not have sent it.
       const status = (err as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode ?? 0;
       if (status >= 400 && status < 500) {
-        throw new EmailRejectedError("ses", status, `${(err as Error).name}: ${(err as Error).message}`);
+        const name = (err as Error).name;
+        throw new EmailRejectedError("ses", status, `${name}: ${(err as Error).message}`, name);
       }
       throw err;
     }
@@ -94,11 +100,28 @@ export async function sendEmail(
         Authorization: `Bearer ${resendKey}`,
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({ from: fromEmail, to: msg.to, subject: msg.subject, html: msg.html, text: msg.text }),
+      body: JSON.stringify({
+        from: fromEmail,
+        to: msg.to,
+        subject: msg.subject,
+        html: msg.html,
+        text: msg.text,
+        ...(msg.replyTo?.length ? { reply_to: msg.replyTo } : {}),
+      }),
     });
     if (!res.ok) {
-      const message = `Resend API error (${res.status}): ${await res.text()}`;
-      if (res.status >= 400 && res.status < 500) throw new EmailRejectedError("resend", res.status, message);
+      const body = await res.text();
+      const message = `Resend API error (${res.status}): ${body}`;
+      if (res.status >= 400 && res.status < 500) {
+        let code: string | undefined;
+        try {
+          const name = (JSON.parse(body) as { name?: unknown } | null)?.name;
+          if (typeof name === "string") code = name;
+        } catch {
+          // Not JSON: no code.
+        }
+        throw new EmailRejectedError("resend", res.status, message, code);
+      }
       throw new Error(message);
     }
     return "resend";

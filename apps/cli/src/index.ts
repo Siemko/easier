@@ -504,10 +504,23 @@ export interface UsageLimit {
   readonly resets_at: string | null;
 }
 
+/** The account's subscription (billing on, or once it had one). */
+export interface BillingSummary {
+  readonly enabled: boolean;
+  readonly status: "" | "active" | "past_due" | "ended";
+  readonly period_end: string | null;
+  readonly cancel_at_period_end: boolean;
+  readonly grace_until: string | null;
+  readonly interval: "" | "month" | "year";
+}
+
 export interface UsageReport {
   readonly plan: { readonly id: string; readonly name: string };
   readonly limits: readonly UsageLimit[];
   readonly upgrade_url?: string;
+  /** "pro": `upgrade_url` is the dashboard's upgrade to Pro. */
+  readonly upgrade_plan?: "pro";
+  readonly billing?: BillingSummary;
 }
 
 function formatAmount(unit: UsageLimit["unit"], value: number): string {
@@ -528,10 +541,36 @@ export function humanizeIn(ms: number): string {
   return `in ${Math.round(hours / 24)} days`;
 }
 
+const day = (iso: string) => iso.slice(0, 10);
+
+/** The plan line's subscription status: renews, cancels, a failed payment's grace period, or an ended subscription. */
+export function billingStatus(usage: UsageReport): string {
+  const b = usage.billing;
+  if (!b || !b.status) return "";
+  const per = b.interval === "year" ? "yearly" : b.interval === "month" ? "monthly" : "";
+  switch (b.status) {
+    case "active":
+      if (!b.period_end) return per ? ` (${per})` : "";
+      return b.cancel_at_period_end
+        ? ` (${per ? `${per}, ` : ""}canceled: ends ${day(b.period_end)})`
+        : ` (${per ? `${per}, ` : ""}renews ${day(b.period_end)})`;
+    case "past_due":
+      return b.grace_until
+        ? ` (payment failed: update your payment method in the dashboard; Pro limits until ${day(b.grace_until)}, then Free)`
+        : " (payment failed: update your payment method in the dashboard)";
+    case "ended":
+      return b.grace_until
+        ? ` (subscription ended: Pro limits until ${day(b.grace_until)}, then Free)`
+        : usage.plan.id === "free"
+          ? " (your Pro subscription ended)"
+          : "";
+  }
+}
+
 /** `GET /v1/me/usage` as plain text: one line per limit, flagging the ones that are used up. */
 export function formatUsage(usage: UsageReport, now: number = Date.now()): string {
   const width = Math.max(...usage.limits.map((l) => l.label.length));
-  const lines = [`Plan: ${usage.plan.name}`];
+  const lines = [`Plan: ${usage.plan.name}${billingStatus(usage)}`];
   for (const l of usage.limits) {
     const amount = `${formatAmount(l.unit, l.used)} of ${formatAmount(l.unit, l.max)}`;
     const full = l.used >= l.max ? "  (limit reached)" : "";
@@ -543,7 +582,9 @@ export function formatUsage(usage: UsageReport, now: number = Date.now()): strin
           : "";
     lines.push(`  ${l.label.padEnd(width)}  ${amount}${full}${when}`);
   }
-  if (usage.upgrade_url) lines.push(`Need more? ${usage.upgrade_url}`);
+  if (usage.upgrade_url) {
+    lines.push(usage.upgrade_plan === "pro" ? `Upgrade to Pro: ${usage.upgrade_url}` : `Need more? ${usage.upgrade_url}`);
+  }
   return lines.join("\n");
 }
 
