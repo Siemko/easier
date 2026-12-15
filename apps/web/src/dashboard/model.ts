@@ -105,8 +105,8 @@ export interface ViewerPreview {
 /**
  * What a person with this email sees when they open the app's link, worked out from what the share dialog already
  * shows (the app's general access and its people), the same way the IAP decides (`EvaluateRole`): a grant for their
- * email, then everyone at the organization, then anyone with the link. A paused or archived app is refused before any
- * of that (the IAP checks the app's state first), whoever asks. Nothing is opened or impersonated.
+ * email, then everyone at the organization, then anyone with the link. A paused app (quarantined or budget-paused) is
+ * refused before any of that (the IAP checks those states first), whoever asks. Nothing is opened or impersonated.
  * Null while the email isn't one.
  */
 export function viewerPreview(
@@ -119,9 +119,9 @@ export function viewerPreview(
     case "quarantined":
     case "budget_paused":
       return { outcome: "blocked", title: "Nobody can open it while it's paused", detail: `${appStatus(app).hint}.` };
-    case "archived":
+    // A deleted app's route is gone from the IAP. An archived one isn't refused by state: it's decided like any other.
     case "deleted":
-      return { outcome: "blocked", title: "Nobody can open it while it's archived", detail: `${appStatus(app).hint}.` };
+      return { outcome: "blocked", title: "Nobody can open it: it's been deleted", detail: "Its address no longer opens anything." };
   }
   if (email === app.owner_email.toLowerCase()) {
     return { outcome: "owner", title: "That's the owner", detail: "The owner can always open the app and change who else can." };

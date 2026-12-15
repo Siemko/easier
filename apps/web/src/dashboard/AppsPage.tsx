@@ -318,6 +318,8 @@ function PageDrop() {
   const [over, setOver] = createSignal(false);
   const [reading, setReading] = createSignal(false);
   let depth = 0;
+  /** Bumped by each page drop and when the page goes away: a slow read that finds it changed is stale. */
+  let generation = 0;
   const dialogOpen = () => !!document.querySelector('[role="dialog"], [role="alertdialog"]');
   const end = () => {
     depth = 0;
@@ -346,11 +348,22 @@ function PageDrop() {
     end();
     if (handled || dialogOpen() || reading()) return;
     setReading(true);
+    const gen = ++generation;
+    const openings = ui.newAppOpenings();
+    /**
+     * The read is still this page's latest, and nothing has happened in a dialog since: the page is still here (not
+     * navigated away), and New app wasn't opened (and maybe given other files) in the meantime. Else it's dropped.
+     */
+    const current = () => gen === generation && ui.newAppOpenings() === openings && !dialogOpen();
     // Read synchronously, here: the drop's items are emptied once this handler returns.
     droppedFiles(e.dataTransfer)
-      .then((dropped) => ui.openNewApp(undefined, dropped))
-      .catch(() => ui.openNewApp(undefined, { files: [], skipped: 0, truncated: false, failed: true }))
-      .finally(() => setReading(false));
+      .then(
+        (dropped) => current() && ui.openNewApp(undefined, dropped),
+        () => current() && ui.openNewApp(undefined, { files: [], skipped: 0, truncated: false, failed: true }),
+      )
+      .finally(() => {
+        if (gen === generation) setReading(false);
+      });
   };
   onMount(() => {
     document.addEventListener("dragenter", onEnter);
@@ -360,6 +373,7 @@ function PageDrop() {
     document.addEventListener("dragend", end);
   });
   onCleanup(() => {
+    generation++;
     document.removeEventListener("dragenter", onEnter);
     document.removeEventListener("dragleave", onLeave);
     document.removeEventListener("dragover", onOver);

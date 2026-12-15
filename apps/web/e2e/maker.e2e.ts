@@ -69,6 +69,77 @@ test("a drop on an open dialog stays in that dialog, and dragging text around th
   await expect(page.getByRole("dialog")).toHaveCount(0);
 });
 
+/**
+ * Makes the next page drop's read wait for `window.releaseDrop()`: each dropped item reads as a file entry whose bytes
+ * come only then (as a big folder's would, much later than the drop).
+ */
+async function holdDropReads(page: Page) {
+  await page.evaluate(() => {
+    const w = window as unknown as { releaseDrop: () => void };
+    let held: (() => void)[] = [];
+    w.releaseDrop = () => {
+      for (const go of held) go();
+      held = [];
+    };
+    DataTransferItem.prototype.webkitGetAsEntry = function (this: DataTransferItem) {
+      const file = this.getAsFile()!;
+      return {
+        isFile: true,
+        isDirectory: false,
+        name: file.name,
+        fullPath: `/${file.name}`,
+        file: (success: (f: File) => void) => held.push(() => success(file)),
+      } as unknown as FileSystemEntry;
+    };
+  });
+}
+
+test("a page drop still being read is dropped once New app was opened since, or the page was left", async ({ page }) => {
+  await page.goto("/apps");
+  await holdDropReads(page);
+  const dialog = page.getByRole("dialog", { name: "New app" });
+  const drop = async () => {
+    const drag = await dragOf(page, { "held.html": "<h1>late</h1>" });
+    await page.dispatchEvent(".ui-page-head", "dragenter", { dataTransfer: drag });
+    await page.dispatchEvent(".ui-page-head", "drop", { dataTransfer: drag });
+    await expect(page.locator(".page-drop")).toContainText("Reading what you dropped…");
+  };
+
+  // New app opened (from the keyboard: the overlay covers the page for the pointer) and given other files meanwhile.
+  await drop();
+  await page.getByRole("button", { name: "New app" }).first().evaluate((b: HTMLElement) => b.click());
+  await expect(dialog).toBeVisible();
+  await dialog.getByLabel("Choose files").setInputFiles({ name: "other.html", mimeType: "text/html", buffer: Buffer.from("<h1>other</h1>") });
+  await expect(dialog.getByLabel("App name")).toHaveValue("other");
+  await page.evaluate(() => (window as unknown as { releaseDrop: () => void }).releaseDrop());
+  await expect(page.locator(".page-drop")).toHaveCount(0);
+  await expect(dialog.getByLabel("App name")).toHaveValue("other");
+  await expect(dialog.getByRole("status").filter({ hasText: /^1 file/ })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+
+  // Opened and closed again while reading: still stale.
+  await drop();
+  await page.getByRole("button", { name: "New app" }).first().evaluate((b: HTMLElement) => b.click());
+  await expect(dialog).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await page.evaluate(() => (window as unknown as { releaseDrop: () => void }).releaseDrop());
+  await expect(page.locator(".page-drop")).toHaveCount(0);
+  await expect(dialog).toHaveCount(0);
+
+  // Left for another page while reading: nothing opens there.
+  await drop();
+  await page.getByRole("link", { name: "Shared with me" }).first().evaluate((a: HTMLElement) => a.click());
+  await expect(page).toHaveURL(/\/shared$/);
+  // Released, then a moment for the read to finish (the page that started it is gone, so nothing shows when it does).
+  await page.evaluate(async () => {
+    (window as unknown as { releaseDrop: () => void }).releaseDrop();
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  });
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+});
+
 test("a deploy shows its progress, and a refusal says what went wrong and what to fix, next to the form", async ({ page }) => {
   await page.goto("/apps");
   await page.getByRole("button", { name: "New app" }).first().click();
@@ -110,6 +181,36 @@ test("a deploy shows its progress, and a refusal says what went wrong and what t
   await dialog.getByLabel("Choose files").setInputFiles({ name: "index.html", mimeType: "text/html", buffer: Buffer.from("<h1>hi</h1>\n") });
   await dialog.getByRole("button", { name: "Deploy" }).click();
   await expect(page).toHaveURL(/\/apps\/[^/?]+$/);
+});
+
+test("a GitHub deploy refused for its files says why, on the GitHub tab and the others", async ({ page }) => {
+  await page.goto("/apps");
+  await page.getByRole("button", { name: "New app" }).first().click();
+  const dialog = page.getByRole("dialog", { name: "New app" });
+  await dialog.getByRole("tab", { name: "GitHub" }).click();
+  await dialog.getByLabel("Public GitHub repository").fill("https://github.com/acme/leaky-repo");
+  await dialog.getByLabel("App name").fill(uniqueSlug("leaky-repo"));
+  // The dev control plane can't clone from GitHub: the scan's refusal, as deploy-github sends it.
+  await page.route("**/v1/apps/*/deploy-github", async (route) => {
+    if (route.request().method() !== "POST") return route.continue();
+    const origin = (await route.request().headerValue("origin")) ?? "*";
+    await route.fulfill({
+      status: 422,
+      headers: { "access-control-allow-origin": origin, "access-control-allow-credentials": "true", vary: "Origin" },
+      json: { error: "secret_leak_detected", message: "secret_leak_detected", findings: [{ file: "config.js", line: 3 }] },
+    });
+  });
+  await dialog.getByRole("button", { name: "Deploy" }).click();
+
+  const problem = dialog.getByRole("alert");
+  await expect(problem).toContainText("Your files contain a password or API key");
+  await expect(problem).toContainText("config.js, line 3");
+  // It's about what that deploy sent, not a pick on Upload: still said on the other deploy tabs.
+  await dialog.getByRole("tab", { name: "Upload" }).click();
+  await expect(problem).toBeVisible();
+  await dialog.getByRole("tab", { name: "GitHub" }).click();
+  await expect(problem).toBeVisible();
+  await expectAccessible(page);
 });
 
 test("sharing starts with who should open it, ends with the link to send, and shows what someone would see", async ({ page }) => {
@@ -183,6 +284,22 @@ test("the success message never claims more than the saved sharing: saving Restr
   await dialog.getByRole("button", { name: "Remove bob@acme.com" }).click();
   await expect(dialog.getByRole("button", { name: "Remove bob@acme.com" })).toHaveCount(0);
   await expect(dialog.getByText("bob@acme.com can open it now")).toHaveCount(0);
+});
+
+test("sharing a paused app says the access is saved for when it's resumed, not that they can open it now", async ({ page }) => {
+  const app = await createStaticApp(page, "paused-share");
+  await api(page, `/v1/apps/${app.id}/quarantine`, { method: "POST", body: {} });
+  await page.goto("/apps");
+  await page.getByRole("button", { name: `Share ${app.slug}` }).click();
+  const dialog = page.getByRole("dialog", { name: `Share “${app.slug}”` });
+  await dialog.getByRole("button", { name: /^Specific people/ }).click();
+  await dialog.getByLabel("Add people by email").fill("bob@acme.com");
+  await dialog.getByRole("button", { name: "Invite" }).click();
+  const status = dialog.getByRole("status").filter({ hasText: "bob@acme.com can open it once the app is resumed" });
+  await expect(status).toBeVisible();
+  await expect(status).toContainText("The access is saved");
+  await expect(dialog.getByText(/can open it now/)).toHaveCount(0);
+  await expectAccessible(page);
 });
 
 test("app states say what they mean for visitors, sleep included", async ({ page }) => {

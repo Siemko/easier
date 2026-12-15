@@ -269,10 +269,10 @@ export function NewAppDialog(props: {
       if (source) {
         const result = await store.deploy(slug, source, (step) => setProgress({ step }));
         if (result.ok) app = result.app;
-        else showProblem(result.problem);
+        else showProblem(result.problem, m);
       }
     } catch (err) {
-      showProblem(isProblem(err) ? err : localProblem("Couldn't deploy", err instanceof Error ? err.message : String(err)));
+      showProblem(isProblem(err) ? err : localProblem("Couldn't deploy", err instanceof Error ? err.message : String(err)), m);
     } finally {
       setBusy(false);
       setProgress(null);
@@ -284,8 +284,14 @@ export function NewAppDialog(props: {
     }
   };
 
-  /** A problem with one field shows on that field; any other in the box under the tabs. */
-  const showProblem = (p: DeployProblem) => {
+  /**
+   * A problem with one field shows on that field; any other in the box under the tabs. `field: "files"` marks a problem
+   * with the picked files, which only an upload sends: a GitHub or Starter deploy refused for its files (a secret, a bad
+   * manifest, too many files) is about what that deploy sent, so it loses the mark and shows on its own tab.
+   */
+  const showProblem = (problem: DeployProblem, sent: Method) => {
+    const { field, ...rest } = problem;
+    const p: DeployProblem = field === "files" && sent !== "upload" ? rest : problem;
     if (p.field === "name" || p.field === "repo") {
       setErrors({ [p.field]: `${p.title}. ${p.fix}` });
       setProblem(null);
@@ -428,7 +434,7 @@ export function NewAppDialog(props: {
           </Tabs.Content>
         </Tabs>
 
-        {/* A problem with the picked files belongs to the Upload tab: other tabs don't deploy them. */}
+        {/* A problem with the picked files belongs to the Upload tab: other tabs don't deploy them (showProblem). */}
         <Show when={method() !== "cli" && (method() === "upload" || problem()?.field !== "files") && problem()}>
           {(p) => <ProblemBox problem={p()} />}
         </Show>

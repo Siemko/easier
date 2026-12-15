@@ -117,7 +117,7 @@ describe("dashboard model", () => {
     expect(viewerPreview(byId, "tom@acme.com")?.outcome).toBe("needs_access");
   });
 
-  test("a paused or archived app opens for nobody, owner and people with access included, like the IAP", () => {
+  test("a paused app opens for nobody, owner and people with access included, like the IAP", () => {
     const shared = {
       visibility: "public" as const,
       grants: [
@@ -138,7 +138,9 @@ describe("dashboard model", () => {
       "Easier team",
     );
     expect(viewerPreview(app({ ...shared, state: "budget_paused" }), "sarah@acme.com")?.detail).toContain("budget");
-    expect(viewerPreview(app({ ...shared, state: "archived" }), "sarah@acme.com")).toMatchObject({ outcome: "blocked" });
+    // The IAP refuses only quarantined and budget-paused apps by state: an archived one is decided by its sharing.
+    expect(viewerPreview(app({ ...shared, state: "archived" }), "sarah@acme.com")?.outcome).toBe("opens");
+    expect(viewerPreview(app({ state: "archived" }), "tom@acme.com")?.outcome).toBe("needs_access");
     // Asleep apps wake for whoever may open them.
     expect(viewerPreview(app({ ...shared, state: "sleeping" }), "sarah@acme.com")?.outcome).toBe("opens");
   });

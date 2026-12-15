@@ -81,13 +81,24 @@ export function ShareDialog(props: {
   /** Who can open the app now, after a change made in this dialog: shown with the link to send them. */
   const [success, setSuccess] = createSignal<{ readonly who: string; readonly how: string } | null>(null);
   /**
-   * The sharing in effect: the success message is about it, so it goes away when that changes (access saved again, a
-   * person removed, a change made elsewhere) and is set again only by a change that widens it. It never outlives what
-   * it claims.
+   * The sharing in effect, and the app's state (paused or not): the success message is about them, so it goes away when
+   * they change (access saved again, a person removed, the app paused or resumed, a change made elsewhere) and is set
+   * again only by a change that widens it. It never outlives what it claims.
    */
   const savedSharing = createMemo(
-    () => `${props.app.visibility}|${props.app.grants.map((g) => `${g.principal_type}:${g.principal_id}:${g.role}`).join(",")}`,
+    () =>
+      `${props.app.state}|${props.app.visibility}|${props.app.grants.map((g) => `${g.principal_type}:${g.principal_id}:${g.role}`).join(",")}`,
   );
+  /** Paused (by its owner, the Easier team or its budget): the IAP turns everyone away, whatever the sharing says. */
+  const paused = () => props.app.state === "quarantined" || props.app.state === "budget_paused";
+  /**
+   * The success message for access just granted to `who` ("Anyone with the link", "bob@acme.com"). A paused app opens
+   * for nobody, so then it says the access is saved and starts once the app is resumed, not "can open it now".
+   */
+  const granted = (who: string, how: string) =>
+    paused()
+      ? { who: `${who} can open it once the app is resumed`, how: `The access is saved. The app is paused, so nobody can open it until it's resumed. ${how}` }
+      : { who: `${who} can open it now`, how };
   createComputed(on(savedSharing, () => setSuccess(null), { defer: true }));
   // A change staged but not saved: the message would describe what's about to change.
   createComputed(on(access, () => accessChanged() && setSuccess(null), { defer: true }));
@@ -145,11 +156,11 @@ export function ShareDialog(props: {
     if (ok && props.app.visibility === target && target !== "restricted") {
       setSuccess(
         target === "public"
-          ? { who: "Anyone with the link can open it now", how: "Nobody has to sign in. Send the link to whoever should see it." }
-          : {
-              who: `Everyone at ${props.app.org_domain} can open it now`,
-              how: `They sign in with their ${props.app.org_domain} email, then the app opens. Send them the link.`,
-            },
+          ? granted("Anyone with the link", "Nobody has to sign in. Send the link to whoever should see it.")
+          : granted(
+              `Everyone at ${props.app.org_domain}`,
+              `They sign in with their ${props.app.org_domain} email, then the app opens. Send them the link.`,
+            ),
       );
     }
     // Applied, or waiting for approval: either way the radios show what is in effect now.
@@ -170,7 +181,7 @@ export function ShareDialog(props: {
     const outcome = await store.grant(props.app, value, role());
     if (outcome) setEmail("");
     if (outcome === "applied") {
-      setSuccess({ who: `${value} can open it now`, how: `They sign in with ${value}, then the app opens. Send them the link.` });
+      setSuccess(granted(value, `They sign in with ${value}, then the app opens. Send them the link.`));
     }
     setBusy(false);
   };
