@@ -29,12 +29,28 @@ configured, and the magic link always stays available.
    ```
 
 3. **The stack**: set the control-plane stack's `GoogleOAuthSecretArn` to the secret's full ARN (with its 6-character
-   suffix). This adds the secret to the execution role's policy, an IAM change the CI deploy refuses, so it is an
-   admin deploy:
+   suffix), once a control plane with this template is deployed. This adds the secret to the execution role's policy,
+   an IAM change that `scripts/deploy/cfn-update.ts` refuses (for CI and admins alike), so an admin makes the change
+   set by hand with the admin service role ([Which service role](deploys-and-alerts.md)), keeping every other
+   parameter:
 
    ```bash
-   bun scripts/deploy/cfn-update.ts --stack easier-hosted-dev-cp --role-arn <the cfn-admin role> \
-     --use-previous-template --set GoogleOAuthSecretArn=arn:aws:secretsmanager:…:secret:easier/hosted-dev/google-oauth-AbCdEf
+   export AWS_PROFILE=private AWS_REGION=eu-west-1
+   export ARN=arn:aws:secretsmanager:eu-west-1:378529104742:secret:easier/hosted-dev/google-oauth-AbCdEf
+   aws cloudformation describe-stacks --stack-name easier-hosted-dev-cp \
+     --query 'Stacks[0].Parameters[].ParameterKey' --output json \
+     | python3 -c 'import json,os,sys; print(json.dumps([{"ParameterKey": k, "ParameterValue": os.environ["ARN"]}
+         if k == "GoogleOAuthSecretArn" else {"ParameterKey": k, "UsePreviousValue": True} for k in json.load(sys.stdin)]))' \
+     > /tmp/cp-params.json
+   aws cloudformation create-change-set --stack-name easier-hosted-dev-cp --change-set-name admin-google-oauth \
+     --use-previous-template --capabilities CAPABILITY_NAMED_IAM --parameters file:///tmp/cp-params.json \
+     --role-arn arn:aws:iam::378529104742:role/easier-hosted-dev-cfn-admin
+   aws cloudformation wait change-set-create-complete --stack-name easier-hosted-dev-cp --change-set-name admin-google-oauth
+   aws cloudformation describe-change-set --stack-name easier-hosted-dev-cp --change-set-name admin-google-oauth \
+     --query 'Changes[].ResourceChange.[Action,LogicalResourceId,Replacement]' --output table
+   # Expect exactly: CpExecutionRole (Modify), CpTaskDefinition (Modify, replaced: a new revision), CpService (Modify).
+   aws cloudformation execute-change-set --stack-name easier-hosted-dev-cp --change-set-name admin-google-oauth
+   aws cloudformation wait stack-update-complete --stack-name easier-hosted-dev-cp
    ```
 
    ECS injects the whole secret as `EASIER_GOOGLE_OAUTH`. The control plane logs `Google sign-in is on` at startup,
@@ -46,7 +62,7 @@ with the localhost client.
 
 **Rotating the client secret:** add a new secret to the client in Google's console, put it in the Secrets Manager
 value, force a new control-plane deployment (ECS reads secrets when a task starts), then delete the old secret in
-Google's console. **Turning it off:** clear `GoogleOAuthSecretArn` (an admin deploy). Linked accounts stay linked, and
+Google's console. **Turning it off:** clear `GoogleOAuthSecretArn` (the same hand-made change set, with `ARN=`). Linked accounts stay linked, and
 everyone can still sign in with a magic link.
 
 ## How it works
