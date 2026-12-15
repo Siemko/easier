@@ -75,8 +75,6 @@ export interface ControlPlaneConfig {
   readonly google?: GoogleSignInConfig;
   /** The GitHub App deploys and PR previews come from (`EASIER_GITHUB_APP`); absent: they are off. */
   readonly githubApp?: GithubAppConfig;
-  /** The "Shared with Easier" line on the pages shared-app visitors see (`EASIER_SHARE_PROMO`; default on). */
-  readonly sharePromo?: boolean;
 }
 
 /** Where a sign-in continues once the user is known: an app (through its IAP's callback) or the dashboard. */

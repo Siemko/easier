@@ -5,7 +5,6 @@ import { LIMITS } from "./limits.ts";
 import { ReleasePruner, s3ReleaseArtifacts, startReleaseSweep } from "./release-pruning.ts";
 import { S3Client } from "@aws-sdk/client-s3";
 import { CostTagger } from "./cost-tagger.ts";
-import { parseSharePromo } from "./share-promo.ts";
 import { WeeklyFunnelEmail } from "./funnel-email.ts";
 import { createContainerAws, createCostTagAws, createRuntimeAws } from "./runtime-aws.ts";
 import { parseGithubAppConfig } from "./github-app.ts";
@@ -122,7 +121,6 @@ if (import.meta.main) {
     {
       iapPort,
       webOrigin,
-      sharePromo: parseSharePromo(process.env["EASIER_SHARE_PROMO"]),
       ...(google ? { google } : {}),
       ...(githubApp ? { githubApp } : {}),
     },

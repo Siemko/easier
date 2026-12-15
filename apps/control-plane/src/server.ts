@@ -23,7 +23,6 @@ import { registerIntegrationRoutes } from "./routes/integrations.ts";
 import type { ContainerRuntime } from "./container-runtime.ts";
 import type { LambdaRuntime } from "./lambda-runtime.ts";
 import { registerOpsRoutes } from "./routes/ops.ts";
-import { registerSharePromoRoutes } from "./routes/share-promo.ts";
 import { registerSharingRoutes } from "./routes/sharing.ts";
 import { registerUsageRoutes } from "./routes/usage.ts";
 import { withRequestChannel } from "./request-channel.ts";
@@ -48,7 +47,6 @@ const ROUTE_MODULES: ReadonlyArray<(router: AppRouter, ctx: AppContext) => void>
   registerUsageRoutes,
   registerOpsRoutes,
   registerAbuseRoutes,
-  registerSharePromoRoutes,
 ];
 
 function errorResponse(err: unknown): Response {
