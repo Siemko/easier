@@ -72,6 +72,8 @@ export interface ControlPlaneConfig {
   readonly emailSender?: EmailSender;
   /** Google sign-in's OAuth client (`EASIER_GOOGLE_OAUTH`); absent: Google sign-in is off. */
   readonly google?: GoogleSignInConfig;
+  /** The "Shared with Easier" line on the pages shared-app visitors see (`EASIER_SHARE_PROMO`; default on). */
+  readonly sharePromo?: boolean;
 }
 
 /** Where a sign-in continues once the user is known: an app (through its IAP's callback) or the dashboard. */

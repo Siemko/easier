@@ -50,6 +50,8 @@ type Config struct {
 	HTTPClient        *http.Client
 	// Activity counts requests to container apps for the control plane's sleep decisions (nil: not tracked).
 	Activity *activity.Tracker
+	// NoSharePromo leaves the "Shared with Easier" line off the IAP's own pages (EASIER_SHARE_PROMO=off).
+	NoSharePromo bool
 }
 
 // StripUntrustedEasierHeaders removes any client-supplied X-Easier-* or X_Easier_* headers
