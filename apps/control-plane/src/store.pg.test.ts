@@ -9,6 +9,7 @@ import { LambdaRuntime, type FunctionSpec, type RuntimeAws } from "./lambda-runt
 import { IapSseHub } from "./sse.ts";
 import type { PostgresAdapter } from "./db/adapter.ts";
 import { ControlPlaneStore, type UserRecord } from "./store/index.ts";
+import { deploySuperseded, isDeploySuperseded } from "./store/deploy-fence.ts";
 import { FakeBuilder, FakeEcs, SHIM_REPO, SQLITE_SERVER } from "./testing/fake-ecs.ts";
 
 // Opt-in: runs the store against a disposable Postgres, e.g.
@@ -100,6 +101,137 @@ describe.skipIf(!databaseUrl)("ControlPlaneStore on Postgres", () => {
         for (const a of listed) expect(a.grants).toEqual(await store.apps.grants(a.id));
       }
     } finally {
+      await Promise.all(opened.map((s) => (s.db as PostgresAdapter).close()));
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("an unlink committing during a fenced activation on another connection: the release never goes live", async () => {
+    const admin = new SQL(databaseUrl!);
+    await admin.unsafe("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+    const dir = mkdtempSync(join(tmpdir(), "easier-pg-fence-"));
+    const opened: ControlPlaneStore[] = [];
+    try {
+      const open = async () => {
+        const s = await ControlPlaneStore.open({ dbPath: ":memory:", databaseUrl, storageDir: dir, defaultEnvId: "pg-env" });
+        opened.push(s);
+        return s;
+      };
+      // Two control-plane tasks, each with its own connection pool.
+      const a = await open();
+      const b = await open();
+      const alice = await a.users.upsert("alice@acme.com");
+      const files = { "index.html": new TextEncoder().encode("hi") };
+      // Whether a backend is waiting on a row lock now (the activation's fence read blocked by the other transaction).
+      const waitingOnLock = async () => {
+        for (let i = 0; i < 60; i++) {
+          const [row] = await admin.unsafe(
+            "SELECT count(*)::int AS n FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND datname = current_database()",
+          );
+          if (row.n > 0) return true;
+          await Bun.sleep(50);
+        }
+        return false;
+      };
+      const fencedRelease = async (slug: string) => {
+        const { app } = await a.apps.createOrGet(alice, slug);
+        const link = await a.github.setLink(
+          { appId: app.id, installationId: 1, repoId: 2, fullName: "acme/site", branch: "main", linkedBy: alice.id },
+          alice.email,
+        );
+        const seq = (await a.github.claimBranchDeploy(app.id, link.linkId))!;
+        const release = await a.releases.create(app, alice, files, {
+          actorType: "git",
+          fence: { kind: "github_branch", appId: app.id, linkId: link.linkId, seq },
+        });
+        return { app, link, release };
+      };
+      // The static path's activation (deploy.ts): the fence checked in the transaction that makes the release live.
+      const activate = (app: Awaited<ReturnType<typeof fencedRelease>>["app"], release: Awaited<ReturnType<typeof fencedRelease>>["release"], during?: () => Promise<void>) =>
+        a.releases.activate(app, release, alice, "git", "deployed", async (tx) => {
+          if (!(await a.releases.fenceHolds(tx, release))) throw deploySuperseded();
+          await during?.();
+        });
+
+      // 1. Task B's unlink deleted the link and hasn't committed when task A activates: A's fence read waits for B's
+      //    commit, then finds no link. Nothing goes live.
+      {
+        const { app, release } = await fencedRelease("pg-fence-unlink");
+        let unlinkPaused!: () => void;
+        const paused = new Promise<void>((r) => (unlinkPaused = r));
+        let resume!: () => void;
+        const gate = new Promise<void>((r) => (resume = r));
+        const record = b.audit.record.bind(b.audit);
+        b.audit.record = (async (...args: Parameters<typeof record>) => {
+          if (args[3] === "github.unlinked") {
+            unlinkPaused();
+            await gate;
+          }
+          return record(...args);
+        }) as typeof record;
+        const unlinked = b.github.unlink(app.id, alice.email, "human", "test");
+        await paused; // B's DELETE ran; its transaction is open
+        const activation = activate(app, release).then(
+          () => "live" as const,
+          (err) => (isDeploySuperseded(err) ? ("superseded" as const) : Promise.reject(err)),
+        );
+        expect(await waitingOnLock()).toBe(true);
+        resume();
+        expect(await unlinked).toBe(true);
+        expect(await activation).toBe("superseded");
+        b.audit.record = record;
+        expect((await a.apps.getById(app.id))!.active_release_id || null).toBeNull();
+        expect(await a.github.link(app.id)).toBeNull();
+      }
+
+      // 2. Task A's activation read the fence first: B's unlink and a newer claim wait for A's commit (the release went
+      //    live while still linked; the unlink comes after it).
+      {
+        const { app, link, release } = await fencedRelease("pg-fence-first");
+        let readFence!: () => void;
+        const fenceRead = new Promise<void>((r) => (readFence = r));
+        let resume!: () => void;
+        const gate = new Promise<void>((r) => (resume = r));
+        const activation = activate(app, release, async () => {
+          readFence();
+          await gate;
+        });
+        await fenceRead;
+        let claimedAt = 0;
+        const claimed = b.github.claimBranchDeploy(app.id, link.linkId).then((seq) => ((claimedAt = Date.now()), seq));
+        expect(await waitingOnLock()).toBe(true);
+        expect(claimedAt).toBe(0);
+        resume();
+        const live = await activation;
+        expect(live.active_release_id).toBe(release.id);
+        expect(await claimed).toBe(2);
+        expect(await b.github.unlink(app.id, alice.email, "human", "test")).toBe(true);
+      }
+
+      // 3. Linking again (apps row, then the link) while an activation holds the app's row and reads the fence: no
+      //    deadlock, and the activation that read the old link first goes live before the new link replaces it.
+      {
+        const { app, release } = await fencedRelease("pg-fence-relink");
+        let readFence!: () => void;
+        const fenceRead = new Promise<void>((r) => (readFence = r));
+        let resume!: () => void;
+        const gate = new Promise<void>((r) => (resume = r));
+        const activation = activate(app, release, async () => {
+          readFence();
+          await gate;
+        });
+        await fenceRead;
+        const relinked = b.github.setLink(
+          { appId: app.id, installationId: 1, repoId: 2, fullName: "acme/site", branch: "next", linkedBy: alice.id },
+          alice.email,
+        );
+        expect(await waitingOnLock()).toBe(true);
+        resume();
+        expect((await activation).active_release_id).toBe(release.id);
+        expect((await relinked).branch).toBe("next");
+      }
+    } finally {
+      await admin.close();
       await Promise.all(opened.map((s) => (s.db as PostgresAdapter).close()));
       rmSync(dir, { recursive: true, force: true });
     }

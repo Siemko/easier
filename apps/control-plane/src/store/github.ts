@@ -160,6 +160,8 @@ export class GithubStore {
   ): Promise<GithubAppLink> {
     const linkId = randomUUID();
     await this.db.transaction(async (tx) => {
+      // The app's row before the link, like an activation reading the link's fence (store/deploy-fence.ts).
+      await tx.run("UPDATE apps SET git_repo_url = ? WHERE id = ?", `https://github.com/${link.fullName}`, link.appId);
       await tx.run(
         `INSERT INTO github_app_links (app_id, installation_id, repo_id, full_name, branch, linked_by, linked_at, link_id, push_seq)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
@@ -175,7 +177,6 @@ export class GithubStore {
         now,
         linkId,
       );
-      await tx.run("UPDATE apps SET git_repo_url = ? WHERE id = ?", `https://github.com/${link.fullName}`, link.appId);
       await this.audit.record(
         link.appId,
         actorEmail,

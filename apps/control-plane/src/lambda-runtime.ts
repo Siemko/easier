@@ -680,7 +680,10 @@ export class LambdaRuntime {
       }
 
       const updated = await this.store.db.transaction(async (tx) => {
-        // A deploy from GitHub replaced by a newer push or PR update, or unlinked, while it built: never goes live.
+        // A deploy from GitHub replaced by a newer push or PR update, or unlinked, while it built: never goes live. The
+        // app's row is locked before the fence is read (as on the static path), and the read locks the fence's rows on
+        // Postgres, so an unlink or newer claim waits for this commit or makes it see the change.
+        await this.store.releases.lockForActivation(tx, release);
         if (!(await this.store.releases.fenceHolds(tx, release))) return STALE_FENCE;
         if (!(await this.store.builds.markSucceeded(tx, release.id, published.versionArn, published.envGen))) {
           return null; // superseded while rolling out

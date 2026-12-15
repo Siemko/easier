@@ -249,6 +249,43 @@ describe("installation tokens", () => {
     }
   });
 
+  test("comment requests that hang (list, create, update) time out", async () => {
+    const app = createGithubApp({ ...config, apiTimeoutMs: 100 });
+    const repo = { installationId: INSTALLATION, repoId: 1001, fullName: "acme/site" };
+    // A token first, so only the comment requests stall.
+    await app.branchHead(repo, "main");
+    gh.stallComments = true;
+    try {
+      for (const commentId of [0, 12345]) {
+        const started = Date.now();
+        const calls = gh.calls.length;
+        const err = await app.upsertComment(repo, 77, "<!-- marker -->", "body", commentId).catch((e) => e);
+        expect(err).toBeTruthy();
+        expect(Date.now() - started).toBeLessThan(5_000);
+        expect(gh.calls.slice(calls).some((c) => c.includes("/issues/"))).toBe(true);
+      }
+      // Creating the comment (no comment with the marker found) is limited too.
+      gh.stallComments = false;
+      const original = gh.fetch;
+      let posted = false;
+      const stallPost = (async (input: string | URL | Request, init?: RequestInit) => {
+        if ((init?.method ?? "GET").toUpperCase() === "POST" && String(input).includes("/issues/77/comments")) {
+          posted = true;
+          const signal = init?.signal;
+          return new Promise<Response>((_, reject) => signal?.addEventListener("abort", () => reject(signal.reason), { once: true }));
+        }
+        return original(input, init);
+      }) as typeof fetch;
+      const posting = createGithubApp({ ...config, apiTimeoutMs: 100, fetch: stallPost });
+      const started = Date.now();
+      expect(await posting.upsertComment(repo, 77, "<!-- marker -->", "body", 0).catch((e) => e)).toBeTruthy();
+      expect(posted).toBe(true);
+      expect(Date.now() - started).toBeLessThan(5_000);
+    } finally {
+      gh.stallComments = false;
+    }
+  });
+
   test("an App JWT signed with another key is refused by GitHub", async () => {
     const other = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs1", format: "pem" });
     const forged = createGithubApp({ ...config, privateKey: parseGithubAppConfig(JSON.stringify({ ...JSON.parse(gh.secretJson()), private_key: other }))!.privateKey });
@@ -658,6 +695,17 @@ describe("pushes deploy in order; stale and replayed jobs never publish", () => 
     expect(await releaseCount(app)).toBe(1);
   });
 
+  test("a commit with no files to deploy says so in the app's log", async () => {
+    gh.commit(1005, "main", sha("0"), {});
+    await push(sha("0"));
+    const failed = async () =>
+      (await store.audit.listAppLogs(app.id)).filter((e) => e.event_type === "github.deploy_failed").map((e) => e.message);
+    await until(async () => (await failed()).length === 1, "the log line");
+    expect((await failed())[0]).toContain("has no files to deploy");
+    expect((await failed())[0]).toContain(sha("0").slice(0, 7));
+    expect(await releaseCount(app)).toBe(0);
+  });
+
   test("claimed over by another deploy (another control plane's) while its commit is still the head, it claims again and deploys", async () => {
     gh.commit(1005, "main", sha("d"), html("D"));
     const releaseD = gh.hold(sha("d"));
@@ -894,6 +942,42 @@ describe("pull request previews follow the PR as GitHub has it", () => {
     await until(async () => ours().length === 1, "the preview comment");
     expect(ours()[0]!.body).toContain(sha("9").slice(0, 7));
     expect(gh.zipRequests.some((z) => z.repo === "acme/site" && z.ref === sha("8"))).toBe(false);
+  });
+
+  test("a tied update GitHub can't confirm is logged and the delivery fails, so it can be redelivered", async () => {
+    const [first, second] = ["ab".repeat(20), "cd".repeat(20)];
+    gh.repos.get(1001)!.refs.set(first, html("pr 24 first"));
+    gh.repos.get(1001)!.refs.set(second, html("pr 24 second"));
+    const at = (clock += 1000);
+    const queued = (await (await handle(webhook("pull_request", prPayload("synchronize", 24, first, 1001, at)))).json()) as {
+      queued: number;
+    };
+    expect(queued.queued).toBeGreaterThanOrEqual(1);
+    const ours = () => comments(24).filter((c) => c.body.includes(`<!-- easier-preview:${app.id} -->`));
+    await until(async () => ours().length === 1, "the first preview's comment");
+    const failures = async () =>
+      (await store.audit.listAppLogs(app.id))
+        .filter((e) => e.event_type === "github.deploy_failed" && e.message.includes("#24"))
+        .map((e) => e.message);
+    // Same `updated_at`, and GitHub is down when the second update arrives: neither applied nor dropped as stale.
+    gh.outage = 503;
+    try {
+      const res = await handle(webhook("pull_request", prPayload("synchronize", 24, second, 1001, at)));
+      expect(res.status).toBe(503);
+      expect(await res.json()).toMatchObject({ error: "github_unavailable", queued: 0 });
+    } finally {
+      gh.outage = null;
+    }
+    const logged = await failures();
+    expect(logged).toHaveLength(1);
+    expect(logged[0]).toContain(second.slice(0, 7));
+    expect(logged[0]).toContain("checking its head on GitHub failed");
+    // Redelivered once GitHub answers: the update is applied and deploys.
+    const again = (await (await handle(webhook("pull_request", prPayload("synchronize", 24, second, 1001, at)))).json()) as {
+      queued: number;
+    };
+    expect(again.queued).toBeGreaterThanOrEqual(1);
+    await until(async () => ours()[0]!.body.includes(second.slice(0, 7)), "the redelivered update's preview");
   });
 
   test("a preview whose commit is no longer the PR's head, or whose PR closed, isn't published", async () => {

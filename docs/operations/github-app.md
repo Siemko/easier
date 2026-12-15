@@ -236,7 +236,9 @@ considered:
   before the download and again right before publishing, so an old push never rolls the app back (see **Order**).
   Replayed pull request events are ordered by their `updated_at`, so an old one never undoes a newer one
   ([PR previews](pr-previews.md)). `updated_at` counts whole seconds, so an update whose time ties the recorded one
-  is applied only if its commit is the PR's head on GitHub now (`GET /repos/{repo}/pulls/{number}`). Right before a
-  preview is published, GitHub is asked again: the PR must be open with that commit as its head, and the linker's
-  authority is checked as for a push. The preview's release carries the PR update it was made for, and goes live only
+  is applied only if its commit is the PR's head on GitHub now (`GET /repos/{repo}/pulls/{number}`). If GitHub can't
+  answer that, the update is neither applied nor dropped: the app's log records `github.deploy_failed` and the
+  delivery fails (a 5xx answer), so it can be redelivered from the App's settings (or a new push sends a new one).
+  Right before a preview is published, GitHub is asked again: the PR must be open with that commit as its head, and
+  the linker's authority is checked as for a push. The preview's release carries the PR update it was made for, and goes live only
   while that update is still the PR's latest, the PR is open and the parent is still linked the same way.

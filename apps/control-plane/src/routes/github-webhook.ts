@@ -281,7 +281,7 @@ export async function deployBranchCommit(
   let seq = await ctx.store.github.claimBranchDeploy(app.id, link.linkId);
   if (seq === null) return skip(unlinked);
   const files = await githubSourceFiles(github, repo, sha);
-  if (Object.keys(files).length === 0) return;
+  if (Object.keys(files).length === 0) return recordEmptyArchive(ctx, admitted.app, label, sha);
   for (let reclaims = 0; ; reclaims++) {
     // The download and build took a while: whoever linked it may have lost their authority meanwhile.
     const current = await admitLinkedDeploy(ctx, github, app, link, repo, label);
@@ -329,6 +329,14 @@ async function commentOnPr(
   } catch (err) {
     console.warn(`[github] comment on ${repo.fullName}#${key.prNumber} failed:`, (err as Error)?.message);
   }
+}
+
+/** A commit whose archive had no files (after the release's filters) deploys nothing: said in the app's log. */
+async function recordEmptyArchive(ctx: AppContext, app: AppRecord, label: string, sha: string): Promise<void> {
+  await recordRefusal(ctx, app, "github.deploy_failed", `${label} wasn't deployed: the commit has no files to deploy`, {
+    sha,
+    code: "empty_archive",
+  });
 }
 
 /** Records why a push or PR didn't deploy in the app's log (nobody waits for the webhook's answer). */
@@ -415,6 +423,8 @@ export function registerGithubWebhookRoutes(router: AppRouter, ctx: AppContext):
     // A PR event changes the PR's state now, before anything is queued; only an update that was applied (not older
     // than what's recorded) queues work, under the generation it was recorded at.
     const previewJobs: Array<{ readonly parent: AppRecord; readonly link: GithubAppLink; readonly generation: number }> = [];
+    // A tied update GitHub couldn't confirm for some parent (see `headNow`): the delivery fails once the rest is queued.
+    let unverified: DomainError | null = null;
     if (prAction) {
       const updatedAt = Date.parse(payload?.pull_request?.updated_at ?? "");
       const prEvent: PrEvent = { action: prAction, at: Number.isFinite(updatedAt) ? updatedAt : Date.now() };
@@ -423,23 +433,42 @@ export function registerGithubWebhookRoutes(router: AppRouter, ctx: AppContext):
       // `updated_at` has a resolution of one second: two pushes in the same second give two updates with the same time,
       // possibly delivered out of order. An update whose time ties the recorded one is applied only if its commit is
       // the PR's head on GitHub now (asked once per delivery), so the older one can't replace the newer one's work.
-      let isHead: boolean | undefined;
-      const headNow = async () => {
-        if (isHead === undefined) {
-          try {
-            const pr = await github.pullRequest(repo, prNumber!);
-            isHead = Boolean(pr?.open && pr.headSha === prSha);
-          } catch (err) {
-            console.warn(`[github-webhook] ${repository.full_name}#${prNumber}: reading the PR failed:`, (err as Error)?.message);
-            isHead = false;
-          }
-        }
-        return isHead;
-      };
+      // If GitHub can't be read, the update is neither applied nor dropped as stale: the app's log says so and the
+      // delivery fails (5xx), so it can be redelivered.
+      let head: Promise<boolean> | undefined;
+      const headNow = () =>
+        (head ??= github.pullRequest(repo, prNumber!).then((pr) => Boolean(pr?.open && pr.headSha === prSha)));
       for (const { app: parent, link } of linked) {
-        if (prAction !== "closed" && (await store.prPreviews.eventAt(keyFor(parent))) === prEvent.at && !(await headNow())) {
-          stale++;
-          continue;
+        // (A tie with a recorded close needs no answer from GitHub: the close wins, and `record` ignores the update.)
+        if (
+          prAction !== "closed" &&
+          (await store.prPreviews.eventAt(keyFor(parent))) === prEvent.at &&
+          !(await store.prPreviews.isClosed(keyFor(parent)))
+        ) {
+          let current: boolean;
+          try {
+            current = await headNow();
+          } catch (err) {
+            unverified =
+              err instanceof DomainError
+                ? err
+                : new DomainError("github_unavailable", 503, `GitHub didn't answer reading ${repository.full_name}#${prNumber}`);
+            const why = unverified.message;
+            console.warn(`[github-webhook] ${repository.full_name}#${prNumber}: reading the PR failed:`, (err as Error)?.message);
+            await recordRefusal(
+              ctx,
+              parent,
+              "github.deploy_failed",
+              `Pull request #${prNumber}'s update (${repository.full_name}@${prSha.slice(0, 7)}) wasn't applied: ` +
+                `checking its head on GitHub failed: ${why.replace(/\.?$/, ".")} Redeliver the webhook or push again.`,
+              { sha: prSha, code: unverified.code },
+            );
+            continue;
+          }
+          if (!current) {
+            stale++;
+            continue;
+          }
         }
         const recorded = await recordPrEvent(ctx, parent, keyFor(parent), prEvent);
         if (!recorded) continue;
@@ -457,7 +486,10 @@ export function registerGithubWebhookRoutes(router: AppRouter, ctx: AppContext):
         })();
         return jsonResponse({ ok: true, event, deleted: deleted.map((p) => `pr-${prNumber}-${p.slug}`), ...ignoredStale });
       }
-      if (previewJobs.length === 0) return jsonResponse({ ok: true, event, queued: 0, ...ignoredStale });
+      if (previewJobs.length === 0) {
+        if (unverified) return jsonResponse({ error: unverified.code, event, queued: 0, ...ignoredStale }, unverified.status);
+        return jsonResponse({ ok: true, event, queued: 0, ...ignoredStale });
+      }
     }
 
     const jobs: GithubJob[] = prAction
@@ -469,7 +501,7 @@ export function registerGithubWebhookRoutes(router: AppRouter, ctx: AppContext):
             if (!admitted) return;
             // Fetched first: the preview is only created (or restored) once its deploy is admitted.
             const files = await githubSourceFiles(github, repo, prSha);
-            if (Object.keys(files).length === 0) return;
+            if (Object.keys(files).length === 0) return recordEmptyArchive(ctx, parent, label, prSha);
             const release = {
               bytes: Object.values(files).reduce((sum, content) => sum + content.byteLength, 0),
               needsBuild: isDynamicRelease(files),
@@ -531,6 +563,7 @@ export function registerGithubWebhookRoutes(router: AppRouter, ctx: AppContext):
 
     // GitHub times out webhooks after ~10s: acknowledge now, fetch/build/deploy in the background.
     void runGithubJobs(ctx, jobs, prAction ? `Pull request #${prNumber}'s preview` : "The push", repository.full_name);
+    if (unverified) return jsonResponse({ error: unverified.code, event, queued: jobs.length }, unverified.status);
     return jsonResponse({ ok: true, event, queued: jobs.length }, 202);
   });
 }

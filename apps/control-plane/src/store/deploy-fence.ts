@@ -37,18 +37,49 @@ function parseFence(raw: string | null | undefined): DeployFence | null {
   }
 }
 
+/** The database a fence is read from: on Postgres its rows are read `FOR SHARE` (see `fenceHolds`). */
+export type FenceDialect = "sqlite" | "postgres";
+
+/**
+ * The order every transaction touching a fence takes its locks in, so none waits on another in a cycle:
+ *
+ *   the PR's `pr_previews` row (a preview's fence) → the app's `apps` row → the link's `github_app_links` row.
+ *
+ * A PR event (store/pr-previews.ts) locks its PR's row and then the preview's app row; linking (`GithubStore.setLink`)
+ * updates the app's row and then the link; unlinking and claiming a branch deploy touch only the link. An activation or
+ * a fenced release's creation calls `lockFenceHead` first, then locks the app's row, then reads the fence with
+ * `fenceHolds`. SQLite serializes write transactions, so this only matters on Postgres.
+ */
+export async function lockFenceHead(q: DbQueries, raw: string | null | undefined, dialect: FenceDialect): Promise<void> {
+  if (dialect !== "postgres") return;
+  const fence = parseFence(raw);
+  if (fence?.kind !== "github_preview") return;
+  await q.get(
+    "SELECT 1 AS ok FROM pr_previews WHERE parent_app_id = ? AND repo = ? AND pr_number = ? FOR SHARE",
+    fence.parentAppId,
+    fence.repo,
+    fence.prNumber,
+  );
+}
+
 /**
  * Whether the stored fence `raw` still holds, read through `q` (inside the caller's transaction, so the answer commits
  * with what it guards). A release without a fence always passes; an unreadable one never does.
+ *
+ * On Postgres the rows it reads are locked `FOR SHARE` until the caller commits: a claim, unlink, new link or PR event
+ * that would make the fence stale waits for the activation (or the release's creation) to commit, and one that changed
+ * them first makes this wait for its commit and then read the new rows. So a release never goes live on a fence that
+ * stopped holding before it committed. Callers lock in the order `lockFenceHead` describes.
  */
-export async function fenceHolds(q: DbQueries, raw: string | null | undefined): Promise<boolean> {
+export async function fenceHolds(q: DbQueries, raw: string | null | undefined, dialect: FenceDialect): Promise<boolean> {
   if (!raw) return true;
   const fence = parseFence(raw);
   if (!fence) return false;
+  const share = dialect === "postgres" ? " FOR SHARE" : "";
   if (fence.kind === "github_branch") {
     return Boolean(
       await q.get(
-        "SELECT 1 AS ok FROM github_app_links WHERE app_id = ? AND link_id = ? AND push_seq = ?",
+        `SELECT 1 AS ok FROM github_app_links WHERE app_id = ? AND link_id = ? AND push_seq = ?${share}`,
         fence.appId,
         fence.linkId,
         fence.seq,
@@ -60,7 +91,7 @@ export async function fenceHolds(q: DbQueries, raw: string | null | undefined): 
       await q.get(
         `SELECT 1 AS ok FROM pr_previews p JOIN github_app_links l ON l.app_id = p.parent_app_id
          WHERE p.parent_app_id = ? AND p.repo = ? AND p.pr_number = ? AND p.closed_at = 0 AND p.generation = ?
-           AND l.link_id = ?`,
+           AND l.link_id = ?${share}`,
         fence.parentAppId,
         fence.repo,
         fence.prNumber,

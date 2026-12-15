@@ -2631,7 +2631,12 @@ export class ContainerRuntime {
     restored: string,
   ): Promise<AppRecord | null> {
     return this.store.db.transaction(async (tx) => {
-      if (row.op_kind === "deploy" && !(await this.store.releases.fenceHolds(tx, release))) throw new FenceStale();
+      if (row.op_kind === "deploy") {
+        // The app's row before the fence (as on the static path); the read locks the fence's rows on Postgres, so an
+        // unlink or newer claim waits for this commit or makes it see the change.
+        await this.store.releases.lockForActivation(tx, release);
+        if (!(await this.store.releases.fenceHolds(tx, release))) throw new FenceStale();
+      }
       const written = await this.store.containerServices.patch(
         tx,
         app.id,

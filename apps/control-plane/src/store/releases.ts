@@ -8,7 +8,7 @@ import { DomainError } from "../errors.ts";
 import { contentFlaggedError, isPublicLikeVisibility } from "../guardrails.ts";
 import { fileText, type DeployFiles } from "../files.ts";
 import { currentRequestChannel } from "../request-channel.ts";
-import { deploySuperseded, fenceHolds, serializeFence, type DeployFence } from "./deploy-fence.ts";
+import { deploySuperseded, fenceHolds, lockFenceHead, serializeFence, type DeployFence } from "./deploy-fence.ts";
 import type { AppConfig } from "./app-config.ts";
 import type { Apps } from "./apps.ts";
 import type { AuditLog } from "./audit.ts";
@@ -167,6 +167,8 @@ export class Releases {
     const bytes = entries.reduce((sum, [, content]) => sum + content.byteLength, 0);
     try {
       await this.db.transaction(async (tx) => {
+        // A preview's PR row first, like a PR event (store/deploy-fence.ts has the lock order).
+        if (options.fence) await lockFenceHead(tx, serializeFence(options.fence), this.db.kind);
         // The owner's quotas (deploys per day, storage, build minutes) are checked under their account's lock and commit
         // with the release, so concurrent deploys can't both pass the limit.
         await this.quotas?.lock(tx, app.owner_user_id);
@@ -182,7 +184,7 @@ export class Releases {
           app.id,
         );
         if (!seq) throw new DomainError("app_not_found", 404);
-        if (!(await fenceHolds(tx, serializeFence(options.fence)))) throw deploySuperseded();
+        if (!(await fenceHolds(tx, serializeFence(options.fence), this.db.kind))) throw deploySuperseded();
         await tx.run(
           `INSERT INTO releases (id, app_id, seq_num, created_by, actor_type, source_hash, file_count, runtime_tier, db_engine, manifest_json, env_schema_json, created_at, channel)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -350,6 +352,8 @@ export class Releases {
     duringActivate?: (tx: DbQueries) => Promise<void>,
   ): Promise<AppRecord> {
     const updated = await this.db.transaction(async (tx) => {
+      // A deploy's fence (checked by `duringActivate`) is locked in its order: a preview's PR row before the app's row.
+      if (kind === "deployed") await this.lockFenceHead(tx, release);
       const next = await this.markActive(tx, app, release);
       await duringActivate?.(tx);
       await this.recordActivated(tx, next, release, actor, actorType, kind);
@@ -364,8 +368,27 @@ export class Releases {
    * fence (store/deploy-fence.ts) still holds, or it has none. Rollbacks don't ask: a person chose that release.
    */
   async fenceHolds(q: DbQueries, release: ReleaseRecord): Promise<boolean> {
+    return fenceHolds(q, await this.storedFence(q, release), this.db.kind);
+  }
+
+  /**
+   * Takes the locks an activation of `release` needs before its fence is read, in the order every path takes them
+   * (store/deploy-fence.ts): a preview's PR row (Postgres), then the app's row (as `markActive` does). Call it first in
+   * the activating transaction, then `fenceHolds`.
+   */
+  async lockForActivation(q: DbQueries, release: ReleaseRecord): Promise<void> {
+    await this.lockFenceHead(q, release);
+    await q.run("UPDATE apps SET release_seq = release_seq WHERE id = ?", release.app_id);
+  }
+
+  private async lockFenceHead(q: DbQueries, release: ReleaseRecord): Promise<void> {
+    if (this.db.kind !== "postgres") return;
+    await lockFenceHead(q, await this.storedFence(q, release), this.db.kind);
+  }
+
+  private async storedFence(q: DbQueries, release: ReleaseRecord): Promise<string> {
     const row = await q.get<{ deploy_fence: string | null }>("SELECT deploy_fence FROM releases WHERE id = ?", release.id);
-    return fenceHolds(q, row?.deploy_fence ?? "");
+    return row?.deploy_fence ?? "";
   }
 
   /** The database half of `activate`, for callers committing it atomically with their own changes. */

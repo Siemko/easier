@@ -423,7 +423,12 @@ export function createGithubApp(config: GithubAppConfig): GithubApp {
       const where = split(repo.fullName);
       const update = async (id: number) => {
         try {
-          await req("PATCH /repos/{owner}/{repo}/issues/comments/{comment_id}", { ...where, comment_id: id, body });
+          await req("PATCH /repos/{owner}/{repo}/issues/comments/{comment_id}", {
+            ...where,
+            comment_id: id,
+            body,
+            request: { signal: AbortSignal.timeout(apiTimeoutMs) },
+          });
           return true;
         } catch (err) {
           if (status(err) === 404) return false;
@@ -440,6 +445,7 @@ export function createGithubApp(config: GithubAppConfig): GithubApp {
             issue_number: number,
             per_page: PER_PAGE,
             page,
+            request: { signal: AbortSignal.timeout(apiTimeoutMs) },
           });
           const own = data.find((c) => c.user?.login === botLogin && (c.body ?? "").startsWith(marker));
           if (own && (await update(Number(own.id)))) return Number(own.id);
@@ -450,6 +456,7 @@ export function createGithubApp(config: GithubAppConfig): GithubApp {
         ...where,
         issue_number: number,
         body,
+        request: { signal: AbortSignal.timeout(apiTimeoutMs) },
       });
       return Number(data.id);
     },

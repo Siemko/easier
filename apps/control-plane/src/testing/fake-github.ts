@@ -69,6 +69,8 @@ export class FakeGithub {
   stallDownloads = false;
   /** When set, installation token requests never answer (until the request is aborted). */
   stallTokens = false;
+  /** When set, issue comment requests (list, create, update) never answer (until the request is aborted). */
+  stallComments = false;
   /** Pull requests, `<repo id>#<number>` → their head commit and whether they're open (absent: 404). */
   readonly pulls = new Map<string, { head: string; open: boolean }>();
   private readonly downloads = new Map<string, { repo: FakeRepo; ref: string }>();
@@ -271,6 +273,10 @@ export class FakeGithub {
       return notFound();
     }
     const rest = m2[3]!;
+    if (this.stallComments && rest.startsWith("issues/")) {
+      const signal = init?.signal;
+      return new Promise<Response>((_, reject) => signal?.addEventListener("abort", () => reject(signal.reason), { once: true }));
+    }
     if (method === "GET" && (m = rest.match(/^zipball\/(.+)$/))) {
       const ref = decodeURIComponent(m[1]!);
       if (!repo.refs.has(ref)) return notFound();
