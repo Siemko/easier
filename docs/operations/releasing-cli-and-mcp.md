@@ -31,7 +31,8 @@ publishing until the trusted publisher is changed too.
 
 **Each release:**
 
-1. Bump `version` in the package's `package.json` and add a `CHANGELOG.md` entry; merge to main. Optionally rehearse:
+1. Bump `version` in the package's `package.json` (for the MCP server, also both versions in `server.json`: see
+   [the MCP registry](#the-official-mcp-registry)) and add a `CHANGELOG.md` entry; merge to main. Optionally rehearse:
    `gh workflow run release-npm.yml --ref main -f package=cli` (a dry run: it builds and tests the tarball and uploads
    it as an artifact; it works while the repository is private).
 2. Once CI is green on that commit of main, tag it and push the tag: `cli-vX.Y.Z` or `mcp-vX.Y.Z` (it must match the
@@ -66,3 +67,49 @@ publishing until the trusted publisher is changed too.
 **After the first trusted publish of each package:** on npmjs.com, package → Settings → Publishing access → "Require
 two-factor authentication and disallow tokens" (trusted publishing keeps working); then `npm token list` on the
 `siemko` account and revoke every token nothing needs any more (e.g. the one 0.1.0 was published with).
+
+## The official MCP registry
+
+The MCP server is listed in the [official MCP registry](https://registry.modelcontextprotocol.io) as
+`io.github.Siemko/easier`; MCP clients and sub-registries (GitHub's, VS Code's, …) find it there. The listing is
+[`apps/mcp/server.json`](../../apps/mcp/server.json) (schema `2025-12-11`). The registry accepts it only if the npm
+version it names is published and that version's `package.json` has `"mcpName": "io.github.Siemko/easier"`; the name
+must start with `io.github.Siemko/`, case included, because GitHub sign-in grants the repository owner's namespace.
+
+**Each MCP release:** bump `version` and `packages[0].version` in `server.json` together with `package.json` (the
+package's tests fail otherwise). After the `verify` job, an `mcp-v*` tag's run publishes `server.json` in the
+`mcp-registry` job. The job signs in with GitHub OIDC (`mcp-publisher login github-oidc`, no secret), skips a version
+the registry already lists, and uses a pinned `mcp-publisher` whose sigstore signature it verifies. Nothing needs
+setting up first. Check the listing:
+
+```bash
+curl -s "https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.Siemko/easier" | jq '.servers[].server | {name, version}'
+```
+
+A registry version can't be changed or republished: to fix a listing, release a new version. If the job fails (for
+example a registry outage), re-run it from the run's page, or publish by hand from a checkout of the tag. Sign in as
+the repository owner, because `login github` grants the namespace of the GitHub account that signs in:
+
+```bash
+brew install mcp-publisher        # or the release binary from github.com/modelcontextprotocol/registry
+mcp-publisher login github        # device flow in the browser
+mcp-publisher publish apps/mcp/server.json
+```
+
+`server.json` stays out of the npm tarball (`files` in `package.json`; the build job checks the exact contents).
+
+## The Claude Code plugin
+
+The repository is a Claude Code plugin marketplace: [`.claude-plugin/marketplace.json`](../../.claude-plugin/marketplace.json)
+lists the plugin in [`plugins/easier`](../../plugins/easier) (the MCP server via `npx -y easier-sh-mcp`, the agent
+token as a sensitive `userConfig` value, and the `deploy-and-share` skill). Users install it with
+`/plugin marketplace add Siemko/easier` and `/plugin install easier@easier`. It's served from `main`, so it has no
+release workflow:
+
+- The plugin always runs the latest `easier-sh-mcp` from npm, so an MCP release reaches plugin users without a plugin
+  change.
+- After changing the plugin, bump `version` in `plugins/easier/.claude-plugin/plugin.json`. Installed copies stay
+  on the version they have until it changes, and then update with `/plugin marketplace update easier`.
+- Check before merging: `claude plugin validate .` (the marketplace) and `claude plugin validate ./plugins/easier`.
+- Optional: submit the plugin to Anthropic's plugin directory. It needs a square PNG icon (512–2048 px) in the
+  plugin, `.claude-plugin/icon.png` or `icon` in `plugin.json`, which the validator reports as missing today.

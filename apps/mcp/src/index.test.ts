@@ -1,13 +1,15 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ControlPlaneStore, IapSseHub, createControlPlaneHandler } from "@easier/control-plane";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import pkg from "../package.json" with { type: "json" };
+import serverJson from "../server.json" with { type: "json" };
 import {
   DEFAULT_API_URL,
+  EASIER_MCP_INSTRUCTIONS,
   EASIER_MCP_TOOLS,
   EasierMcpClient,
   collectDeployableFiles,
@@ -106,6 +108,55 @@ describe("@easier/mcp config", () => {
   });
 });
 
+// The official MCP registry (registry.modelcontextprotocol.io) lists the server from server.json and checks it
+// against the npm package: its name must be package.json's mcpName, and the version it names must be published.
+// The release workflow publishes server.json after the npm package, so the two must agree in every commit.
+describe("MCP registry listing (server.json)", () => {
+  test("matches package.json", () => {
+    expect(serverJson.name).toBe(pkg.mcpName);
+    expect(serverJson.version).toBe(pkg.version);
+    expect(serverJson.packages).toHaveLength(1);
+    expect(serverJson.packages[0]).toMatchObject({
+      registryType: "npm",
+      registryBaseUrl: "https://registry.npmjs.org",
+      identifier: pkg.name,
+      version: pkg.version,
+      runtimeHint: "npx",
+      transport: { type: "stdio" },
+    });
+    expect(serverJson.repository.url).toBe(pkg.repository.url.replace(/^git\+/, "").replace(/\.git$/, ""));
+    expect(serverJson.repository.subfolder).toBe(pkg.repository.directory);
+  });
+
+  test("follows the registry's rules", () => {
+    expect(serverJson.$schema).toBe("https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json");
+    // GitHub sign-in (and the release workflow's GitHub OIDC) may publish io.github.<owner>/*, case-sensitively.
+    expect(serverJson.name).toMatch(/^io\.github\.Siemko\/[a-zA-Z0-9._-]+$/);
+    expect(serverJson.description.length).toBeLessThanOrEqual(100);
+    expect(serverJson.title.length).toBeLessThanOrEqual(100);
+    const token = serverJson.packages[0]!.environmentVariables.find((v) => v.name === "EASIER_AGENT_TOKEN");
+    expect(token).toMatchObject({ isRequired: true, isSecret: true });
+  });
+
+  test("the npm tarball doesn't ship it (release-npm.yml checks the exact file list)", () => {
+    expect(pkg.files).toEqual(["dist", "CHANGELOG.md"]);
+  });
+});
+
+// Agents read these instead of the code: every tool must be documented in the README and in llms-full.txt.
+describe("tool docs", () => {
+  const read = (path: string) => readFileSync(join(import.meta.dir, path), "utf8");
+
+  test("README.md and www.easier.sh/llms-full.txt list every tool", () => {
+    const readme = read("../README.md");
+    const llmsFull = read("../../web/public/llms-full.txt");
+    for (const spec of EASIER_MCP_TOOLS) {
+      expect(readme).toContain(`\`${spec.name}\``);
+      expect(llmsFull).toContain(`\`${spec.name}\``);
+    }
+  });
+});
+
 describe("@easier/mcp", () => {
   test("lists all 10 tools (RFC-004's and get_usage) over live MCP transport", async () => {
     const { client, cleanup } = await setupMcpIntegration();
@@ -127,7 +178,44 @@ describe("@easier/mcp", () => {
   test("reports the package.json version to the agent", async () => {
     const { client, cleanup } = await setupMcpIntegration();
     try {
-      expect(client.getServerVersion()).toEqual({ name: "easier-mcp", version: pkg.version });
+      expect(client.getServerVersion()).toMatchObject({ name: "easier-mcp", title: "Easier", version: pkg.version });
+    } finally {
+      await cleanup();
+    }
+  });
+
+  // Issue #34: an agent asked to "put this online and share it with a colleague" should pick Easier's tools without
+  // being told. Agents choose from the server instructions and the tool descriptions, so both name those intents.
+  test("instructions and descriptions name the deploy and share intents users say", async () => {
+    const { client, cleanup } = await setupMcpIntegration();
+    try {
+      const instructions = client.getInstructions() ?? "";
+      expect(instructions).toBe(EASIER_MCP_INSTRUCTIONS);
+      for (const word of ["deploy", "host", "publish", "put online", "share it with", "send a link", "approval_url"]) {
+        expect(instructions).toContain(word);
+      }
+
+      const { tools } = await client.listTools();
+      const byName = new Map(tools.map((t) => [t.name, t]));
+      const deploy = byName.get("deploy_app")!;
+      for (const word of ["Deploy, host or publish", "put online", "go live", "get a link", "share_app"]) {
+        expect(deploy.description).toContain(word);
+      }
+      const share = byName.get("share_app")!;
+      for (const word of ["Share an app", "send someone a link", "make it public", "approval_required", "revoke"]) {
+        expect(share.description).toContain(word);
+      }
+      expect(byName.get("get_app_status")!.description).toStartWith("Return the app's URL");
+
+      // Titles and read-only hints, from the specs.
+      for (const spec of EASIER_MCP_TOOLS) {
+        const tool = byName.get(spec.name)!;
+        expect(tool.title).toBe(spec.title);
+        expect(tool.annotations?.readOnlyHint).toBe(spec.readOnly ?? false);
+      }
+      expect(byName.get("get_app_status")!.annotations?.readOnlyHint).toBe(true);
+      expect(byName.get("deploy_app")!.annotations?.readOnlyHint).toBe(false);
+      expect(byName.get("share_app")!.annotations?.readOnlyHint).toBe(false);
     } finally {
       await cleanup();
     }

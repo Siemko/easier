@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { buildHarnesses, isHarnessId, MCP_PACKAGE, TOKEN_PLACEHOLDER } from "./mcp-install.ts";
+import { buildHarnesses, isHarnessId, MCP_PACKAGE, PLUGIN_MARKETPLACE, TOKEN_PLACEHOLDER } from "./mcp-install.ts";
 
 describe("MCP install instructions", () => {
   const harnesses = buildHarnesses();
@@ -42,6 +42,23 @@ describe("MCP install instructions", () => {
     const code = buildHarnesses("eas_abc")[0]!.steps[0]!.code;
     expect(code).toContain("EASIER_AGENT_TOKEN=eas_abc");
     expect(code).not.toContain(TOKEN_PLACEHOLDER);
+  });
+
+  test("a committed VS Code workspace file prompts for the token instead of holding it", () => {
+    const step = buildHarnesses("eas_secret").find((h) => h.id === "vscode")!.steps.find((s) => s.file === ".vscode/mcp.json")!;
+    expect(step.code).not.toContain("eas_secret");
+    const config = JSON.parse(step.code) as {
+      inputs: Array<{ id: string; password: boolean }>;
+      servers: { easier: { env: Record<string, string> } };
+    };
+    expect(config.inputs[0]).toMatchObject({ id: "easier_agent_token", password: true });
+    expect(config.servers.easier.env["EASIER_AGENT_TOKEN"]).toBe("${input:easier_agent_token}");
+  });
+
+  test("Claude Code offers the plugin from this repository's marketplace", () => {
+    const claude = harnesses.find((h) => h.id === "claude-code")!;
+    const plugin = claude.steps.find((s) => s.code.includes("/plugin"))!;
+    expect(plugin.code).toBe(`/plugin marketplace add ${PLUGIN_MARKETPLACE}\n/plugin install easier@easier`);
   });
 
   test("harness ids are unique and recognised", () => {

@@ -1,5 +1,16 @@
 # Changelog: easier-sh-mcp
 
+## 0.1.3
+
+- **Agents reach for Easier when asked to deploy or share.** The server sends MCP `instructions` saying when to use
+  it ("deploy", "host", "publish", "put online", "share with", "send a link to") and the usual flow. `deploy_app` and
+  `share_app` descriptions name those intents too. Tool names are unchanged.
+- `share_app` says what really happens: from an agent, sharing with a person, like widening to org or public, returns
+  `approval_required` with a link for the user to open. It isn't an error and shouldn't be retried. Revoking applies
+  at once.
+- Tools have titles and `readOnlyHint` annotations; the server reports a title (`Easier`) and its website.
+- Listed in the official MCP registry as `io.github.Siemko/easier` (`mcpName` in `package.json`, `server.json`).
+
 ## 0.1.2
 
 - **`get_usage`**: the account's plan and, per limit, how much is used and the maximum. A call refused by a plan

@@ -1,0 +1,49 @@
+---
+name: deploy-and-share
+description: Deploy, host or publish a web app, static site, dashboard, prototype or HTML file with Easier and share it with people. Use when the user asks to deploy, host, publish, ship, put online, go live, get a link or URL for what was built, share it with a colleague, teammate, client or team, send someone a link, make it public, or revoke access.
+---
+
+# Deploy and share with Easier
+
+Easier puts an app online at its own HTTPS URL on AWS and shares it like a Google Doc. Every app starts **private**
+(only its owner can open it). Sharing it with a person, the user's organization or the public needs the user's
+confirmation. People it's shared with sign in with their email, so the app needs no login code of its own.
+
+Use the Easier MCP tools (`deploy_app`, `get_app_status`, `share_app`, `get_app_logs`, `rollback_app`, `get_usage`).
+They come with this plugin. If they're missing, the agent token isn't set: ask the user to create one at
+https://www.easier.sh (Settings → Create agent token) and enter it with `/plugin` → easier → Configure, then restart
+the session.
+
+## Deploy
+
+1. **Build first** if the project has a build step (`npm run build`, `vite build`, …). Deploy the build output
+   (`dist/`, `build/`, `out/`), not the source. A single `.html` file can be deployed directly.
+2. **Server apps** (an HTTP server in `server.ts`, `index.js`, `app.py`, …) deploy from the project folder. Easier
+   builds them in the cloud. The server must listen on the port in the `PORT` environment variable. An app that keeps
+   data in SQLite opens the database at `EASIER_DB_PATH` (under `/data`, which persists and is backed up daily).
+3. **No secrets in files.** Deploys are scanned and refused with `secret_leak_detected` if a key or token is
+   hardcoded. Read secrets from environment variables and declare them in `.env.schema`. Only a human can set secret
+   values (dashboard or `easier env set <app> KEY=value`), so tell the user which ones to set.
+4. Call `deploy_app` with `dir` (the folder or `.html` file) and a short `name` (lowercase, dashes). The same name
+   again ships a new release of that app.
+5. A static app is live when `deploy_app` returns. A server app answers `build.status: "building"`. Poll
+   `get_app_status` every ~5 seconds until `build.status` is `succeeded`, or `failed` (read `build.error` and
+   `get_app_logs`, fix, redeploy). Don't tell the user it's live before that.
+6. Give the user the app's URL (`app.url`) and say it's private until shared.
+
+## Share
+
+- **With a person:** `share_app` with `grant: { email, role: "user" }` (`"editor"` lets them edit and share it too).
+- **With the organization or the public:** `share_app` with `visibility: "org"` or `"public"`.
+- From an agent, both answer `status: "approval_required"` with an `approval_url`. That's expected, not an error. Don't
+  retry. Give the user the link and ask them to open it and confirm. Then they send the app's URL to the people it's
+  shared with. Easier doesn't email them.
+- **Revoke:** `share_app` with `remove_email` applies at once. `visibility: "restricted"` makes the app private again.
+
+## When something is refused
+
+- `quota_exceeded`: relay the `message` (and `upgrade_url` if there is one). Don't retry until something was freed;
+  `get_usage` shows the plan's limits.
+- A preview app of a pull request follows its parent's sharing: share the parent app.
+- Agents can't delete or rename apps, set secrets or keep a database app awake. Point the user to the dashboard at
+  https://www.easier.sh or the `easier` CLI for those.

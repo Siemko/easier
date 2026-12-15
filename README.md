@@ -42,14 +42,43 @@ tool used by 12 people.
    easier share my-dashboard colleague@example.com
    ```
 
-3. Or from your coding agent with the MCP server ([`easier-sh-mcp`](https://www.npmjs.com/package/easier-sh-mcp)).
-   Claude Code:
+3. Or from your coding agent with the MCP server ([`easier-sh-mcp`](https://www.npmjs.com/package/easier-sh-mcp),
+   in the [MCP registry](https://registry.modelcontextprotocol.io) as `io.github.Siemko/easier`). Then "put this
+   online and share it with Anna" is enough.
 
-   ```bash
-   claude mcp add easier --scope user -e EASIER_AGENT_TOKEN=eas_… -- npx -y easier-sh-mcp
+   **Claude Code**: the plugin adds the server and a *deploy and share* skill, and asks for your agent token:
+
+   ```text
+   /plugin marketplace add Siemko/easier
+   /plugin install easier@easier
    ```
 
-   OpenCode (`opencode.json`):
+   (On Claude Code 2.1.275 or later: `/plugin install easier --marketplace Siemko/easier`.) Or the server only:
+   `claude mcp add easier --scope user -e EASIER_AGENT_TOKEN=eas_… -- npx -y easier-sh-mcp`.
+
+   **Codex**:
+
+   ```bash
+   codex mcp add easier --env EASIER_AGENT_TOKEN=eas_… -- npx -y easier-sh-mcp
+   ```
+
+   **Cursor** ([one-click install](https://cursor.com/en/install-mcp?name=easier&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsImVhc2llci1zaC1tY3AiXSwiZW52Ijp7IkVBU0lFUl9BR0VOVF9UT0tFTiI6Ijx5b3VyLWFnZW50LXRva2VuPiJ9fQ%3D%3D),
+   then put your token in `~/.cursor/mcp.json`), **Windsurf** (`~/.codeium/windsurf/mcp_config.json`) and most other
+   clients:
+
+   ```json
+   {
+     "mcpServers": {
+       "easier": {
+         "command": "npx",
+         "args": ["-y", "easier-sh-mcp"],
+         "env": { "EASIER_AGENT_TOKEN": "eas_…" }
+       }
+     }
+   }
+   ```
+
+   **OpenCode** (`opencode.json`):
 
    ```json
    {
@@ -63,7 +92,12 @@ tool used by 12 people.
    }
    ```
 
-   The dashboard shows ready-made snippets for other agents (Codex, Cursor, VS Code, …). See the
+   **VS Code**: [one-click install](https://vscode.dev/redirect/mcp/install?name=easier&inputs=%5B%7B%22type%22%3A%22promptString%22%2C%22id%22%3A%22easier_agent_token%22%2C%22description%22%3A%22Easier%20agent%20token%20%28www.easier.sh%20%E2%86%92%20Settings%29%22%2C%22password%22%3Atrue%7D%5D&config=%7B%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22easier-sh-mcp%22%5D%2C%22env%22%3A%7B%22EASIER_AGENT_TOKEN%22%3A%22%24%7Binput%3Aeasier_agent_token%7D%22%7D%7D)
+   (it asks for the token).
+
+   [Easier for coding agents](docs/agents.md) has every agent (Gemini CLI, Zed, Claude Desktop, …), a
+   `.vscode/mcp.json` you can commit, and an `AGENTS.md` / `CLAUDE.md` snippet that tells agents in your repository to
+   deploy and share with Easier. Agents can also read [www.easier.sh/llms.txt](https://www.easier.sh/llms.txt). See the
    [CLI](apps/cli/README.md) and [MCP server](apps/mcp/README.md) READMEs for every command and tool.
 
 ## What you get
@@ -121,7 +155,8 @@ is the place to start.
 | [`apps/control-plane`](apps/control-plane) | Control-plane API (Bun, TypeScript) |
 | [`apps/web`](apps/web) | Dashboard and landing page at www.easier.sh (SolidJS, Vite) |
 | [`apps/cli`](apps/cli) | CLI, npm `easier-sh` |
-| [`apps/mcp`](apps/mcp) | MCP server, npm `easier-sh-mcp` |
+| [`apps/mcp`](apps/mcp) | MCP server, npm `easier-sh-mcp`; its MCP registry entry is [`apps/mcp/server.json`](apps/mcp/server.json) |
+| [`plugins/easier`](plugins/easier) | Claude Code plugin (MCP server and deploy-and-share skill), listed by [`.claude-plugin/marketplace.json`](.claude-plugin/marketplace.json) |
 | [`services/iap`](services/iap) | Identity-aware proxy (Go) |
 | [`services/runtime-shim`](services/runtime-shim) | Wrapper and proxy sidecar for app containers (Go) |
 | [`packages/`](packages) | Shared TypeScript: `schema`, `aws-reconciler`, `varlock-bridge` |
@@ -166,6 +201,9 @@ bun run dev          # control plane (:4000), Go IAP (:8080) and dashboard (:300
 [004 API, CLI, MCP and data model](docs/rfc/RFC-004-api-cli-mcp-and-data-model.md)
 
 **Design notes** ([`docs/design`](docs/design)): [4b — SQLite apps on ECS Fargate + EFS](docs/design/4b-ecs-efs.md)
+
+**Using Easier from coding agents**: [Easier for coding agents](docs/agents.md) (setup for every agent, the
+`AGENTS.md` / `CLAUDE.md` snippet, `llms.txt`).
 
 **Operations** ([`docs/operations`](docs/operations/README.md)): runbooks for the hosted deployment: deploys and
 alerts, releases, incidents, tokens, the smoke test, Lambda and container apps, and publishing the CLI. How sign-in,
