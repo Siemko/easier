@@ -79,6 +79,8 @@ export interface ControlPlaneConfig {
    * crons, and deploys check crons against the plan. Absent: crons only run with "Run now".
    */
   readonly cronScheduler?: CronScheduler;
+  /** The "Shared with Easier" line on the pages shared-app visitors see (`EASIER_SHARE_PROMO`; default on). */
+  readonly sharePromo?: boolean;
 }
 
 /** Where a sign-in continues once the user is known: an app (through its IAP's callback) or the dashboard. */
