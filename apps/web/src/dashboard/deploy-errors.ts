@@ -30,14 +30,20 @@ export function localProblem(title: string, fix: string): DeployProblem {
   return { title, fix, field: "files" };
 }
 
-/** Explains why a deploy (creating the app, or sending its release) failed. */
-export function explainDeployError(err: unknown): DeployProblem {
+/**
+ * After a dropped connection or a server error, the release may have gone out anyway (the answer is what got lost):
+ * say so, rather than "nothing was published", so nobody deploys twice blind.
+ */
+const OUTCOME_UNKNOWN = "We can't tell whether the deploy went through. Check the app's releases on its page before deploying again.";
+
+/**
+ * Explains why a deploy (creating the app, or sending its release) failed. `sent` is what was being deployed (a .zip,
+ * files, a GitHub repository), for advice that depends on it.
+ */
+export function explainDeployError(err: unknown, sent?: "zip" | "files" | "github"): DeployProblem {
   if (!(err instanceof ApiError)) {
     if (err instanceof TypeError || !(err instanceof Error)) {
-      return {
-        title: "Can't reach Easier",
-        fix: "Check your internet connection, then deploy again. Nothing was published.",
-      };
+      return { title: "Can't reach Easier", fix: `Check your internet connection. ${OUTCOME_UNKNOWN}` };
     }
     return { title: "The deploy didn't go through", fix: err.message || "Try again in a moment." };
   }
@@ -57,8 +63,6 @@ export function explainDeployError(err: unknown): DeployProblem {
         fix: "Use at least 3 lowercase letters, digits or dashes, like team-kpi.",
         field: "name",
       };
-    case "slug_in_use":
-      return { title: "That name is taken", fix: "Pick another name.", field: "name" };
     case "invalid_github_url":
       return {
         title: "That isn't a GitHub repository address",
@@ -83,7 +87,10 @@ export function explainDeployError(err: unknown): DeployProblem {
     case "payload_too_large":
       return {
         title: "Too big to upload from the browser",
-        fix: `Zip the folder (up to ${MB(UPLOAD_LIMITS.zipBytes)}) and drop the .zip instead, or ${CLI}.`,
+        fix:
+          sent === "zip"
+            ? `Make the .zip smaller (up to ${MB(UPLOAD_LIMITS.zipBytes)}) by leaving out what the app doesn't need, or ${CLI}.`
+            : `Zip the folder (up to ${MB(UPLOAD_LIMITS.zipBytes)}) and drop the .zip instead, or ${CLI}.`,
         field: "files",
       };
     case "too_many_files":
@@ -183,7 +190,7 @@ export function explainDeployError(err: unknown): DeployProblem {
   if (err.status >= 500) {
     return {
       title: "Something went wrong on our side",
-      fix: "Nothing was published. Try again in a minute; if it keeps happening, tell the Easier team.",
+      fix: `${OUTCOME_UNKNOWN} If it keeps happening, tell the Easier team.`,
     };
   }
   return { title: "The deploy didn't go through", fix: said ?? "Try again in a moment." };

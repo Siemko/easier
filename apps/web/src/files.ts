@@ -78,31 +78,41 @@ export type UploadPlan<F extends PickedFile> =
       readonly skipped: number;
       readonly suggestedName: string;
     }
+  | {
+      /** Two picked files would deploy to the same path (`path`). */
+      readonly kind: "clash";
+      readonly path: string;
+    }
   | { readonly kind: "empty" };
 
 /**
- * What a pick or drop deploys: a single .zip goes as is; otherwise the files, keyed by their path inside the picked
- * folder, without VCS/dependency folders and local env files (secrets never leave the machine this way). A lone HTML
- * file becomes index.html.
+ * What a pick or drop deploys: a single .zip goes as is; otherwise the files, without VCS/dependency folders and local
+ * env files (secrets never leave the machine this way). One picked or dropped folder deploys from inside it (its name
+ * is dropped from the paths and suggested as the app's); anything else (loose files, several folders, files and
+ * folders) keeps the paths as picked. A lone HTML file becomes index.html. Two files with the same deploy path make a
+ * `clash`.
  */
 export function planUpload<F extends PickedFile>(picked: readonly F[]): UploadPlan<F> {
   if (picked.length === 0) return { kind: "empty" };
   if (picked.length === 1 && picked[0]!.name.toLowerCase().endsWith(".zip")) {
     return { kind: "zip", file: picked[0]!, suggestedName: picked[0]!.name.replace(/\.zip$/i, "") };
   }
+  const paths = picked.map((file) => (file.relativePath || file.name).split("/").filter(Boolean));
+  // A root folder is stripped only when every file sits inside the same one.
+  const first = paths[0]![0];
+  const root = first && paths.every((parts) => parts.length > 1 && parts[0] === first) ? first : "";
   const files = new Map<string, F>();
   let skipped = 0;
-  let root = "";
-  for (const file of picked) {
-    const parts = (file.relativePath || file.name).split("/").filter(Boolean);
-    if (parts.length > 1) root ||= parts[0]!;
+  for (const [i, file] of picked.entries()) {
+    const parts = paths[i]!;
     const isLocalEnv = file.name === ".env" || file.name.startsWith(".env.local") || file.name.endsWith(".local");
     if (parts.some((p) => SKIPPED_DIRS.has(p)) || isLocalEnv) {
       skipped++;
       continue;
     }
-    const rel = parts.length > 1 ? parts.slice(1).join("/") : file.name;
+    const rel = (root ? parts.slice(1) : parts).join("/") || file.name;
     const key = picked.length === 1 && /\.html?$/i.test(file.name) ? "index.html" : rel;
+    if (files.has(key)) return { kind: "clash", path: key };
     files.set(key, file);
   }
   if (files.size === 0) return { kind: "empty" };
@@ -128,15 +138,18 @@ export interface DropEntry<F> {
 /**
  * Every file under the dropped entries, each with its path from the drop ("my-app/src/index.html") so `planUpload` sees
  * the same thing as a picked folder. Folders `planUpload` would skip anyway (.git, node_modules…) aren't walked (each
- * counts as one skipped item), and the walk stops just past the files limit (the plan then says it's too many).
+ * counts as one skipped item), and the walk stops just past the files limit and says so (`truncated`): what it read
+ * then isn't everything, whatever the plan leaves out of it.
  */
-export async function readDropEntries<F extends object>(
-  entries: readonly DropEntry<F>[],
-): Promise<{ readonly files: (F & { readonly relativePath: string })[]; readonly skipped: number }> {
+export async function readDropEntries<F extends object>(entries: readonly DropEntry<F>[]): Promise<DroppedEntries<F>> {
   const files: (F & { relativePath: string })[] = [];
   let skipped = 0;
+  let truncated = false;
   const walk = async (entry: DropEntry<F>): Promise<void> => {
-    if (files.length > UPLOAD_LIMITS.files) return;
+    if (files.length > UPLOAD_LIMITS.files) {
+      truncated = true;
+      return;
+    }
     const path = entry.fullPath.replace(/^\/+/, "") || entry.name;
     if (entry.isDirectory && entry.createReader) {
       if (SKIPPED_DIRS.has(entry.name)) {
@@ -156,15 +169,23 @@ export async function readDropEntries<F extends object>(
     }
   };
   for (const entry of entries) await walk(entry);
-  return { files, skipped };
+  return { files, skipped, truncated: truncated || files.length > UPLOAD_LIMITS.files };
+}
+
+export interface DroppedEntries<F> {
+  readonly files: (F & { readonly relativePath?: string })[];
+  /** Folders not walked (.git, node_modules…). */
+  readonly skipped: number;
+  /** The walk stopped at the files limit: more files were dropped than `files` holds. */
+  readonly truncated: boolean;
 }
 
 /**
  * What a drop holds: folders walked through their entries, loose files as they are. Reads the items synchronously
  * (they're emptied once the drop event returns), then walks. Without the entries API, falls back to the file list.
  */
-export function droppedFiles(dt: DataTransfer | null): Promise<{ readonly files: File[]; readonly skipped: number }> {
-  if (!dt) return Promise.resolve({ files: [], skipped: 0 });
+export function droppedFiles(dt: DataTransfer | null): Promise<DroppedEntries<File>> {
+  if (!dt) return Promise.resolve({ files: [], skipped: 0, truncated: false });
   const entries: DropEntry<File>[] = [];
   for (const item of Array.from(dt.items ?? [])) {
     if (item.kind !== "file") continue;
@@ -172,7 +193,7 @@ export function droppedFiles(dt: DataTransfer | null): Promise<{ readonly files:
     if (entry) entries.push(entry as DropEntry<File>);
   }
   const loose = Array.from(dt.files ?? []);
-  if (entries.length === 0) return Promise.resolve({ files: loose, skipped: 0 });
+  if (entries.length === 0) return Promise.resolve({ files: loose, skipped: 0, truncated: false });
   return readDropEntries(entries);
 }
 

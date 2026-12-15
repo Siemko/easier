@@ -32,7 +32,11 @@ describe("deploy errors in plain words", () => {
   });
 
   test("upload problems say what to change", () => {
-    expect(explainDeployError(apiError(413, { error: "payload_too_large", message: "Request body exceeds the 10 MB limit" })).fix).toContain(".zip");
+    const tooLarge = apiError(413, { error: "payload_too_large", message: "Request body exceeds the 10 MB limit" });
+    expect(explainDeployError(tooLarge, "files").fix).toContain("drop the .zip");
+    // A .zip that was too large: making a .zip isn't the fix.
+    expect(explainDeployError(tooLarge, "zip").fix).toContain("Make the .zip smaller");
+    expect(explainDeployError(tooLarge, "zip").fix).not.toContain("drop the .zip");
     expect(explainDeployError(apiError(400, { error: "empty_zip" })).title).toBe("That .zip is empty");
     expect(explainDeployError(apiError(400, { error: "no_deployable_files_in_zip" })).fix).toContain("index.html");
     const zip = explainDeployError(apiError(400, { error: "invalid_zip_archive", message: "Zip entry escapes the archive" }));
@@ -62,5 +66,13 @@ describe("deploy errors in plain words", () => {
     expect(outage.title).toBe("Something went wrong on our side");
     expect(explainDeployError(apiError(429, {})).title).toBe("Too many deploys in a row");
     expect(explainDeployError(new TypeError("Failed to fetch")).title).toBe("Can't reach Easier");
+  });
+
+  test("when the answer is lost, the outcome is unknown: check the releases, don't claim nothing was published", () => {
+    for (const p of [explainDeployError(new TypeError("Failed to fetch")), explainDeployError(apiError(502, { error: "bad_gateway" }))]) {
+      expect(p.fix).not.toMatch(/nothing was published/i);
+      expect(p.fix).toContain("can't tell whether the deploy went through");
+      expect(p.fix).toContain("releases");
+    }
   });
 });

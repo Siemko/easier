@@ -3,7 +3,7 @@
  * right people, and read what each app is doing in plain words.
  */
 import type { Page } from "@playwright/test";
-import { createStaticApp, expect, expectAccessible, signIn, test, uniqueSlug } from "./fixtures.ts";
+import { api, createStaticApp, expect, expectAccessible, signIn, test, uniqueSlug } from "./fixtures.ts";
 
 /** A drag of these files, built in the page (as a drag from the desktop would carry them). */
 async function dragOf(page: Page, files: Record<string, string>) {
@@ -146,6 +146,43 @@ test("sharing starts with who should open it, ends with the link to send, and sh
   await page.getByRole("button", { name: `Share ${app.slug}` }).click();
   await expect(dialog.getByLabel("Add people by email")).toBeVisible();
   await expect(dialog.getByRole("heading", { name: "Who should open this?" })).toHaveCount(0);
+});
+
+test("the success message never claims more than the saved sharing: saving Restricted after Public takes it away", async ({
+  page,
+  user,
+}) => {
+  // New Free accounts go public only after an operator's review: the operator (playwright.config.ts) approves this one.
+  await signIn(page, "e2e-operator@acme.com");
+  await api(page, `/v1/ops/abuse/accounts/${encodeURIComponent(user.email)}/approve-public-sharing`, { method: "POST", body: {} });
+  await signIn(page, user.email);
+  const app = await createStaticApp(page, "narrowed-share");
+  await page.goto("/apps");
+  await page.getByRole("button", { name: `Share ${app.slug}` }).click();
+  const dialog = page.getByRole("dialog", { name: `Share “${app.slug}”` });
+  await dialog.getByRole("button", { name: /^Anyone with the link/ }).click();
+  const save = dialog.getByRole("button", { name: "Save general access" });
+  await save.click();
+  // Announced from a live region that was there before the message.
+  const status = dialog.getByRole("status").filter({ hasText: "Anyone with the link can open it now" });
+  await expect(status).toBeVisible();
+
+  // Staging a narrower choice already takes the claim back; saving it keeps it gone.
+  await dialog.getByText("Restricted", { exact: true }).click();
+  await expect(dialog.getByText("Anyone with the link can open it now")).toHaveCount(0);
+  await save.click();
+  await expect(save).toBeHidden();
+  await expect(dialog.getByRole("radio", { name: /Restricted/ })).toBeChecked();
+  await expect(dialog.getByText(/can open it now/)).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: "Copy the link" })).toHaveCount(0);
+
+  // A person added, then removed: their "can open it now" goes with them.
+  await dialog.getByLabel("Add people by email").fill("bob@acme.com");
+  await dialog.getByRole("button", { name: "Invite" }).click();
+  await expect(dialog.getByText("bob@acme.com can open it now")).toBeVisible();
+  await dialog.getByRole("button", { name: "Remove bob@acme.com" }).click();
+  await expect(dialog.getByRole("button", { name: "Remove bob@acme.com" })).toHaveCount(0);
+  await expect(dialog.getByText("bob@acme.com can open it now")).toHaveCount(0);
 });
 
 test("app states say what they mean for visitors, sleep included", async ({ page }) => {

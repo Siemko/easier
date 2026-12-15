@@ -349,7 +349,7 @@ function PageDrop() {
     // Read synchronously, here: the drop's items are emptied once this handler returns.
     droppedFiles(e.dataTransfer)
       .then((dropped) => ui.openNewApp(undefined, dropped))
-      .catch(() => ui.openNewApp(undefined, { files: [], skipped: 0 }))
+      .catch(() => ui.openNewApp(undefined, { files: [], skipped: 0, truncated: false, failed: true }))
       .finally(() => setReading(false));
   };
   onMount(() => {

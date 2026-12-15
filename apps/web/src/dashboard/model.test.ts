@@ -33,7 +33,8 @@ const app = (over: Partial<AppSummary>): AppSummary => ({
   role: "owner",
   active_release_id: "rel_1",
   acl_epoch: 1,
-  grants: [{ principal_type: "user", principal_id: "alice@acme.com", role: "owner" }],
+  // As the Control Plane makes them: people, owner included, are added by email.
+  grants: [{ principal_type: "invite_email", principal_id: "alice@acme.com", role: "owner" }],
   ...over,
   ...(over.slug && !over.hostname ? { hostname: `${over.slug}.apps.acme.com` } : {}),
 });
@@ -87,7 +88,7 @@ describe("dashboard model", () => {
   test("checking what someone sees follows the IAP: their grant, then the org, then the link", () => {
     const restricted = app({
       grants: [
-        { principal_type: "user", principal_id: "alice@acme.com", role: "owner" },
+        { principal_type: "invite_email", principal_id: "alice@acme.com", role: "owner" },
         { principal_type: "invite_email", principal_id: "Sarah@acme.com", role: "user" },
       ],
     });
@@ -107,6 +108,39 @@ describe("dashboard model", () => {
     expect(viewerPreview(org, "tom@gmail.com")?.outcome).toBe("needs_access");
 
     expect(viewerPreview(app({ visibility: "public" }), "anyone@gmail.com")).toMatchObject({ outcome: "opens" });
+    // Public with a grant: no sign-in needed for them either.
+    const publicWithSarah = viewerPreview({ ...restricted, visibility: "public" }, "sarah@acme.com");
+    expect(publicWithSarah).toMatchObject({ outcome: "opens" });
+    expect(publicWithSarah?.detail).toContain("without signing in");
+    // A `user` grant names an account id, never an email: it doesn't match one.
+    const byId = app({ grants: [{ principal_type: "user", principal_id: "tom@acme.com", role: "user" }] });
+    expect(viewerPreview(byId, "tom@acme.com")?.outcome).toBe("needs_access");
+  });
+
+  test("a paused or archived app opens for nobody, owner and people with access included, like the IAP", () => {
+    const shared = {
+      visibility: "public" as const,
+      grants: [
+        { principal_type: "invite_email" as const, principal_id: "alice@acme.com", role: "owner" as const },
+        { principal_type: "invite_email" as const, principal_id: "sarah@acme.com", role: "user" as const },
+      ],
+    };
+    for (const state of ["quarantined", "budget_paused"] as const) {
+      for (const email of ["alice@acme.com", "sarah@acme.com", "anyone@gmail.com"]) {
+        expect(viewerPreview(app({ ...shared, state }), email)).toMatchObject({
+          outcome: "blocked",
+          title: "Nobody can open it while it's paused",
+        });
+      }
+    }
+    expect(viewerPreview(app({ ...shared, state: "quarantined" }), "sarah@acme.com")?.detail).toContain("until you resume it");
+    expect(viewerPreview(app({ ...shared, state: "quarantined", operator_quarantined: true }), "sarah@acme.com")?.detail).toContain(
+      "Easier team",
+    );
+    expect(viewerPreview(app({ ...shared, state: "budget_paused" }), "sarah@acme.com")?.detail).toContain("budget");
+    expect(viewerPreview(app({ ...shared, state: "archived" }), "sarah@acme.com")).toMatchObject({ outcome: "blocked" });
+    // Asleep apps wake for whoever may open them.
+    expect(viewerPreview(app({ ...shared, state: "sleeping" }), "sarah@acme.com")?.outcome).toBe("opens");
   });
 
   test("a container state left over from an earlier tier doesn't describe a static or serverless app", () => {

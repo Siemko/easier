@@ -69,7 +69,55 @@ describe("dropped folders", () => {
   test("the walk stops just past the files limit instead of reading a huge tree", async () => {
     const big: Record<string, number> = {};
     for (let i = 0; i < UPLOAD_LIMITS.files + 50; i++) big[`f${i}.txt`] = 1;
-    const { files } = await readDropEntries([entry("huge", big)]);
+    const { files, truncated } = await readDropEntries([entry("huge", big)]);
     expect(files.length).toBe(UPLOAD_LIMITS.files + 1);
+    expect(truncated).toBe(true);
+  });
+
+  test("a walk cut short says so, even when the env files left out bring the rest under the limit", async () => {
+    // Every file past the first is a local env file: the plan keeps one, but the drop held far more than the limit.
+    const big: Record<string, number> = { "index.html": 1 };
+    for (let i = 0; i < UPLOAD_LIMITS.files + 50; i++) big[`f${i}.local`] = 1;
+    const { files, truncated } = await readDropEntries([entry("huge", big)]);
+    expect(truncated).toBe(true);
+    const plan = planUpload(files);
+    expect(plan.kind === "files" && plan.files.size).toBe(1);
+  });
+
+  test("a drop that fits isn't truncated", async () => {
+    const { truncated } = await readDropEntries([entry("site", { "index.html": 1 })]);
+    expect(truncated).toBe(false);
+  });
+
+  test("two folders keep their own paths, so same-named files don't overwrite each other; no name is suggested", async () => {
+    const { files } = await readDropEntries([
+      entry("site-a", { "index.html": 1, "app.js": 1 }),
+      entry("site-b", { "index.html": 2 }),
+    ]);
+    const plan = planUpload(files);
+    expect(plan.kind).toBe("files");
+    if (plan.kind !== "files") return;
+    expect([...plan.files.keys()].sort()).toEqual(["site-a/app.js", "site-a/index.html", "site-b/index.html"]);
+    expect(plan.files.get("site-b/index.html")?.size).toBe(2);
+    expect(plan.suggestedName).toBe("");
+  });
+
+  test("loose files dropped with folders keep their paths", async () => {
+    const { files } = await readDropEntries([
+      entry("index.html", 1),
+      entry("js", { "app.js": 1 }),
+      entry("img", { "logo.png": 1 }),
+    ]);
+    const plan = planUpload(files);
+    expect(plan.kind === "files" && [...plan.files.keys()].sort()).toEqual(["img/logo.png", "index.html", "js/app.js"]);
+    expect(plan.kind === "files" && plan.suggestedName).toBe("");
+  });
+
+  test("two files with one deploy path are refused rather than one silently dropped", () => {
+    const plan = planUpload([
+      { name: "index.html", relativePath: "site/index.html" },
+      { name: "index.html", relativePath: "site/index.html" },
+    ]);
+    expect(plan).toEqual({ kind: "clash", path: "index.html" });
   });
 });

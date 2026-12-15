@@ -2532,7 +2532,8 @@ div.ui-dialog-body.ui-dialog-desc {
   overflow-wrap: anywhere;
 }
 
-.share-check-needs_access {
+.share-check-needs_access,
+.share-check-blocked {
   border-color: var(--ui-pink-line);
 }
 

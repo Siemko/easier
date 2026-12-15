@@ -209,7 +209,7 @@ export function createDashboardStore(initialUser: UserSummary, hooks: { readonly
     } catch (err) {
       // An app created before its release failed stays (empty) under that name: deploying again reuses it.
       void refresh();
-      return { ok: false, problem: explainDeployError(err) };
+      return { ok: false, problem: explainDeployError(err, source.kind) };
     }
   };
 

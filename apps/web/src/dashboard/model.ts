@@ -95,7 +95,7 @@ export function accessLabel(app: Pick<AppSummary, "visibility" | "grants" | "org
 
 /** What happens when someone opens the app, for the share dialog's "Check what someone sees". */
 export interface ViewerPreview {
-  readonly outcome: "owner" | "opens" | "signs_in" | "needs_access";
+  readonly outcome: "blocked" | "owner" | "opens" | "signs_in" | "needs_access";
   /** One line, e.g. "sarah@acme.com can open it". */
   readonly title: string;
   /** What they see, step by step, in plain words. */
@@ -105,19 +105,32 @@ export interface ViewerPreview {
 /**
  * What a person with this email sees when they open the app's link, worked out from what the share dialog already
  * shows (the app's general access and its people), the same way the IAP decides (`EvaluateRole`): a grant for their
- * email, then everyone at the organization, then anyone with the link. Nothing is opened or impersonated.
+ * email, then everyone at the organization, then anyone with the link. A paused or archived app is refused before any
+ * of that (the IAP checks the app's state first), whoever asks. Nothing is opened or impersonated.
  * Null while the email isn't one.
  */
 export function viewerPreview(
-  app: Pick<AppSummary, "visibility" | "grants" | "org_domain" | "owner_email">,
+  app: Pick<AppSummary, "state" | "operator_quarantined" | "visibility" | "grants" | "org_domain" | "owner_email">,
   rawEmail: string,
 ): ViewerPreview | null {
   const email = rawEmail.trim().toLowerCase();
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return null;
+  switch (app.state) {
+    case "quarantined":
+    case "budget_paused":
+      return { outcome: "blocked", title: "Nobody can open it while it's paused", detail: `${appStatus(app).hint}.` };
+    case "archived":
+    case "deleted":
+      return { outcome: "blocked", title: "Nobody can open it while it's archived", detail: `${appStatus(app).hint}.` };
+  }
   if (email === app.owner_email.toLowerCase()) {
     return { outcome: "owner", title: "That's the owner", detail: "The owner can always open the app and change who else can." };
   }
-  const grant = app.grants.find((g) => g.principal_id.toLowerCase() === email);
+  if (app.visibility === "public") {
+    return { outcome: "opens", title: `${email} can open it`, detail: "Anyone can open it right away, without signing in." };
+  }
+  // People are added by email (`invite_email` grants); a `user` grant names an account id, not an email.
+  const grant = app.grants.find((g) => g.principal_type === "invite_email" && g.principal_id.toLowerCase() === email);
   if (grant) {
     const role = grant.role === "editor" ? "an editor" : grant.role === "owner" ? "an owner" : "a user";
     return {
@@ -125,9 +138,6 @@ export function viewerPreview(
       title: `${email} can open it`,
       detail: `They sign in with ${email}, then the app opens. They were added as ${role}.`,
     };
-  }
-  if (app.visibility === "public") {
-    return { outcome: "opens", title: `${email} can open it`, detail: "The app opens right away. Nobody has to sign in." };
   }
   const domain = email.slice(email.lastIndexOf("@") + 1);
   if (app.visibility === "org" && app.org_domain && domain === app.org_domain.toLowerCase()) {

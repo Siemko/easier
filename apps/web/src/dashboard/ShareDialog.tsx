@@ -8,7 +8,7 @@ import Lock from "lucide-solid/icons/lock";
 import UserPlus from "lucide-solid/icons/user-plus";
 import X from "lucide-solid/icons/x";
 import { A } from "@solidjs/router";
-import { createComputed, createSignal, For, type JSX, on, Show } from "solid-js";
+import { createComputed, createMemo, createSignal, For, type JSX, on, Show } from "solid-js";
 import { formatAppUrl, type AppSummary } from "../apps.ts";
 import { useUi } from "./Dashboard.tsx";
 import { canManage, viewerPreview } from "./model.ts";
@@ -80,8 +80,24 @@ export function ShareDialog(props: {
   const [guide, setGuide] = createSignal(false);
   /** Who can open the app now, after a change made in this dialog: shown with the link to send them. */
   const [success, setSuccess] = createSignal<{ readonly who: string; readonly how: string } | null>(null);
+  /**
+   * The sharing in effect: the success message is about it, so it goes away when that changes (access saved again, a
+   * person removed, a change made elsewhere) and is set again only by a change that widens it. It never outlives what
+   * it claims.
+   */
+  const savedSharing = createMemo(
+    () => `${props.app.visibility}|${props.app.grants.map((g) => `${g.principal_type}:${g.principal_id}:${g.role}`).join(",")}`,
+  );
+  createComputed(on(savedSharing, () => setSuccess(null), { defer: true }));
+  // A change staged but not saved: the message would describe what's about to change.
+  createComputed(on(access, () => accessChanged() && setSuccess(null), { defer: true }));
   const [checkEmail, setCheckEmail] = createSignal("");
   const check = () => viewerPreview(props.app, checkEmail());
+  /**
+   * A consumer email domain (gmail.com…) as the app's org: "everyone at" it is anyone with such an address, nearly as
+   * wide as public, so the guide doesn't offer it as a plain choice (the radio cards keep it, with the review note).
+   */
+  const orgIsConsumer = () => !!store.publicSharing()?.consumer_org_domain;
   // Reset on opening, and when the dialog moves to another app (a preview's note opens its parent's sharing). Only an
   // opening starts with the guide: moving to the parent is already a choice ("Share parent-app").
   createComputed(
@@ -235,15 +251,17 @@ export function ShareDialog(props: {
                 </span>
               </button>
             </li>
-            <li>
-              <button type="button" class="share-guide-option" onClick={() => chooseAccess("org")}>
-                <Building2 size={18} aria-hidden="true" />
-                <span>
-                  <strong>Everyone at {props.app.org_domain}</strong>
-                  <span class="ui-help">Anyone who signs in with a {props.app.org_domain} email.</span>
-                </span>
-              </button>
-            </li>
+            <Show when={!orgIsConsumer()}>
+              <li>
+                <button type="button" class="share-guide-option" onClick={() => chooseAccess("org")}>
+                  <Building2 size={18} aria-hidden="true" />
+                  <span>
+                    <strong>Everyone at {props.app.org_domain}</strong>
+                    <span class="ui-help">Anyone who signs in with a {props.app.org_domain} email.</span>
+                  </span>
+                </button>
+              </li>
+            </Show>
             <li>
               <button type="button" class="share-guide-option" onClick={() => chooseAccess("public")}>
                 <Globe size={18} aria-hidden="true" />
@@ -260,18 +278,21 @@ export function ShareDialog(props: {
         </section>
       </Show>
 
-      <Show when={success()}>
-        {(s) => (
-          <div class="share-success">
-            <CircleCheck size={20} aria-hidden="true" class="share-success-icon" />
-            <div class="share-success-text">
-              <p class="share-success-title">{s().who}</p>
-              <p class="ui-help">{s().how}</p>
+      {/* Always present, so the message is announced when it appears (a live region added with its text often isn't). */}
+      <div role="status">
+        <Show when={success()}>
+          {(s) => (
+            <div class="share-success">
+              <CircleCheck size={20} aria-hidden="true" class="share-success-icon" />
+              <div class="share-success-text">
+                <p class="share-success-title">{s().who}</p>
+                <p class="ui-help">{s().how}</p>
+              </div>
+              <CopyButton text={formatAppUrl(props.app)} what="link" label="Copy the link" variant="primary" />
             </div>
-            <CopyButton text={formatAppUrl(props.app)} what="link" label="Copy the link" variant="primary" />
-          </div>
-        )}
-      </Show>
+          )}
+        </Show>
+      </div>
 
       <Show when={!isPreview() && !guide()}>
         <form class="share-invite" onSubmit={invite} novalidate>
