@@ -154,7 +154,7 @@ test("canceled and ended, still in the grace period: the card offers Pro again",
   expect(requests).toEqual([{ path: "/v1/billing/checkout", body: { interval: "month" } }]);
 });
 
-test("a deploy refused by a plan limit offers the upgrade in its toast", async ({ page }) => {
+test("a deploy refused by a plan limit offers the upgrade next to the form", async ({ page }) => {
   await withBilling(page);
   const message =
     "You have 10 of 10 active apps on the Free plan. Delete an app you no longer need first. Pro has higher limits: upgrade in Settings, http://localhost:3100/settings#plan";
@@ -183,9 +183,9 @@ test("a deploy refused by a plan limit offers the upgrade in its toast", async (
   const slug = uniqueSlug("over-limit");
   await dialog.getByLabel("App name").fill(slug);
   await dialog.getByRole("button", { name: "Deploy" }).click();
-  const toast = page.locator(".ui-toast").filter({ hasText: `Could not deploy ${slug}` });
-  await expect(toast).toContainText(message);
-  const upgrade = toast.getByRole("link", { name: "Upgrade to Pro" });
+  const problem = dialog.getByRole("alert");
+  await expect(problem).toContainText(message);
+  const upgrade = problem.getByRole("link", { name: "Upgrade to Pro" });
   await expect(upgrade).toHaveAttribute("href", "/settings#plan");
   await expectAccessible(page);
   await upgrade.click();

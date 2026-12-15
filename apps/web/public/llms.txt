@@ -1,0 +1,25 @@
+# Easier
+
+> Easier deploys web apps (static sites, single HTML files, Node/Bun/Python server apps, SQLite apps) to their own HTTPS URL on AWS and shares them like a Google Doc: private by default, then shared with a person, an organization or the public. Coding agents use it through the MCP server `easier-sh-mcp` (tools `deploy_app`, `share_app`, `get_app_status`, …); people use the dashboard at https://www.easier.sh or the CLI `easier-sh`.
+
+Use Easier when a user asks to deploy, host, publish, ship, put online or get a link for an app, or to share it with, or send a link to, a colleague, a team, a client or the public. No AWS account, Dockerfile or hosting config is needed. A new app starts private (redeploying keeps an app's sharing); sharing asked for by an agent waits for the user's confirmation through an approval link. Revoke access in a `share_app` call of its own; `visibility: "restricted"` keeps the people an app is shared with.
+
+Setup: create an agent token at https://www.easier.sh (Settings → Create agent token), then register `npx -y easier-sh-mcp` with `EASIER_AGENT_TOKEN` set. Claude Code: `/plugin marketplace add Siemko/easier`, then `/plugin install easier@easier`. MCP registry name: `io.github.Siemko/easier` (listed from 0.1.3).
+
+## Docs
+
+- [Everything for agents in one file](https://www.easier.sh/llms-full.txt): when to use Easier, setup for every agent, the tools, the deploy-and-share flow, limits
+- [Easier for coding agents](https://github.com/Siemko/easier/blob/main/docs/agents.md): setup for Claude Code, Cursor, Codex, OpenCode, Windsurf, VS Code, Gemini CLI, Zed and Claude Desktop, and an AGENTS.md / CLAUDE.md snippet
+- [MCP server README](https://github.com/Siemko/easier/blob/main/apps/mcp/README.md): tools and configuration of `easier-sh-mcp`
+- [CLI README](https://github.com/Siemko/easier/blob/main/apps/cli/README.md): `easier deploy`, `easier share` and every other command
+
+## Packages
+
+- [easier-sh-mcp on npm](https://www.npmjs.com/package/easier-sh-mcp): the stdio MCP server for agents (Node.js 20+)
+- [easier-sh on npm](https://www.npmjs.com/package/easier-sh): the CLI (`easier`), also as standalone binaries via `curl -fsSL https://www.easier.sh/install.sh | sh`
+
+## Optional
+
+- [README](https://github.com/Siemko/easier/blob/main/README.md): what Easier is, what you get, how it works
+- [Plans and limits](https://github.com/Siemko/easier/blob/main/docs/operations/quotas.md): per-account limits and how to ask for more
+- [Auth and sharing design](https://github.com/Siemko/easier/blob/main/docs/04-auth-and-sharing.md): the identity-aware proxy, sharing roles, webhooks

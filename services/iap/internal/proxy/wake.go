@@ -222,7 +222,7 @@ func (s *Server) serveAsleep(w http.ResponseWriter, r *http.Request, route state
 	case class == activity.Webhook:
 		undeliveredJSON(w, http.StatusServiceUnavailable, 30, map[string]any{"error": "app_starting"})
 	case browser:
-		startingPage(w, route)
+		startingPage(w, route, s.sharePromoURL("starting"))
 	default:
 		undeliveredJSON(w, http.StatusServiceUnavailable, 15, map[string]any{"error": "app_starting"})
 	}
@@ -263,8 +263,9 @@ func (s *Server) containerStatus(w http.ResponseWriter, r *http.Request, route s
 }
 
 // startingPage: shown at once (the request isn't held); it polls /__easier/status every 3 s and loads the app (with a
-// GET: a form isn't sent again) once it runs, or the page explaining why it can't.
-func startingPage(w http.ResponseWriter, route state.RouteRecord) {
+// GET: a form isn't sent again) once it runs, or the page explaining why it can't. promoURL: the "Shared with Easier"
+// line's link (people wait here a while), or "" for none.
+func startingPage(w http.ResponseWriter, route state.RouteRecord, promoURL string) {
 	h := w.Header()
 	h.Set(undeliveredHeader, "1")
 	h.Set("Content-Type", "text/html; charset=utf-8")
@@ -272,10 +273,16 @@ func startingPage(w http.ResponseWriter, route state.RouteRecord) {
 	h.Set("Retry-After", "15")
 	w.WriteHeader(http.StatusServiceUnavailable)
 	title := html.EscapeString("Starting " + route.Slug + "…")
+	promo := ""
+	if promoURL != "" {
+		promo = `<p style="margin-top:3rem;font-size:0.8rem"><a href="` + html.EscapeString(promoURL) +
+			`" target="_blank" rel="noopener noreferrer" style="color:#6b7280;text-decoration:none">` +
+			`Shared with <strong>Easier</strong> · Deploy and share your own app →</a></p>`
+	}
 	_, _ = fmt.Fprintf(w, `<!doctype html><html><head><meta charset="utf-8"><title>%s</title></head>`+
 		`<body style="font-family:system-ui,sans-serif;max-width:32rem;margin:4rem auto;padding:0 1rem">`+
 		`<h1>%s</h1><p id="msg">This app was asleep. It usually takes about two minutes to start; this page loads it `+
-		`once it runs.</p><script>
+		`once it runs.</p>%s<script>
 const started = Date.now();
 async function poll() {
   try {
@@ -289,7 +296,7 @@ async function poll() {
   setTimeout(poll, 3000);
 }
 setTimeout(poll, 3000);
-</script></body></html>`, title, title)
+</script></body></html>`, title, title, promo)
 }
 
 // failedWakePage: the app failed to wake; wakes are refused until Retry-After. It doesn't poll or refresh by itself.

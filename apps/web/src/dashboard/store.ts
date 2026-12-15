@@ -16,6 +16,7 @@ import {
   type UserSummary,
   waitForBuild,
 } from "../apps.ts";
+import { type DeployProblem, explainDeployError } from "./deploy-errors.ts";
 import { type UsageReport, withGrantKeys } from "./model.ts";
 import type { DeployFiles } from "../files.ts";
 import { notify, type ToastAction } from "./ui.tsx";
@@ -48,6 +49,13 @@ export type DeploySource =
   | { readonly kind: "files"; readonly files: DeployFiles }
   | { readonly kind: "zip"; readonly zip: ArrayBuffer }
   | { readonly kind: "github"; readonly repoUrl: string };
+
+/** Where a deploy is: the app is being created, then its files are sent (and, for a server app, built). */
+export type DeployStep = "creating" | "uploading";
+
+export type DeployResult =
+  | { readonly ok: true; readonly app: AppSummary }
+  | { readonly ok: false; readonly problem: DeployProblem };
 
 const ALWAYS_ON_REFUSALS: Readonly<Record<string, string>> = {
   only_owner_can_set_always_on: "Only the app's owner can keep it awake.",
@@ -174,14 +182,19 @@ export function createDashboardStore(initialUser: UserSummary, hooks: { readonly
     await refresh();
   };
 
-  /** Creates the app (or reuses one you own with that slug) and deploys a release to it. Returns the app. */
-  const deploy = async (slug: string, source: DeploySource): Promise<AppSummary | null> => {
+  /**
+   * Creates the app (or reuses one you own with that slug) and deploys a release to it. A failure comes back as a
+   * plain-language problem (what went wrong, what to fix) for the dialog to show next to the form, not as a toast.
+   */
+  const deploy = async (slug: string, source: DeploySource, onStep?: (step: DeployStep) => void): Promise<DeployResult> => {
     try {
       const { app, res } = await mutate(async () => {
+        onStep?.("creating");
         const { app } = await apiRequest<{ app: AppSummary }>("/v1/apps", {
           method: "POST",
           body: JSON.stringify({ name: slug }),
         });
+        onStep?.("uploading");
         const res =
           source.kind === "zip"
             ? await apiRequest<DeployResponse>(`/v1/apps/${app.id}/deploy-zip`, {
@@ -202,10 +215,11 @@ export function createDashboardStore(initialUser: UserSummary, hooks: { readonly
       });
       await refresh();
       void followBuild(app, res);
-      return app;
+      return { ok: true, app };
     } catch (err) {
-      notify.err(`Could not deploy ${slug}`, describeError(err), upgradeAction(err));
-      return null;
+      // An app created before its release failed stays (empty) under that name: deploying again reuses it.
+      void refresh();
+      return { ok: false, problem: explainDeployError(err, source.kind) };
     }
   };
 
@@ -220,13 +234,22 @@ export function createDashboardStore(initialUser: UserSummary, hooks: { readonly
         : `Updated who can open ${app.slug}`;
     });
 
-  const grant = (app: AppSummary, email: string, role: "user" | "editor") =>
-    run(`Could not share ${app.slug}`, async () => {
+  /** Adds a person: "applied" once they can open the app, "approval_required" when it waits for a person, else false. */
+  const grant = async (
+    app: AppSummary,
+    email: string,
+    role: "user" | "editor",
+  ): Promise<"applied" | "approval_required" | false> => {
+    let outcome: "applied" | "approval_required" = "applied";
+    const ok = await run(`Could not share ${app.slug}`, async () => {
       const res = await updateShares(app, { grant: { email, role } });
-      return res.status === "approval_required"
+      outcome = res.status === "approval_required" ? "approval_required" : "applied";
+      return outcome === "approval_required"
         ? `Approval requested to share ${app.slug} with ${email}`
         : `Shared ${app.slug} with ${email}`;
     });
+    return ok ? outcome : false;
+  };
 
   const revokeGrant = (app: AppSummary, email: string) =>
     run(`Could not remove ${email}`, async () => {

@@ -5,6 +5,7 @@ import { LIMITS } from "./limits.ts";
 import { ReleasePruner, s3ReleaseArtifacts, startReleaseSweep } from "./release-pruning.ts";
 import { S3Client } from "@aws-sdk/client-s3";
 import { CostTagger } from "./cost-tagger.ts";
+import { parseSharePromo } from "./share-promo.ts";
 import { WeeklyFunnelEmail } from "./funnel-email.ts";
 import { Billing, BillingLoop } from "./billing.ts";
 import { parsePolarConfig } from "./billing-config.ts";
@@ -122,7 +123,7 @@ if (import.meta.main) {
   const handler = createControlPlaneHandler(
     store,
     sse,
-    { iapPort, webOrigin, ...(google ? { google } : {}), ...(billing ? { billing } : {}) },
+    { iapPort, webOrigin, sharePromo: parseSharePromo(process.env["EASIER_SHARE_PROMO"]), ...(google ? { google } : {}), ...(billing ? { billing } : {}) },
     lambdaRuntime,
     containerRuntime,
   );

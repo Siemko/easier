@@ -197,6 +197,28 @@ To check: `scripts/ops/funnel.ts --email-preview` prints the week's status, or
 `SELECT period, state, attempts, last_error, sent_at FROM scheduled_reports WHERE kind = 'funnel_weekly' ORDER BY
 period DESC`; the task logs `[funnel] weekly email for the week of …: sent to N operator(s)`.
 
+## The "Shared with Easier" line
+
+A visitor who has to sign in to a shared app, or wake a sleeping one, passes through a page of ours: the sign-in
+page, "Check your inbox", the magic link's confirmation (on the way to an app), "You need access", and the Starting
+page of a sleeping app. (A running public app is served directly, so its visitors see none of these.) Each
+carries a muted line at the bottom, "Shared with Easier · Deploy and share your own app →", opening a new tab so the
+visitor keeps their sign-in. App responses are never modified (see `services/iap/internal/proxy/report.go`).
+
+Every link goes to `GET /go/easier?from=<placement>` on the control plane (`signin`, `inbox`, `confirm`,
+`request-access`, `starting`; anything else is `unknown`), which logs one line and redirects to the web app's landing
+page with `utm_source=easier-app&utm_medium=share&utm_content=<placement>`, with `Referrer-Policy: no-referrer`. Nothing
+about the visitor or the app is recorded. Clicks per placement, from the control plane's log group:
+
+```
+fields from | filter event = "share_promo_click" | stats count() by from
+```
+
+`EASIER_SHARE_PROMO=off` (or `false`, `0`) turns the line off. The control plane (its pages) and the IAP (the Starting
+page) each read it, so set it on both task definitions; neither stack template sets it, so the default is on.
+`/go/easier` keeps redirecting either way. Link prefetchers and bots can add a few
+clicks. The code is in `apps/control-plane/src/share-promo.ts` and `routes/share-promo.ts`.
+
 ## Checking the numbers by hand
 
 The report's week-by-week counts match these queries (Postgres; on SQLite drop the `::jsonb` part). Replace the

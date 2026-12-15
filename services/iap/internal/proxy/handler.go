@@ -50,17 +50,57 @@ type Config struct {
 	HTTPClient        *http.Client
 	// Activity counts requests to container apps for the control plane's sleep decisions (nil: not tracked).
 	Activity *activity.Tracker
+	// NoSharePromo leaves the "Shared with Easier" line off the IAP's own pages (EASIER_SHARE_PROMO=off).
+	NoSharePromo bool
 }
 
 // StripUntrustedEasierHeaders removes any client-supplied X-Easier-* or X_Easier_* headers
 // before the IAP injects cryptographically verified identity headers (RFC-002).
+//
+// It also removes X-Easier-* names from the client's Connection header: httputil.ReverseProxy deletes every header a
+// request's Connection header names (hop-by-hop, RFC 9110 §7.6.1) after the IAP has set its own, so `Connection:
+// X-Easier-App-Id` would otherwise strip the injected identity headers on the way to the app. Other tokens (upgrade,
+// keep-alive, …) are kept.
 func StripUntrustedEasierHeaders(h http.Header) {
 	for k := range h {
-		normalized := strings.ReplaceAll(strings.ToLower(k), "_", "-")
-		if strings.HasPrefix(normalized, "x-easier-") {
+		if isEasierHeaderName(k) {
 			h.Del(k)
 		}
 	}
+	values := h.Values("Connection")
+	if len(values) == 0 {
+		return
+	}
+	kept := make([]string, 0, len(values))
+	changed := false
+	for _, v := range values {
+		tokens := make([]string, 0, 2)
+		for _, tok := range strings.Split(v, ",") {
+			tok = strings.TrimSpace(tok)
+			if tok == "" {
+				continue
+			}
+			if isEasierHeaderName(tok) {
+				changed = true
+				continue
+			}
+			tokens = append(tokens, tok)
+		}
+		if len(tokens) > 0 {
+			kept = append(kept, strings.Join(tokens, ", "))
+		}
+	}
+	if !changed {
+		return
+	}
+	h.Del("Connection")
+	for _, v := range kept {
+		h.Add("Connection", v)
+	}
+}
+
+func isEasierHeaderName(name string) bool {
+	return strings.HasPrefix(strings.ReplaceAll(strings.ToLower(name), "_", "-"), "x-easier-")
 }
 
 type Server struct {

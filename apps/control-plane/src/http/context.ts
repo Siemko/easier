@@ -75,6 +75,8 @@ export interface ControlPlaneConfig {
   readonly google?: GoogleSignInConfig;
   /** Billing with Polar (`EASIER_POLAR`; billing.ts); absent: billing is off. */
   readonly billing?: Billing;
+  /** The "Shared with Easier" line on the pages shared-app visitors see (`EASIER_SHARE_PROMO`; default on). */
+  readonly sharePromo?: boolean;
 }
 
 /** Where a sign-in continues once the user is known: an app (through its IAP's callback) or the dashboard. */

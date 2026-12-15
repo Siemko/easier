@@ -33,6 +33,17 @@ func (s *Server) reportAbuseURL(appID string) string {
 	return cp + "/report?app=" + url.QueryEscape(appID)
 }
 
+// sharePromoURL returns the control plane's link for the "Shared with Easier" line on the IAP's own pages (never
+// on app responses; see reportAbuseHeader), or "" when it is off or no control plane is configured. The control plane
+// logs the click and redirects to the web app (apps/control-plane/src/share-promo.ts).
+func (s *Server) sharePromoURL(from string) string {
+	cp := strings.TrimRight(strings.TrimSpace(s.cfg.ControlPlaneURL), "/")
+	if s.cfg.NoSharePromo || cp == "" || cp == "none" {
+		return ""
+	}
+	return cp + "/go/easier?from=" + url.QueryEscape(from)
+}
+
 // isSafeReportPath accepts an optional path query parameter for /__easier/report:
 // it must start with a single '/' (not '//' or '/\'), contain no control
 // characters (including '\r' and '\n'), and be at most 512 bytes.
