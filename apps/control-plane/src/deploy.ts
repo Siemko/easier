@@ -12,6 +12,7 @@ import { DomainError } from "./errors.ts";
 import { fileText, mimeFor, type DeployFiles } from "./files.ts";
 import { contentFlaggedError, isPublicLikeVisibility } from "./guardrails.ts";
 import { isClearedFor } from "./store/abuse.ts";
+import { deploySuperseded, type DeployFence } from "./store/deploy-fence.ts";
 import type { ContainerRuntime } from "./container-runtime.ts";
 import type { LambdaRuntime } from "./lambda-runtime.ts";
 import { runCommand } from "./process.ts";
@@ -149,6 +150,14 @@ export interface DeployPipeline {
     actor: UserRecord,
     actorType: "human" | "agent" | "git",
     files: DeployFiles,
+    options?: {
+      /**
+       * A deploy from GitHub's fence (store/deploy-fence.ts): checked when the release is created and again in the
+       * transaction that activates it (here, or when its build is deployed): a stale one publishes nothing
+       * (`deploy_superseded`).
+       */
+      readonly fence?: DeployFence;
+    },
   ): Promise<PublishResult>;
   /** Keeps each app's last releases (release-pruning.ts); also run after an app is deleted. */
   readonly pruner: ReleasePruner;
@@ -269,7 +278,7 @@ export function createDeployPipeline(
       const server = lambdaAllowed(owner);
       return { server, sqlite: server && Boolean(containerRuntime) && containerAllowed(owner) };
     },
-    async publish(app, actor, actorType, files) {
+    async publish(app, actor, actorType, files, options = {}) {
       scanFilesForSecrets(files);
       const scan = scanForPhishing(files);
       const finding = scan.flagged ? { summary: describeScan(scan), fingerprint: scanFingerprint(scan) } : null;
@@ -330,6 +339,7 @@ export function createDeployPipeline(
           uploading: uploads,
           ...(container ? { serverTier: "container" as const } : {}),
           ...(finding ? { contentFlag: finding } : {}),
+          ...(options.fence ? { fence: options.fence } : {}),
           ...(crons
             ? {
                 crons: {
@@ -383,11 +393,15 @@ export function createDeployPipeline(
         } finally {
           if (uploads) await store.releases.markUploadSettled(release.id, uploaded);
         }
+        // A deploy from GitHub replaced (or unlinked) while it uploaded supersedes nothing and never goes live.
+        if (options.fence && !(await store.releases.fenceHolds(store.db, release))) throw deploySuperseded();
         // An older release still building must not go live after this one.
         if (lambdaRuntime) await lambdaRuntime.supersedeOlder(app.id, Number(release.seq_num));
         // A container app leaving the container tier: its task stops once this commits. The IAPs' route and ACL events
         // commit with the activation.
         updated = await store.releases.activate(app, release, actor, actorType, "deployed", async (tx) => {
+          // Checked again where it counts: in the transaction that makes it live.
+          if (!(await store.releases.fenceHolds(tx, release))) throw deploySuperseded();
           // A flagged release checked before its upload may meet a different app now (a clean release went live
           // meanwhile, lifting the flag, and the app was widened): refused again if the app is public-like now.
           if (finding) {

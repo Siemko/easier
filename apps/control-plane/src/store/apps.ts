@@ -964,18 +964,6 @@ export class Apps {
     await this.db.run("UPDATE apps SET git_repo_url = ? WHERE id = ?", repoUrl.trim().replace(/\.git$/, ""), appId);
   }
 
-  async findByGitRepo(repoUrl: string): Promise<readonly AppRecord[]> {
-    const normalized = repoUrl
-      .trim()
-      .replace(/\.git$/, "")
-      .replace(/\/$/, "");
-    const rows = await this.db.all<Record<string, unknown>>(
-      "SELECT * FROM apps WHERE state != 'deleted' AND git_repo_url = ?",
-      normalized,
-    );
-    return rows.map(mapAppRow);
-  }
-
   /**
    * The preview mirrors its parent: its visibility and grants (a full sync, `syncGrantsFromParent`: grants revoked on
    * the parent since are removed). Under the owner's account lock, the parent read after taking it, so a change of

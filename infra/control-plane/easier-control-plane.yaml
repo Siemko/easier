@@ -146,6 +146,16 @@ Parameters:
       {"client_id":"....apps.googleusercontent.com","client_secret":"..."}, injected whole as EASIER_GOOGLE_OAUTH
       (docs/operations/google-sign-in.md). Empty: Google sign-in is off. Setting or clearing it changes the execution
       role's policy: an admin deploy.
+  GitHubAppSecretArn:
+    Type: String
+    Default: ""
+    AllowedPattern: '^$|^arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+-[A-Za-z0-9]{6}$'
+    ConstraintDescription: must be empty or a FULL secret ARN (including the 6-character random suffix)
+    Description: >-
+      Optional Secrets Manager secret ARN (full ARN) holding the GitHub App deploys and PR previews come from,
+      {"app_id":...,"slug":"...","private_key":"-----BEGIN...","webhook_secret":"...","client_id":"Iv...",
+      "client_secret":"..."}, injected whole as EASIER_GITHUB_APP (docs/operations/github-app.md). Empty: GitHub
+      deploys are off. Setting or clearing it changes the execution role's policy: an admin deploy.
   PolarSecretArn:
     Type: String
     Default: ""
@@ -358,6 +368,7 @@ Conditions:
   HasSmokeToken: !Not [!Equals [!Ref SmokeTokenSecretArn, ""]]
   HasEvalToken: !Not [!Equals [!Ref EvalTokenSecretArn, ""]]
   HasGoogleOAuth: !Not [!Equals [!Ref GoogleOAuthSecretArn, ""]]
+  HasGitHubApp: !Not [!Equals [!Ref GitHubAppSecretArn, ""]]
   HasPolar: !Not [!Equals [!Ref PolarSecretArn, ""]]
   EnableLambdaRuntime: !Equals [!Ref DynamicRuntime, "lambda"]
   EnableContainerRuntime: !Equals [!Ref ContainerRuntime, "ecs"]
@@ -368,8 +379,8 @@ Conditions:
   EnableCronScheduler: !Equals [!Ref CronScheduler, "enabled"]
   # The execution role reads the RDS password from the instance's creation on (the copy task needs it before the
   # switch); the control-plane container gets it once DATABASE_URL points at RDS.
-  HasTaskSecrets: !Or [!Condition HasSmokeToken, !Condition HasEvalToken, !Condition EnableLambdaRuntime, !Condition HasRds, !Condition HasGoogleOAuth, !Condition HasCronSecret, !Condition HasPolar]
-  HasContainerSecrets: !Or [!Condition HasSmokeToken, !Condition HasEvalToken, !Condition EnableLambdaRuntime, !Condition UseRds, !Condition HasGoogleOAuth, !Condition HasCronSecret, !Condition HasPolar]
+  HasTaskSecrets: !Or [!Condition HasSmokeToken, !Condition HasEvalToken, !Condition EnableLambdaRuntime, !Condition HasRds, !Condition HasGoogleOAuth, !Condition HasCronSecret, !Condition HasPolar, !Condition HasGitHubApp]
+  HasContainerSecrets: !Or [!Condition HasSmokeToken, !Condition HasEvalToken, !Condition EnableLambdaRuntime, !Condition UseRds, !Condition HasGoogleOAuth, !Condition HasCronSecret, !Condition HasPolar, !Condition HasGitHubApp]
   HasLegacyDataPlaneToken: !Not [!Equals [!Ref DataPlaneToken, ""]]
   HasOperatorEmails: !Not [!Equals [!Ref OperatorEmails, ""]]
   HasContactEmail: !Not [!Equals [!Ref ContactEmail, ""]]
@@ -771,6 +782,7 @@ Resources:
                     - !If [HasSmokeToken, !Ref SmokeTokenSecretArn, !Ref AWS::NoValue]
                     - !If [HasEvalToken, !Ref EvalTokenSecretArn, !Ref AWS::NoValue]
                     - !If [HasGoogleOAuth, !Ref GoogleOAuthSecretArn, !Ref AWS::NoValue]
+                    - !If [HasGitHubApp, !Ref GitHubAppSecretArn, !Ref AWS::NoValue]
                     - !If [HasPolar, !Ref PolarSecretArn, !Ref AWS::NoValue]
                     - !If [EnableLambdaRuntime, !Ref EnvExternalIdSecretArn, !Ref AWS::NoValue]
                     - !If [HasRds, !Ref CpDbMasterSecret, !Ref AWS::NoValue]
@@ -1210,6 +1222,12 @@ Resources:
                 - HasGoogleOAuth
                 - Name: EASIER_GOOGLE_OAUTH
                   ValueFrom: !Ref GoogleOAuthSecretArn
+                - !Ref AWS::NoValue
+              # The GitHub App (app id, private key, webhook secret, OAuth client), the whole JSON secret as ONE value.
+              - !If
+                - HasGitHubApp
+                - Name: EASIER_GITHUB_APP
+                  ValueFrom: !Ref GitHubAppSecretArn
                 - !Ref AWS::NoValue
               # Billing's Polar settings, the whole JSON secret as ONE value (token, webhook secret and products together).
               - !If

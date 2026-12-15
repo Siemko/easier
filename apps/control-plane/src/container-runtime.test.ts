@@ -105,6 +105,36 @@ describe("ContainerRuntime", () => {
     expect(outbox.some((e) => e["type"] === "route.upsert" && e["route"].serving_token === td.token)).toBe(true);
   });
 
+  test("a deploy from GitHub whose fence went stale isn't rolled out, or doesn't go live when it went stale mid-rollout", async () => {
+    const h = await harness();
+    const stale = JSON.stringify({ kind: "github_branch", appId: h.appId, linkId: "gone", seq: 1 });
+    const fence = (releaseId: string) =>
+      h.store.db.run("UPDATE releases SET deploy_fence = ? WHERE id = ?", stale, releaseId);
+
+    // Live first (no fence), then a deploy whose fence is stale by the time its build finished.
+    const liveId = await h.deployLive();
+    const registered = registrations(h).length;
+    const late = await built(h);
+    await fence(late);
+    await h.settle();
+    expect(registrations(h).length).toBe(registered);
+    expect((await h.store.builds.get(late))!.status).toBe("failed");
+    expect((await h.app()).active_release_id).toBe(liveId);
+
+    // Stale while it rolls out: it never goes live, and the live release is restored.
+    const mid = await built(h);
+    await h.reconcile();
+    expect((await h.service()).target_release_id).toBe(mid);
+    await fence(mid);
+    await h.settle();
+    expect((await h.store.builds.get(mid))!.status).toBe("failed");
+    expect((await h.app()).active_release_id).toBe(liveId);
+    expect((await h.service()).serving_release_id).toBe(liveId);
+    expect(
+      (await h.store.audit.listAppLogs(h.appId, 200)).some((e) => e.event_type === "app.build.failed" && e.message.includes("Not activated")),
+    ).toBe(true);
+  });
+
   test("cost tags go inline with every create (service, revision); existing resources are the CostTagger's", async () => {
     const h = await harness();
     const costTags = { appId: h.appId, ownerUserId: (await h.alice()).id, envId: "test-env" };

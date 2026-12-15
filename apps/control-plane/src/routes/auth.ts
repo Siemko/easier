@@ -376,7 +376,7 @@ export function registerAuthRoutes(router: AppRouter, ctx: AppContext): void {
   router.get("/auth/google/callback", "public", async ({ req, url }) => {
     const state = url.searchParams.get("state") ?? "";
     if (!ctx.google) return notice(404, "Google sign-in is off", "Sign in with an emailed link instead.");
-    const flow = await store.identities.consumeFlow(ctx.readOAuthFlowCookie(req, state), state);
+    const flow = await store.identities.consumeFlow(ctx.readOAuthFlowCookie(req, state), state, "google");
     if (!flow) {
       // Nothing was taken: leave every flow cookie alone (one with this name may belong to a sign-in in progress).
       return notice(

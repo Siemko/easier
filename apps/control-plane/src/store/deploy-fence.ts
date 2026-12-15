@@ -1,0 +1,134 @@
+import type { DbQueries } from "../db/adapter.ts";
+import { DomainError } from "../errors.ts";
+
+/**
+ * What a deploy from GitHub claimed before it started (routes/github-webhook.ts), carried by its release
+ * (`releases.deploy_fence`) and checked again in the transaction that creates the release and in the one that makes it
+ * the app's live release, whichever task does it and however late (a static upload, a Lambda or ECS build finishing):
+ *
+ * - `github_branch`: a push to the linked branch (or the link's first deploy) claimed `seq` under link `linkId`. It holds
+ *   while the app is still linked as `linkId` and no newer branch deploy was claimed under it.
+ * - `github_preview`: a pull request's update recorded as `generation` for the parent app linked as `linkId`. It holds
+ *   while the PR is open, `generation` is its latest event and the parent is still linked as `linkId`.
+ *
+ * A release whose fence no longer holds never goes live: a newer push (or PR update) replaced it, or the app was
+ * unlinked or linked again.
+ */
+export type DeployFence =
+  | { readonly kind: "github_branch"; readonly appId: string; readonly linkId: string; readonly seq: number }
+  | {
+      readonly kind: "github_preview";
+      readonly parentAppId: string;
+      readonly repo: string;
+      readonly prNumber: number;
+      readonly generation: number;
+      readonly linkId: string;
+    };
+
+/** A release's fence as stored (`''`: none). */
+export const serializeFence = (fence: DeployFence | undefined): string => (fence ? JSON.stringify(fence) : "");
+
+function parseFence(raw: string | null | undefined): DeployFence | null {
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as DeployFence;
+  } catch {
+    return null;
+  }
+}
+
+/** The database a fence is read from: on Postgres its rows are read `FOR SHARE` (see `fenceHolds`). */
+export type FenceDialect = "sqlite" | "postgres";
+
+/**
+ * The order every transaction touching a fence takes its locks in, so none waits on another in a cycle:
+ *
+ *   the PR's `pr_previews` row (a preview's fence) → the app's `apps` row → the link's `github_app_links` row.
+ *
+ * A PR event (store/pr-previews.ts) locks its PR's row and then the preview's app row; linking (`GithubStore.setLink`)
+ * updates the app's row and then the link; unlinking and claiming a branch deploy touch only the link. An activation or
+ * a fenced release's creation calls `lockFenceHead` first, then locks the app's row, then reads the fence with
+ * `fenceHolds`. SQLite serializes write transactions, so this only matters on Postgres.
+ *
+ * The container runtime's rows (`container_services`) come last, after the app's row, whatever the operation:
+ *
+ *   (the environment's activity and capacity rows) → the owner's `users` row → the app's `apps` row → the app's
+ *   `container_services` row.
+ *
+ * A PR close deletes the preview under its PR row, the owner's row and the app's row, and its deletion callback then
+ * stops the task (`container_services`). So every other transaction that writes both tables takes the app's row first
+ * (`lockAppRow`): the completion of any op (a wake or a restore as much as a deploy: `completeInTx`), `transition` when it
+ * changes the app's state, the sleep, always-on (which also takes the owner's row before the app's, after the capacity
+ * row, as reserving does), `leaveTierInTx` and `stopAppInTx`. Writers of `container_services` alone (leases, retry
+ * times, task-definition bookkeeping, a wake request's queueing) hold no other row, so they cannot be part of a cycle.
+ *
+ * `lockFenceHead` takes the first row of the fence's order (a preview's PR row); `lockAppRow` the app's.
+ */
+export async function lockFenceHead(q: DbQueries, raw: string | null | undefined, dialect: FenceDialect): Promise<void> {
+  if (dialect !== "postgres") return;
+  const fence = parseFence(raw);
+  if (fence?.kind !== "github_preview") return;
+  await q.get(
+    "SELECT 1 AS ok FROM pr_previews WHERE parent_app_id = ? AND repo = ? AND pr_number = ? FOR SHARE",
+    fence.parentAppId,
+    fence.repo,
+    fence.prNumber,
+  );
+}
+
+/** Locks the app's `apps` row until the caller's transaction ends (a no-op update), in the order described above. */
+export async function lockAppRow(q: DbQueries, appId: string): Promise<void> {
+  await q.run("UPDATE apps SET release_seq = release_seq WHERE id = ?", appId);
+}
+
+/**
+ * Whether the stored fence `raw` still holds, read through `q` (inside the caller's transaction, so the answer commits
+ * with what it guards). A release without a fence always passes; an unreadable one never does.
+ *
+ * On Postgres the rows it reads are locked `FOR SHARE` until the caller commits: a claim, unlink, new link or PR event
+ * that would make the fence stale waits for the activation (or the release's creation) to commit, and one that changed
+ * them first makes this wait for its commit and then read the new rows. So a release never goes live on a fence that
+ * stopped holding before it committed. Callers lock in the order `lockFenceHead` describes.
+ */
+export async function fenceHolds(q: DbQueries, raw: string | null | undefined, dialect: FenceDialect): Promise<boolean> {
+  if (!raw) return true;
+  const fence = parseFence(raw);
+  if (!fence) return false;
+  const share = dialect === "postgres" ? " FOR SHARE" : "";
+  if (fence.kind === "github_branch") {
+    return Boolean(
+      await q.get(
+        `SELECT 1 AS ok FROM github_app_links WHERE app_id = ? AND link_id = ? AND push_seq = ?${share}`,
+        fence.appId,
+        fence.linkId,
+        fence.seq,
+      ),
+    );
+  }
+  if (fence.kind === "github_preview") {
+    return Boolean(
+      await q.get(
+        `SELECT 1 AS ok FROM pr_previews p JOIN github_app_links l ON l.app_id = p.parent_app_id
+         WHERE p.parent_app_id = ? AND p.repo = ? AND p.pr_number = ? AND p.closed_at = 0 AND p.generation = ?
+           AND l.link_id = ?${share}`,
+        fence.parentAppId,
+        fence.repo,
+        fence.prNumber,
+        fence.generation,
+        fence.linkId,
+      ),
+    );
+  }
+  return false;
+}
+
+/** Why a fenced release was not created or activated, for the app's log. */
+export const STALE_FENCE_MESSAGE = "a newer push or pull request update, an unlink or a new link replaced it";
+
+/** Thrown when a fenced deploy's release is about to be created or activated and its fence no longer holds. */
+export function deploySuperseded(): DomainError {
+  return new DomainError("deploy_superseded", 409, `This deploy wasn't published: ${STALE_FENCE_MESSAGE}.`);
+}
+
+export const isDeploySuperseded = (err: unknown): boolean =>
+  err instanceof DomainError && err.code === "deploy_superseded";

@@ -14,6 +14,7 @@ import { createStore, reconcile } from "solid-js/store";
 import { ApiError, apiFetch, apiRequest, describeError } from "../api.ts";
 import { containerBanner, formatAppUrl, type AppSummary, type ContainerRuntimeState } from "../apps.ts";
 import { useUi } from "./Dashboard.tsx";
+import { AppGithubCard } from "./GithubPanel.tsx";
 import {
   accessLabel,
   type AppTab,
@@ -1057,6 +1058,7 @@ function SettingsTab(props: { readonly app: AppSummary }) {
 
   return (
     <div class="ui-stack">
+      <AppGithubCard app={props.app} />
       <Card title="Name and address">
         <form class="ui-row ui-row-bottom" onSubmit={rename} novalidate>
           <Field

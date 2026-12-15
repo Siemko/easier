@@ -75,6 +75,8 @@ export interface ReleaseRecord {
   readonly upload?: string;
   /** When its removed files' prefix was found still empty after the upload window (0: not checked yet). */
   readonly artifacts_verified_at?: number | string;
+  /** The fence of a deploy from GitHub (store/deploy-fence.ts); '' for every other release. */
+  readonly deploy_fence?: string;
   readonly created_at: string;
 }
 

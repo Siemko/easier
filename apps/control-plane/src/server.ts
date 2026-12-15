@@ -18,6 +18,7 @@ import { registerContactRoutes } from "./routes/contact.ts";
 import { registerDataPlaneRoutes } from "./routes/dataplane.ts";
 import { registerDeployRoutes } from "./routes/deploys.ts";
 import { registerEnvironmentRoutes } from "./routes/environments.ts";
+import { registerGithubRoutes } from "./routes/github.ts";
 import { registerGithubWebhookRoutes } from "./routes/github-webhook.ts";
 import { registerHealthRoutes } from "./routes/health.ts";
 import { registerIntegrationRoutes } from "./routes/integrations.ts";
@@ -39,6 +40,7 @@ const ROUTE_MODULES: ReadonlyArray<(router: AppRouter, ctx: AppContext) => void>
   registerAuthRoutes,
   registerDataPlaneRoutes,
   registerGithubWebhookRoutes,
+  registerGithubRoutes,
   registerEnvironmentRoutes,
   registerConnectorRoutes,
   registerIntegrationRoutes,

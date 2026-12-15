@@ -11,6 +11,8 @@ export const LIMITS = {
   webhookBodyBytes: 25 * MiB,
   /** JSON deploy request (files map, base64 inflates binaries by ~33%). */
   deployBodyBytes: 25 * MiB,
+  /** A GitHub repository's zip archive at one commit (GitHub App deploys); extracted within `releaseBytes`. */
+  githubArchiveBytes: 50 * MiB,
   /** Zip archive upload. */
   zipBytes: 10 * MiB,
   /** Total uncompressed size of a release, however it was uploaded (files map, zip or git clone). */

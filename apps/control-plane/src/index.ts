@@ -15,6 +15,7 @@ import { Billing, BillingLoop } from "./billing.ts";
 import { parsePolarConfig } from "./billing-config.ts";
 import { createPolarApi } from "./polar.ts";
 import { createContainerAws, createCostTagAws, createRuntimeAws } from "./runtime-aws.ts";
+import { parseGithubAppConfig } from "./github-app.ts";
 import { EVAL_EMAIL, syncEvalAccountFromEnv } from "./eval-account.ts";
 import { parseGoogleOAuthConfig } from "./google-oidc.ts";
 import { createControlPlaneHandler } from "./server.ts";
@@ -45,6 +46,21 @@ if (import.meta.main) {
     process.exit(1);
   }
   console.log(google ? "Google sign-in is on" : "Google sign-in is off (EASIER_GOOGLE_OAUTH unset)");
+  let githubApp: ReturnType<typeof parseGithubAppConfig>;
+  try {
+    githubApp = parseGithubAppConfig(process.env["EASIER_GITHUB_APP"]);
+  } catch (err) {
+    console.error(`refusing to start: EASIER_GITHUB_APP: ${(err as Error).message}`);
+    process.exit(1);
+  }
+  console.log(
+    githubApp
+      ? `GitHub deploys are on (GitHub App ${githubApp.slug})`
+      : "GitHub deploys are off (EASIER_GITHUB_APP unset)",
+  );
+  if (process.env["EASIER_GITHUB_WEBHOOK_SECRET"]) {
+    console.warn("EASIER_GITHUB_WEBHOOK_SECRET is no longer used: GitHub deploys come from the GitHub App (EASIER_GITHUB_APP)");
+  }
   let polar: ReturnType<typeof parsePolarConfig>;
   try {
     polar = parsePolarConfig(process.env["EASIER_POLAR"]);
@@ -150,6 +166,7 @@ if (import.meta.main) {
       webOrigin,
       sharePromo: parseSharePromo(process.env["EASIER_SHARE_PROMO"]),
       ...(google ? { google } : {}),
+      ...(githubApp ? { githubApp } : {}),
       ...(cronScheduler ? { cronScheduler } : {}),
       ...(billing ? { billing } : {}),
     },

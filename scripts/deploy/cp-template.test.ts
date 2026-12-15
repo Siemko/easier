@@ -147,14 +147,14 @@ describe("control-plane template: Aurora to RDS (docs/operations/database.md)", 
     );
     expect(task.slice(0, task.indexOf("          Secrets:"))).not.toContain("Name: PGPASSWORD");
     expect(template).toContain(
-      "  HasContainerSecrets: !Or [!Condition HasSmokeToken, !Condition HasEvalToken, !Condition EnableLambdaRuntime, !Condition UseRds, !Condition HasGoogleOAuth, !Condition HasCronSecret, !Condition HasPolar]\n",
+      "  HasContainerSecrets: !Or [!Condition HasSmokeToken, !Condition HasEvalToken, !Condition EnableLambdaRuntime, !Condition UseRds, !Condition HasGoogleOAuth, !Condition HasCronSecret, !Condition HasPolar, !Condition HasGitHubApp]\n",
     );
     expect(task).toContain("          Secrets: !If\n            - HasContainerSecrets\n");
   });
 
   test("the execution role may read exactly that secret, from the instance's creation on", () => {
     expect(template).toContain(
-      "  HasTaskSecrets: !Or [!Condition HasSmokeToken, !Condition HasEvalToken, !Condition EnableLambdaRuntime, !Condition HasRds, !Condition HasGoogleOAuth, !Condition HasCronSecret, !Condition HasPolar]\n",
+      "  HasTaskSecrets: !Or [!Condition HasSmokeToken, !Condition HasEvalToken, !Condition EnableLambdaRuntime, !Condition HasRds, !Condition HasGoogleOAuth, !Condition HasCronSecret, !Condition HasPolar, !Condition HasGitHubApp]\n",
     );
     const role = resource(template, "CpExecutionRole");
     const statement = role.slice(role.indexOf("Action: secretsmanager:GetSecretValue"));
@@ -180,10 +180,25 @@ describe("control-plane template: Aurora to RDS (docs/operations/database.md)", 
     expect(task.slice(0, task.indexOf("          Secrets:"))).not.toContain("EASIER_GOOGLE_OAUTH");
   });
 
+  test("the GitHub App comes only from its secret, read by the execution role when configured", () => {
+    expect(template).toContain('  HasGitHubApp: !Not [!Equals [!Ref GitHubAppSecretArn, ""]]\n');
+    expect(template).toContain("!Condition HasPolar, !Condition HasGitHubApp]\n");
+    const role = resource(template, "CpExecutionRole");
+    expect(role).toContain("                    - !If [HasGitHubApp, !Ref GitHubAppSecretArn, !Ref AWS::NoValue]\n");
+    const task = resource(template, "CpTaskDefinition");
+    const secrets = task.slice(task.indexOf("          Secrets:"));
+    expect(secrets).toContain(
+      "                - HasGitHubApp\n                - Name: EASIER_GITHUB_APP\n                  ValueFrom: !Ref GitHubAppSecretArn\n",
+    );
+    // Never a plain environment variable, and the retired per-repository webhook secret is gone for good.
+    expect(task.slice(0, task.indexOf("          Secrets:"))).not.toContain("EASIER_GITHUB_APP");
+    expect(template).not.toContain("EASIER_GITHUB_WEBHOOK_SECRET");
+  });
+
   test("billing's Polar settings come only from their secret, read by the execution role when configured", () => {
     expect(template).toContain('  HasPolar: !Not [!Equals [!Ref PolarSecretArn, ""]]\n');
     expect(template).toContain(
-      "  HasContainerSecrets: !Or [!Condition HasSmokeToken, !Condition HasEvalToken, !Condition EnableLambdaRuntime, !Condition UseRds, !Condition HasGoogleOAuth, !Condition HasCronSecret, !Condition HasPolar]\n",
+      "  HasContainerSecrets: !Or [!Condition HasSmokeToken, !Condition HasEvalToken, !Condition EnableLambdaRuntime, !Condition UseRds, !Condition HasGoogleOAuth, !Condition HasCronSecret, !Condition HasPolar, !Condition HasGitHubApp]\n",
     );
     const role = resource(template, "CpExecutionRole");
     expect(role).toContain("                    - !If [HasPolar, !Ref PolarSecretArn, !Ref AWS::NoValue]\n");

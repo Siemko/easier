@@ -7,7 +7,8 @@ import type { Users } from "./users.ts";
 /** How long a sign-in at an identity provider may take, from our redirect to its callback. */
 export const OAUTH_FLOW_TTL_MS = 10 * 60 * 1000;
 
-export type IdentityProvider = "google";
+/** `google`: a sign-in; `github`: connecting a signed-in user's GitHub account to the GitHub App (no sign-in). */
+export type IdentityProvider = "google" | "github";
 
 /** What a sign-in started here remembers until its callback (single use). */
 export interface OAuthFlow {
@@ -19,6 +20,8 @@ export interface OAuthFlow {
   readonly appId: string;
   readonly returnTo: string;
   readonly iapState: string;
+  /** The Easier user who started it (a GitHub connect flow; '' for sign-ins): its callback must be theirs. */
+  readonly userId?: string;
 }
 
 /** The claims of a validated Google ID token this needs. */
@@ -61,8 +64,8 @@ export class Identities {
     const handle = randomBytes(32).toString("base64url");
     await this.db.run(
       `INSERT INTO oauth_flows (handle_hash, provider, state, nonce, code_verifier, app_id, return_to, iap_state,
-         expires_at, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         user_id, expires_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       hashSecret(handle),
       flow.provider,
       flow.state,
@@ -71,6 +74,7 @@ export class Identities {
       flow.appId,
       flow.returnTo,
       flow.iapState,
+      flow.userId ?? "",
       now + OAUTH_FLOW_TTL_MS,
       now,
     );
@@ -79,15 +83,22 @@ export class Identities {
 
   /**
    * Takes the sign-in started by the browser holding `handle`, if it is still live and the callback's `state` is its
-   * own. One atomic DELETE ... RETURNING on both: of concurrent callbacks exactly one gets it, and a callback with
+   * own and its provider `provider`'s. One atomic DELETE ... RETURNING on all three: of concurrent callbacks exactly one gets it, and a callback with
    * another state (one crafted by another site) leaves it alone, so it can't cancel a sign-in in progress.
    */
-  async consumeFlow(handle: string, state: string, now = Date.now()): Promise<OAuthFlow | null> {
+  async consumeFlow(
+    handle: string,
+    state: string,
+    provider: IdentityProvider = "google",
+    now = Date.now(),
+  ): Promise<OAuthFlow | null> {
     if (!handle || !state) return null;
+    // Only a flow of this callback's provider: a GitHub connect flow never completes as a Google sign-in, or back.
     const row = await this.db.get<Record<string, unknown>>(
-      "DELETE FROM oauth_flows WHERE handle_hash = ? AND state = ? RETURNING *",
+      "DELETE FROM oauth_flows WHERE handle_hash = ? AND state = ? AND provider = ? RETURNING *",
       hashSecret(handle),
       state,
+      provider,
     );
     if (!row || Number(row["expires_at"]) <= now) return null;
     if (!secretsEqual(state, String(row["state"]))) return null;
@@ -99,6 +110,7 @@ export class Identities {
       appId: String(row["app_id"]),
       returnTo: String(row["return_to"]),
       iapState: String(row["iap_state"]),
+      userId: String(row["user_id"] ?? ""),
     };
   }
 
