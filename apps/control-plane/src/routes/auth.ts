@@ -65,20 +65,13 @@ const tokenPayload = (issued: IssuedToken) => ({
 
 export function registerAuthRoutes(router: AppRouter, ctx: AppContext): void {
   const { store, config } = ctx;
-  const promo = config.sharePromo !== false;
   // The browser form posts of these pages change cookies or act for the signed-in user: like cookie-authenticated
   // API mutations, they must come from our own pages (or the dashboard).
   const foreignForm = (req: Request) => (ctx.isTrustedFormOrigin(req) ? null : htmlResponse(FOREIGN_FORM_HTML, 403));
 
   const requestAccessPage = (app: AppRecord, user: UserRecord, extraHeaders?: Record<string, string>) =>
     htmlResponse(
-      renderRequestAccessPage({
-        appSlug: app.slug,
-        appId: app.id,
-        ownerEmail: app.owner_email,
-        userEmail: user.email,
-        promo,
-      }),
+      renderRequestAccessPage({ appSlug: app.slug, appId: app.id, ownerEmail: app.owner_email, userEmail: user.email }),
       403,
       extraHeaders,
     );
@@ -95,7 +88,6 @@ export function registerAuthRoutes(router: AppRouter, ctx: AppContext): void {
         error,
         google: Boolean(ctx.google),
         devAuth: ctx.isDevAuthEnabled(),
-        promo,
       }),
       status,
       { "Content-Security-Policy": htmlCsp([ctx.appUrl(app.hostname), ...(ctx.google ? [googleOrigin] : [])]) },
@@ -185,7 +177,7 @@ export function registerAuthRoutes(router: AppRouter, ctx: AppContext): void {
       }
       const magicUrl = `${ctx.publicCpOrigin()}/auth/magic?token=${encodeURIComponent(created.rawToken)}`;
       await sendMagicLinkEmail({ to: email, magicUrl, appSlug: app.slug });
-      return htmlResponse(renderCheckInboxPage({ email, appSlug: app.slug, promo }), 200, { "Set-Cookie": requester.cookie });
+      return htmlResponse(renderCheckInboxPage({ email, appSlug: app.slug }), 200, { "Set-Cookie": requester.cookie });
     }
 
     return completeSignIn(await store.users.upsert(email), { appId: app.id, returnTo, iapState });
@@ -206,7 +198,6 @@ export function registerAuthRoutes(router: AppRouter, ctx: AppContext): void {
         ownerEmail: app.owner_email,
         userEmail: session.user.email,
         requested: true,
-        promo,
       }),
     );
   });
@@ -295,7 +286,6 @@ export function registerAuthRoutes(router: AppRouter, ctx: AppContext): void {
       token: rawToken,
       appSlug: app?.slug,
       otherBrowser: !sameBrowser,
-      promo,
     });
     return htmlResponse(page, 200, {
       "Content-Security-Policy": htmlCsp([destination]),
