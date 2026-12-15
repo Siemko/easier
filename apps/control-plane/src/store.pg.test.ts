@@ -435,4 +435,118 @@ describe.skipIf(!databaseUrl)("ControlPlaneStore on Postgres", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("a wake completing on a preview while its PR closes on another connection: no deadlock, both finish", async () => {
+    const admin = new SQL(databaseUrl!);
+    await admin.unsafe("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+    const dir = mkdtempSync(join(tmpdir(), "easier-pg-lockorder-"));
+    const opened: ControlPlaneStore[] = [];
+    try {
+      const open = async () => {
+        const s = await ControlPlaneStore.open({ dbPath: ":memory:", databaseUrl, storageDir: dir, defaultEnvId: "pg-env" });
+        opened.push(s);
+        return s;
+      };
+      // Two control-plane tasks: one completes the wake, the other handles the PR's close.
+      const [a, b] = [await open(), await open()];
+      const clock = { now: Date.now() };
+      const settings = { envId: "pg-env", shimRepositoryUri: SHIM_REPO, capacity: { perEnvironment: 25, perOwner: 3 } };
+      const [wakeRuntime, closeRuntime] = [a, b].map(
+        (s) => new ContainerRuntime(s, new IapSseHub(s.db), new FakeEcs(clock), settings, { now: () => clock.now }),
+      ) as [ContainerRuntime, ContainerRuntime];
+
+      const alice = await a.users.upsert("alice@acme.com");
+      const { app: parent } = await a.apps.createOrGet(alice, "pg-parent");
+      const key = { parentAppId: parent.id, repo: "github:42", prNumber: 7 };
+      const { generation } = await a.prPreviews.record(key, alice, { action: "opened", at: 1 });
+      const claim = await a.prPreviews.claim(key, alice, "pg-parent-pr-7", generation);
+      if (claim.kind !== "ready") throw new Error(`no preview: ${claim.kind}`);
+      const preview = claim.app;
+      await a.db.run("UPDATE apps SET runtime_tier = 'container', container_state = 'waking' WHERE id = ?", preview.id);
+
+      // The preview is asleep and a wake finished starting: its service row holds the op the completion is conditional on.
+      const release = await a.releases.create(preview, alice, { "server.ts": new TextEncoder().encode(SQLITE_SERVER) }, {
+        actorType: "git",
+        serverTier: "container",
+      });
+      await a.containerServices.ensure(preview.id);
+      const td = await a.containerServices.createTaskDef(a.db, {
+        appId: preview.id,
+        releaseId: release.id,
+        envGen: 0,
+        shimVersion: "0.2.0",
+      });
+      await a.containerServices.patch(a.db, preview.id, {
+        lease_owner: "wake-task",
+        lease_until: clock.now + 3_600_000,
+        op_kind: "wake",
+        op_gen: 1,
+        phase: "starting",
+        state: "waking",
+        wake_trigger: "request",
+        serving_release_id: release.id,
+        next_task_def_id: td.id,
+      });
+      const row = (await a.containerServices.get(preview.id))!;
+
+      // The wake's completion pauses once it has written the service row (its audit line is recorded in the transaction).
+      let wakeWritten!: () => void;
+      const written = new Promise<void>((r) => (wakeWritten = r));
+      let resumeWake!: () => void;
+      const gate = new Promise<void>((r) => (resumeWake = r));
+      const record = a.audit.record.bind(a.audit);
+      a.audit.record = (async (...args: Parameters<typeof record>) => {
+        if (args[3] === "app.woke") {
+          wakeWritten();
+          await gate;
+        }
+        return record(...args);
+      }) as typeof record;
+      const waitingOnLock = async () => {
+        for (let i = 0; i < 60; i++) {
+          const [r] = await admin.unsafe(
+            "SELECT count(*)::int AS n FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND datname = current_database()",
+          );
+          if (r.n > 0) return true;
+          await Bun.sleep(50);
+        }
+        return false;
+      };
+
+      const completing = (
+        wakeRuntime as unknown as { completeInTx: (...args: unknown[]) => Promise<unknown> }
+      ).completeInTx(
+        { appId: preview.id, owner: "wake-task", lost: false },
+        row,
+        preview,
+        td,
+        { via: "deployment_completed", afterEcsHealthyMs: 0 },
+        release,
+        alice,
+        clock.now,
+        "",
+      );
+      await written;
+      // The PR closes: its row, the owner's, the preview's row, then its task's stop (the service row).
+      const closing = b.prPreviews.record(key, alice, { action: "closed", at: 2 }, (tx, appId) =>
+        closeRuntime.stopAppInTx(tx, appId, alice),
+      );
+      // One of them now waits for the other's row. Held in the other order, the wake would ask for the preview's row
+      // while holding the service row the close's stop is waiting for: a deadlock.
+      expect(await waitingOnLock()).toBe(true);
+      resumeWake();
+      a.audit.record = record;
+
+      const [woke, closed] = await Promise.allSettled([completing, closing]);
+      expect(woke.status === "rejected" ? String(woke.reason) : "ok").toBe("ok");
+      expect(closed.status === "rejected" ? String(closed.reason) : "ok").toBe("ok");
+      expect((await a.apps.getById(preview.id))!.state).toBe("deleted");
+      const after = (await a.containerServices.get(preview.id))!;
+      expect([after.op_kind, after.desired_count, after.state]).toEqual(["stop", 0, "stopped"]);
+    } finally {
+      await admin.close();
+      await Promise.all(opened.map((s) => (s.db as PostgresAdapter).close()));
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

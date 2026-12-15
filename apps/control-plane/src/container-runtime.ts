@@ -40,6 +40,7 @@ import {
   type ReleaseRecord,
   type UserRecord,
 } from "./store/index.ts";
+import { lockAppRow } from "./store/deploy-fence.ts";
 import { awakeContainersExceeded } from "./store/quotas.ts";
 
 /** The oldest runtime shim with the proxy sidecar, the health check and the writer lock. */
@@ -671,6 +672,9 @@ export class ContainerRuntime {
    * stopped, and the capacity slot released once it has.
    */
   async leaveTierInTx(tx: DbQueries, appId: string, actor: UserRecord): Promise<void> {
+    // Always inside an activation (`markActive` has the app's row by now); taken here too, so the order doesn't depend
+    // on the caller (store/deploy-fence.ts).
+    await lockAppRow(tx, appId);
     const row = await this.store.containerServices.get(appId, tx);
     if (!row || (row.phase === "idle" && row.desired_count === 0 && !row.next_op_kind)) return;
     await this.store.containerServices.preemptStop(tx, appId, { id: actor.id, type: "human" });
@@ -681,6 +685,9 @@ export class ContainerRuntime {
    * after the commit). The loop also derives this from the app's state, should it ever be missed.
    */
   async stopAppInTx(tx: DbQueries, appId: string, actor: UserRecord): Promise<void> {
+    // Every caller has changed the app's state (its row is locked) by now; taken here too, so the order doesn't depend
+    // on the caller (store/deploy-fence.ts).
+    await lockAppRow(tx, appId);
     if (!(await this.store.containerServices.get(appId, tx))) return;
     await this.store.containerServices.preemptStop(tx, appId, { id: actor.id, type: "human" });
   }
@@ -752,6 +759,13 @@ export class ContainerRuntime {
     await prepareActivityLock(this.store.db, app.env_id);
     const refusal = await this.store.db.transaction(async (tx) => {
       await lockActivity(tx, app.env_id);
+      // The lock order (store/deploy-fence.ts): the environment's capacity row (`reserveInTx` takes it again), the
+      // owner's row, the app's row, and only then the app's `container_services` row. A PR close of this app (a
+      // preview) holds the owner's row and the app's row before it stops the task; reserving first would hold
+      // `container_services` while waiting for the owner's row.
+      await tx.run("UPDATE runtime_capacity SET version = version + 1 WHERE env_id = ?", app.env_id);
+      await this.store.quotas.lock(tx, app.owner_user_id);
+      await lockAppRow(tx, app.id);
       const cur = await this.store.apps.getById(app.id, tx);
       const row = await this.store.containerServices.get(app.id, tx);
       if (!cur || !row || cur.state !== "active") {
@@ -770,10 +784,9 @@ export class ContainerRuntime {
       );
       const who = { self: actor.id === app.owner_user_id };
       if (!res.reserved) return capacityRefusal(res, capacity, who);
-      // The plan's `always_on_apps`, under the owner's lock (taken after the capacity lock, as reserving does). A
+      // The plan's `always_on_apps`, under the owner's lock (taken above, after the capacity lock, as reserving does). A
       // refusal throws: the slot reserved just above rolls back with it. Whether the app is already always on is read
       // again under that lock: a downgrade (billing) turns it off holding only the owner's lock, so `cur` may be stale.
-      await this.store.quotas.lock(tx, app.owner_user_id);
       const flag = await tx.get<{ always_on: number | string }>("SELECT always_on FROM apps WHERE id = ?", app.id);
       if (Number(flag?.always_on ?? 0) !== 1) await this.store.quotas.assertCanKeepAlwaysOn(tx, cur, who);
       await tx.run(
@@ -1036,6 +1049,9 @@ export class ContainerRuntime {
     } = {},
   ): Promise<void> {
     const ok = await this.store.db.transaction(async (tx) => {
+      // A state change also writes the app's row: take it before `container_services`, not after (lock order in
+      // store/deploy-fence.ts).
+      if (options.state && options.state !== row.state) await lockAppRow(tx, row.app_id);
       const written = await this.store.containerServices.patch(
         tx,
         row.app_id,
@@ -2475,6 +2491,9 @@ export class ContainerRuntime {
     const done = await this.store.db
       .transaction(async (tx) => {
         await lockActivity(tx, envId);
+        // The app's row before the sleep's `container_services` writes (lock order in store/deploy-fence.ts): a PR
+        // close of a preview takes the app's row first, then stops its task.
+        await lockAppRow(tx, row.app_id);
         const cur = await this.store.containerServices.get(row.app_id, tx);
         const app = await this.store.apps.getById(row.app_id, tx);
         const inFlight = await tx.get<{ n: number | string }>(
@@ -2649,6 +2668,10 @@ export class ContainerRuntime {
         // unlink or newer claim waits for this commit or makes it see the change.
         await this.store.releases.lockForActivation(tx, release);
         if (!(await this.store.releases.fenceHolds(tx, release))) throw new FenceStale();
+      } else {
+        // The app's row before the first `container_services` write, for every op (store/deploy-fence.ts has the lock
+        // order): a PR close deleting this preview takes the app's row and then stops its task.
+        await lockAppRow(tx, app.id);
       }
       const written = await this.store.containerServices.patch(
         tx,

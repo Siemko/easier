@@ -49,6 +49,20 @@ export type FenceDialect = "sqlite" | "postgres";
  * updates the app's row and then the link; unlinking and claiming a branch deploy touch only the link. An activation or
  * a fenced release's creation calls `lockFenceHead` first, then locks the app's row, then reads the fence with
  * `fenceHolds`. SQLite serializes write transactions, so this only matters on Postgres.
+ *
+ * The container runtime's rows (`container_services`) come last, after the app's row, whatever the operation:
+ *
+ *   (the environment's activity and capacity rows) → the owner's `users` row → the app's `apps` row → the app's
+ *   `container_services` row.
+ *
+ * A PR close deletes the preview under its PR row, the owner's row and the app's row, and its deletion callback then
+ * stops the task (`container_services`). So every other transaction that writes both tables takes the app's row first
+ * (`lockAppRow`): the completion of any op (a wake or a restore as much as a deploy: `completeInTx`), `transition` when it
+ * changes the app's state, the sleep, always-on (which also takes the owner's row before the app's, after the capacity
+ * row, as reserving does), `leaveTierInTx` and `stopAppInTx`. Writers of `container_services` alone (leases, retry
+ * times, task-definition bookkeeping, a wake request's queueing) hold no other row, so they cannot be part of a cycle.
+ *
+ * `lockFenceHead` takes the first row of the fence's order (a preview's PR row); `lockAppRow` the app's.
  */
 export async function lockFenceHead(q: DbQueries, raw: string | null | undefined, dialect: FenceDialect): Promise<void> {
   if (dialect !== "postgres") return;
@@ -60,6 +74,11 @@ export async function lockFenceHead(q: DbQueries, raw: string | null | undefined
     fence.repo,
     fence.prNumber,
   );
+}
+
+/** Locks the app's `apps` row until the caller's transaction ends (a no-op update), in the order described above. */
+export async function lockAppRow(q: DbQueries, appId: string): Promise<void> {
+  await q.run("UPDATE apps SET release_seq = release_seq WHERE id = ?", appId);
 }
 
 /**

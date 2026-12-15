@@ -242,3 +242,5 @@ considered:
   Right before a preview is published, GitHub is asked again: the PR must be open with that commit as its head, and
   the linker's authority is checked as for a push. The preview's release carries the PR update it was made for, and goes live only
   while that update is still the PR's latest, the PR is open and the parent is still linked the same way.
+  Redelivering a pull request event can build the preview a second time: the earlier build's publish is fenced out, so
+  the only cost is one extra build.
