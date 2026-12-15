@@ -747,4 +747,118 @@ describe.skipIf(!databaseUrl)("ControlPlaneStore on Postgres", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  // A parent's sharing change (directly, and through an approval's decision) while an app-domain move rewrites its
+  // environment, on two control-plane connections. The move updates apps in id order and holds no owner's row; the
+  // sharing change holds the owner's row and writes the parent, then its PR preview. App ids are random, so each case
+  // is made with the preview's id below the parent's or above it. The move pauses after updating the lower of the two
+  // ids. Locking the parent first (alone) deadlocked when the preview's id was the lower: the move held the preview and
+  // waited for the parent, the sharing change held the parent and waited for the preview.
+  async function sharingVersusMove(via: "sharing" | "approval", previewId: "below" | "above") {
+    const admin = new SQL(databaseUrl!);
+    await admin.unsafe("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+    const dir = mkdtempSync(join(tmpdir(), "easier-pg-sharing-lockorder-"));
+    const opened: ControlPlaneStore[] = [];
+    try {
+      const open = async () => {
+        const s = await ControlPlaneStore.open({ dbPath: ":memory:", databaseUrl, storageDir: dir, defaultEnvId: "pg-env" });
+        opened.push(s);
+        return s;
+      };
+      const [a, b] = [await open(), await open()];
+      const alice = await a.users.upsert("alice@acme.com");
+      const bob = await a.users.upsert("bob@acme.com");
+      let parent: Awaited<ReturnType<typeof a.apps.createOrGet>>["app"] | undefined;
+      let preview: typeof parent;
+      for (let i = 1; i <= 60 && !parent; i++) {
+        const candidate = (await a.apps.createOrGet(alice, `pg-parent-${i}`)).app;
+        const key = { parentAppId: candidate.id, repo: "github:42", prNumber: i };
+        const { generation } = await a.prPreviews.record(key, alice, { action: "opened", at: 1 });
+        const claim = await a.prPreviews.claim(key, alice, `pg-parent-${i}-pr-${i}`, generation);
+        if (claim.kind !== "ready") throw new Error(`no preview: ${claim.kind}`);
+        if ((claim.app.id < candidate.id) === (previewId === "below")) [parent, preview] = [candidate, claim.app];
+        else {
+          // The wrong id order (ids are random): out of the way, so the apps allowance isn't used up.
+          await a.apps.delete(claim.app.id, alice);
+          await a.apps.delete(candidate.id, alice);
+        }
+      }
+      if (!parent || !preview) throw new Error("no parent and preview with the wanted id order");
+      const [first] = [parent.id, preview.id].sort((x, y) => (x < y ? -1 : 1));
+
+      let firstRowUpdated!: () => void;
+      const updated = new Promise<void>((r) => (firstRowUpdated = r));
+      let resume!: () => void;
+      const gate = new Promise<void>((r) => (resume = r));
+      let paused = false;
+      const transaction = a.db.transaction.bind(a.db);
+      a.db.transaction = ((fn: Parameters<typeof transaction>[0]) =>
+        transaction((tx) =>
+          fn(
+            new Proxy(tx, {
+              get(target, prop) {
+                if (prop !== "run") {
+                  const v = Reflect.get(target, prop);
+                  return typeof v === "function" ? v.bind(target) : v;
+                }
+                return async (sql: string, ...params: unknown[]) => {
+                  const res = await target.run(sql, ...params);
+                  if (!paused && sql.includes("UPDATE apps SET slug = ?, hostname = ?") && params.includes(first)) {
+                    paused = true;
+                    firstRowUpdated();
+                    await gate;
+                  }
+                  return res;
+                };
+              },
+            }),
+          ),
+        )) as typeof transaction;
+
+      // The request is filed before the move starts: filing takes no app locks.
+      const request = via === "approval" ? await b.approvals.createAccessRequest(parent, bob) : null;
+      const moving = a.apps.moveAppDomain("pg-env", "moved.example.com", "operator@acme.com", { apply: true });
+      await updated;
+      const sharing = request
+        ? b.approvals.decide(request.id, alice, "approved")
+        : b.apps.updateSharing(parent.id, alice, { upsertGrant: { email: bob.email, role: "user" } });
+      // The sharing change now waits for a row the move holds (the preview's or the parent's).
+      let waiting = false;
+      for (let i = 0; i < 60 && !waiting; i++) {
+        const [r] = await admin.unsafe(
+          "SELECT count(*)::int AS n FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND datname = current_database()",
+        );
+        waiting = r.n > 0;
+        if (!waiting) await Bun.sleep(50);
+      }
+      expect(waiting).toBe(true);
+      resume();
+
+      const [moved, shared] = await Promise.allSettled([moving, sharing]);
+      expect(moved.status === "rejected" ? String(moved.reason) : "ok").toBe("ok");
+      expect(shared.status === "rejected" ? String(shared.reason) : "ok").toBe("ok");
+      for (const app of [parent, preview]) expect((await a.apps.getById(app.id))!.hostname).toEndWith(".moved.example.com");
+      for (const app of [parent, preview]) {
+        const grants = await a.apps.grants(app.id);
+        expect(grants.some((g) => g.principal_id === bob.id || g.principal_id === bob.email)).toBe(true);
+      }
+    } finally {
+      await admin.close();
+      await Promise.all(opened.map((s) => (s.db as PostgresAdapter).close()));
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  test("a sharing change on a parent while an app-domain move runs, the preview's id below the parent's: no deadlock, both finish", async () => {
+    await sharingVersusMove("sharing", "below");
+  });
+  test("a sharing change on a parent while an app-domain move runs, the preview's id above the parent's: no deadlock, both finish", async () => {
+    await sharingVersusMove("sharing", "above");
+  });
+  test("an approval's decision on a parent while an app-domain move runs, the preview's id below the parent's: no deadlock, both finish", async () => {
+    await sharingVersusMove("approval", "below");
+  });
+  test("an approval's decision on a parent while an app-domain move runs, the preview's id above the parent's: no deadlock, both finish", async () => {
+    await sharingVersusMove("approval", "above");
+  });
 });

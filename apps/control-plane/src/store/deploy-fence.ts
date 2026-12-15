@@ -88,7 +88,15 @@ export type FenceDialect = "sqlite" | "postgres";
  *   apps under the owner's row alone must write them in app-id order too (or lock them in it up front): a plan
  *   downgrade clearing always-on (`BillingStore.enforceAlwaysOn`), and a parent's sharing change or deletion with its
  *   PR previews (`AppStore.lockParentAndPreviews`: the parent's row and its previews', in app-id order, before the
- *   first write).
+ *   first write). The parent's row is never locked alone first: a sharing change takes those id-ordered locks inside
+ *   `AppStore.lockSharing`, right after the owner's row and before it reads the parent, so every caller of it (an
+ *   approval's decision as much as `updateSharing`) gets them. Holding the parent first, with a preview whose id is
+ *   below its parent's, deadlocked with a move that had updated the preview and waited for the parent.
+ *
+ * Other single-app locks on a parent's row cannot be part of that cycle: operator clearing of a content flag
+ * (`AbuseStore.clearAppContentFlag`) takes the owner's row, then the one app's row (`FOR UPDATE`), and writes that app
+ * alone, never its previews, so it never holds one app's row while waiting for another's. A preview's ACL copy
+ * (`AppStore.copyAclToPreview`) holds the owner's row and writes the preview alone, reading the parent without a lock.
  *
  * `lockFenceHead` takes the first row of the fence's order (a preview's PR row); `lockAppRow` the app's.
  */
