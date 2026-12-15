@@ -98,6 +98,24 @@ describe.skipIf(!databaseUrl)("a deleted app's name on Postgres", () => {
     expect((await store.apps.getById(gone.id))!.state).toBe("deleted");
   });
 
+  test("a hold that lands while a rename waits for the owner's row is respected (the hold is read under that lock)", async () => {
+    const [store, other] = stores;
+    const alice = await store.users.upsert(`${unique("alice")}@acme.com`);
+    const name = unique("racing");
+    const { app } = await store.apps.createOrGet(alice, name);
+    let started: Promise<unknown> | undefined;
+    // An operator's quarantine holds the owner's row, then writes the app's row: the rename queues behind it.
+    await store.db.transaction(async (tx) => {
+      await store.quotas.lock(tx, alice.id);
+      started = other.apps.rename(app.id, unique("escape"), alice);
+      started.catch(() => {});
+      await waitUntilSomeoneWaits();
+      await tx.run("UPDATE apps SET state = 'quarantined', operator_quarantined = 1 WHERE id = ?", app.id);
+    });
+    await expect(started!).rejects.toMatchObject({ code: "held_for_review", status: 409 });
+    expect(await store.apps.getById(app.id)).toMatchObject({ slug: name, operator_quarantined: true });
+  });
+
   test("creating an app (POST /v1/apps) takes the owner's row before the app domain's", async () => {
     const [store] = stores;
     const alice = await store.users.upsert(`${unique("alice")}@acme.com`);

@@ -280,6 +280,89 @@ export function deletedAppNameCases(label: string, backend: () => DeletedAppName
     expect((await store.apps.getById(old.id))!.slug).toBe(name);
   });
 
+  // Issue #62: renaming a LIVE app that is held for review would free its URL for a fresh, unheld app to serve the same
+  // content, so the rename is refused for as long as the hold lasts.
+  const refusedRename = { code: "held_for_review", status: 409 };
+
+  test("an app an operator holds can't be renamed away from its URL; resumed, it can", async () => {
+    const [store] = backend().stores;
+    const alice = await user(store, "alice");
+    const name = unique("held-live");
+    const { app } = await store.apps.createOrGet(alice, name);
+    await store.abuse.operatorQuarantineApp(app.id, "ops@easier.test", "reported phishing");
+
+    const refused = await store.apps.rename(app.id, unique("escape"), alice).then(
+      () => null,
+      (e: unknown) => e as { code: string; status: number; message: string },
+    );
+    expect(refused).toMatchObject(refusedRename);
+    // Accurate for a live app: it is the app that is under review, not a deleted app's name.
+    expect(refused!.message).toMatch(/under review/);
+    expect(refused!.message).not.toMatch(/deleted/i);
+    expect(await store.apps.getById(app.id)).toMatchObject({ slug: name, hostname: app.hostname, route_version: app.route_version });
+    expect((await store.audit.listAppLogs(app.id)).map((e) => e.event_type)).not.toContain("app.renamed");
+    // The name is still taken: nobody can create a second app at the held URL.
+    expect((await store.apps.createOrGet(alice, name)).created).toBe(false);
+
+    await store.abuse.operatorResumeApp(app.id, "ops@easier.test", "verified");
+    const to = unique("moved");
+    expect((await store.apps.rename(app.id, to, alice)).slug).toBe(to);
+  });
+
+  test("an app a content scan flagged can't be renamed until the flag is cleared", async () => {
+    const [store] = backend().stores;
+    const alice = await user(store, "alice");
+    const name = unique("flagged-live");
+    const { app } = await store.apps.createOrGet(alice, name);
+    await store.db.run(
+      "UPDATE apps SET content_flagged_at = ?, content_flag_summary = ? WHERE id = ?",
+      Date.now(),
+      "looks like a sign-in page",
+      app.id,
+    );
+    await expect(store.apps.rename(app.id, unique("escape"), alice)).rejects.toMatchObject(refusedRename);
+    expect((await store.apps.getById(app.id))!.slug).toBe(name);
+
+    await store.abuse.clearAppContentFlag(app.id, "ops@easier.test", "verified false positive");
+    const to = unique("moved");
+    expect((await store.apps.rename(app.id, to, alice)).slug).toBe(to);
+  });
+
+  test("an app with an open abuse report can't be renamed until the report is closed (resolved or dismissed)", async () => {
+    const [store] = backend().stores;
+    const alice = await user(store, "alice");
+    const name = unique("reported-live");
+    const { app } = await store.apps.createOrGet(alice, name);
+    const report = await store.abuse.createReport({ app, source: "user", reason: "phishing", details: "fake sign-in" });
+    // A report of another app doesn't hold this one; a report of this one does, whatever the app's state.
+    const { app: bystander } = await store.apps.createOrGet(alice, unique("bystander"));
+    const bystanderTo = unique("bystander-moved");
+    expect((await store.apps.rename(bystander.id, bystanderTo, alice)).slug).toBe(bystanderTo);
+
+    await expect(store.apps.rename(app.id, unique("escape"), alice)).rejects.toMatchObject(refusedRename);
+    expect((await store.apps.getById(app.id))!.slug).toBe(name);
+
+    await store.abuse.resolveReport(report.id, "resolved", "ops@easier.test", "looked at it");
+    const to = unique("moved");
+    expect((await store.apps.rename(app.id, to, alice)).slug).toBe(to);
+
+    const second = await store.abuse.createReport({ app: (await store.apps.getById(app.id))!, source: "scanner", reason: "content_scan", details: "" });
+    await expect(store.apps.rename(app.id, unique("escape"), alice)).rejects.toMatchObject(refusedRename);
+    await store.abuse.resolveReport(second.id, "dismissed", "ops@easier.test");
+    const again = unique("moved-again");
+    expect((await store.apps.rename(app.id, again, alice)).slug).toBe(again);
+  });
+
+  test("a held app's rename is refused before anything else: its hold shows even when the new name is taken or held", async () => {
+    const [store] = backend().stores;
+    const alice = await user(store, "alice");
+    const taken = unique("taken");
+    await store.apps.createOrGet(alice, taken);
+    const { app } = await store.apps.createOrGet(alice, unique("held-first"));
+    await store.abuse.operatorQuarantineApp(app.id, "ops@easier.test", "reported phishing");
+    await expect(store.apps.rename(app.id, taken, alice)).rejects.toMatchObject(refusedRename);
+  });
+
   test("a preview its owner deleted by hand is never restored by a claim, so its name is free; a claim doesn't revive it", async () => {
     const [store] = backend().stores;
     const alice = await user(store, "alice");
