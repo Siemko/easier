@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { EVAL_EMAIL, syncEvalAccount } from "./eval-account.ts";
+import { EVAL_EMAIL, syncEvalAccount, syncEvalAccountFromEnv } from "./eval-account.ts";
 import { createControlPlaneHandler } from "./server.ts";
 import { syncSmokeAccount } from "./smoke-account.ts";
 import { IapSseHub } from "./sse.ts";
@@ -97,5 +97,23 @@ describe("syncEvalAccount", () => {
 
     expect(await syncEvalAccount(store, undefined)).toEqual({ enabled: false, active: false });
     expect(await store.sessions.resolveToken(ROTATED)).toBeNull();
+  });
+
+  test("a malformed credential warns and disables the account instead of stopping the control plane", async () => {
+    await syncEvalAccount(store, { token: TOKEN, generation: 1 });
+    for (const raw of ["not json", '{"generation":2}', '{"token":"eas_short","generation":2}', `{"token":"${ROTATED}","generation":0}`]) {
+      const warnings: string[] = [];
+      expect(await syncEvalAccountFromEnv(store, raw, (m) => warnings.push(m))).toEqual({ enabled: false, active: false });
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toContain("eval account is disabled");
+    }
+    expect(await store.sessions.resolveToken(TOKEN)).toBeNull();
+
+    // A good one (a higher generation) brings it back; unset disables it without a warning.
+    const warnings: string[] = [];
+    const good = JSON.stringify({ token: ROTATED, generation: 3 });
+    expect(await syncEvalAccountFromEnv(store, good, (m) => warnings.push(m))).toEqual({ enabled: true, active: true });
+    expect(await syncEvalAccountFromEnv(store, undefined, (m) => warnings.push(m))).toEqual({ enabled: false, active: false });
+    expect(warnings).toEqual([]);
   });
 });

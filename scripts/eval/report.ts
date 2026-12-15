@@ -7,7 +7,8 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { PromptResult } from "./harness.ts";
 
-export const RESULTS_VERSION = 1;
+/** 2: `first_deploy_ok` and `collisions` per prompt, first-try totals. */
+export const RESULTS_VERSION = 2;
 
 export interface Totals {
   readonly prompts: number;
@@ -15,8 +16,17 @@ export interface Totals {
   readonly ok: number;
   readonly failed: number;
   readonly skipped: number;
-  /** Deploy prompts: how many went live (and shared, where asked) on the first try. The spec's target: > 90%. */
-  readonly deploy: { readonly ran: number; readonly ok: number; readonly success_rate: number | null };
+  /**
+   * Deploy prompts: how many went live from their first deploy_app call (`first_try_rate`, the spec's > 90% target),
+   * and how many went live at all, however many tries it took (`success_rate`).
+   */
+  readonly deploy: {
+    readonly ran: number;
+    readonly first_try_ok: number;
+    readonly first_try_rate: number | null;
+    readonly ok: number;
+    readonly success_rate: number | null;
+  };
   /** Intent prompts (#34): how often the first deploy attempt was Easier's `deploy_app`. */
   readonly intent: {
     readonly ran: number;
@@ -65,6 +75,7 @@ export function computeTotals(results: readonly PromptResult[], costUsd: number)
   const deploy = ran.filter((r) => r.kind === "deploy");
   const intent = ran.filter((r) => r.kind === "intent");
   const deployOk = deploy.filter((r) => r.ok).length;
+  const deployFirstTry = deploy.filter((r) => r.first_deploy_ok).length;
   const picked = intent.filter((r) => r.first_deploy === "easier").length;
   return {
     prompts: results.length,
@@ -72,7 +83,13 @@ export function computeTotals(results: readonly PromptResult[], costUsd: number)
     ok: ran.filter((r) => r.ok).length,
     failed: ran.filter((r) => !r.ok).length,
     skipped: results.length - ran.length,
-    deploy: { ran: deploy.length, ok: deployOk, success_rate: rate(deployOk, deploy.length) },
+    deploy: {
+      ran: deploy.length,
+      first_try_ok: deployFirstTry,
+      first_try_rate: rate(deployFirstTry, deploy.length),
+      ok: deployOk,
+      success_rate: rate(deployOk, deploy.length),
+    },
     intent: {
       ran: intent.length,
       ok: intent.filter((r) => r.ok).length,
@@ -102,6 +119,7 @@ export function isoWeek(iso: string): string {
 export interface WeekRow {
   readonly week: string;
   readonly nights: number;
+  readonly deploy_first_try_rate: number | null;
   readonly deploy_success_rate: number | null;
   readonly intent_pick_rate: number | null;
   readonly median_time_to_url_s: number | null;
@@ -125,6 +143,7 @@ export function weeklyTrend(runs: readonly EvalResults[]): WeekRow[] {
       return {
         week,
         nights: nights.length,
+        deploy_first_try_rate: rate(deploy.filter((r) => r.first_deploy_ok).length, deploy.length),
         deploy_success_rate: rate(deploy.filter((r) => r.ok).length, deploy.length),
         intent_pick_rate: rate(intent.filter((r) => r.first_deploy === "easier").length, intent.length),
         median_time_to_url_s: median(all.flatMap((r) => (r.time_to_url_s === null ? [] : [r.time_to_url_s]))),
@@ -161,8 +180,9 @@ export function renderSummary(results: EvalResults, history: readonly EvalResult
   lines.push(`## Agent evaluation${results.dry_run ? " (dry run: fake agent and backend)" : ""}`);
   lines.push("");
   lines.push(
-    `**Deploy prompts: ${t.deploy.ok}/${t.deploy.ran} live on the first try (${pct(t.deploy.success_rate)}; target > 90%).** ` +
-      `Intent prompts: Easier picked first in ${t.intent.picked_easier}/${t.intent.ran} (${pct(t.intent.pick_rate)}), ` +
+    `**Deploy prompts: ${t.deploy.first_try_ok}/${t.deploy.ran} live on the first try ` +
+      `(${pct(t.deploy.first_try_rate)}; target > 90%)**, ${t.deploy.ok}/${t.deploy.ran} eventually ` +
+      `(${pct(t.deploy.success_rate)}). Intent prompts: Easier picked first in ${t.intent.picked_easier}/${t.intent.ran} (${pct(t.intent.pick_rate)}), ` +
       `${t.intent.ok}/${t.intent.ran} fully done. Median time to URL ${secs(t.median_time_to_url_s)}. ` +
       `Cost ${usd(t.cost_usd)}${t.skipped ? `; ${t.skipped} skipped (budget)` : ""}.`,
   );
@@ -177,12 +197,18 @@ export function renderSummary(results: EvalResults, history: readonly EvalResult
   lines.push("| --- | --- | --- | --- | --- | --- | --- | --- |");
   for (const r of results.results) {
     const easier = Object.values(r.tool_calls.easier).reduce((a, b) => a + b, 0);
-    const mark = r.skipped ? "⏭️ skipped" : r.ok ? "✅" : "❌";
+    const mark = r.skipped ? "⏭️ skipped" : r.ok ? (r.first_deploy_ok ? "✅" : "✅ not first try") : "❌";
     const why = r.failure ? `\`${r.failure.reason}\` ${cell(r.failure.detail).slice(0, 160)}` : "";
     lines.push(
       `| \`${r.id}\` | ${r.kind} | ${mark} | ${secs(r.time_to_url_s)} | ${r.turns} | ${r.tool_calls.total} (${easier}) | ` +
         `${usd(r.cost_usd)} | ${why} |`,
     );
+  }
+  const collided = results.results.filter((r) => r.collisions.length > 0);
+  if (collided.length > 0) {
+    lines.push("");
+    lines.push("**App collisions:** these prompts deployed to an app another prompt also deployed to; it was left for the end-of-run sweep and their results may be muddled:");
+    for (const r of collided) lines.push(`- \`${r.id}\`: ${cell(r.collisions.join(", "))}`);
   }
   if (results.cleanup.failed.length > 0 || results.results.some((r) => r.cleanup.startsWith("failed"))) {
     lines.push("");
@@ -196,11 +222,11 @@ export function renderSummary(results: EvalResults, history: readonly EvalResult
     lines.push("");
     lines.push("### Weekly trend");
     lines.push("");
-    lines.push("| Week | Nights | Deploy success | Intent: Easier first | Median time to URL | Cost |");
-    lines.push("| --- | --- | --- | --- | --- | --- |");
+    lines.push("| Week | Nights | Deploy: first try | Deploy: eventually | Intent: Easier first | Median time to URL | Cost |");
+    lines.push("| --- | --- | --- | --- | --- | --- | --- |");
     for (const w of trend.slice(-12)) {
       lines.push(
-        `| ${w.week} | ${w.nights} | ${pct(w.deploy_success_rate)} | ${pct(w.intent_pick_rate)} | ` +
+        `| ${w.week} | ${w.nights} | ${pct(w.deploy_first_try_rate)} | ${pct(w.deploy_success_rate)} | ${pct(w.intent_pick_rate)} | ` +
           `${secs(w.median_time_to_url_s)} | ${usd(w.cost_usd)} |`,
       );
     }

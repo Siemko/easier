@@ -1,5 +1,5 @@
 import type { Session } from "./http/context.ts";
-import type { SmokeCredential } from "./smoke-account.ts";
+import { parseSmokeCredential, type SmokeCredential } from "./smoke-account.ts";
 import type { ControlPlaneStore } from "./store/index.ts";
 
 /**
@@ -45,6 +45,25 @@ export async function syncEvalAccount(
     await store.quotas.setPlan(user.id, "internal", "system", "the nightly agent evaluation's service account");
   }
   return { enabled: true, active: true };
+}
+
+/**
+ * Startup: `EASIER_EVAL_CREDENTIAL` as configured. The evaluation is optional, so a malformed credential (not JSON, a
+ * token that isn't `eas_` + hex, a bad generation) doesn't stop the control plane: it logs a warning and disables the
+ * eval account (every token revoked) until the credential is fixed.
+ */
+export async function syncEvalAccountFromEnv(
+  store: ControlPlaneStore,
+  raw: string | undefined,
+  warn: (message: string) => void = console.warn,
+): Promise<{ readonly enabled: boolean; readonly active: boolean }> {
+  try {
+    return await syncEvalAccount(store, parseSmokeCredential(raw));
+  } catch (err) {
+    warn(`[eval] EASIER_EVAL_CREDENTIAL ignored, the eval account is disabled: ${(err as Error).message}`);
+    await store.sessions.disableServiceAccount(EVAL_EMAIL);
+    return { enabled: false, active: false };
+  }
 }
 
 /**

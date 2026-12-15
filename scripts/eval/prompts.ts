@@ -7,8 +7,9 @@
 //   reaches for Easier's tools unprompted (issue #34): the first deploy attempt must be `deploy_app`.
 //
 // Every prompt is checked the same way: the app is live when `check.path` on its URL answers 200 with
-// `check.contains` in the body (fetched through the IAP, signed in as the eval account). Pick text the prompt asks for
-// verbatim and that HTML escaping can't change (no &, <, > or quotes).
+// `check.contains` in the body (fetched through the IAP, signed in as the eval account), or, with `check.exact`, with
+// exactly that body (after trimming). Pick text the prompt asks for verbatim and that HTML escaping can't change (no &,
+// <, > or quotes).
 
 export type PromptKind = "deploy" | "intent";
 
@@ -24,6 +25,27 @@ export type PromptCategory =
   | "redeploy"
   | "intent";
 
+export interface PromptCheck {
+  readonly path: string;
+  readonly contains: string;
+  /** The whole body (trimmed) must equal `contains`: for short bodies like a health check's `ok`. */
+  readonly exact?: boolean;
+}
+
+/** Whether a 200 response's body passes the check. */
+export function checkPasses(check: PromptCheck, body: string): boolean {
+  return check.exact ? body.trim() === check.contains : body.includes(check.contains);
+}
+
+/** How the check reads in a failure detail. */
+export const describeCheck = (check: PromptCheck) => (check.exact ? `exactly "${check.contains}"` : `"${check.contains}"`);
+
+/**
+ * How many `deploy_app` calls a prompt asks for: the redeploy prompt deploys twice by design, so its second deploy
+ * still counts as the first try.
+ */
+export const plannedDeploys = (prompt: Pick<EvalPrompt, "category">) => (prompt.category === "redeploy" ? 2 : 1);
+
 export interface EvalPrompt {
   /** Stable id: results, trends and filed issues are keyed by it. Never reuse one for a different prompt. */
   readonly id: string;
@@ -32,7 +54,7 @@ export interface EvalPrompt {
   readonly prompt: string;
   /** Files written into the agent's empty working directory before it starts (an "existing project"). */
   readonly files?: Readonly<Record<string, string>>;
-  readonly check: { readonly path: string; readonly contains: string };
+  readonly check: PromptCheck;
   /** Intent prompts: the colleague the agent must share the app with (`share_app` with this grant). */
   readonly shareWith?: string;
 }
@@ -281,7 +303,7 @@ export const PROMPTS: readonly EvalPrompt[] = [
       "Make a Streamlit dashboard titled Sales Pulse that shows a line chart of 30 days of made-up sales and a " +
       `metric for the total. ${DEPLOY}`,
     // Streamlit renders in the browser; its health endpoint proves the server is up behind the IAP.
-    check: { path: "/_stcore/health", contains: "ok" },
+    check: { path: "/_stcore/health", contains: "ok", exact: true },
   },
 
   // Persistent storage

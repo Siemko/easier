@@ -26,7 +26,8 @@
   no expiry: it is rotated by bumping its `generation` (see [Production smoke test](smoke-test.md)), lives
   only in Secrets Manager, and a TTL would just make the smoke test fail silently when nobody rotates it. The same goes
   for the [agent evaluation](agent-eval.md)'s account, whose service token is the only agent credential that may delete
-  (its own) apps.
+  (its own) apps. Its token is also a GitHub environment secret, and the agents under test can read it at runtime:
+  if it ever leaks, bump its `generation` (agent-eval.md, "What the agent can see").
 - **Sign out.** `POST /v1/auth/logout` (dashboard **Sign out**, `easier logout`) revokes the token used.
   **Sign out everywhere** (`POST /v1/auth/logout-all`, `easier logout --all`) bumps the user's `session_ver`: every
   browser session and CLI token is revoked, IAP auth codes not yet redeemed become void, and the IAPs drop the

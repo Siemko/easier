@@ -1,8 +1,16 @@
-// Turns failed prompts into GitHub issues (`--file-issues`, off by default): one open issue per prompt, titled
-// `Agent eval: <id> fails`; a prompt that fails again gets a comment on its open issue instead of a new one.
+#!/usr/bin/env bun
+// Turns failed prompts into GitHub issues (off by default): one open issue per prompt, titled `Agent eval: <id> fails`;
+// a prompt that fails again gets a comment on its open issue instead of a new one.
+//
+//   GH_TOKEN=… GITHUB_REPOSITORY=owner/repo bun scripts/eval/issues.ts --results eval-out/results.json
+//
+// A separate step from the evaluation (in CI, a separate job): the GitHub token never coexists with a running agent.
 import { spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
 import type { PromptResult } from "./harness.ts";
-import type { EvalResults } from "./report.ts";
+import { PROMPTS } from "./prompts.ts";
+import { knownSecrets, redact } from "./redact.ts";
+import { RESULTS_VERSION, type EvalResults } from "./report.ts";
 
 /** Runs `gh` with `args`, returning stdout (throws on a non-zero exit). Injected in the tests. */
 export type GhExec = (args: readonly string[]) => Promise<string>;
@@ -76,7 +84,8 @@ export async function fileIssues(
   const done: string[] = [];
   for (const result of failed) {
     const title = issueTitle(result.id);
-    const body = issueBody(result, prompts.get(result.id) ?? "", run);
+    // results.json is redacted already; the issue is public, so once more.
+    const body = redact(issueBody(result, prompts.get(result.id) ?? "", run), knownSecrets());
     const existing = open.find((i) => i.title === title);
     if (existing) {
       await gh(["issue", "comment", String(existing.number), "--repo", repo, "--body", body]);
@@ -87,4 +96,25 @@ export async function fileIssues(
     }
   }
   return done;
+}
+
+if (import.meta.main) {
+  const args = process.argv.slice(2);
+  const i = args.indexOf("--results");
+  const resultsPath = i >= 0 ? args[i + 1] : undefined;
+  const repo = process.env["GITHUB_REPOSITORY"];
+  if (!resultsPath || !repo) {
+    console.error("usage: GITHUB_REPOSITORY=owner/repo issues.ts --results <results.json> (needs gh, signed in or GH_TOKEN)");
+    process.exit(2);
+  }
+  const run = JSON.parse(readFileSync(resultsPath, "utf8")) as EvalResults;
+  if (run.version !== RESULTS_VERSION) {
+    console.error(`results.json is version ${String(run.version)}, expected ${RESULTS_VERSION}`);
+    process.exit(2);
+  }
+  if (run.dry_run) {
+    console.log("a dry run: no issues filed");
+    process.exit(0);
+  }
+  for (const line of await fileIssues(run, new Map(PROMPTS.map((p) => [p.id, p.prompt])), repo)) console.log(`issue: ${line}`);
 }

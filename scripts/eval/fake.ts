@@ -237,7 +237,10 @@ export class FakeAgent implements AgentRunner {
     const checkPath = prompt.check.path.replace(/^\/+/, "");
     if (checkPath && checkPath !== "index.html") {
       mkdirSync(dirname(join(workDir, checkPath)), { recursive: true });
-      writeFileSync(join(workDir, checkPath), JSON.stringify({ value: prompt.check.contains }));
+      writeFileSync(
+        join(workDir, checkPath),
+        prompt.check.exact ? `${prompt.check.contains}\n` : JSON.stringify({ value: prompt.check.contains }),
+      );
     }
 
     const client = new Client({ name: "easier-eval-fake-agent", version: "0.0.0" });

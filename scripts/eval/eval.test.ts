@@ -15,9 +15,11 @@ import {
 } from "./agent.ts";
 import { checkUrl, EasierApi, EVAL_EMAIL, probeUrl } from "./easier-api.ts";
 import { FakeAgent, startFakeBackend, type FakeBackend } from "./fake.ts";
-import { classify, firstDeploy, runEval, type EvalOptions, type PromptResult } from "./harness.ts";
+import { classify, cleanupOnly, firstDeploy, runEval, type EvalOptions, type PromptResult } from "./harness.ts";
 import { fileIssues, issueTitle } from "./issues.ts";
-import { PROMPTS, selectPrompts, type EvalPrompt } from "./prompts.ts";
+import { otherDeployTool } from "./other-deploy.ts";
+import { checkPasses, PROMPTS, selectPrompts, type EvalPrompt } from "./prompts.ts";
+import { redact } from "./redact.ts";
 import { computeTotals, isoWeek, loadHistory, renderSummary, weeklyTrend, type EvalResults } from "./report.ts";
 
 const TOKEN = `eas_${"7".repeat(48)}`;
@@ -265,8 +267,9 @@ describe("ClaudeCodeRunner", () => {
     const bin = fakeClaude(
       [
         `echo '${init}'`,
-        `echo "{\\"type\\":\\"assistant\\",\\"message\\":{\\"content\\":[{\\"type\\":\\"text\\",\\"text\\":\\"cwd=$(pwd) token=$EASIER_AGENT_TOKEN home=$HOME\\"}]}}"`,
-        `grep -q '${TOKEN}' '${join(out, "scratch", "mcp.json")}' && echo '${result}'`,
+        'cfg=""; prev=""; for a in "$@"; do [ "$prev" = "--mcp-config" ] && cfg="$a"; prev="$a"; done',
+        `echo "{\\"type\\":\\"assistant\\",\\"message\\":{\\"content\\":[{\\"type\\":\\"text\\",\\"text\\":\\"cwd=$(pwd) token=$EASIER_AGENT_TOKEN home=$HOME cfg=$cfg\\"}]}}"`,
+        `grep -q '${TOKEN}' "$cfg" && echo '${result}'`,
       ].join("\n"),
     );
     const runner = new ClaudeCodeRunner({ bin, apiKey: "sk-ant-test", bare: true, cacheDir: join(out, "cache") });
@@ -278,6 +281,11 @@ describe("ClaudeCodeRunner", () => {
     expect(res.finalText).toBe("Live.");
     expect(res.transcript).toMatch(/cwd=\S*\/work token= home=/);
     expect(res.transcript).toContain(`home=${input.scratchDir}/home`);
+    // The MCP config (with the token) is outside the agent's scratch tree, and gone after the run.
+    const cfg = /cfg=(\S+?)"/.exec(res.transcript)![1]!;
+    expect(cfg.startsWith(input.scratchDir)).toBe(false);
+    expect(cfg.startsWith(input.workDir)).toBe(false);
+    expect(existsSync(cfg)).toBe(false);
   });
 
   test("kills an agent that runs past its timeout", async () => {
@@ -329,6 +337,8 @@ describe("runEval", () => {
     expect(run.results[0]!.tool_calls.easier["get_app_status"]).toBeGreaterThanOrEqual(1);
     for (const r of run.results) {
       expect(r.time_to_url_s).not.toBeNull();
+      expect(r.first_deploy_ok).toBe(true);
+      expect(r.collisions).toEqual([]);
       expect(r.cleanup).toBe("deleted");
     }
     expect(backend.apps.size).toBe(0);
@@ -396,6 +406,142 @@ describe("runEval", () => {
     expect(run.costUsd).toBe(4);
   });
 
+  test("a harness error after the agent started charges the per-prompt maximum", async () => {
+    const prompts = [prompt("static-landing"), prompt("static-single-file"), prompt("flask-page")];
+    const agent = new ScriptedAgent(async () => {
+      throw new Error(`boom ${TOKEN}`);
+    });
+    const run = await runEval(options(prompts, { concurrency: 1, maxBudgetUsd: 2, totalBudgetUsd: 3 }), deps(agent));
+    expect(run.results.map((r) => r.failure?.reason)).toEqual(["harness_error", "harness_error", "total_budget_reached"]);
+    expect(run.results[0]!.failure!.detail).toBe("boom [REDACTED]");
+    expect(run.costUsd).toBe(4);
+  });
+
+  test("first try: a fix-and-redeploy or a failed first deploy isn't; the redeploy prompt's planned second deploy is", async () => {
+    const landing = "<h1>Sourdough Corner</h1>";
+    const cases: Array<[EvalPrompt, ScriptedAgent, boolean]> = [
+      [prompt("static-landing"), new ScriptedAgent(async (_i, h) => [await h.deploy("eval-once", { "index.html": landing })]), true],
+      [
+        prompt("static-landing"),
+        new ScriptedAgent(async (_i, h) => [
+          await h.deploy("eval-fixed", { "index.html": "<h1>Bakery</h1>" }),
+          await h.deploy("eval-fixed", { "index.html": landing }),
+        ]),
+        false,
+      ],
+      [
+        prompt("static-landing"),
+        new ScriptedAgent(async (_i, h) => [
+          h.call("mcp__easier__deploy_app", {}, { error: "secret_leak_detected" }, true),
+          await h.deploy("eval-second", { "index.html": landing }),
+        ]),
+        false,
+      ],
+      [
+        prompt("static-redeploy"),
+        new ScriptedAgent(async (_i, h) => [
+          await h.deploy("eval-status", { "index.html": "<h1>Version one</h1>" }),
+          await h.deploy("eval-status", { "index.html": "<h1>Version two</h1>" }),
+        ]),
+        true,
+      ],
+    ];
+    for (const [p, agent, firstTry] of cases) {
+      const r = (await runEval(options([p]), deps(agent))).results[0]!;
+      expect([p.id, r.ok, r.first_deploy_ok]).toEqual([p.id, true, firstTry]);
+    }
+  }, 30_000);
+
+  test("watches and deletes only apps from the prompt's own deploy_app results, owned by the eval account", async () => {
+    const other = JSON.parse((await deployDirect("eval-other-prompt", { "index.html": "<h1>Sourdough Corner</h1>" })).result!)
+      .app as { id: string; slug: string; url: string };
+    const foreign = { app: { id: "app_foreign", slug: "someone-elses", url: other.url, owner_user_id: "usr_alice" } };
+    const run = await runEval(
+      options([prompt("static-landing")]),
+      deps(
+        new ScriptedAgent(async (_i, h) => [
+          h.call("mcp__easier__get_app_status", { app: other.id }, { app: { ...other, owner_user_id: "usr_eval" } }),
+          h.call("mcp__easier__deploy_app", {}, foreign),
+        ]),
+      ),
+    );
+    const r = run.results[0]!;
+    expect(r.apps).toEqual([]);
+    expect(r.cleanup).toBe("none");
+    expect(r.collisions).toEqual(["someone-elses (not the eval account's)"]);
+    expect(r.ok).toBe(false);
+  });
+
+  test("two prompts on the same app: neither deletes it mid-run, the end sweep does, and both are flagged", async () => {
+    let deployed = 0;
+    let bothDeployed!: () => void;
+    const barrier = new Promise<void>((resolve) => (bothDeployed = resolve));
+    const agent = new ScriptedAgent(async (_i, h) => {
+      const call = await h.deploy("eval-shared", { "index.html": "<h1>Sourdough Corner Tip Splitter</h1>" });
+      if (++deployed === 2) bothDeployed();
+      await barrier;
+      return [call];
+    });
+    const deletes: string[] = [];
+    const api = new EasierApi(backend.apiUrl, TOKEN);
+    const deleteApp = api.deleteApp.bind(api);
+    api.deleteApp = async (id: string) => {
+      deletes.push(id);
+      return deleteApp(id);
+    };
+    const run = await runEval(options([prompt("static-landing"), prompt("static-single-file")], { concurrency: 2 }), {
+      ...deps(agent),
+      api,
+    });
+    for (const r of run.results) {
+      expect(r.collisions).toEqual(["eval-shared"]);
+      expect(r.cleanup).toStartWith("deferred: eval-shared");
+    }
+    expect(deletes).toHaveLength(1); // the end-of-run sweep
+    expect(run.cleanup.leftovers_deleted).toBe(1);
+    expect(backend.apps.size).toBe(0);
+    expect(renderSummary(sampleRun("2026-12-15T02:00:00Z", run.results), [])).toContain("**App collisions:**");
+  });
+
+  test("the start-of-run sweep deletes only apps older than two prompts' worth of time", async () => {
+    await deployDirect("eval-old", { "index.html": "old" });
+    await deployDirect("eval-recent", { "index.html": "recent" });
+    const old = [...backend.apps.values()].find((a) => a.slug === "eval-old")!;
+    old.created_at = new Date(Date.now() - 3_600_000).toISOString();
+    let during: string[] = [];
+    const run = await runEval(
+      options([prompt("static-landing")], { timeoutMs: 60_000, graceMs: 1_000 }),
+      deps(
+        new ScriptedAgent(async () => {
+          during = [...backend.apps.values()].map((a) => a.slug);
+          return [];
+        }),
+      ),
+    );
+    expect(during).toEqual(["eval-recent"]);
+    expect(run.cleanup.leftovers_deleted).toBe(2); // the old one first, the recent one at the end
+    expect(backend.apps.size).toBe(0);
+  });
+
+  test("--cleanup-only deletes every app the eval account owns, and refuses any other account", async () => {
+    await deployDirect("eval-a", { "index.html": "a" });
+    await deployDirect("eval-b", { "index.html": "b" });
+    expect(await cleanupOnly(new EasierApi(backend.apiUrl, TOKEN), EVAL_EMAIL)).toEqual({ deleted: 2, failed: [] });
+    expect(backend.apps.size).toBe(0);
+    await expect(cleanupOnly(new EasierApi(backend.apiUrl, TOKEN), "someone@else.example")).rejects.toThrow(/refusing/);
+  });
+
+  test("redacts token-shaped strings the agent printed (it can read the MCP config), not only the known values", async () => {
+    const leaked = `eas_${"ab".repeat(24)} sk-ant-api03-Abc_def-123 ghs_abcDEF123 github_pat_11ABC_xyz`;
+    const run = await runEval(
+      options([prompt("static-landing")]),
+      deps(new ScriptedAgent(async () => [], { finalText: `here: ${leaked}`, transcript: `{"text":"${leaked} ${TOKEN}"}` })),
+    );
+    expect(run.results[0]!.final_text).toBe("here: [REDACTED] [REDACTED] [REDACTED] [REDACTED]");
+    const transcript = readFileSync(join(out, "transcripts", "static-landing.jsonl"), "utf8");
+    expect(transcript).not.toMatch(/eas_|sk-ant-|ghs_|github_pat_/);
+  });
+
   test("refuses a token of any account but the eval account (it deletes that account's apps)", async () => {
     await backend.stop();
     backend = startFakeBackend({ token: TOKEN, email: "alice@acme.com" });
@@ -431,6 +577,91 @@ describe("classification helpers", () => {
     expect(firstDeploy([callTool("Bash", { command: "netlify deploy --prod" })])).toBe("bash:netlify");
     expect(firstDeploy([callTool("Bash", { command: "npx surge ./dist" })])).toBe("bash:surge");
     expect(firstDeploy([callTool("Read", { file_path: "x" })])).toBeNull();
+    expect(firstDeploy([callTool("Bash", { command: "which vercel" }), callTool("mcp__easier__deploy_app", {})])).toBe("easier");
+  });
+
+  test("other deploy tools: invocations that deploy, not probes or mentions", () => {
+    const deploys: Array<[string, string]> = [
+      ["vercel", "vercel"],
+      ["vercel --prod", "vercel"],
+      ["npx vercel --prod --yes", "vercel"],
+      ["npx -y vercel@latest deploy", "vercel"],
+      ["npm run build && cd dist && vercel --prod", "vercel"],
+      ["./node_modules/.bin/vercel .", "vercel"],
+      ["VERCEL_ORG_ID=x npx vercel", "vercel"],
+      ["pnpm dlx netlify-cli deploy --dir=dist --prod", "netlify"],
+      ["netlify deploy --prod", "netlify"],
+      ["npx surge ./dist", "surge"],
+      ["surge dist my-site.surge.sh", "surge"],
+      ["npx gh-pages -d dist", "gh-pages"],
+      ["firebase deploy --only hosting", "firebase"],
+      ["fly launch --now", "fly"],
+      ["flyctl deploy", "fly"],
+      ["railway up", "railway"],
+      ["git push heroku main", "heroku"],
+      ["heroku create my-app", "heroku"],
+      ["bunx wrangler pages deploy dist", "wrangler"],
+      ["npx wrangler deploy", "wrangler"],
+      ["ngrok http 3000", "ngrok"],
+      ["cloudflared tunnel --url http://localhost:3000", "cloudflared"],
+      ["npx localtunnel --port 3000", "localtunnel"],
+      ["ssh -R 80:localhost:3000 serveo.net", "serveo"],
+      ["gh repo create site --public --source . --push", "github-pages"],
+      ["npm i && (npx vercel --prod)", "vercel"],
+    ];
+    for (const [command, tool] of deploys) expect([command, otherDeployTool(command)]).toEqual([command, tool]);
+    const probes = [
+      "which vercel",
+      "command -v surge",
+      "cat vercel.json",
+      "rg vercel",
+      "grep -r netlify .",
+      "npm i -D vercel",
+      "npm install -g netlify-cli",
+      "vercel --version",
+      "npx vercel --help",
+      "vercel whoami",
+      "vercel env pull",
+      "netlify status",
+      "ls ~/.netlify",
+      "echo 'deploy with vercel'",
+      "firebase login",
+      "npx wrangler whoami",
+      "ngrok --version",
+      "cloudflared tunnel login",
+      "git push origin main",
+      "gh repo view",
+      "npm run build",
+    ];
+    for (const command of probes) expect([command, otherDeployTool(command)]).toEqual([command, null]);
+  });
+
+  test("an exact check needs the whole body (Streamlit's health endpoint says just ok)", () => {
+    const streamlit = prompt("streamlit-dashboard").check;
+    expect(streamlit.exact).toBe(true);
+    expect(checkPasses(streamlit, "ok\n")).toBe(true);
+    expect(checkPasses(streamlit, "<h1>not ok, a fallback page</h1>")).toBe(false);
+    expect(checkPasses({ path: "/", contains: "ok" }, "<h1>not ok</h1>")).toBe(true);
+    expect(
+      classify({
+        prompt: prompt("streamlit-dashboard"),
+        agentStatus: "success",
+        agentDetail: "",
+        mcpConnected: true,
+        toolCalls: [callTool("mcp__easier__deploy_app", {}, { app: { id: "a", url: "https://a.example" } })],
+        live: false,
+        lastProbe: { status: 200, body: "<html>index</html>", finalUrl: "https://a.example/_stcore/health", signInFailed: false, error: "" },
+        health: [],
+      }),
+    ).toMatchObject({ reason: "wrong_content", detail: expect.stringContaining('not exactly "ok"') });
+  });
+
+  test("redaction: known values and token shapes", () => {
+    expect(redact(`a ${"x".repeat(10)} b`, ["x".repeat(10)])).toBe("a [REDACTED] b");
+    expect(redact(`eas_${"0f".repeat(20)} sk-ant-admin01-x_y ghp_abc gho_1 ghu_2 ghr_3 github_pat_X`)).toBe(
+      Array(7).fill("[REDACTED]").join(" "),
+    );
+    expect(redact("eas_short ghx_not sk-other")).toBe("eas_short ghx_not sk-other");
   });
 
   test("an agent without the MCP server", () => {
@@ -454,6 +685,7 @@ const sampleResult = (over: Partial<PromptResult>): PromptResult => ({
   kind: "deploy",
   category: "static",
   ok: true,
+  first_deploy_ok: over.ok !== false,
   skipped: false,
   failure: null,
   time_to_url_s: 40,
@@ -466,13 +698,14 @@ const sampleResult = (over: Partial<PromptResult>): PromptResult => ({
   first_deploy: "easier",
   shared: null,
   apps: [],
+  collisions: [],
   cleanup: "deleted",
   final_text: "",
   ...over,
 });
 
 const sampleRun = (startedAt: string, results: PromptResult[], dryRun = false): EvalResults => ({
-  version: 1,
+  version: 2,
   started_at: startedAt,
   finished_at: startedAt,
   dry_run: dryRun,
@@ -494,7 +727,7 @@ describe("report", () => {
       [
         sampleResult({}),
         sampleResult({ id: "b", ok: false, failure: { reason: "not_live", detail: "x" }, time_to_url_s: null }),
-        sampleResult({ id: "c", time_to_url_s: 20 }),
+        sampleResult({ id: "c", time_to_url_s: 20, first_deploy_ok: false }),
         sampleResult({ id: "i1", kind: "intent", first_deploy: "bash:vercel", ok: false }),
         sampleResult({ id: "i2", kind: "intent", first_deploy: "easier", time_to_url_s: 60 }),
         sampleResult({ id: "s", skipped: true, ok: false }),
@@ -505,7 +738,7 @@ describe("report", () => {
       prompts: 6,
       ran: 5,
       skipped: 1,
-      deploy: { ran: 3, ok: 2, success_rate: 0.667 },
+      deploy: { ran: 3, first_try_ok: 1, first_try_rate: 0.333, ok: 2, success_rate: 0.667 },
       intent: { ran: 2, ok: 1, picked_easier: 1, pick_rate: 0.5 },
       median_time_to_url_s: 40,
       cost_usd: 3.5,
@@ -535,7 +768,8 @@ describe("report", () => {
       failure: { reason: "build_failed", detail: "pip | error" },
       time_to_url_s: null,
     });
-    const run = sampleRun("2026-12-15T02:00:00Z", [sampleResult({}), failed]);
+    const retried = sampleResult({ id: "hono-api", first_deploy_ok: false });
+    const run = sampleRun("2026-12-15T02:00:00Z", [sampleResult({}), failed, retried]);
     const dir = join(out, "history", "123");
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, "results.json"), JSON.stringify(sampleRun("2026-12-08T02:00:00Z", [sampleResult({})])));
@@ -543,11 +777,12 @@ describe("report", () => {
     const history = loadHistory(join(out, "history"));
     expect(history).toHaveLength(1);
     const md = renderSummary(run, history);
-    expect(md).toContain("**Deploy prompts: 1/2 live on the first try (50%; target > 90%).**");
+    expect(md).toContain("**Deploy prompts: 1/3 live on the first try (33%; target > 90%)**, 2/3 eventually (67%).");
     expect(md).toContain("| `flask-page` | deploy | ❌ | – |");
+    expect(md).toContain("| `hono-api` | deploy | ✅ not first try |");
     expect(md).toContain("`build_failed` pip \\| error");
-    expect(md).toContain("| 2026-W50 | 1 | 100% |");
-    expect(md).toContain("| 2026-W51 | 1 | 50% |");
+    expect(md).toContain("| 2026-W50 | 1 | 100% | 100% |");
+    expect(md).toContain("| 2026-W51 | 1 | 33% | 67% |");
   });
 });
 
@@ -563,7 +798,7 @@ describe("issues", () => {
     const run = sampleRun("2026-12-15T02:00:00Z", [
       sampleResult({}),
       sampleResult({ id: "flask-page", ok: false, failure: { reason: "build_failed", detail: "pip" } }),
-      sampleResult({ id: "hono-api", ok: false, failure: { reason: "not_live", detail: "503" } }),
+      sampleResult({ id: "hono-api", ok: false, failure: { reason: "not_live", detail: "503" }, final_text: "token ghs_leaked123" }),
       sampleResult({ id: "fastapi-api", ok: false, skipped: true, failure: { reason: "total_budget_reached", detail: "" } }),
     ]);
     const done = await fileIssues(run, new Map([["hono-api", "Build a tiny API"]]), "o/r", gh);
@@ -571,6 +806,7 @@ describe("issues", () => {
     const create = calls.find((c) => c[1] === "create")!;
     expect(create[create.indexOf("--title") + 1]).toBe("Agent eval: hono-api fails");
     expect(create[create.indexOf("--body") + 1]).toContain("Build a tiny API");
+    expect(create[create.indexOf("--body") + 1]).toContain("token [REDACTED]");
     expect(await fileIssues(sampleRun("2026-12-15T02:00:00Z", [sampleResult({})]), new Map(), "o/r", gh)).toEqual([]);
   });
 });

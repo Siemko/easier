@@ -5,9 +5,11 @@
 //
 //   bun scripts/eval/run.ts --dry-run                  # fake agent + fake Easier: no secrets, no network, no cost
 //   EASIER_EVAL_TOKEN=eas_… ANTHROPIC_API_KEY=sk-ant-… bun scripts/eval/run.ts [--prompts express-api,intent]
+//   EASIER_EVAL_TOKEN=eas_… bun scripts/eval/run.ts --cleanup-only   # delete every app the eval account owns
 //
 // Env: EASIER_EVAL_TOKEN (the eval account's token), ANTHROPIC_API_KEY (for Claude Code), EASIER_API_URL (default
-// https://api.easier.sh), EVAL_MODEL (default below), CLAUDE_BIN (default `claude`), GITHUB_* (links, issues).
+// https://api.easier.sh), EVAL_MODEL (default below), CLAUDE_BIN (default `claude`), GITHUB_* (links). Filing issues
+// is a separate step (issues.ts), so no GitHub token is around while an agent runs.
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -16,9 +18,9 @@ import { parseArgs } from "node:util";
 import { ClaudeCodeRunner, type AgentRunner, type McpServerConfig } from "./agent.ts";
 import { EasierApi, EVAL_EMAIL, probeUrl } from "./easier-api.ts";
 import { FakeAgent, startFakeBackend, type FakeBackend } from "./fake.ts";
-import { runEval } from "./harness.ts";
-import { fileIssues } from "./issues.ts";
+import { cleanupOnly, runEval } from "./harness.ts";
 import { PROMPTS, selectPrompts } from "./prompts.ts";
+import { knownSecrets, redact } from "./redact.ts";
 import { computeTotals, loadHistory, renderSummary, RESULTS_VERSION, type EvalResults } from "./report.ts";
 
 /** The latest Claude model; override with --model or EVAL_MODEL. */
@@ -42,7 +44,7 @@ const { values } = parseArgs({
     out: { type: "string", default: "eval-out" },
     history: { type: "string" },
     "keep-apps": { type: "boolean", default: false },
-    "file-issues": { type: "boolean", default: false },
+    "cleanup-only": { type: "boolean", default: false },
     "no-bare": { type: "boolean", default: false },
     list: { type: "boolean", default: false },
     help: { type: "boolean", short: "h", default: false },
@@ -65,8 +67,8 @@ if (values.help) {
       "  --mcp repo|npm          the MCP server from this checkout (default) or the published easier-sh-mcp",
       "  --out DIR               results.json, summary.md, transcripts/ (default eval-out)",
       "  --history DIR           earlier results.json files, for the weekly trend",
-      "  --keep-apps             don't delete the apps (debugging)",
-      "  --file-issues           open/update a GitHub issue per failed prompt (needs gh and GITHUB_REPOSITORY)",
+      "  --keep-apps             don't delete the apps (debugging; a run without it deletes them)",
+      "  --cleanup-only          only delete every app the eval account owns (after a timeout or cancel)",
       "  --no-bare               run Claude Code without --bare (picks up local settings: not for CI)",
       "  --list                  print the prompts and exit",
     ].join("\n"),
@@ -89,6 +91,28 @@ const num = (name: string, raw: string, min: number) => {
 };
 
 const dryRun = values["dry-run"];
+
+if (values["cleanup-only"]) {
+  if (dryRun) {
+    console.log("--cleanup-only: nothing to do in a dry run");
+    process.exit(0);
+  }
+  const cleanupToken = process.env["EASIER_EVAL_TOKEN"] ?? "";
+  if (!cleanupToken) {
+    console.error("missing EASIER_EVAL_TOKEN; see docs/operations/agent-eval.md");
+    process.exit(2);
+  }
+  const cleanupApi = new EasierApi((process.env["EASIER_API_URL"] || "https://api.easier.sh").replace(/\/+$/, ""), cleanupToken);
+  try {
+    const swept = await cleanupOnly(cleanupApi, EVAL_EMAIL);
+    console.log(`cleanup: deleted ${swept.deleted} app(s) of the eval account`);
+    for (const f of swept.failed) console.error(redact(`cleanup failed: ${f}`, [cleanupToken]));
+    process.exit(swept.failed.length > 0 ? 1 : 0);
+  } catch (err) {
+    console.error(redact(`cleanup FAILED: ${err instanceof Error ? err.message : String(err)}`, [cleanupToken]));
+    process.exit(1);
+  }
+}
 const prompts = selectPrompts(values.prompts.split(",").map((s) => s.trim()).filter(Boolean));
 const outDir = resolve(values.out);
 const limits = {
@@ -156,11 +180,15 @@ const runUrl =
     ? `${process.env["GITHUB_SERVER_URL"]}/${process.env["GITHUB_REPOSITORY"]}/actions/runs/${process.env["GITHUB_RUN_ID"]}`
     : "";
 
+const secrets = [...new Set([token, anthropicKey, ...knownSecrets()].filter((s) => s.length >= 8))];
+/** Everything printed or written goes through this: the job log, the artifact and the job summary are public. */
+const say = (line: string) => console.log(redact(line, secrets));
+
 rmSync(outDir, { recursive: true, force: true });
 mkdirSync(outDir, { recursive: true });
 const startedAt = new Date().toISOString();
 const api = new EasierApi(apiUrl, token);
-console.log(
+say(
   `agent eval: ${prompts.length} prompt(s) against ${apiUrl}${dryRun ? " (dry run)" : ""}, model ${values.model}, ` +
     `${limits.concurrency} at once, ≤ $${limits.max_budget_usd}/prompt, ≤ $${limits.total_budget_usd} total`,
 );
@@ -181,8 +209,8 @@ try {
       keepApps: values["keep-apps"],
       expectEmail: EVAL_EMAIL,
       outDir,
-      secrets: [token, anthropicKey].filter(Boolean),
-      log: (line) => console.log(line),
+      secrets,
+      log: say,
     },
     { agent, api, mcp, probe: (url) => probeUrl(url, { apiUrl, token }) },
   );
@@ -203,24 +231,15 @@ try {
     cleanup: run.cleanup,
     results: run.results,
   };
-  writeFileSync(join(outDir, "results.json"), `${JSON.stringify(results, null, 2)}\n`);
-  const summary = renderSummary(results, values.history ? loadHistory(values.history) : []);
+  // Every string in it (final texts, failure details, cleanup errors) is redacted once more as a whole; the
+  // replacement has no characters JSON would escape, so the file stays valid.
+  writeFileSync(join(outDir, "results.json"), redact(`${JSON.stringify(results, null, 2)}\n`, secrets));
+  const summary = redact(renderSummary(results, values.history ? loadHistory(values.history) : []), secrets);
   writeFileSync(join(outDir, "summary.md"), summary);
-  console.log(`\n${summary}`);
-  console.log(`results: ${join(outDir, "results.json")}`);
-
-  if (values["file-issues"]) {
-    const repo = process.env["GITHUB_REPOSITORY"];
-    if (dryRun || !repo) {
-      console.log(`--file-issues: skipped (${dryRun ? "dry run" : "GITHUB_REPOSITORY is not set"})`);
-    } else {
-      for (const line of await fileIssues(results, new Map(prompts.map((p) => [p.id, p.prompt])), repo)) {
-        console.log(`issue: ${line}`);
-      }
-    }
-  }
+  say(`\n${summary}`);
+  say(`results: ${join(outDir, "results.json")}`);
 } catch (err) {
-  console.error(`agent eval FAILED: ${err instanceof Error ? err.message : String(err)}`);
+  console.error(redact(`agent eval FAILED: ${err instanceof Error ? err.message : String(err)}`, secrets));
   exitCode = 1;
 } finally {
   await backend?.stop();

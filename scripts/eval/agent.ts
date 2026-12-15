@@ -1,7 +1,9 @@
 // The coding agent under test, behind one interface: Claude Code headless (`claude -p`) for real runs, a scripted fake
 // (fake.ts) for the dry run and the tests.
 import { spawn } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 import type { EvalPrompt } from "./prompts.ts";
 
@@ -29,7 +31,7 @@ export type AgentStatus = "success" | "error" | "max_turns" | "budget" | "timeou
 export interface AgentRunInput {
   readonly prompt: EvalPrompt;
   readonly workDir: string;
-  /** A directory of the run's own (HOME for the agent, its MCP config); not the working directory. */
+  /** A directory of the run's own (HOME and TMPDIR for the agent); not the working directory. */
   readonly scratchDir: string;
   readonly mcp: McpServerConfig;
   readonly model: string;
@@ -52,7 +54,7 @@ export interface AgentRunOutput {
   readonly durationMs: number;
   /** Why it failed (stderr tail, error subtype), '' otherwise. */
   readonly detail: string;
-  /** The raw transcript (stream-json lines), for the artifact; secrets are redacted by the harness. */
+  /** The raw transcript (stream-json lines), for the artifact; the harness redacts it (redact.ts). */
   readonly transcript: string;
 }
 
@@ -170,7 +172,8 @@ export interface ClaudeRunnerOptions {
   readonly apiKey: string;
   /**
    * `--bare`: no hooks, plugins, auto-memory or CLAUDE.md discovery, and auth strictly from ANTHROPIC_API_KEY, so a
-   * developer's own setup can't leak into a run. On by default.
+   * developer's own setup can't leak into a run. On by default. It also means a user's agent, with its own hooks,
+   * plugins and CLAUDE.md, may behave differently from the one measured here.
    */
   readonly bare: boolean;
   /** Shared package caches (npm, pip), so every prompt doesn't download the world again. */
@@ -205,8 +208,10 @@ export function claudeArgs(input: AgentRunInput, mcpConfigPath: string, bare: bo
 }
 
 /**
- * The agent's environment: just enough to run builds. The Easier token is NOT in it (it reaches only the MCP server,
- * through its config), so nothing the agent runs can print it.
+ * The agent's environment: just enough to run builds. The Easier token is not in it (only the MCP server's config and
+ * environment have it), so a stray `env` doesn't print it. That is not a boundary: the agent runs Bash as the same
+ * user, so it can read the MCP config file or /proc/<pid>/environ of the MCP server. Everything written out is
+ * redacted (redact.ts); a token that leaks anyway is rotated (docs/operations/agent-eval.md).
  */
 export function claudeEnv(
   input: Pick<AgentRunInput, "scratchDir">,
@@ -250,13 +255,23 @@ export class ClaudeCodeRunner implements AgentRunner {
   async run(input: AgentRunInput): Promise<AgentRunOutput> {
     mkdirSync(`${input.scratchDir}/home`, { recursive: true });
     mkdirSync(`${input.scratchDir}/tmp`, { recursive: true });
-    const mcpConfigPath = `${input.scratchDir}/mcp.json`;
+    // Outside the agent's HOME, TMPDIR and working directory, so it doesn't stumble on the token while looking
+    // around (it could still go and read it: see claudeEnv). Deleted when the run ends.
+    const mcpDir = mkdtempSync(join(tmpdir(), "easier-eval-mcp-"));
+    const mcpConfigPath = join(mcpDir, "mcp.json");
     writeFileSync(
       mcpConfigPath,
       JSON.stringify({ mcpServers: { easier: { type: "stdio", ...input.mcp } } }, null, 2),
       { mode: 0o600 },
     );
+    try {
+      return await this.spawnAgent(input, mcpConfigPath);
+    } finally {
+      rmSync(mcpDir, { recursive: true, force: true });
+    }
+  }
 
+  private async spawnAgent(input: AgentRunInput, mcpConfigPath: string): Promise<AgentRunOutput> {
     const started = performance.now();
     const elapsed = () => Math.round(performance.now() - started);
     const parser = new StreamJsonParser(elapsed, input.onToolResult);
