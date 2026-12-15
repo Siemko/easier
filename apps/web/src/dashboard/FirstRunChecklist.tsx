@@ -49,9 +49,12 @@ export function FirstRunChecklist() {
    * open dialog too (one that then never un-hides it, #45).
    */
   const known = (): FirstRunInfo | null => (info.state === "ready" || info.state === "refreshing" ? (info.latest ?? null) : null);
+  /** The first check has finished (it always does: a failed request resolves to null), so no half-known progress shows. */
+  const settled = () => info.state === "ready" || info.state === "refreshing";
   const state = createMemo(() => firstRunState(store.myApps(), known()));
   const visible = () =>
     store.loaded() &&
+    settled() &&
     showFirstRun({ state: state(), myAppCount: store.myApps().length, info: known(), dismissed: dismissed(), now: Date.now() });
 
   const timer = setInterval(() => {

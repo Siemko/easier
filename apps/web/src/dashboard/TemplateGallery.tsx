@@ -39,7 +39,7 @@ export function TemplateGallery(props: {
 
   return (
     <Show
-      when={!templates.error}
+      when={!templates.error || templates.loading}
       fallback={
         <Callout tone="err" title="Couldn't load the templates" actions={<Button size="sm" onClick={() => void refetch()}>Retry</Button>}>
           {describeError(templates.error)}
