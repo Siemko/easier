@@ -5,6 +5,7 @@ WORKDIR /app
 
 COPY package.json bun.lock tsconfig.base.json ./
 COPY packages/schema/package.json packages/schema/
+COPY packages/templates/package.json packages/templates/
 COPY packages/varlock-bridge/package.json packages/varlock-bridge/
 COPY packages/aws-reconciler/package.json packages/aws-reconciler/
 COPY apps/control-plane/package.json apps/control-plane/
@@ -12,6 +13,7 @@ COPY apps/control-plane/package.json apps/control-plane/
 RUN bun install --production
 
 COPY packages/schema packages/schema
+COPY packages/templates packages/templates
 COPY packages/varlock-bridge packages/varlock-bridge
 COPY packages/aws-reconciler packages/aws-reconciler
 COPY apps/control-plane apps/control-plane

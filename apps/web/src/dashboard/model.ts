@@ -247,7 +247,7 @@ export function landingRedirect(search: string): string {
   return "/apps";
 }
 
-export const DASHBOARD_PATHS = ["/apps", "/shared", "/approvals", "/connectors", "/environments", "/settings", "/ops"] as const;
+export const DASHBOARD_PATHS = ["/apps", "/shared", "/templates", "/approvals", "/connectors", "/environments", "/settings", "/ops"] as const;
 
 export function isDashboardPath(pathname: string): boolean {
   return DASHBOARD_PATHS.some((p) => pathname === p || pathname.startsWith(`${p}/`));

@@ -1,0 +1,7 @@
+# Lets services outside your company post to /hooks/incoming without signing in. Easier checks each request's
+# signature (HMAC-SHA256 of the body with WEBHOOK_SECRET, the way GitHub signs its webhooks) before the app sees it,
+# and refuses it otherwise. Every other page stays private to the people you share the app with.
+[[webhooks]]
+path = "/hooks/incoming"
+methods = ["POST"]
+verify = { type = "hmac-sha256", header = "X-Hub-Signature-256", secret_env = "WEBHOOK_SECRET", prefix = "sha256=" }
