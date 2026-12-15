@@ -180,7 +180,7 @@ describe("@easier/cli", () => {
       ]);
       expect(ok.exitCode).toBe(0);
       expect(ok.output).toContain("Live (restricted): https://srv.example.test");
-      expect(ok.progress).toEqual(["Building release #2 for AWS Lambda…", "Building…", "Deploying to AWS Lambda…"]);
+      expect(ok.progress).toEqual(["Deploying to srv, named by --name…", "Building release #2 for AWS Lambda…", "Building…", "Deploying to AWS Lambda…"]);
 
       const failed = await run([{ release_id: "rel_1", status: "failed", error: "BUILD phase failed" }]);
       expect(failed.exitCode).toBe(1);
@@ -249,7 +249,7 @@ describe("@easier/cli", () => {
         { build: { release_id: "rel_2", status: "succeeded" } },
       ]);
       expect(ok.exitCode).toBe(0);
-      expect(ok.progress).toEqual(["Building release #2 for Amazon ECS…", "Deploying to Amazon ECS…"]);
+      expect(ok.progress).toEqual(["Deploying to db, named by --name…", "Building release #2 for Amazon ECS…", "Deploying to Amazon ECS…"]);
 
       const failed = await run([
         {
@@ -458,6 +458,26 @@ describe("@easier/cli", () => {
         "  Storage                       3 MB of 1 GB",
         "Need more? https://www.easier.sh/billing",
       ]);
+      // On Pro, with billing: the subscription's status on the plan line.
+      Object.assign(usage, {
+        plan: { id: "pro", name: "Pro" },
+        billing: { enabled: true, status: "active", period_end: "2027-01-14T12:00:00.000Z", cancel_at_period_end: false, grace_until: null, interval: "month" },
+      });
+      expect((await runCli(["usage"], cfg)).output.split("\n")[0]).toBe("Plan: Pro (monthly, renews 2027-01-14)");
+      Object.assign(usage, {
+        billing: { enabled: true, status: "past_due", period_end: "2027-01-14T12:00:00.000Z", cancel_at_period_end: false, grace_until: "2027-01-21T12:00:00.000Z", interval: "month" },
+      });
+      expect((await runCli(["usage"], cfg)).output.split("\n")[0]).toBe(
+        "Plan: Pro (payment failed: update your payment method in the dashboard; Pro limits until 2027-01-21, then Free)",
+      );
+      Object.assign(usage, {
+        plan: { id: "free", name: "Free" },
+        billing: { enabled: true, status: "", period_end: null, cancel_at_period_end: false, grace_until: null, interval: "" },
+        upgrade_url: "https://easier.sh/settings#plan",
+        upgrade_plan: "pro",
+      });
+      const free = (await runCli(["usage"], cfg)).output.split("\n");
+      expect([free[0], free.at(-1)]).toEqual(["Plan: Free", "Upgrade to Pro: https://easier.sh/settings#plan"]);
       const who = await runCli(["whoami"], cfg);
       expect(who.output.split("\n").slice(0, 2)).toEqual([
         "Signed in as alice@acme.com (human token) on https://cp.example.test",

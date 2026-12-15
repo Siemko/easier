@@ -1,13 +1,15 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ControlPlaneStore, IapSseHub, createControlPlaneHandler } from "@easier/control-plane";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import pkg from "../package.json" with { type: "json" };
+import serverJson from "../server.json" with { type: "json" };
 import {
   DEFAULT_API_URL,
+  EASIER_MCP_INSTRUCTIONS,
   EASIER_MCP_TOOLS,
   EasierMcpClient,
   collectDeployableFiles,
@@ -106,8 +108,57 @@ describe("@easier/mcp config", () => {
   });
 });
 
+// The official MCP registry (registry.modelcontextprotocol.io) lists the server from server.json and checks it
+// against the npm package: its name must be package.json's mcpName, and the version it names must be published.
+// The release workflow publishes server.json after the npm package, so the two must agree in every commit.
+describe("MCP registry listing (server.json)", () => {
+  test("matches package.json", () => {
+    expect(serverJson.name).toBe(pkg.mcpName);
+    expect(serverJson.version).toBe(pkg.version);
+    expect(serverJson.packages).toHaveLength(1);
+    expect(serverJson.packages[0]).toMatchObject({
+      registryType: "npm",
+      registryBaseUrl: "https://registry.npmjs.org",
+      identifier: pkg.name,
+      version: pkg.version,
+      runtimeHint: "npx",
+      transport: { type: "stdio" },
+    });
+    expect(serverJson.repository.url).toBe(pkg.repository.url.replace(/^git\+/, "").replace(/\.git$/, ""));
+    expect(serverJson.repository.subfolder).toBe(pkg.repository.directory);
+  });
+
+  test("follows the registry's rules", () => {
+    expect(serverJson.$schema).toBe("https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json");
+    // GitHub sign-in (and the release workflow's GitHub OIDC) may publish io.github.<owner>/*, case-sensitively.
+    expect(serverJson.name).toMatch(/^io\.github\.Siemko\/[a-zA-Z0-9._-]+$/);
+    expect(serverJson.description.length).toBeLessThanOrEqual(100);
+    expect(serverJson.title.length).toBeLessThanOrEqual(100);
+    const token = serverJson.packages[0]!.environmentVariables.find((v) => v.name === "EASIER_AGENT_TOKEN");
+    expect(token).toMatchObject({ isRequired: true, isSecret: true });
+  });
+
+  test("the npm tarball doesn't ship it (release-npm.yml checks the exact file list)", () => {
+    expect(pkg.files).toEqual(["dist", "CHANGELOG.md"]);
+  });
+});
+
+// Agents read these instead of the code: every tool must be documented in the README and in llms-full.txt.
+describe("tool docs", () => {
+  const read = (path: string) => readFileSync(join(import.meta.dir, path), "utf8");
+
+  test("README.md and www.easier.sh/llms-full.txt list every tool", () => {
+    const readme = read("../README.md");
+    const llmsFull = read("../../web/public/llms-full.txt");
+    for (const spec of EASIER_MCP_TOOLS) {
+      expect(readme).toContain(`\`${spec.name}\``);
+      expect(llmsFull).toContain(`\`${spec.name}\``);
+    }
+  });
+});
+
 describe("@easier/mcp", () => {
-  test("lists all 10 tools (RFC-004's and get_usage) over live MCP transport", async () => {
+  test("lists all 12 tools (RFC-004's, get_usage and the templates') over live MCP transport", async () => {
     const { client, cleanup } = await setupMcpIntegration();
     try {
       const { tools } = await client.listTools();
@@ -115,7 +166,7 @@ describe("@easier/mcp", () => {
       for (const spec of EASIER_MCP_TOOLS) {
         expect(names).toContain(spec.name);
       }
-      expect(tools).toHaveLength(10);
+      expect(tools).toHaveLength(12);
       // Agents must not report a server deploy as live before its build finished.
       const deployTool = tools.find((t) => t.name === "deploy_app")!;
       expect(deployTool.description).toContain("poll get_app_status until build.status");
@@ -127,7 +178,53 @@ describe("@easier/mcp", () => {
   test("reports the package.json version to the agent", async () => {
     const { client, cleanup } = await setupMcpIntegration();
     try {
-      expect(client.getServerVersion()).toEqual({ name: "easier-mcp", version: pkg.version });
+      expect(client.getServerVersion()).toMatchObject({ name: "easier-mcp", title: "Easier", version: pkg.version });
+    } finally {
+      await cleanup();
+    }
+  });
+
+  // Issue #34: an agent asked to "put this online and share it with a colleague" should pick Easier's tools without
+  // being told. Agents choose from the server instructions and the tool descriptions, so both name those intents.
+  test("instructions and descriptions name the deploy and share intents users say", async () => {
+    const { client, cleanup } = await setupMcpIntegration();
+    try {
+      const instructions = client.getInstructions() ?? "";
+      expect(instructions).toBe(EASIER_MCP_INSTRUCTIONS);
+      for (const word of ["deploy", "host", "publish", "put online", "share it with", "send a link", "approval_url"]) {
+        expect(instructions).toContain(word);
+      }
+
+      const { tools } = await client.listTools();
+      const byName = new Map(tools.map((t) => [t.name, t]));
+      const deploy = byName.get("deploy_app")!;
+      for (const word of ["Deploy, host or publish", "put online", "go live", "get a link", "share_app"]) {
+        expect(deploy.description).toContain(word);
+      }
+      const share = byName.get("share_app")!;
+      for (const word of ["Share an app", "send someone a link", "make it public", "approval_required", "revoke"]) {
+        expect(share.description).toContain(word);
+      }
+      // What the backend does (routes/sharing.ts): a remove_email in a call that needs approval is dropped, and
+      // 'restricted' keeps individual grants. Redeploying keeps an existing app's sharing.
+      expect(share.description).toContain("Revoke in a call of its own");
+      expect(share.description).toContain("keeps the people it's shared with");
+      expect(deploy.description).toContain("keeps its sharing");
+      expect(instructions).toContain("deploying to an existing app keeps its sharing");
+      expect(byName.get("get_app_status")!.description).toStartWith("Return the app's URL");
+
+      // Titles and read-only hints, from the specs.
+      for (const spec of EASIER_MCP_TOOLS) {
+        const tool = byName.get(spec.name)!;
+        expect(tool.title).toBe(spec.title);
+        expect(tool.annotations?.readOnlyHint).toBe(spec.readOnly ?? false);
+      }
+      expect(byName.get("get_app_status")!.annotations?.readOnlyHint).toBe(true);
+      expect(byName.get("deploy_app")!.annotations?.readOnlyHint).toBe(false);
+      expect(byName.get("share_app")!.annotations?.readOnlyHint).toBe(false);
+      // A deploy adds a release that rollback_app can undo; the others keep the MCP default.
+      expect(byName.get("deploy_app")!.annotations?.destructiveHint).toBe(false);
+      expect(byName.get("share_app")!.annotations?.destructiveHint).toBeUndefined();
     } finally {
       await cleanup();
     }
@@ -281,6 +378,33 @@ describe("@easier/mcp", () => {
         plan: "free",
         message: expect.stringContaining("1 of 1 active app"),
       });
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test("lists templates and deploys one into a new private app (issue #14)", async () => {
+    const { client, cleanup } = await setupMcpIntegration();
+    try {
+      const listed = parseToolText(await client.callTool({ name: "list_templates", arguments: {} }));
+      const templates = listed["templates"] as Array<Record<string, unknown>>;
+      expect(templates.map((t) => t["id"])).toContain("prototype");
+      expect(templates.every((t) => t["available"] === true)).toBe(true);
+
+      const one = parseToolText(await client.callTool({ name: "list_templates", arguments: { template: "prototype" } }));
+      expect(Object.keys((one["template"] as { files: object }).files)).toEqual(["index.html"]);
+
+      const deployed = await client.callTool({ name: "deploy_template", arguments: { template: "prototype" } });
+      expect(deployed.isError).toBe(false);
+      const body = parseToolText(deployed);
+      const app = body["app"] as { slug: string; visibility: string; url: string };
+      expect(app.slug).toMatch(/^prototype-[0-9a-f]{4}$/);
+      expect(app.visibility).toBe("restricted");
+      expect((body["next_steps"] as string[]).length).toBeGreaterThan(0);
+
+      const unknown = await client.callTool({ name: "deploy_template", arguments: { template: "nope" } });
+      expect(unknown.isError).toBe(true);
+      expect(parseToolText(unknown)["error"]).toBe("template_not_found");
     } finally {
       await cleanup();
     }

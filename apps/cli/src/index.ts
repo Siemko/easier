@@ -1,7 +1,19 @@
 #!/usr/bin/env node
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
-import { basename, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { findTemplate, type Template, TEMPLATES } from "@easier/templates";
 import { scanTextForSecrets } from "@easier/varlock-bridge";
 import pkg from "../package.json" with { type: "json" };
 
@@ -32,12 +44,29 @@ export type DeployFileContent = string | { readonly encoding: "base64"; readonly
 const IGNORED_NAMES = new Set([".git", "node_modules", ".turbo", ".easier-dev", ".DS_Store"]);
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
+/**
+ * Where the CLI keeps its credentials and which app each folder deployed to: $EASIER_CONFIG_DIR, else
+ * `~/.config/easier` when it already exists (where earlier versions kept it), else `$XDG_CONFIG_HOME/easier` (an
+ * absolute XDG_CONFIG_HOME only), else `~/.config/easier`.
+ */
+export function defaultConfigDir(
+  env: Readonly<Record<string, string | undefined>>,
+  home: string,
+  exists: (path: string) => boolean = existsSync,
+): string {
+  if (env["EASIER_CONFIG_DIR"]) return env["EASIER_CONFIG_DIR"];
+  const legacy = join(home, ".config", "easier");
+  const xdg = env["XDG_CONFIG_HOME"];
+  if (exists(legacy) || !xdg || !isAbsolute(xdg)) return legacy;
+  return join(xdg, "easier");
+}
+
 export function defaultCliConfig(): CliConfig {
   const envApiUrl = process.env["EASIER_API_URL"];
   return {
     apiUrl: (envApiUrl || DEFAULT_API_URL).replace(/\/$/, ""),
     apiUrlExplicit: Boolean(envApiUrl),
-    configDir: process.env["EASIER_CONFIG_DIR"] ?? join(homedir(), ".config", "easier"),
+    configDir: defaultConfigDir(process.env, homedir()),
     onProgress: (line) => process.stderr.write(`${line}\n`),
   };
 }
@@ -128,7 +157,8 @@ export function formatHelp(): string {
     "  easier logout --all --agent-tokens                 Revoke everything, agent tokens included",
     "  easier tokens list                                 Your sessions and tokens (prefix, kind, expiry, last use)",
     "  easier tokens revoke <prefix>                      Revoke one token by its prefix",
-    "  easier deploy [dir|file] [--name <slug>]           Varlock scan + deploy (static, or a server app) (Private by default)",
+    "  easier init [template] [dir] [--name <slug>] [--deploy]  Start from a template (no template: list them)",
+    "  easier deploy [dir|file] [--name <slug>] [--yes]   Varlock scan + deploy (static, or a server app) (Private by default)",
     "  easier apps                                        List your apps and shared apps",
     "  easier whoami                                      Who you're signed in as, your plan and its usage",
     "  easier usage                                       Your plan's limits and how much of each you use",
@@ -142,6 +172,196 @@ export function formatHelp(): string {
     "  easier quarantine <app> | resume <app>             Instant Kill Switch pause/resume",
     "  easier version                                     Print CLI version",
   ].join("\n");
+}
+
+const RUNTIME_NOTES: Readonly<Record<Template["runtime"], string>> = {
+  static: "static files, live in seconds",
+  server: "a server app, built on its first deploy (a few minutes)",
+  sqlite: "a server app with a SQLite database, built on its first deploy (a few minutes)",
+};
+
+/** `easier init` without a template: what there is to start from. */
+export function formatTemplateList(): string {
+  const width = Math.max(...TEMPLATES.map((t) => t.id.length));
+  return [
+    "Start from a template:",
+    ...TEMPLATES.map((t) => `  ${t.id.padEnd(width)}  ${t.name}: ${t.summary}`),
+    "",
+    "Usage: easier init <template> [dir] [--name <slug>] [--deploy]",
+    "  e.g. easier init prototype --deploy   (writes ./prototype and deploys it, private to you)",
+  ].join("\n");
+}
+
+/**
+ * The value of easier.toml's top-level `name` (the app's name, docs/06-interfaces-and-ux.md §2), if it sets one.
+ * A small reader for that one key (the CLI runs on Node, without a TOML parser): `name = "..."` or `name = '...'`
+ * (a literal string) before any table.
+ */
+export function manifestName(toml: string): string | undefined {
+  for (const line of toml.split(/\r?\n/)) {
+    if (/^\s*\[/.test(line)) return undefined;
+    const m = /^\s*name\s*=\s*(?:"([^"\\]*)"|'([^']*)')\s*(#.*)?$/.exec(line);
+    if (m) return (m[1] ?? m[2])?.trim() || undefined;
+  }
+  return undefined;
+}
+
+/** App names are DNS labels: the control plane's slug rules (apps/control-plane/src/store/records.ts `slugify`). */
+const MAX_APP_NAME_LENGTH = 42;
+
+/** What the control plane would name an app asked for as `input` ("" when nothing of it is usable). */
+export function appSlug(input: string): string {
+  return input
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, MAX_APP_NAME_LENGTH)
+    .replace(/-+$/, "");
+}
+
+/** Why `name` can't be an app's name as given (null: it can), with the name it could be instead. */
+export function appNameProblem(name: string): string | null {
+  const slug = appSlug(name);
+  if (slug === name) return null;
+  const rule = `App names use lowercase letters, digits and dashes (at most ${MAX_APP_NAME_LENGTH} characters, no dash at either end)`;
+  return slug ? `${rule}. Try --name ${slug}` : `${rule}.`;
+}
+
+/**
+ * Which app a folder deployed to, kept in the CLI's own config dir (`<configDir>/apps.json`, next to the credentials;
+ * no token or other secret), never in the folder: a repository can't ship a record (or a symlink) that makes the CLI
+ * think it deployed an app, or write somewhere else. Keyed by the folder's real path and the API's origin, so a copy
+ * of the folder, a clone of its repo, or another API is a different key.
+ */
+export interface DeployedApp {
+  readonly folder: string;
+  readonly api_origin: string;
+  readonly app_id: string;
+  readonly slug: string;
+  readonly updated_at: string;
+}
+
+interface DeployedAppsFile {
+  readonly version: 1;
+  readonly apps: readonly DeployedApp[];
+}
+
+/** The most folders remembered; the least recently deployed are forgotten first (they just ask again). */
+const MAX_DEPLOYED_APPS = 500;
+
+export function deployedAppsPath(cfg: Pick<CliConfig, "configDir">): string {
+  return join(cfg.configDir, "apps.json");
+}
+
+/** A folder's real path (symlinks resolved), or null when it can't be resolved (then nothing is remembered). */
+function canonicalFolder(folder: string): string | null {
+  try {
+    return realpathSync(folder);
+  } catch {
+    return null;
+  }
+}
+
+/** The API's origin (scheme, host and port): the same API whatever path or trailing slash its URL has. */
+export function apiOrigin(apiUrl: string): string {
+  try {
+    return new URL(apiUrl).origin;
+  } catch {
+    return apiUrl.replace(/\/+$/, "");
+  }
+}
+
+function isDeployedApp(v: unknown): v is DeployedApp {
+  const r = v as Partial<DeployedApp> | null;
+  return (
+    typeof r === "object" && r !== null &&
+    typeof r.folder === "string" && typeof r.api_origin === "string" &&
+    typeof r.app_id === "string" && typeof r.slug === "string" && typeof r.updated_at === "string"
+  );
+}
+
+/** Every remembered folder → app (unreadable or malformed file: none; malformed entries are dropped). */
+export function deployedApps(cfg: Pick<CliConfig, "configDir">): readonly DeployedApp[] {
+  try {
+    const v = JSON.parse(readFileSync(deployedAppsPath(cfg), "utf8")) as Partial<DeployedAppsFile>;
+    return Array.isArray(v.apps) ? v.apps.filter(isDeployedApp) : [];
+  } catch {
+    return [];
+  }
+}
+
+/** The app `folder` deployed to on `apiUrl`, if this CLI remembers one. */
+export function deployedApp(cfg: Pick<CliConfig, "configDir">, folder: string, apiUrl: string): DeployedApp | null {
+  const key = canonicalFolder(folder);
+  if (key === null) return null;
+  const origin = apiOrigin(apiUrl);
+  return deployedApps(cfg).find((r) => r.folder === key && r.api_origin === origin) ?? null;
+}
+
+/** Writes `content` to `path` atomically (a temp file in the same directory, then a rename), readable only by you. */
+function writeFileAtomic(path: string, content: string): void {
+  const tmp = `${path}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
+  try {
+    // "wx": a fresh file (never through an existing one or a symlink), created 0600.
+    writeFileSync(tmp, content, { mode: 0o600, flag: "wx" });
+    chmodSync(tmp, 0o600);
+    renameSync(tmp, path);
+  } catch (err) {
+    rmSync(tmp, { force: true });
+    throw err;
+  }
+}
+
+/**
+ * Remembers that `folder` deploys to `app` on `apiUrl`, so the next `easier deploy` there updates it without asking.
+ * Best effort: when the config dir can't be written to, the next deploy just asks again.
+ */
+export function rememberDeployedApp(
+  cfg: Pick<CliConfig, "configDir">,
+  folder: string,
+  app: { readonly id: string; readonly slug: string },
+  apiUrl: string,
+): void {
+  const key = canonicalFolder(folder);
+  if (key === null) return;
+  try {
+    const origin = apiOrigin(apiUrl);
+    const others = deployedApps(cfg).filter((r) => !(r.folder === key && r.api_origin === origin));
+    const record: DeployedApp = { folder: key, api_origin: origin, app_id: app.id, slug: app.slug, updated_at: new Date().toISOString() };
+    const apps = [record, ...others].slice(0, MAX_DEPLOYED_APPS);
+    mkdirSync(cfg.configDir, { recursive: true, mode: 0o700 });
+    writeFileAtomic(deployedAppsPath(cfg), `${JSON.stringify({ version: 1, apps } satisfies DeployedAppsFile, null, 2)}\n`);
+  } catch {}
+}
+
+/** Whether `folder` (this very folder, not a copy) deployed exactly `appId` on `apiUrl` before. */
+function folderDeployedTo(cfg: Pick<CliConfig, "configDir">, folder: string, appId: string, apiUrl: string): boolean {
+  return deployedApp(cfg, folder, apiUrl)?.app_id === appId;
+}
+
+/** easier.toml for a template written to a folder: its own (if any), with `name` set first. */
+function manifestWithName(existing: string | undefined, name: string): string {
+  const head = `# The app this folder deploys to (easier deploy). Change it to deploy a separate copy.\nname = "${name}"\n`;
+  return existing ? `${head}\n${existing}` : head;
+}
+
+/** Writes template `t` into `dir` (which must be missing or empty), naming its app `name`. Returns what it wrote. */
+export function writeTemplate(t: Template, dir: string, name: string): readonly string[] {
+  if (existsSync(dir) && (!statSync(dir).isDirectory() || readdirSync(dir).length > 0)) {
+    throw new Error(`${dir} already exists and isn't empty. Pick another folder: easier init ${t.id} <dir>`);
+  }
+  const files: Record<string, string> = { ...t.files, "easier.toml": manifestWithName(t.files["easier.toml"], name) };
+  for (const [rel, content] of Object.entries(files)) {
+    const full = join(dir, rel);
+    mkdirSync(dirname(full), { recursive: true });
+    writeFileSync(full, content);
+  }
+  return Object.keys(files).sort();
+}
+
+/** A fresh app name for a template: its slug and 4 random hex digits (app names are unique across Easier). */
+function templateAppName(t: Template): string {
+  return `${t.slug}-${Math.floor(Math.random() * 0x10000).toString(16).padStart(4, "0")}`;
 }
 
 const LOGIN_USAGE = [
@@ -284,10 +504,23 @@ export interface UsageLimit {
   readonly resets_at: string | null;
 }
 
+/** The account's subscription (billing on, or once it had one). */
+export interface BillingSummary {
+  readonly enabled: boolean;
+  readonly status: "" | "active" | "past_due" | "ended";
+  readonly period_end: string | null;
+  readonly cancel_at_period_end: boolean;
+  readonly grace_until: string | null;
+  readonly interval: "" | "month" | "year";
+}
+
 export interface UsageReport {
   readonly plan: { readonly id: string; readonly name: string };
   readonly limits: readonly UsageLimit[];
   readonly upgrade_url?: string;
+  /** "pro": `upgrade_url` is the dashboard's upgrade to Pro. */
+  readonly upgrade_plan?: "pro";
+  readonly billing?: BillingSummary;
 }
 
 function formatAmount(unit: UsageLimit["unit"], value: number): string {
@@ -308,10 +541,36 @@ export function humanizeIn(ms: number): string {
   return `in ${Math.round(hours / 24)} days`;
 }
 
+const day = (iso: string) => iso.slice(0, 10);
+
+/** The plan line's subscription status: renews, cancels, a failed payment's grace period, or an ended subscription. */
+export function billingStatus(usage: UsageReport): string {
+  const b = usage.billing;
+  if (!b || !b.status) return "";
+  const per = b.interval === "year" ? "yearly" : b.interval === "month" ? "monthly" : "";
+  switch (b.status) {
+    case "active":
+      if (!b.period_end) return per ? ` (${per})` : "";
+      return b.cancel_at_period_end
+        ? ` (${per ? `${per}, ` : ""}canceled: ends ${day(b.period_end)})`
+        : ` (${per ? `${per}, ` : ""}renews ${day(b.period_end)})`;
+    case "past_due":
+      return b.grace_until
+        ? ` (payment failed: update your payment method in the dashboard; Pro limits until ${day(b.grace_until)}, then Free)`
+        : " (payment failed: update your payment method in the dashboard)";
+    case "ended":
+      return b.grace_until
+        ? ` (subscription ended: Pro limits until ${day(b.grace_until)}, then Free)`
+        : usage.plan.id === "free"
+          ? " (your Pro subscription ended)"
+          : "";
+  }
+}
+
 /** `GET /v1/me/usage` as plain text: one line per limit, flagging the ones that are used up. */
 export function formatUsage(usage: UsageReport, now: number = Date.now()): string {
   const width = Math.max(...usage.limits.map((l) => l.label.length));
-  const lines = [`Plan: ${usage.plan.name}`];
+  const lines = [`Plan: ${usage.plan.name}${billingStatus(usage)}`];
   for (const l of usage.limits) {
     const amount = `${formatAmount(l.unit, l.used)} of ${formatAmount(l.unit, l.max)}`;
     const full = l.used >= l.max ? "  (limit reached)" : "";
@@ -323,7 +582,9 @@ export function formatUsage(usage: UsageReport, now: number = Date.now()): strin
           : "";
     lines.push(`  ${l.label.padEnd(width)}  ${amount}${full}${when}`);
   }
-  if (usage.upgrade_url) lines.push(`Need more? ${usage.upgrade_url}`);
+  if (usage.upgrade_url) {
+    lines.push(usage.upgrade_plan === "pro" ? `Upgrade to Pro: ${usage.upgrade_url}` : `Need more? ${usage.upgrade_url}`);
+  }
   return lines.join("\n");
 }
 
@@ -378,6 +639,47 @@ export async function runCli(
   }
   if (cmd === "version" || cmd === "--version" || cmd === "-v") {
     return { exitCode: 0, output: `easier v${CLI_VERSION}` };
+  }
+
+  if (cmd === "init") {
+    const nameFlag = flagValue(rest, "--name");
+    const positional = rest.filter((a, i) => !a.startsWith("--") && rest[i - 1] !== "--name");
+    const [templateId, dirArg] = positional;
+    if (!templateId || rest.includes("--list")) return { exitCode: 0, output: formatTemplateList() };
+    const t = findTemplate(templateId);
+    if (!t) return { exitCode: 1, output: `No template named "${templateId}".\n\n${formatTemplateList()}` };
+    const dir = resolve(dirArg ?? t.slug);
+    const nameProblem = nameFlag === undefined ? null : appNameProblem(nameFlag);
+    if (nameProblem) return { exitCode: 1, output: `Can't name the app "${nameFlag}". ${nameProblem}` };
+    const name = nameFlag ?? templateAppName(t);
+    let written: readonly string[];
+    try {
+      written = writeTemplate(t, dir, name);
+    } catch (err) {
+      return { exitCode: 1, output: (err as Error).message };
+    }
+    const shown = relative(process.cwd(), dir) || ".";
+    const intro = [
+      `Created ${shown}/ from "${t.name}" (${RUNTIME_NOTES[t.runtime]}): ${written.join(", ")}`,
+      `It deploys to the app ${name} (set in easier.toml).`,
+    ];
+    if (rest.includes("--deploy")) {
+      cfg.onProgress?.(intro.join("\n"));
+      const deployed = await runCli(["deploy", dir], cfg);
+      if (deployed.exitCode !== 0) return deployed;
+      return { exitCode: 0, output: [deployed.output, "", "Next:", ...t.next_steps.map((s) => `  - ${s}`)].join("\n") };
+    }
+    return {
+      exitCode: 0,
+      output: [
+        ...intro,
+        "",
+        "Next:",
+        `  cd ${shown}`,
+        `  easier deploy          # live and private to you; open ${t.main_file} to make it yours, then deploy again`,
+        ...t.next_steps.map((s) => `  - ${s}`),
+      ].join("\n"),
+    };
   }
 
   if (cmd === "scan-sample") {
@@ -587,7 +889,11 @@ async function runAuthenticated(
       };
     }
 
-    const appName = nameFlag ?? basename(absTarget).replace(/\.[^.]+$/, "");
+    // The app: --name, else easier.toml's `name`, else the folder's (or file's) name.
+    const manifest = files["easier.toml"];
+    const fromManifest = typeof manifest === "string" ? manifestName(manifest) : undefined;
+    const appName = nameFlag ?? fromManifest ?? basename(absTarget).replace(/\.[^.]+$/, "");
+    const nameSource = nameFlag !== undefined ? "--name" : fromManifest !== undefined ? "easier.toml" : "the folder's name";
     const createRes = await doFetch(`${apiUrl}/v1/apps`, {
       method: "POST",
       headers: authHeaders,
@@ -596,7 +902,30 @@ async function runAuthenticated(
     if (!createRes.ok) {
       return { exitCode: 1, output: `Failed to register app (${createRes.status}): ${failureDetail(await createRes.text())}` };
     }
-    const { app } = (await createRes.json()) as { app: { id: string; slug: string; url: string; visibility: string } };
+    const { app, created } = (await createRes.json()) as {
+      app: { id: string; slug: string; url: string; visibility: string };
+      created?: boolean;
+    };
+    // A name only easier.toml gave (a copied folder, a cloned repo) never deploys over an app that already exists
+    // unless asked to: --name says which app on purpose, --yes accepts easier.toml's, and a folder that deployed this
+    // very app before (remembered in the CLI's config dir: same folder, same API, same app id) updates it as usual.
+    const folder = statSync(absTarget).isDirectory() ? absTarget : null;
+    const deployedHereBefore = folder !== null && folderDeployedTo(cfg, folder, app.id, apiUrl);
+    if (created === false && nameSource === "easier.toml" && !deployedHereBefore && !rest.includes("--yes")) {
+      return {
+        exitCode: 1,
+        output: [
+          `easier.toml names an existing app ${app.slug}; deploy with --name ${app.slug} to update it.`,
+          `(Nothing was deployed: this folder didn't deploy ${app.slug} before. To make a separate app instead, change name in easier.toml or pass --name <new-name>.)`,
+        ].join("\n"),
+      };
+    }
+    // An app this deploy just created belongs to this folder even if its first build fails.
+    if (folder !== null && created === true) rememberDeployedApp(cfg, folder, app, apiUrl);
+    const why = nameSource === "easier.toml" && deployedHereBefore ? " (this folder deployed it before)" : "";
+    cfg.onProgress?.(
+      `Deploying to ${app.slug}${created === false ? " (an existing app: this replaces its live release)" : created ? " (a new app)" : ""}, named by ${nameSource}${why}…`,
+    );
 
     const depRes = await doFetch(`${apiUrl}/v1/apps/${app.id}/deploy-static`, {
       method: "POST",
@@ -631,6 +960,7 @@ async function runAuthenticated(
       }
     }
 
+    if (folder !== null) rememberDeployedApp(cfg, folder, app, apiUrl);
     return {
       exitCode: 0,
       output: [

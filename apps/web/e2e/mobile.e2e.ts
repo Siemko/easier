@@ -72,7 +72,7 @@ test("phone: no horizontal scroll, drawer navigation, accessible", async ({ page
   await expect(page.getByRole("heading", { level: 1, name: app.slug })).toBeVisible();
   await expect(page.getByText("Live release")).toBeVisible();
   const tabs = ["releases", "logs", "config", "data", "jobs", "settings"].map((t) => `/apps/${app.id}?tab=${t}`);
-  for (const path of ["/apps", `/apps/${app.id}`, ...tabs, "/shared", "/approvals", "/connectors", "/environments", "/settings"]) {
+  for (const path of ["/apps", `/apps/${app.id}`, ...tabs, "/shared", "/templates", "/approvals", "/connectors", "/environments", "/settings"]) {
     await page.goto(path);
     await expect(page.locator("[data-page-title]")).toBeVisible();
     await expect(page.getByRole("status", { name: /^Loading/ })).toHaveCount(0);

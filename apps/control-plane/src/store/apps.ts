@@ -908,7 +908,7 @@ export class Apps {
     appId: string,
     actor: UserRecord,
     q: DbQueries = this.db,
-    actorType: "human" | "git" = "human",
+    actorType: "human" | "agent" | "git" = "human",
   ): Promise<AppRecord | null> {
     let app = await this.getById(appId, q);
     if (!app) return null;

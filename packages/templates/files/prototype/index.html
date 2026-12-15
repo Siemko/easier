@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>My prototype</title>
+  <!--
+    A one-page prototype. Edit this file and deploy again (`easier deploy` in this folder, or drop the folder on
+    the dashboard): the address stays the same, and only the people you share it with can open it.
+  -->
+  <style>
+    :root { color-scheme: light dark; --bg: #f8fafc; --fg: #0f172a; --muted: #64748b; --card: #ffffff; --line: #e2e8f0; --accent: #4f46e5; }
+    @media (prefers-color-scheme: dark) { :root { --bg: #0b1020; --fg: #e2e8f0; --muted: #94a3b8; --card: #121a2e; --line: #1e293b; --accent: #818cf8; } }
+    * { box-sizing: border-box; }
+    body { margin: 0; font: 16px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--fg); }
+    main { max-width: 760px; margin: 0 auto; padding: 3rem 1.25rem 4rem; }
+    .eyebrow { display: inline-block; font-size: 0.8rem; font-weight: 600; letter-spacing: 0.02em; color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); padding: 0.2rem 0.65rem; border-radius: 999px; }
+    h1 { font-size: clamp(1.9rem, 5vw, 2.6rem); line-height: 1.15; margin: 0.9rem 0 0.6rem; }
+    .lede { color: var(--muted); font-size: 1.1rem; margin: 0 0 2rem; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 1rem; }
+    .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 1.1rem 1.2rem; }
+    .card h2 { font-size: 1rem; margin: 0 0 0.35rem; }
+    .card p { margin: 0; color: var(--muted); font-size: 0.95rem; }
+    .cta { display: inline-block; margin-top: 2rem; background: var(--accent); color: #fff; text-decoration: none; font-weight: 600; padding: 0.7rem 1.1rem; border-radius: 10px; border: 0; font-size: 1rem; cursor: pointer; }
+    .viewer { margin-top: 2.5rem; font-size: 0.9rem; color: var(--muted); }
+    .viewer strong { color: var(--fg); }
+  </style>
+</head>
+<body>
+  <main>
+    <span class="eyebrow">Prototype</span>
+    <h1>Describe your idea in one sentence</h1>
+    <p class="lede">Replace this text with what you're building and who it's for. Share the link with a few people and ask what they think.</p>
+
+    <div class="grid">
+      <div class="card">
+        <h2>The problem</h2>
+        <p>What's slow, painful or missing today?</p>
+      </div>
+      <div class="card">
+        <h2>The idea</h2>
+        <p>What changes for the people who use it?</p>
+      </div>
+      <div class="card">
+        <h2>Next step</h2>
+        <p>What would you like feedback on?</p>
+      </div>
+    </div>
+
+    <button class="cta" type="button" id="like">I'd use this 👍</button>
+    <span id="thanks" hidden>&nbsp; Thanks! Tell the author what you'd change.</span>
+
+    <p class="viewer" id="viewer">Checking who's viewing…</p>
+  </main>
+  <script>
+    document.getElementById("like").addEventListener("click", function () {
+      document.getElementById("thanks").hidden = false;
+    });
+    // Easier signs viewers in before they reach the page; /__easier/whoami says who they are.
+    fetch("/__easier/whoami")
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (me) {
+        var el = document.getElementById("viewer");
+        if (me && me.email) {
+          el.innerHTML = "";
+          el.append("You're viewing as ");
+          var who = document.createElement("strong");
+          who.textContent = me.name || me.email;
+          el.append(who, " (" + (me.role || "viewer") + ").");
+        } else {
+          el.textContent = "Shared with Easier.";
+        }
+      })
+      .catch(function () { document.getElementById("viewer").textContent = "Shared with Easier."; });
+  </script>
+</body>
+</html>

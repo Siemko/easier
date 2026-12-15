@@ -1,0 +1,15 @@
+{
+  "name": "@easier/agent-eval",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "eval": "bun run.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "@types/bun": "^1.2.0",
+    "typescript": "^5.8.2"
+  }
+}

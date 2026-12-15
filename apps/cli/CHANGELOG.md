@@ -1,5 +1,30 @@
 # Changelog: easier-sh (CLI)
 
+## Unreleased
+
+- **`easier usage` / `easier whoami`** show the subscription next to the plan (Pro renewing or canceled on a date, a
+  failed payment with the date Pro limits last until, an ended subscription) and, on Free with billing on, where to
+  upgrade (`Upgrade to Pro: …`). The new `always_on_apps` limit is listed with the others.
+- **`easier init [template] [dir]`**: start from a template (a prototype page, a dashboard from a CSV, a form saving
+  to SQLite, a webhook logger). It writes the files into a folder (`./<template>` by default, which must be empty)
+  with the app's name in `easier.toml` (a fresh `<template>-xxxx`, or `--name`); `--deploy` deploys it right away.
+  `easier init` alone lists the templates. Works signed out (only `--deploy` needs a sign-in).
+- **`deploy` reads the app's name from `easier.toml`** (`name = "…"` or `name = '…'`) when `--name` isn't given,
+  before falling back to the folder's name. **Behaviour change:** `deploy` now prints which app it deploys to (and
+  whether it's new) before deploying, and when only `easier.toml` names the app and that app already exists (a copied
+  folder, a cloned repo), it refuses instead of replacing the app's live release: "easier.toml names an existing app
+  X; deploy with --name X to update it". `--name X` or `--yes` deploys over it.
+- **The CLI remembers which app each folder deployed to**, in its config dir (`apps.json` next to `credentials.json`,
+  written atomically with 0600 permissions; the app's id and slug, keyed by the folder's real path and the API's
+  origin; no token). When easier.toml names an existing app that this same folder deployed before, on the same API,
+  `deploy` updates it without asking, so `easier init` → `easier deploy` → edit → `easier deploy` just works. A cloned
+  repo, a copied folder (another real path) or another API is still refused as above. Nothing is kept in the folder
+  itself, so a repository can't carry a record that skips the check.
+- The config dir follows `$XDG_CONFIG_HOME` (`$XDG_CONFIG_HOME/easier`) when `~/.config/easier` doesn't exist yet;
+  `EASIER_CONFIG_DIR` still wins, and an existing `~/.config/easier` stays where it is.
+- `init --name` checks the name the way the API names apps (lowercase letters, digits and dashes, at most 42
+  characters) and suggests one that is.
+
 ## 0.1.2
 
 - **`easier usage`**: your plan's limits and how much of each you use. **`easier whoami`**: who you're signed in as,

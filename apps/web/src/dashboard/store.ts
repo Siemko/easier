@@ -16,9 +16,20 @@ import {
   type UserSummary,
   waitForBuild,
 } from "../apps.ts";
+import { type DeployProblem, explainDeployError } from "./deploy-errors.ts";
 import { type UsageReport, withGrantKeys } from "./model.ts";
 import type { DeployFiles } from "../files.ts";
-import { notify } from "./ui.tsx";
+import { notify, type ToastAction } from "./ui.tsx";
+
+/**
+ * On a plan-limit refusal the account can lift by upgrading (billing on, on Free: `upgrade_plan` "pro"), the toast
+ * offers the upgrade (Settings, the plan card).
+ */
+export function upgradeAction(err: unknown): ToastAction | undefined {
+  if (!(err instanceof ApiError) || err.code !== "quota_exceeded") return undefined;
+  const body = err.body as { upgrade_plan?: unknown } | null;
+  return body?.upgrade_plan === "pro" ? { label: "Upgrade to Pro", href: "/settings#plan" } : undefined;
+}
 
 export interface TokenSummary {
   readonly prefix: string;
@@ -38,6 +49,13 @@ export type DeploySource =
   | { readonly kind: "files"; readonly files: DeployFiles }
   | { readonly kind: "zip"; readonly zip: ArrayBuffer }
   | { readonly kind: "github"; readonly repoUrl: string };
+
+/** Where a deploy is: the app is being created, then its files are sent (and, for a server app, built). */
+export type DeployStep = "creating" | "uploading";
+
+export type DeployResult =
+  | { readonly ok: true; readonly app: AppSummary }
+  | { readonly ok: false; readonly problem: DeployProblem };
 
 const ALWAYS_ON_REFUSALS: Readonly<Record<string, string>> = {
   only_owner_can_set_always_on: "Only the app's owner can keep it awake.",
@@ -128,7 +146,7 @@ export function createDashboardStore(initialUser: UserSummary, hooks: { readonly
       await refresh();
       return true;
     } catch (err) {
-      notify.err(failTitle, describeError(err));
+      notify.err(failTitle, describeError(err), upgradeAction(err));
       return false;
     }
   };
@@ -164,14 +182,19 @@ export function createDashboardStore(initialUser: UserSummary, hooks: { readonly
     await refresh();
   };
 
-  /** Creates the app (or reuses one you own with that slug) and deploys a release to it. Returns the app. */
-  const deploy = async (slug: string, source: DeploySource): Promise<AppSummary | null> => {
+  /**
+   * Creates the app (or reuses one you own with that slug) and deploys a release to it. A failure comes back as a
+   * plain-language problem (what went wrong, what to fix) for the dialog to show next to the form, not as a toast.
+   */
+  const deploy = async (slug: string, source: DeploySource, onStep?: (step: DeployStep) => void): Promise<DeployResult> => {
     try {
       const { app, res } = await mutate(async () => {
+        onStep?.("creating");
         const { app } = await apiRequest<{ app: AppSummary }>("/v1/apps", {
           method: "POST",
           body: JSON.stringify({ name: slug }),
         });
+        onStep?.("uploading");
         const res =
           source.kind === "zip"
             ? await apiRequest<DeployResponse>(`/v1/apps/${app.id}/deploy-zip`, {
@@ -192,10 +215,11 @@ export function createDashboardStore(initialUser: UserSummary, hooks: { readonly
       });
       await refresh();
       void followBuild(app, res);
-      return app;
+      return { ok: true, app };
     } catch (err) {
-      notify.err(`Could not deploy ${slug}`, describeError(err));
-      return null;
+      // An app created before its release failed stays (empty) under that name: deploying again reuses it.
+      void refresh();
+      return { ok: false, problem: explainDeployError(err, source.kind) };
     }
   };
 
@@ -210,13 +234,22 @@ export function createDashboardStore(initialUser: UserSummary, hooks: { readonly
         : `Updated who can open ${app.slug}`;
     });
 
-  const grant = (app: AppSummary, email: string, role: "user" | "editor") =>
-    run(`Could not share ${app.slug}`, async () => {
+  /** Adds a person: "applied" once they can open the app, "approval_required" when it waits for a person, else false. */
+  const grant = async (
+    app: AppSummary,
+    email: string,
+    role: "user" | "editor",
+  ): Promise<"applied" | "approval_required" | false> => {
+    let outcome: "applied" | "approval_required" = "applied";
+    const ok = await run(`Could not share ${app.slug}`, async () => {
       const res = await updateShares(app, { grant: { email, role } });
-      return res.status === "approval_required"
+      outcome = res.status === "approval_required" ? "approval_required" : "applied";
+      return outcome === "approval_required"
         ? `Approval requested to share ${app.slug} with ${email}`
         : `Shared ${app.slug} with ${email}`;
     });
+    return ok ? outcome : false;
+  };
 
   const revokeGrant = (app: AppSummary, email: string) =>
     run(`Could not remove ${email}`, async () => {
@@ -272,6 +305,27 @@ export function createDashboardStore(initialUser: UserSummary, hooks: { readonly
     return ok;
   };
 
+  /**
+   * Deploys a starter template into a new private app (one request: `POST /v1/templates/:id/deploy`; the control plane
+   * names it). Returns the app, or null after telling the user why not.
+   */
+  const deployTemplate = async (templateId: string, name: string): Promise<AppSummary | null> => {
+    try {
+      const res = await mutate(() =>
+        apiRequest<DeployResponse & { app: AppSummary }>(`/v1/templates/${encodeURIComponent(templateId)}/deploy`, {
+          method: "POST",
+          body: JSON.stringify({}),
+        }),
+      );
+      await refresh();
+      void followBuild(res.app, res);
+      return res.app;
+    } catch (err) {
+      notify.err(`Could not deploy ${name}`, describeError(err));
+      return null;
+    }
+  };
+
   const createToken = async (kind: "cli" | "agent", days: number): Promise<IssuedToken | null> => {
     try {
       const data = await apiRequest<{ token: string; expires_at: string | null }>(
@@ -301,6 +355,33 @@ export function createDashboardStore(initialUser: UserSummary, hooks: { readonly
     } catch (err) {
       notify.err("Could not load your plan's usage", describeError(err));
       return null;
+    }
+  };
+
+  /** Sends the person to Polar's checkout for Pro (the plan changes once Polar confirms the payment). */
+  const startCheckout = async (interval: "month" | "year"): Promise<boolean> => {
+    try {
+      const { url } = await apiRequest<{ url: string }>("/v1/billing/checkout", {
+        method: "POST",
+        body: JSON.stringify({ interval }),
+      });
+      window.location.assign(url);
+      return true;
+    } catch (err) {
+      notify.err("Could not start the upgrade", describeError(err));
+      return false;
+    }
+  };
+
+  /** Sends the person to Polar's billing portal (cancel, invoices, payment method). */
+  const openBillingPortal = async (): Promise<boolean> => {
+    try {
+      const { url } = await apiRequest<{ url: string }>("/v1/billing/portal", { method: "POST" });
+      window.location.assign(url);
+      return true;
+    } catch (err) {
+      notify.err("Could not open billing", describeError(err));
+      return false;
     }
   };
 
@@ -354,6 +435,7 @@ export function createDashboardStore(initialUser: UserSummary, hooks: { readonly
     refresh,
     run,
     deploy,
+    deployTemplate,
     setVisibility,
     grant,
     revokeGrant,
@@ -365,6 +447,8 @@ export function createDashboardStore(initialUser: UserSummary, hooks: { readonly
     createToken,
     listTokens,
     getUsage,
+    startCheckout,
+    openBillingPortal,
     revokeToken,
     revokeAgentTokens,
     requestPublicSharingReview,

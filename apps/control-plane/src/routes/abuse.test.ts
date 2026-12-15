@@ -182,8 +182,13 @@ describe("public sharing guardrails", () => {
       org_domain: "gmail.com",
     });
 
-    // Non-free plan passes automatically without operator review.
-    await store.quotas.setPlan(consumer.user.id, "internal", OPERATOR, "test paid/internal plan");
+    // Pro (paid) still needs the review: paying isn't one (the owner's decision with billing).
+    await store.quotas.setPlan(consumer.user.id, "pro", OPERATOR, "test paid plan");
+    expect((await consumer.call("PUT", `/v1/apps/${gmailApp.id}/shares`, { visibility: "public" })).body).toMatchObject({
+      error: "public_sharing_requires_review",
+    });
+    // An operator's plan (internal) passes automatically without operator review.
+    await store.quotas.setPlan(consumer.user.id, "internal", OPERATOR, "test internal plan");
     expect((await consumer.call("PUT", `/v1/apps/${gmailApp.id}/shares`, { visibility: "org" })).res.status).toBe(200);
     expect((await consumer.call("PUT", `/v1/apps/${gmailApp.id}/shares`, { visibility: "public" })).res.status).toBe(200);
   });

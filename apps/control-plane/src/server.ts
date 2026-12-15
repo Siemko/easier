@@ -12,6 +12,7 @@ import { registerAbuseRoutes } from "./routes/abuse.ts";
 import { registerAppDataRoutes } from "./routes/app-data.ts";
 import { registerAppRoutes } from "./routes/apps.ts";
 import { registerAuthRoutes } from "./routes/auth.ts";
+import { registerBillingRoutes } from "./routes/billing.ts";
 import { registerConnectorRoutes } from "./routes/connectors.ts";
 import { registerContactRoutes } from "./routes/contact.ts";
 import { registerDataPlaneRoutes } from "./routes/dataplane.ts";
@@ -23,7 +24,9 @@ import { registerIntegrationRoutes } from "./routes/integrations.ts";
 import type { ContainerRuntime } from "./container-runtime.ts";
 import type { LambdaRuntime } from "./lambda-runtime.ts";
 import { registerOpsRoutes } from "./routes/ops.ts";
+import { registerSharePromoRoutes } from "./routes/share-promo.ts";
 import { registerSharingRoutes } from "./routes/sharing.ts";
+import { registerTemplateRoutes } from "./routes/templates.ts";
 import { registerUsageRoutes } from "./routes/usage.ts";
 import { withRequestChannel } from "./request-channel.ts";
 import type { IapSseHub } from "./sse.ts";
@@ -41,11 +44,14 @@ const ROUTE_MODULES: ReadonlyArray<(router: AppRouter, ctx: AppContext) => void>
   registerIntegrationRoutes,
   registerAppRoutes,
   registerDeployRoutes,
+  registerTemplateRoutes,
   registerAppDataRoutes,
   registerSharingRoutes,
   registerUsageRoutes,
+  registerBillingRoutes,
   registerOpsRoutes,
   registerAbuseRoutes,
+  registerSharePromoRoutes,
   registerContactRoutes,
 ];
 

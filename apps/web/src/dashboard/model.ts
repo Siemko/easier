@@ -18,6 +18,8 @@ export interface AppStatus {
     | "archived";
   readonly label: string;
   readonly tone: StatusTone;
+  /** What the state means for the people who open the app, in a few plain words ("" when "Live" says it all). */
+  readonly hint: string;
 }
 
 /**
@@ -29,20 +31,20 @@ function activeStatus(containerState: AppSummary["container_state"]): AppStatus 
     case undefined:
     case "":
     case "running":
-      return { key: "live", label: "Live", tone: "ok" };
+      return { key: "live", label: "Live", tone: "ok", hint: "" };
     case "asleep":
-      return { key: "sleeping", label: "Asleep", tone: "muted" };
+      return { key: "sleeping", label: "Asleep", tone: "muted", hint: "Wakes in about a minute when someone opens it" };
     case "waking":
-      return { key: "waking", label: "Waking up", tone: "warn" };
+      return { key: "waking", label: "Waking up", tone: "warn", hint: "Ready in about a minute" };
     case "restarting":
-      return { key: "restarting", label: "Restarting", tone: "warn" };
+      return { key: "restarting", label: "Restarting", tone: "warn", hint: "Back in a moment" };
     case "failed":
-      return { key: "failed", label: "Not running", tone: "err" };
+      return { key: "failed", label: "Not running", tone: "err", hint: "It stopped with an error; its logs say why" };
     case "stopped":
-      return { key: "stopped", label: "Stopped", tone: "muted" };
+      return { key: "stopped", label: "Stopped", tone: "muted", hint: "Not running right now" };
     default:
       // "updating", and any state this dashboard doesn't know yet (the IAP serves those as "updating" too).
-      return { key: "updating", label: "Updating", tone: "warn" };
+      return { key: "updating", label: "Updating", tone: "warn", hint: "Starting its new version" };
   }
 }
 
@@ -51,20 +53,27 @@ function activeStatus(containerState: AppSummary["container_state"]): AppStatus 
  * still `state: "active"`; only its `container_state` says what it is doing. Only a container app's: an app that moved
  * to another tier keeps its last `container_state`, which no longer describes it.
  */
-export function appStatus(app: Pick<AppSummary, "state" | "container_state" | "runtime_tier">): AppStatus {
+export function appStatus(
+  app: Pick<AppSummary, "state" | "container_state" | "runtime_tier" | "operator_quarantined">,
+): AppStatus {
   switch (app.state) {
     case "active":
       return activeStatus(app.runtime_tier === "container" ? app.container_state : "");
     case "sleeping":
-      return { key: "sleeping", label: "Asleep", tone: "muted" };
+      return { key: "sleeping", label: "Asleep", tone: "muted", hint: "Wakes in about a minute when someone opens it" };
     case "creating":
-      return { key: "creating", label: "Creating", tone: "warn" };
+      return { key: "creating", label: "Creating", tone: "warn", hint: "Getting its address ready" };
     case "quarantined":
-      return { key: "paused", label: "Paused", tone: "err" };
+      return {
+        key: "paused",
+        label: "Paused",
+        tone: "err",
+        hint: app.operator_quarantined ? "Paused by the Easier team; nobody can open it" : "Nobody can open it until you resume it",
+      };
     case "budget_paused":
-      return { key: "budget", label: "Budget paused", tone: "err" };
+      return { key: "budget", label: "Budget paused", tone: "err", hint: "It used up its plan's budget; nobody can open it" };
     default:
-      return { key: "archived", label: "Archived", tone: "muted" };
+      return { key: "archived", label: "Archived", tone: "muted", hint: "No longer online" };
   }
 }
 
@@ -82,6 +91,68 @@ export function accessLabel(app: Pick<AppSummary, "visibility" | "grants" | "org
   if (app.visibility === "org") return `Anyone at ${app.org_domain}`;
   const people = app.grants.length;
   return people <= 1 ? "Only you" : `${people} people`;
+}
+
+/** What happens when someone opens the app, for the share dialog's "Check what someone sees". */
+export interface ViewerPreview {
+  readonly outcome: "blocked" | "owner" | "opens" | "signs_in" | "needs_access";
+  /** One line, e.g. "sarah@acme.com can open it". */
+  readonly title: string;
+  /** What they see, step by step, in plain words. */
+  readonly detail: string;
+}
+
+/**
+ * What a person with this email sees when they open the app's link, worked out from what the share dialog already
+ * shows (the app's general access and its people), the same way the IAP decides (`EvaluateRole`): a grant for their
+ * email, then everyone at the organization, then anyone with the link. A paused app (quarantined or budget-paused) is
+ * refused before any of that (the IAP checks those states first), whoever asks. Nothing is opened or impersonated.
+ * Null while the email isn't one.
+ */
+export function viewerPreview(
+  app: Pick<AppSummary, "state" | "operator_quarantined" | "visibility" | "grants" | "org_domain" | "owner_email">,
+  rawEmail: string,
+): ViewerPreview | null {
+  const email = rawEmail.trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return null;
+  switch (app.state) {
+    case "quarantined":
+    case "budget_paused":
+      return { outcome: "blocked", title: "Nobody can open it while it's paused", detail: `${appStatus(app).hint}.` };
+    // A deleted app's route is gone from the IAP. An archived one isn't refused by state: it's decided like any other.
+    case "deleted":
+      return { outcome: "blocked", title: "Nobody can open it: it's been deleted", detail: "Its address no longer opens anything." };
+  }
+  if (email === app.owner_email.toLowerCase()) {
+    return { outcome: "owner", title: "That's the owner", detail: "The owner can always open the app and change who else can." };
+  }
+  if (app.visibility === "public") {
+    return { outcome: "opens", title: `${email} can open it`, detail: "Anyone can open it right away, without signing in." };
+  }
+  // People are added by email (`invite_email` grants); a `user` grant names an account id, not an email.
+  const grant = app.grants.find((g) => g.principal_type === "invite_email" && g.principal_id.toLowerCase() === email);
+  if (grant) {
+    const role = grant.role === "editor" ? "an editor" : grant.role === "owner" ? "an owner" : "a user";
+    return {
+      outcome: "signs_in",
+      title: `${email} can open it`,
+      detail: `They sign in with ${email}, then the app opens. They were added as ${role}.`,
+    };
+  }
+  const domain = email.slice(email.lastIndexOf("@") + 1);
+  if (app.visibility === "org" && app.org_domain && domain === app.org_domain.toLowerCase()) {
+    return {
+      outcome: "signs_in",
+      title: `${email} can open it`,
+      detail: `They sign in with their ${app.org_domain} email, then the app opens. Everyone at ${app.org_domain} can.`,
+    };
+  }
+  return {
+    outcome: "needs_access",
+    title: `${email} can't open it yet`,
+    detail:
+      "After signing in they see a “You need access” page with a Request access button, which asks you. Add them above to let them straight in.",
+  };
 }
 
 export function runtimeLabel(app: Pick<AppSummary, "runtime_tier" | "db_engine">): string {
@@ -176,7 +247,7 @@ export function landingRedirect(search: string): string {
   return "/apps";
 }
 
-export const DASHBOARD_PATHS = ["/apps", "/shared", "/approvals", "/connectors", "/environments", "/settings", "/ops"] as const;
+export const DASHBOARD_PATHS = ["/apps", "/shared", "/templates", "/approvals", "/connectors", "/environments", "/settings", "/ops"] as const;
 
 export function isDashboardPath(pathname: string): boolean {
   return DASHBOARD_PATHS.some((p) => pathname === p || pathname.startsWith(`${p}/`));
@@ -207,10 +278,107 @@ export interface UsageLimit {
   readonly note?: string;
 }
 
+/** The account's subscription (`GET /v1/me/usage` `billing`): present while billing is on, or once it had one. */
+export interface BillingSummary {
+  /** Checkout and the billing portal are available. */
+  readonly enabled: boolean;
+  readonly status: "" | "active" | "past_due" | "ended";
+  readonly period_end: string | null;
+  readonly cancel_at_period_end: boolean;
+  /** Until when Pro limits stay after a failed payment or the subscription's end. */
+  readonly grace_until: string | null;
+  readonly interval: "" | "month" | "year";
+  /**
+   * A Polar customer of ours (a subscription recorded in any state, e.g. an incomplete one whose payment needs fixing):
+   * the billing portal is available.
+   */
+  readonly customer?: boolean;
+  /** What checkout offers ("year" only when a yearly price is set up). */
+  readonly intervals: readonly ("month" | "year")[];
+  /** Pro's limits, from the API's plan data (present while billing is on). */
+  readonly pro?: { readonly name: string; readonly limits: Readonly<Record<string, number>> };
+}
+
 export interface UsageReport {
   readonly plan: { readonly id: string; readonly name: string };
   readonly limits: readonly UsageLimit[];
   readonly upgrade_url?: string;
+  /** "pro": the account can upgrade itself (billing on; on Free, or on Pro whose subscription ended). */
+  readonly upgrade_plan?: "pro";
+  readonly billing?: BillingSummary;
+}
+
+/**
+ * Pro's prices, for display only (the API doesn't provide them; Polar's products charge them): the one place to change
+ * when the Polar products' prices change. The yearly one is shown only when a yearly product is configured.
+ */
+export const PRO_PRICES = { month: "$12", year: "$120" } as const;
+
+/** The tax line wherever a price is shown (Polar, the merchant of record, adds VAT depending on the buyer's country). */
+export const VAT_NOTE = "VAT may be added at checkout depending on your country.";
+
+/** Whether the person can start a checkout: billing on and Free, or Pro whose subscription ended (its grace period). */
+export function canUpgrade(report: Pick<UsageReport, "plan" | "billing">): boolean {
+  const b = report.billing;
+  if (!b?.enabled) return false;
+  return report.plan.id === "free" || (report.plan.id === "pro" && b.status === "ended");
+}
+
+/**
+ * Whether Settings offers "Manage billing" (the billing portal): billing on and the person is a Polar customer of ours,
+ * whatever their subscription's state (a failed payment has its own "Update payment method" instead).
+ */
+export function canManageBilling(report: Pick<UsageReport, "billing">): boolean {
+  const b = report.billing;
+  return !!b?.enabled && (!!b.customer || !!b.status) && b.status !== "past_due";
+}
+
+const count = (n: number, one: string, many = `${one}s`) =>
+  n === 1 ? `one ${one}` : `${n.toLocaleString("en-US")} ${many}`;
+
+/** Pro's limits in a sentence, from the API's plan data: "100 apps, 200 deploys a day, … and one always-on app." */
+export function proLimitsText(limits: Readonly<Record<string, number>>): string {
+  const parts: string[] = [];
+  const has = (k: string) => typeof limits[k] === "number";
+  if (has("active_apps")) parts.push(count(limits["active_apps"]!, "app"));
+  if (has("deploys_per_day")) parts.push(`${count(limits["deploys_per_day"]!, "deploy")} a day`);
+  if (has("build_minutes_per_month")) parts.push(count(limits["build_minutes_per_month"]!, "build minute"));
+  if (has("storage_bytes")) parts.push(amount("bytes", limits["storage_bytes"]!));
+  if (has("public_apps")) parts.push(count(limits["public_apps"]!, "public app"));
+  if (has("always_on_apps") && limits["always_on_apps"]! > 0) parts.push(count(limits["always_on_apps"]!, "always-on app"));
+  if (parts.length === 0) return "";
+  return parts.length === 1 ? `${parts[0]}.` : `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)}.`;
+}
+
+const longDate = (iso: string, locale?: string) => new Date(iso).toLocaleDateString(locale, { dateStyle: "long" });
+
+/**
+ * The subscription in plain words, after "You're on the Pro plan" (null: nothing to add): when it renews or ends, a
+ * failed payment's grace period, or an ended subscription.
+ */
+export function billingStatusText(report: Pick<UsageReport, "plan" | "billing">, locale?: string): string | null {
+  const b = report.billing;
+  if (!b || !b.status) return null;
+  const per = b.interval === "year" ? "Billed yearly" : b.interval === "month" ? "Billed monthly" : "";
+  switch (b.status) {
+    case "active":
+      if (!b.period_end) return per ? `${per}.` : null;
+      return b.cancel_at_period_end
+        ? `Canceled: Pro ends on ${longDate(b.period_end, locale)}.`
+        : `${per ? `${per}; renews` : "Renews"} on ${longDate(b.period_end, locale)}.`;
+    case "past_due":
+      return b.grace_until
+        ? `A payment failed. Pro limits stay until ${longDate(b.grace_until, locale)}; update your payment method to keep Pro.`
+        : "A payment failed; update your payment method to keep Pro.";
+    case "ended":
+      if (b.grace_until) return `Your subscription ended. Pro limits stay until ${longDate(b.grace_until, locale)}.`;
+      return report.plan.id === "free" ? "Your Pro subscription ended." : null;
+  }
+}
+
+/** A limit the plan doesn't include and that nothing uses (always-on apps on Free): neither reached nor advised. */
+function notIncluded(limit: Pick<UsageLimit, "used" | "max"> & { readonly name?: string }): boolean {
+  return limit.name === "always_on_apps" && limit.max === 0 && limit.used === 0;
 }
 
 function amount(unit: UsageLimit["unit"], value: number): string {
@@ -227,14 +395,15 @@ export function usageAmount(limit: Pick<UsageLimit, "unit" | "used" | "max">): s
 }
 
 /** Ok below 80%, warn from 80%, err once the limit is reached. */
-export function usageTone(limit: Pick<UsageLimit, "used" | "max">): "ok" | "warn" | "err" {
+export function usageTone(limit: Pick<UsageLimit, "used" | "max"> & { readonly name?: string }): "ok" | "warn" | "err" {
+  if (notIncluded(limit)) return "ok";
   if (limit.used >= limit.max) return "err";
   return limit.used >= limit.max * 0.8 ? "warn" : "ok";
 }
 
 /** What to do once a limit is reached, in plain words (null while it isn't). */
 export function usageAdvice(limit: UsageLimit, locale?: string): string | null {
-  if (limit.used < limit.max) return null;
+  if (limit.used < limit.max || notIncluded(limit)) return null;
   const at = limit.resets_at ? new Date(limit.resets_at) : null;
   switch (limit.name) {
     case "active_apps":
@@ -253,7 +422,86 @@ export function usageAdvice(limit: UsageLimit, locale?: string): string | null {
       return "Let an app sleep, or pause one, before waking another.";
     case "previews":
       return "Close or merge a pull request (its preview goes with it) to get a new preview.";
+    case "always_on_apps":
+      return "Turn always on off for an app before keeping another awake.";
+    case "scheduled_crons":
+      return "Remove [[crons]] from an app's easier.toml (and deploy it) before adding more.";
     default:
       return "Limit reached.";
+  }
+}
+
+/** One run of a cron, scheduled or "Run now" (`GET /v1/apps/:id/status`, `crons[].recent_runs`). */
+export interface CronRun {
+  readonly trigger: "schedule" | "manual";
+  readonly status: "running" | "succeeded" | "failed" | "missed";
+  readonly scheduled_at: string | null;
+  readonly started_at: string | null;
+  readonly finished_at: string | null;
+  readonly http_status: number | null;
+  readonly duration_ms: number;
+  readonly detail: string | null;
+  readonly actor_email: string | null;
+}
+
+/** A cron's schedule in EventBridge, when crons run on schedule here (`crons[].schedule`). */
+export interface CronScheduleState {
+  readonly state: "pending" | "active" | "error" | "not_scheduled";
+  readonly expression?: string;
+  readonly timezone?: string;
+  readonly error?: string | null;
+  readonly reason?: string;
+  /** Not scheduled because the owner's plan doesn't allow it (too frequent, or too many crons). */
+  readonly over_plan?: boolean;
+}
+
+/** How a run went, in a word, and its tone. */
+export function cronRunStatus(run: Pick<CronRun, "status">): { readonly tone: "ok" | "warn" | "err" | "muted"; readonly label: string } {
+  switch (run.status) {
+    case "succeeded":
+      return { tone: "ok", label: "Succeeded" };
+    case "failed":
+      return { tone: "err", label: "Failed" };
+    case "missed":
+      return { tone: "warn", label: "Missed" };
+    default:
+      return { tone: "muted", label: "Running" };
+  }
+}
+
+/** "Scheduled · HTTP 200 · 120 ms", "Run now by alice@acme.com · HTTP 500 · 2.1 s", "Scheduled". */
+export function cronRunSummary(run: CronRun): string {
+  const parts = [run.trigger === "manual" ? `Run now${run.actor_email ? ` by ${run.actor_email}` : ""}` : "Scheduled"];
+  if (run.http_status) parts.push(`HTTP ${run.http_status}`);
+  if (run.status !== "running" && run.status !== "missed" && run.duration_ms > 0) {
+    parts.push(run.duration_ms < 1000 ? `${run.duration_ms} ms` : `${(run.duration_ms / 1000).toFixed(1)} s`);
+  }
+  return parts.join(" · ");
+}
+
+/** When a run was for: its scheduled time, else when it started. */
+export function cronRunTime(run: Pick<CronRun, "scheduled_at" | "started_at">): string | null {
+  return run.scheduled_at ?? run.started_at;
+}
+
+/** The schedule's badge: whether the cron runs on its own, and why not. */
+export function cronScheduleBadge(schedule: CronScheduleState): {
+  readonly tone: "ok" | "warn" | "err" | "muted";
+  readonly label: string;
+  readonly detail: string | null;
+} {
+  switch (schedule.state) {
+    case "active":
+      return { tone: "ok", label: "Scheduled", detail: null };
+    case "pending":
+      return { tone: "muted", label: "Scheduling…", detail: null };
+    case "error":
+      return { tone: "err", label: "Not scheduled", detail: schedule.error ? `Scheduling failed (retried): ${schedule.error}` : null };
+    default:
+      return {
+        tone: schedule.over_plan ? "warn" : "muted",
+        label: schedule.over_plan ? "Not scheduled: over plan" : "Not scheduled",
+        detail: schedule.reason ?? null,
+      };
   }
 }

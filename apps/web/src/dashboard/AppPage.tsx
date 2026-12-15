@@ -20,6 +20,12 @@ import {
   appStatus,
   canManage,
   containerStateHint,
+  type CronRun,
+  cronRunStatus,
+  cronRunSummary,
+  cronRunTime,
+  type CronScheduleState,
+  cronScheduleBadge,
   parseAppTab,
   runtimeLabel,
   slugify,
@@ -104,6 +110,11 @@ interface CronItem {
   readonly schedule: string;
   readonly timezone?: string;
   readonly path: string;
+  /** Its EventBridge schedule, when crons run on schedule here (null or absent: only "Run now" runs it). */
+  readonly scheduling?: CronScheduleState | null;
+  readonly last_run?: CronRun | null;
+  /** Newest first, scheduled runs and "Run now" alike; missed and failed ones included. */
+  readonly recent_runs?: readonly CronRun[];
 }
 
 /** The app's detail requests; each panel shows its own load error. */
@@ -114,6 +125,8 @@ interface Workspace {
   readonly env: readonly EnvEntry[];
   readonly webhooks: readonly WebhookItem[];
   readonly crons: readonly CronItem[];
+  /** "enabled": crons run on their schedules; "disabled": only with "Run now" (null until known). */
+  readonly cronScheduling: "enabled" | "disabled" | null;
   readonly build: WorkspaceBuild | null;
   readonly runtimeError: string | null;
   readonly container: ContainerRuntimeState | null;
@@ -131,6 +144,7 @@ const emptyWorkspace = (): Workspace => ({
   env: [],
   webhooks: [],
   crons: [],
+  cronScheduling: null,
   build: null,
   runtimeError: null,
   container: null,
@@ -210,6 +224,7 @@ function AppWorkspace(props: { readonly app: AppSummary }) {
         env_schema?: { entries: EnvEntry[] };
         webhooks?: WebhookItem[];
         crons?: CronItem[];
+        cron_scheduling?: "enabled" | "disabled";
         build?: WorkspaceBuild | null;
         runtime_sync?: { pending: boolean; error: string | null } | null;
         runtime?: ContainerRuntimeState | null;
@@ -225,6 +240,7 @@ function AppWorkspace(props: { readonly app: AppSummary }) {
       env: s?.env_schema?.entries ?? prev?.env ?? [],
       webhooks: s?.webhooks ?? prev?.webhooks ?? [],
       crons: s?.crons ?? prev?.crons ?? [],
+      cronScheduling: s ? (s.cron_scheduling ?? null) : (prev?.cronScheduling ?? null),
       build: s ? (s.build ?? null) : (prev?.build ?? null),
       runtimeError: s ? (s.runtime_sync?.error ?? null) : (prev?.runtimeError ?? null),
       container: s ? (s.runtime ?? null) : (prev?.container ?? null),
@@ -252,6 +268,7 @@ function AppWorkspace(props: { readonly app: AppSummary }) {
       setState("build", reconcile(next.build, { key: null }));
       setState("container", reconcile(next.container, { key: null }));
       setState("runtimeError", next.runtimeError);
+      setState("cronScheduling", next.cronScheduling);
       setState("loaded", reconcile(next.loaded));
       setState("errors", reconcile(next.errors));
       setReady(true);
@@ -307,6 +324,9 @@ function AppWorkspace(props: { readonly app: AppSummary }) {
                   <StatusDot tone="warn" pulse label={`${b().status === "deploying" ? "Deploying" : "Building"} #${b().seq_num}`} />
                 )
               }
+            </Show>
+            <Show when={!pendingBuild() && status().hint}>
+              <span class="apps-status-hint">{status().hint}</span>
             </Show>
             <a href={url()} target="_blank" rel="noreferrer" class="app-head-url">
               {url().replace(/^https?:\/\//, "")}
@@ -880,16 +900,56 @@ function JobsTab(props: { readonly app: AppSummary; readonly ws: Workspace; read
     <div class="ui-stack">
       <Card title="Scheduled jobs">
         <Show when={props.ws.crons.length > 0} fallback={<p class="ui-muted">No <code>[[crons]]</code> in this app's easier.toml.</p>}>
+          <Show when={props.ws.cronScheduling === "disabled"}>
+            <p class="ui-muted cron-note">Crons don't run on a schedule in this environment yet; run them with Run now.</p>
+          </Show>
           <ul class="ui-list">
             <For each={props.ws.crons}>
               {(c) => (
-                <li class="ui-list-row">
+                <li class="ui-list-row cron-row">
                   <span class="ui-list-main">
-                    <strong>{c.name}</strong>
+                    <span class="cron-head">
+                      <strong>{c.name}</strong>
+                      <Show when={c.scheduling}>
+                        {(sched) => {
+                          const badge = () => cronScheduleBadge(sched());
+                          return (
+                            <Badge tone={badge().tone} title={badge().detail ?? undefined}>
+                              {badge().label}
+                            </Badge>
+                          );
+                        }}
+                      </Show>
+                    </span>
                     <span class="ui-muted">
                       <code>{c.schedule}</code>
                       {c.timezone ? ` · ${c.timezone}` : ""} → <code>{c.path}</code>
                     </span>
+                    <Show when={c.scheduling && cronScheduleBadge(c.scheduling).detail}>
+                      {(detail) => <span class={c.scheduling?.state === "error" ? "cron-error" : "ui-muted"}>{detail()}</span>}
+                    </Show>
+                    <CronLastRun run={c.last_run ?? null} />
+                    <Show when={(c.recent_runs?.length ?? 0) > 1}>
+                      <details class="ui-details">
+                        <summary>
+                          Recent runs ({c.recent_runs!.length})<span class="ui-sr-only"> of {c.name}</span>
+                        </summary>
+                        <ul class="cron-runs">
+                          <For each={c.recent_runs}>
+                            {(run) => (
+                              <li>
+                                <StatusDot tone={cronRunStatus(run).tone} label={cronRunStatus(run).label} />
+                                <Time iso={cronRunTime(run)} />
+                                <span class="ui-muted">{cronRunSummary(run)}</span>
+                                <Show when={run.detail}>
+                                  <span class="ui-muted cron-detail">{run.detail}</span>
+                                </Show>
+                              </li>
+                            )}
+                          </For>
+                        </ul>
+                      </details>
+                    </Show>
                   </span>
                   <Button size="sm" onClick={() => void runNow(c.name)} disabled={running() === c.name}>
                     <Play size={14} aria-hidden="true" /> {running() === c.name ? "Running…" : "Run now"}
@@ -922,6 +982,25 @@ function JobsTab(props: { readonly app: AppSummary; readonly ws: Workspace; read
         </Show>
       </Card>
     </div>
+  );
+}
+
+/** A cron's last run in one line: how it went, when, and why when it didn't. */
+function CronLastRun(props: { readonly run: CronRun | null }) {
+  return (
+    <Show when={props.run} fallback={<span class="ui-muted">No runs yet.</span>}>
+      {(run) => (
+        <span class="cron-last">
+          <span class="ui-muted">Last run</span>
+          <StatusDot tone={cronRunStatus(run()).tone} label={cronRunStatus(run()).label} />
+          <Time iso={cronRunTime(run())} />
+          <span class="ui-muted">{cronRunSummary(run())}</span>
+          <Show when={run().status !== "succeeded" && run().detail}>
+            <span class="ui-muted cron-detail">{run().detail}</span>
+          </Show>
+        </span>
+      )}
+    </Show>
   );
 }
 

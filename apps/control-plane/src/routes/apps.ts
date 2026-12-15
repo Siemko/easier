@@ -1,10 +1,14 @@
 import { publishAppChangeInTx, publishRouteDeleteInTx } from "../app-events.ts";
 import { idleWindow, sleepDecision, type ContainerSleepMode } from "../container-sleep.ts";
 import { DomainError } from "../errors.ts";
+import { mayDeleteApps } from "../eval-account.ts";
 import { optionalString, readJson } from "../http/body.ts";
 import type { AppContext, AppRouter } from "../http/context.ts";
 import { jsonResponse } from "../http/respond.ts";
-import type { ContainerServiceRecord, ReleaseRecord } from "../store/index.ts";
+import { parseSchedule } from "../cron-expression.ts";
+import { cronPathError, scheduleNameFor, type CronRule } from "../cron-rules.ts";
+import { runsCronsOnSchedule } from "../cron-scheduler.ts";
+import type { AppRecord, ContainerServiceRecord, CronRunRecord, ReleaseRecord } from "../store/index.ts";
 
 /**
  * A container app's runtime as the status API reports it; its error, diagnostics and log tail (they can quote app
@@ -60,6 +64,71 @@ function sleepStatus(row: ContainerServiceRecord, mode: ContainerSleepMode, now:
       ? new Date(row.last_authenticated_request_at).toISOString()
       : null,
   };
+}
+
+function cronRunView(run: CronRunRecord, canEdit: boolean): Record<string, unknown> {
+  const iso = (ms: number) => (ms > 0 ? new Date(ms).toISOString() : null);
+  return {
+    trigger: run.trigger,
+    status: run.status,
+    scheduled_at: iso(run.scheduled_at),
+    started_at: iso(run.started_at),
+    finished_at: iso(run.finished_at),
+    http_status: run.http_status || null,
+    duration_ms: run.duration_ms,
+    detail: run.detail || null,
+    // Who pressed "Run now": for editors only, like the rest of who-did-what.
+    actor_email: canEdit ? run.actor_email || null : null,
+  };
+}
+
+/**
+ * The app's crons as the Jobs tab shows them: each with its schedule's state in EventBridge (when crons are
+ * scheduled here; `scheduling` null otherwise), its last run and recent runs (scheduled and "Run now", newest first).
+ */
+async function cronsView(
+  ctx: AppContext,
+  app: AppRecord,
+  crons: readonly CronRule[],
+  canEdit: boolean,
+): Promise<Record<string, unknown>[]> {
+  if (crons.length === 0) return [];
+  const runs = await ctx.store.crons.recentRuns(app.id);
+  const scheduled = Boolean(ctx.config.cronScheduler);
+  const records = scheduled ? await ctx.store.crons.schedulesForApp(app.id) : [];
+  const isPreview = scheduled && (await ctx.store.crons.isPreview(app.id));
+  // What the owner's plan keeps off the schedule (the pass decides the same way).
+  const overPlan =
+    scheduled && !isPreview && runsCronsOnSchedule(app)
+      ? await ctx.config.cronScheduler!.overPlan(app)
+      : new Map<string, string>();
+  return crons.map((cron) => {
+    const recent = (runs.get(cron.name) ?? []).map((r) => cronRunView(r, canEdit));
+    let scheduling: Record<string, unknown> | null = null;
+    if (scheduled) {
+      const parsed = parseSchedule(cron.schedule, cron.timezone);
+      const pathError = cronPathError(cron.path);
+      const name = scheduleNameFor(app.id, cron.name);
+      const record = records.find((r) => r.schedule_name === name);
+      const off = (reason: string) => ({ state: "not_scheduled", reason });
+      if (isPreview) scheduling = off("Pull request previews don't run crons on a schedule; use Run now.");
+      else if (!runsCronsOnSchedule(app)) scheduling = off(`The app is ${app.state}: its crons don't run until it's resumed.`);
+      else if (!parsed.ok) scheduling = off(`The schedule can't be used: ${parsed.error}.`);
+      else if (pathError) scheduling = off(`The path ${pathError}.`);
+      else if (overPlan.has(name)) scheduling = { ...off(overPlan.get(name)!), over_plan: true };
+      else {
+        const current = record && record.expression === parsed.schedule.expression && record.timezone === parsed.schedule.timezone;
+        scheduling = {
+          state: current ? record.state : "pending",
+          expression: parsed.schedule.expression,
+          timezone: parsed.schedule.timezone,
+          min_interval_minutes: parsed.schedule.minIntervalMinutes,
+          error: current && record.state === "error" ? record.last_error || null : null,
+        };
+      }
+    }
+    return { ...cron, scheduling, last_run: recent[0] ?? null, recent_runs: recent };
+  });
 }
 
 export function registerAppRoutes(router: AppRouter, ctx: AppContext): void {
@@ -120,7 +189,9 @@ export function registerAppRoutes(router: AppRouter, ctx: AppContext): void {
         : null,
       env_schema: store.appConfig.envSchemaSummary(app),
       webhooks: manifest.webhooks ?? [],
-      crons: manifest.crons ?? [],
+      crons: await cronsView(ctx, app, manifest.crons ?? [], canEdit),
+      // "enabled": crons run on their schedules (EventBridge Scheduler); "disabled": only with "Run now".
+      cron_scheduling: ctx.config.cronScheduler ? "enabled" : "disabled",
     });
   });
 
@@ -157,7 +228,8 @@ export function registerAppRoutes(router: AppRouter, ctx: AppContext): void {
   });
 
   router.delete("/v1/apps/:id", "session", async ({ params, session }) => {
-    if (session.actorType === "agent") return jsonResponse({ error: "agents_cannot_delete_apps" }, 403);
+    // Except the eval account's harness, cleaning up after its agents (eval-account.ts).
+    if (!mayDeleteApps(session)) return jsonResponse({ error: "agents_cannot_delete_apps" }, 403);
     const app = await ctx.loadApp(params["id"]!, session, "view");
     if (app instanceof Response) return app;
     if (app.owner_user_id !== session.user.id) return jsonResponse({ error: "only_owner_can_delete" }, 403);
@@ -169,6 +241,8 @@ export function registerAppRoutes(router: AppRouter, ctx: AppContext): void {
       await publishRouteDeleteInTx(store, sse, tx, app.id);
     });
     containers?.kick();
+    // Its crons' schedules go.
+    ctx.config.cronScheduler?.kick();
     // A deleted app keeps no releases: its files go, and with them its storage.
     ctx.deploys.pruner.pruneLater(app.id);
     return jsonResponse({ ok: true, deleted_app_id: app.id });
@@ -217,6 +291,8 @@ export function registerAppRoutes(router: AppRouter, ctx: AppContext): void {
         return next;
       });
       containers?.kick();
+      // A paused app's crons stop (their schedules are deleted); a resumed app's come back.
+      ctx.config.cronScheduler?.kick();
       return jsonResponse({ app: await ctx.appView(updated, session.user) });
     });
   }

@@ -39,6 +39,25 @@ func TestStripUntrustedEasierHeaders(t *testing.T) {
 	}
 }
 
+// A client can't make the IAP's reverse proxy drop the identity headers it injects by naming them in Connection
+// (hop-by-hop): those tokens go, the others (upgrade) stay.
+func TestStripUntrustedEasierHeadersFromConnection(t *testing.T) {
+	h := http.Header{}
+	h.Add("Connection", "X-Easier-App-Id, upgrade")
+	h.Add("Connection", "x_easier_user_role,X-EASIER-USER-EMAIL")
+	h.Set("Upgrade", "websocket")
+	StripUntrustedEasierHeaders(h)
+	if got := h.Values("Connection"); len(got) != 1 || got[0] != "upgrade" {
+		t.Fatalf("Connection = %q, want [upgrade]", got)
+	}
+
+	plain := http.Header{"Connection": {"keep-alive"}}
+	StripUntrustedEasierHeaders(plain)
+	if got := plain.Values("Connection"); len(got) != 1 || got[0] != "keep-alive" {
+		t.Fatalf("untouched Connection changed: %q", got)
+	}
+}
+
 func TestHealthz(t *testing.T) {
 	get := func(h http.Handler) int {
 		rec := httptest.NewRecorder()

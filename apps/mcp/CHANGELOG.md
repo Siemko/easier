@@ -1,5 +1,27 @@
 # Changelog: easier-sh-mcp
 
+## Unreleased
+
+- **`get_usage`** reports the subscription when billing is on (`billing`: active, past due with its grace period,
+  ended; the period's end and whether it cancels) and the new `always_on_apps` limit. Refusals on the Free plan carry
+  `upgrade_plan: "pro"` with `upgrade_url` pointing at the dashboard's upgrade.
+- **`list_templates`**: the starter templates (a prototype page, a dashboard from a CSV, a form saving to SQLite, a
+  webhook logger), whether the account can deploy each here, and with `template` one template's files (to customize
+  and deploy with `deploy_app`).
+- **`deploy_template`**: creates a new private app from a template and deploys it in one call (never over an existing
+  app); returns the app, `next_steps` for the user and, for server templates, the build to wait for.
+
+## 0.1.3
+
+- **Agents reach for Easier when asked to deploy or share.** The server sends MCP `instructions` saying when to use
+  it ("deploy", "host", "publish", "put online", "share with", "send a link to") and the usual flow. `deploy_app` and
+  `share_app` descriptions name those intents too. Tool names are unchanged.
+- `share_app` says what really happens: from an agent, sharing with a person, like widening to org or public, returns
+  `approval_required` with a link for the user to open. It isn't an error and shouldn't be retried. Revoking applies
+  at once.
+- Tools have titles and `readOnlyHint` annotations; the server reports a title (`Easier`) and its website.
+- Listed in the official MCP registry as `io.github.Siemko/easier` (`mcpName` in `package.json`, `server.json`).
+
 ## 0.1.2
 
 - **`get_usage`**: the account's plan and, per limit, how much is used and the maximum. A call refused by a plan
