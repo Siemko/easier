@@ -135,6 +135,14 @@
         "typescript": "^5.8.2",
       },
     },
+    "scripts/eval": {
+      "name": "@easier/agent-eval",
+      "devDependencies": {
+        "@modelcontextprotocol/sdk": "^1.12.0",
+        "@types/bun": "^1.2.0",
+        "typescript": "^5.8.2",
+      },
+    },
     "services/iap": {
       "name": "@easier/iap",
       "version": "0.0.1",
@@ -258,6 +266,8 @@
     "@babel/types": ["@babel/types@7.29.17", "", { "dependencies": { "@babel/helper-string-parser": "^7.29.17", "@babel/helper-validator-identifier": "^7.29.17" } }, "sha512-kzo3lZUbI0gARA4QvhmOTH/aws2SrZ880ECQRIjPPSrdfBM0bZCkj1U7UN2fB0GNeXayqCiLVXa2+1jAhn377Q=="],
 
     "@corvu/utils": ["@corvu/utils@0.4.2", "", { "dependencies": { "@floating-ui/dom": "^1.6.11" }, "peerDependencies": { "solid-js": "^1.8" } }, "sha512-Ox2kYyxy7NoXdKWdHeDEjZxClwzO4SKM8plAaVwmAJPxHMqA0rLOoAsa+hBDwRLpctf+ZRnAd/ykguuJidnaTA=="],
+
+    "@easier/agent-eval": ["@easier/agent-eval@workspace:scripts/eval"],
 
     "@easier/aws-reconciler": ["@easier/aws-reconciler@workspace:packages/aws-reconciler"],
 

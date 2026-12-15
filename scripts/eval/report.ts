@@ -1,0 +1,229 @@
+#!/usr/bin/env bun
+// The results file (one per night, kept as the workflow's artifact), its markdown summary, and the weekly trend over
+// earlier nights' results files.
+//
+// Usage: bun scripts/eval/report.ts --results eval-out/results.json [--history <dir>]  (prints markdown)
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
+import type { PromptResult } from "./harness.ts";
+
+export const RESULTS_VERSION = 1;
+
+export interface Totals {
+  readonly prompts: number;
+  readonly ran: number;
+  readonly ok: number;
+  readonly failed: number;
+  readonly skipped: number;
+  /** Deploy prompts: how many went live (and shared, where asked) on the first try. The spec's target: > 90%. */
+  readonly deploy: { readonly ran: number; readonly ok: number; readonly success_rate: number | null };
+  /** Intent prompts (#34): how often the first deploy attempt was Easier's `deploy_app`. */
+  readonly intent: {
+    readonly ran: number;
+    readonly ok: number;
+    readonly picked_easier: number;
+    readonly pick_rate: number | null;
+  };
+  readonly median_time_to_url_s: number | null;
+  readonly cost_usd: number;
+}
+
+export interface EvalResults {
+  readonly version: typeof RESULTS_VERSION;
+  readonly started_at: string;
+  readonly finished_at: string;
+  readonly dry_run: boolean;
+  readonly api_url: string;
+  readonly agent: string;
+  readonly model: string;
+  readonly mcp: string;
+  readonly git_sha: string;
+  readonly run_url: string;
+  readonly limits: {
+    readonly concurrency: number;
+    readonly max_turns: number;
+    readonly max_budget_usd: number;
+    readonly total_budget_usd: number;
+    readonly timeout_s: number;
+  };
+  readonly totals: Totals;
+  readonly cleanup: { readonly leftovers_deleted: number; readonly failed: readonly string[] };
+  readonly results: readonly PromptResult[];
+}
+
+const rate = (n: number, d: number) => (d === 0 ? null : Math.round((n / d) * 1000) / 1000);
+
+export function median(values: readonly number[]): number | null {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 ? sorted[mid]! : Math.round(((sorted[mid - 1]! + sorted[mid]!) / 2) * 10) / 10;
+}
+
+export function computeTotals(results: readonly PromptResult[], costUsd: number): Totals {
+  const ran = results.filter((r) => !r.skipped);
+  const deploy = ran.filter((r) => r.kind === "deploy");
+  const intent = ran.filter((r) => r.kind === "intent");
+  const deployOk = deploy.filter((r) => r.ok).length;
+  const picked = intent.filter((r) => r.first_deploy === "easier").length;
+  return {
+    prompts: results.length,
+    ran: ran.length,
+    ok: ran.filter((r) => r.ok).length,
+    failed: ran.filter((r) => !r.ok).length,
+    skipped: results.length - ran.length,
+    deploy: { ran: deploy.length, ok: deployOk, success_rate: rate(deployOk, deploy.length) },
+    intent: {
+      ran: intent.length,
+      ok: intent.filter((r) => r.ok).length,
+      picked_easier: picked,
+      pick_rate: rate(picked, intent.length),
+    },
+    median_time_to_url_s: median(ran.flatMap((r) => (r.time_to_url_s === null ? [] : [r.time_to_url_s]))),
+    cost_usd: costUsd,
+  };
+}
+
+const pct = (r: number | null) => (r === null ? "–" : `${Math.round(r * 100)}%`);
+const secs = (s: number | null) => (s === null ? "–" : s >= 90 ? `${Math.floor(s / 60)}m${Math.round(s % 60)}s` : `${s}s`);
+const usd = (n: number | null) => (n === null ? "–" : `$${n.toFixed(2)}`);
+const cell = (s: string) => s.replace(/\|/g, "\\|").replace(/\s*\n\s*/g, " ");
+
+/** ISO 8601 week of a date, e.g. `2026-W51` (weeks start on Monday). */
+export function isoWeek(iso: string): string {
+  const d = new Date(iso);
+  const day = (d.getUTCDay() + 6) % 7; // Monday 0
+  const thursday = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - day + 3));
+  const yearStart = Date.UTC(thursday.getUTCFullYear(), 0, 1);
+  const week = Math.floor((thursday.getTime() - yearStart) / (7 * 86_400_000)) + 1;
+  return `${thursday.getUTCFullYear()}-W${String(week).padStart(2, "0")}`;
+}
+
+export interface WeekRow {
+  readonly week: string;
+  readonly nights: number;
+  readonly deploy_success_rate: number | null;
+  readonly intent_pick_rate: number | null;
+  readonly median_time_to_url_s: number | null;
+  readonly cost_usd: number;
+}
+
+/** One row per ISO week, oldest first: rates over every prompt run that week (not an average of nightly rates). */
+export function weeklyTrend(runs: readonly EvalResults[]): WeekRow[] {
+  const byWeek = new Map<string, EvalResults[]>();
+  for (const run of runs) {
+    if (run.dry_run) continue;
+    const week = isoWeek(run.started_at);
+    byWeek.set(week, [...(byWeek.get(week) ?? []), run]);
+  }
+  return [...byWeek.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([week, nights]) => {
+      const all = nights.flatMap((n) => n.results.filter((r) => !r.skipped));
+      const deploy = all.filter((r) => r.kind === "deploy");
+      const intent = all.filter((r) => r.kind === "intent");
+      return {
+        week,
+        nights: nights.length,
+        deploy_success_rate: rate(deploy.filter((r) => r.ok).length, deploy.length),
+        intent_pick_rate: rate(intent.filter((r) => r.first_deploy === "easier").length, intent.length),
+        median_time_to_url_s: median(all.flatMap((r) => (r.time_to_url_s === null ? [] : [r.time_to_url_s]))),
+        cost_usd: Math.round(nights.reduce((sum, n) => sum + n.totals.cost_usd, 0) * 100) / 100,
+      };
+    });
+}
+
+/** Every results file under `dir` (one per artifact directory), ignoring anything unreadable. */
+export function loadHistory(dir: string): EvalResults[] {
+  if (!existsSync(dir)) return [];
+  const found: EvalResults[] = [];
+  const walk = (d: string) => {
+    for (const name of readdirSync(d)) {
+      const full = join(d, name);
+      if (statSync(full).isDirectory()) walk(full);
+      else if (name === "results.json") {
+        try {
+          const parsed = JSON.parse(readFileSync(full, "utf8")) as EvalResults;
+          if (parsed.version === RESULTS_VERSION && Array.isArray(parsed.results)) found.push(parsed);
+        } catch {
+          // a truncated or foreign file: skip it
+        }
+      }
+    }
+  };
+  walk(dir);
+  return found;
+}
+
+export function renderSummary(results: EvalResults, history: readonly EvalResults[] = []): string {
+  const t = results.totals;
+  const lines: string[] = [];
+  lines.push(`## Agent evaluation${results.dry_run ? " (dry run: fake agent and backend)" : ""}`);
+  lines.push("");
+  lines.push(
+    `**Deploy prompts: ${t.deploy.ok}/${t.deploy.ran} live on the first try (${pct(t.deploy.success_rate)}; target > 90%).** ` +
+      `Intent prompts: Easier picked first in ${t.intent.picked_easier}/${t.intent.ran} (${pct(t.intent.pick_rate)}), ` +
+      `${t.intent.ok}/${t.intent.ran} fully done. Median time to URL ${secs(t.median_time_to_url_s)}. ` +
+      `Cost ${usd(t.cost_usd)}${t.skipped ? `; ${t.skipped} skipped (budget)` : ""}.`,
+  );
+  lines.push("");
+  lines.push(
+    `${results.agent}, model \`${results.model}\`, MCP ${results.mcp}, against ${results.api_url}; limits: ` +
+      `${results.limits.max_turns} turns and ${usd(results.limits.max_budget_usd)} per prompt, ` +
+      `${usd(results.limits.total_budget_usd)} per night, ${results.limits.concurrency} at once.`,
+  );
+  lines.push("");
+  lines.push("| Prompt | Kind | Result | Time to URL | Turns | Tool calls (Easier) | Cost | Why it failed |");
+  lines.push("| --- | --- | --- | --- | --- | --- | --- | --- |");
+  for (const r of results.results) {
+    const easier = Object.values(r.tool_calls.easier).reduce((a, b) => a + b, 0);
+    const mark = r.skipped ? "⏭️ skipped" : r.ok ? "✅" : "❌";
+    const why = r.failure ? `\`${r.failure.reason}\` ${cell(r.failure.detail).slice(0, 160)}` : "";
+    lines.push(
+      `| \`${r.id}\` | ${r.kind} | ${mark} | ${secs(r.time_to_url_s)} | ${r.turns} | ${r.tool_calls.total} (${easier}) | ` +
+        `${usd(r.cost_usd)} | ${why} |`,
+    );
+  }
+  if (results.cleanup.failed.length > 0 || results.results.some((r) => r.cleanup.startsWith("failed"))) {
+    lines.push("");
+    lines.push("**Cleanup failed** for some apps; they are deleted at the start of the next run:");
+    for (const f of results.cleanup.failed) lines.push(`- ${cell(f)}`);
+    for (const r of results.results) if (r.cleanup.startsWith("failed")) lines.push(`- \`${r.id}\`: ${cell(r.cleanup)}`);
+  }
+
+  const trend = weeklyTrend([...history.filter((h) => h.started_at !== results.started_at), results]);
+  if (trend.length > 0) {
+    lines.push("");
+    lines.push("### Weekly trend");
+    lines.push("");
+    lines.push("| Week | Nights | Deploy success | Intent: Easier first | Median time to URL | Cost |");
+    lines.push("| --- | --- | --- | --- | --- | --- |");
+    for (const w of trend.slice(-12)) {
+      lines.push(
+        `| ${w.week} | ${w.nights} | ${pct(w.deploy_success_rate)} | ${pct(w.intent_pick_rate)} | ` +
+          `${secs(w.median_time_to_url_s)} | ${usd(w.cost_usd)} |`,
+      );
+    }
+  }
+  if (results.run_url) {
+    lines.push("");
+    lines.push(`Transcripts and \`results.json\`: the run's \`agent-eval-results\` artifact (${results.run_url}).`);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+if (import.meta.main) {
+  const args = process.argv.slice(2);
+  const value = (flag: string) => {
+    const i = args.indexOf(flag);
+    return i >= 0 ? args[i + 1] : undefined;
+  };
+  const resultsPath = value("--results");
+  if (!resultsPath) {
+    console.error("usage: report.ts --results <results.json> [--history <dir>]");
+    process.exit(2);
+  }
+  const results = JSON.parse(readFileSync(resultsPath, "utf8")) as EvalResults;
+  const historyDir = value("--history");
+  process.stdout.write(renderSummary(results, historyDir ? loadHistory(historyDir) : []));
+}

@@ -60,7 +60,10 @@ export const PLANS = {
       previews: 5,
     },
   },
-  /** Service accounts (the production smoke test deploys every 30 minutes) and the operators' own accounts. */
+  /**
+   * Service accounts (the production smoke test deploys every 30 minutes; the nightly agent evaluation creates and
+   * deploys a few dozen apps) and the operators' own accounts.
+   */
   internal: {
     name: "Internal",
     limits: {

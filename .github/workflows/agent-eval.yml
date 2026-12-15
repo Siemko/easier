@@ -1,0 +1,132 @@
+name: Agent evaluation
+
+# Nightly: a coding agent (Claude Code, headless) with the Easier MCP server gets ~24 prompts against production, as the
+# eval@eval.invalid service account; results.json, summary.md and transcripts are this run's artifact, and the summary
+# shows the weekly trend over earlier runs' artifacts. Runbook: docs/operations/agent-eval.md.
+#
+# Without the EVAL_ANTHROPIC_API_KEY and EASIER_EVAL_TOKEN secrets it does nothing (and succeeds).
+
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+    inputs:
+      prompts:
+        description: "Only these prompt ids, categories or kinds, comma-separated (empty: all)"
+        type: string
+        default: ""
+      model:
+        description: "Agent model (empty: the EVAL_MODEL variable, else the harness's default)"
+        type: string
+        default: ""
+      file_issues:
+        description: "Open or update an issue per failed prompt"
+        type: boolean
+        default: false
+      dry_run:
+        description: "Fake agent and fake Easier: no secrets, no cost (checks the workflow itself)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# One at a time: every run starts by deleting the eval account's apps.
+concurrency:
+  group: agent-eval
+  cancel-in-progress: false
+
+jobs:
+  eval:
+    runs-on: ubuntu-latest
+    # 24 prompts, 3 at once, each at most 15 minutes plus 4 minutes of checking the URL afterwards.
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      actions: read # earlier runs' artifacts, for the weekly trend
+      issues: write # only used with file_issues
+    env:
+      # Pinned; bump deliberately (a new version can change the numbers).
+      CLAUDE_CODE_VERSION: "2.1.332"
+    steps:
+      - name: Secrets configured?
+        id: gate
+        env:
+          HAS_ANTHROPIC_KEY: ${{ secrets.EVAL_ANTHROPIC_API_KEY != '' }}
+          HAS_EVAL_TOKEN: ${{ secrets.EASIER_EVAL_TOKEN != '' }}
+          DRY_RUN: ${{ inputs.dry_run == true }}
+        run: |
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "mode=dry" >> "$GITHUB_OUTPUT"
+          elif [ "$HAS_ANTHROPIC_KEY" = "true" ] && [ "$HAS_EVAL_TOKEN" = "true" ]; then
+            echo "mode=live" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice title=Agent evaluation skipped::Set the EVAL_ANTHROPIC_API_KEY and EASIER_EVAL_TOKEN repository secrets to run it (docs/operations/agent-eval.md)."
+            echo "mode=skip" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ steps.gate.outputs.mode != 'skip' }}
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        if: ${{ steps.gate.outputs.mode != 'skip' }}
+        with:
+          bun-version: "1.4.5"
+
+      - if: ${{ steps.gate.outputs.mode != 'skip' }}
+        run: bun install --frozen-lockfile
+
+      - name: Install Claude Code
+        if: ${{ steps.gate.outputs.mode == 'live' }}
+        run: |
+          npm install --global "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
+          claude --version
+
+      # The weekly trend: results.json of earlier runs (artifacts are kept 90 days). Best effort.
+      - name: Earlier results
+        if: ${{ steps.gate.outputs.mode == 'live' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p history
+          gh run list --repo "$GITHUB_REPOSITORY" --workflow agent-eval.yml --status success --limit 60 \
+            --json databaseId --jq '.[].databaseId' |
+          while read -r id; do
+            gh run download "$id" --repo "$GITHUB_REPOSITORY" --name agent-eval-results --dir "history/$id" \
+              >/dev/null 2>&1 || true
+          done
+          echo "$(find history -name results.json | wc -l) earlier result file(s)"
+
+      - name: Evaluate
+        if: ${{ steps.gate.outputs.mode != 'skip' }}
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.EVAL_ANTHROPIC_API_KEY }}
+          EASIER_EVAL_TOKEN: ${{ secrets.EASIER_EVAL_TOKEN }}
+          EASIER_API_URL: ${{ vars.EASIER_EVAL_API_URL }}
+          EVAL_MODEL: ${{ inputs.model || vars.EVAL_MODEL }}
+          EVAL_TOTAL_BUDGET_USD: ${{ vars.EVAL_TOTAL_BUDGET_USD }}
+          PROMPTS: ${{ inputs.prompts }}
+          MODE: ${{ steps.gate.outputs.mode }}
+          FILE_ISSUES: ${{ (inputs.file_issues == true || vars.EVAL_FILE_ISSUES == 'true') && 'true' || '' }}
+          # Only when filing issues; the agent's own environment never gets it (scripts/eval/agent.ts).
+          GH_TOKEN: ${{ (inputs.file_issues == true || vars.EVAL_FILE_ISSUES == 'true') && github.token || '' }}
+        run: |
+          args=(--out eval-out --history history)
+          [ "$MODE" = "dry" ] && args+=(--dry-run)
+          [ -n "$PROMPTS" ] && args+=(--prompts "$PROMPTS")
+          [ "$FILE_ISSUES" = "true" ] && args+=(--file-issues)
+          bun scripts/eval/run.ts "${args[@]}"
+
+      - name: Summary
+        if: ${{ always() && steps.gate.outputs.mode != 'skip' && hashFiles('eval-out/summary.md') != '' }}
+        run: cat eval-out/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ always() && steps.gate.outputs.mode != 'skip' }}
+        with:
+          name: agent-eval-results
+          path: eval-out/
+          if-no-files-found: ignore
+          retention-days: 90

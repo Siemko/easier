@@ -8,6 +8,7 @@ import { CostTagger } from "./cost-tagger.ts";
 import { parseSharePromo } from "./share-promo.ts";
 import { WeeklyFunnelEmail } from "./funnel-email.ts";
 import { createContainerAws, createCostTagAws, createRuntimeAws } from "./runtime-aws.ts";
+import { EVAL_EMAIL, syncEvalAccount } from "./eval-account.ts";
 import { parseGoogleOAuthConfig } from "./google-oidc.ts";
 import { createControlPlaneHandler } from "./server.ts";
 import { parseSmokeCredential, SMOKE_EMAIL, syncSmokeAccount } from "./smoke-account.ts";
@@ -75,6 +76,14 @@ if (import.meta.main) {
     if (smoke.appReady) console.log(`smoke service account ready (${SMOKE_EMAIL})`);
   } catch (err) {
     console.error(`refusing to start: EASIER_SMOKE_CREDENTIAL: ${(err as Error).message}`);
+    process.exit(1);
+  }
+  try {
+    const credential = parseSmokeCredential(process.env["EASIER_EVAL_CREDENTIAL"] || undefined);
+    const evalAccount = await syncEvalAccount(store, credential);
+    if (evalAccount.active) console.log(`agent eval service account ready (${EVAL_EMAIL})`);
+  } catch (err) {
+    console.error(`refusing to start: EASIER_EVAL_CREDENTIAL: ${(err as Error).message}`);
     process.exit(1);
   }
   const lambdaRuntime = lambdaConfig
