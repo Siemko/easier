@@ -944,8 +944,14 @@
   display: flex;
 }
 
+/* Kobalte sets the indicator's size and `translate()` from the selected item's offsetLeft/offsetTop, which are measured
+ * from the control's padding edge. Pin the indicator's origin there: with `auto` offsets it would also add its flex
+ * static position (the control's padding), so it sat 3px right and down of the item. */
 .ui-seg-indicator {
   position: absolute;
+  top: 0;
+  left: 0;
+  box-sizing: border-box;
   background: var(--ui-surface-3);
   border-radius: 5px;
   box-shadow: inset 0 0 0 1px var(--ui-line-strong);
@@ -959,9 +965,14 @@
   z-index: 1;
 }
 
+/* A fixed row height (30px; with the control's 3px padding and 1px border the control is 38px, the search input's
+ * height). The label fills its item, so the hit area and the indicator match the whole pill, and the text is centred. */
 .ui-seg-label {
-  display: block;
-  padding: 0.32rem 0.75rem;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 1.875rem;
+  padding: 0 0.75rem;
   font-size: 0.82rem;
   font-weight: 500;
   color: var(--ui-muted);
