@@ -6,6 +6,8 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { PromptResult } from "./harness.ts";
+import { PROMPTS } from "./prompts.ts";
+import { codeSpan } from "./redact.ts";
 
 /** 2: `first_deploy_ok` and `collisions` per prompt, first-try totals. */
 export const RESULTS_VERSION = 2;
@@ -104,7 +106,14 @@ export function computeTotals(results: readonly PromptResult[], costUsd: number)
 const pct = (r: number | null) => (r === null ? "–" : `${Math.round(r * 100)}%`);
 const secs = (s: number | null) => (s === null ? "–" : s >= 90 ? `${Math.floor(s / 60)}m${Math.round(s % 60)}s` : `${s}s`);
 const usd = (n: number | null) => (n === null ? "–" : `$${n.toFixed(2)}`);
-const cell = (s: string) => s.replace(/\|/g, "\\|").replace(/\s*\n\s*/g, " ");
+/**
+ * Agent-influenced text (failure details quoting build errors and app bodies, app slugs, cleanup errors) as an inline
+ * code span it can't close, on one line, with mentions and references broken (redact.ts); for a table cell, `|`
+ * escaped too (GFM splits cells on it even inside a code span).
+ */
+const code = (s: string) => codeSpan(s);
+const cell = (s: string) => codeSpan(s).replace(/\|/g, "\\|");
+const KNOWN_IDS = new Set(PROMPTS.map((p) => p.id));
 
 /** ISO 8601 week of a date, e.g. `2026-W51` (weeks start on Monday). */
 export function isoWeek(iso: string): string {
@@ -152,7 +161,32 @@ export function weeklyTrend(runs: readonly EvalResults[]): WeekRow[] {
     });
 }
 
-/** Every results file under `dir` (one per artifact directory), ignoring anything unreadable. */
+const isNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+
+/** Whether `v` has every field weeklyTrend reads, of the right type (anything else is skipped, not thrown on). */
+export function isUsableHistory(v: unknown): v is EvalResults {
+  if (typeof v !== "object" || v === null) return false;
+  const run = v as Partial<Record<keyof EvalResults, unknown>>;
+  if (run.version !== RESULTS_VERSION || typeof run.started_at !== "string" || typeof run.dry_run !== "boolean") return false;
+  if (Number.isNaN(new Date(run.started_at).getTime())) return false;
+  const totals = run.totals as { cost_usd?: unknown } | null | undefined;
+  if (typeof totals !== "object" || totals === null || !isNum(totals.cost_usd)) return false;
+  if (!Array.isArray(run.results)) return false;
+  return run.results.every((r: unknown) => {
+    if (typeof r !== "object" || r === null) return false;
+    const p = r as Record<string, unknown>;
+    return (
+      typeof p["skipped"] === "boolean" &&
+      typeof p["ok"] === "boolean" &&
+      typeof p["first_deploy_ok"] === "boolean" &&
+      typeof p["kind"] === "string" &&
+      (p["first_deploy"] === null || typeof p["first_deploy"] === "string") &&
+      (p["time_to_url_s"] === null || isNum(p["time_to_url_s"]))
+    );
+  });
+}
+
+/** Every results file under `dir` (one per artifact directory), ignoring anything unreadable or malformed. */
 export function loadHistory(dir: string): EvalResults[] {
   if (!existsSync(dir)) return [];
   const found: EvalResults[] = [];
@@ -162,8 +196,8 @@ export function loadHistory(dir: string): EvalResults[] {
       if (statSync(full).isDirectory()) walk(full);
       else if (name === "results.json") {
         try {
-          const parsed = JSON.parse(readFileSync(full, "utf8")) as EvalResults;
-          if (parsed.version === RESULTS_VERSION && Array.isArray(parsed.results)) found.push(parsed);
+          const parsed: unknown = JSON.parse(readFileSync(full, "utf8"));
+          if (isUsableHistory(parsed)) found.push(parsed);
         } catch {
           // a truncated or foreign file: skip it
         }
@@ -195,26 +229,35 @@ export function renderSummary(results: EvalResults, history: readonly EvalResult
   lines.push("");
   lines.push("| Prompt | Kind | Result | Time to URL | Turns | Tool calls (Easier) | Cost | Why it failed |");
   lines.push("| --- | --- | --- | --- | --- | --- | --- | --- |");
+  const unknown = results.results.filter((r) => !KNOWN_IDS.has(r.id)).length;
   for (const r of results.results) {
+    // The id is the one thing quoted as is: only the prompts this checkout knows.
+    if (!KNOWN_IDS.has(r.id)) continue;
     const easier = Object.values(r.tool_calls.easier).reduce((a, b) => a + b, 0);
     const mark = r.skipped ? "⏭️ skipped" : r.ok ? (r.first_deploy_ok ? "✅" : "✅ not first try") : "❌";
-    const why = r.failure ? `\`${r.failure.reason}\` ${cell(r.failure.detail).slice(0, 160)}` : "";
+    const why = r.failure ? `${cell(r.failure.reason)} ${cell(r.failure.detail.slice(0, 160))}` : "";
     lines.push(
-      `| \`${r.id}\` | ${r.kind} | ${mark} | ${secs(r.time_to_url_s)} | ${r.turns} | ${r.tool_calls.total} (${easier}) | ` +
+      `| \`${r.id}\` | ${r.kind === "deploy" || r.kind === "intent" ? r.kind : "?"} | ${mark} | ${secs(r.time_to_url_s)} | ${r.turns} | ${r.tool_calls.total} (${easier}) | ` +
         `${usd(r.cost_usd)} | ${why} |`,
     );
   }
-  const collided = results.results.filter((r) => r.collisions.length > 0);
+  if (unknown > 0) {
+    lines.push("");
+    lines.push(`${unknown} result(s) with an unknown prompt id left out.`);
+  }
+  const collided = results.results.filter((r) => KNOWN_IDS.has(r.id) && r.collisions.length > 0);
   if (collided.length > 0) {
     lines.push("");
     lines.push("**App collisions:** these prompts deployed to an app another prompt also deployed to; it was left for the end-of-run sweep and their results may be muddled:");
-    for (const r of collided) lines.push(`- \`${r.id}\`: ${cell(r.collisions.join(", "))}`);
+    for (const r of collided) lines.push(`- \`${r.id}\`: ${code(r.collisions.join(", "))}`);
   }
   if (results.cleanup.failed.length > 0 || results.results.some((r) => r.cleanup.startsWith("failed"))) {
     lines.push("");
     lines.push("**Cleanup failed** for some apps; they are deleted at the start of the next run:");
-    for (const f of results.cleanup.failed) lines.push(`- ${cell(f)}`);
-    for (const r of results.results) if (r.cleanup.startsWith("failed")) lines.push(`- \`${r.id}\`: ${cell(r.cleanup)}`);
+    for (const f of results.cleanup.failed) lines.push(`- ${code(f)}`);
+    for (const r of results.results) {
+      if (KNOWN_IDS.has(r.id) && r.cleanup.startsWith("failed")) lines.push(`- \`${r.id}\`: ${code(r.cleanup)}`);
+    }
   }
 
   const trend = weeklyTrend([...history.filter((h) => h.started_at !== results.started_at), results]);

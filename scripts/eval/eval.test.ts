@@ -8,6 +8,7 @@ import {
   claudeEnv,
   HEADLESS_NOTE,
   StreamJsonParser,
+  stderrTail,
   type AgentRunInput,
   type AgentRunner,
   type AgentRunOutput,
@@ -16,10 +17,10 @@ import {
 import { checkUrl, EasierApi, EVAL_EMAIL, probeUrl } from "./easier-api.ts";
 import { FakeAgent, startFakeBackend, type FakeBackend } from "./fake.ts";
 import { classify, cleanupOnly, firstDeploy, runEval, type EvalOptions, type PromptResult } from "./harness.ts";
-import { fileIssues, issueTitle } from "./issues.ts";
+import { fileIssues, issueBody, issueTitle } from "./issues.ts";
 import { otherDeployTool } from "./other-deploy.ts";
 import { checkPasses, PROMPTS, selectPrompts, type EvalPrompt } from "./prompts.ts";
-import { redact } from "./redact.ts";
+import { codeSpan, fenced, neutralize, redact } from "./redact.ts";
 import { computeTotals, isoWeek, loadHistory, renderSummary, weeklyTrend, type EvalResults } from "./report.ts";
 
 const TOKEN = `eas_${"7".repeat(48)}`;
@@ -780,7 +781,7 @@ describe("report", () => {
     expect(md).toContain("**Deploy prompts: 1/3 live on the first try (33%; target > 90%)**, 2/3 eventually (67%).");
     expect(md).toContain("| `flask-page` | deploy | ❌ | – |");
     expect(md).toContain("| `hono-api` | deploy | ✅ not first try |");
-    expect(md).toContain("`build_failed` pip \\| error");
+    expect(md).toContain("`build_failed` `pip \\| error`");
     expect(md).toContain("| 2026-W50 | 1 | 100% | 100% |");
     expect(md).toContain("| 2026-W51 | 1 | 33% | 67% |");
   });
@@ -801,12 +802,187 @@ describe("issues", () => {
       sampleResult({ id: "hono-api", ok: false, failure: { reason: "not_live", detail: "503" }, final_text: "token ghs_leaked123" }),
       sampleResult({ id: "fastapi-api", ok: false, skipped: true, failure: { reason: "total_budget_reached", detail: "" } }),
     ]);
-    const done = await fileIssues(run, new Map([["hono-api", "Build a tiny API"]]), "o/r", gh);
+    const prompts = new Map([
+      ["hono-api", "Build a tiny API"],
+      ["flask-page", "A Flask page"],
+    ]);
+    const done = await fileIssues(run, prompts, "o/r", gh);
     expect(done).toEqual(["commented on #7 (flask-page)", "opened https://github.com/o/r/issues/8 (hono-api)"]);
     const create = calls.find((c) => c[1] === "create")!;
     expect(create[create.indexOf("--title") + 1]).toBe("Agent eval: hono-api fails");
     expect(create[create.indexOf("--body") + 1]).toContain("Build a tiny API");
     expect(create[create.indexOf("--body") + 1]).toContain("token [REDACTED]");
     expect(await fileIssues(sampleRun("2026-12-15T02:00:00Z", [sampleResult({})]), new Map(), "o/r", gh)).toEqual([]);
+  });
+});
+
+describe("public output (council round 2)", () => {
+  const HEX12 = /[0-9a-f]{12,}/;
+  const failedResult = (over: Partial<PromptResult>) =>
+    sampleResult({ id: "hono-api", ok: false, failure: { reason: "not_live", detail: "503" }, ...over });
+  /** The text between the first fence line (`fence` + info) and the next line that is exactly `fence`. */
+  const insideFence = (md: string, after: string) => {
+    const from = md.indexOf(after);
+    const lines = md.slice(from).split("\n");
+    const open = lines.findIndex((l) => /^`{3,}text$/.test(l));
+    const fence = lines[open]!.replace("text", "");
+    const close = lines.findIndex((l, i) => i > open && l === fence);
+    return { fence, body: lines.slice(open + 1, close).join("\n"), rest: lines.slice(close + 1).join("\n") };
+  };
+
+  test("an agent's message can't close its fence, mention anyone, reference an issue or render an image", () => {
+    const evil = "done\n```\n## Pwned\n@octocat and @Siemko/team see #123 ![x](https://evil.example/x.png) [click](https://evil.example)\n````";
+    const body = issueBody(failedResult({ final_text: evil }), "Build a tiny API", sampleRun("2026-12-15T02:00:00Z", []));
+    const { fence, body: inside, rest } = insideFence(body, "The agent's last message");
+    expect(fence.length).toBe(5); // one longer than the longest run (4)
+    expect(inside).toContain("## Pwned");
+    expect(inside).toContain("![x](https://evil.example/x.png)");
+    expect(rest).not.toContain("Pwned");
+    expect(rest).not.toContain("evil.example");
+    expect(body).not.toMatch(/@(octocat|Siemko)/);
+    expect(body).not.toContain("#123");
+    expect(body).toContain("@​octocat");
+    expect(body).toContain("#​123");
+    expect(body).toContain("Part of #11."); // the body's own reference stays
+  });
+
+  test("failure.detail goes in a fence too, and the agent's status in a code span", () => {
+    const detail = "build error ``` @octocat #42\n![x](https://evil.example/x.png)";
+    const body = issueBody(
+      failedResult({ failure: { reason: "build_failed", detail }, agent_status: "error" }),
+      "p",
+      sampleRun("2026-12-15T02:00:00Z", []),
+    );
+    const { fence, body: inside } = insideFence(body, "**Detail:**");
+    expect(fence).toBe("````");
+    expect(inside).toContain("![x](https://evil.example/x.png)");
+    expect(body).not.toContain("@octocat");
+    expect(body).not.toContain("#42");
+    expect(body).toContain("status `error`");
+  });
+
+  test("code spans and fences outlast any backtick run", () => {
+    expect(codeSpan("a`b")).toBe("``a`b``");
+    expect(codeSpan("`x")).toBe("`` `x ``");
+    expect(codeSpan("one\n two")).toBe("`one two`");
+    expect(fenced("a ``` b")).toBe("````text\na ``` b\n````");
+    expect(neutralize("@a #1 #b")).toBe("@​a #​1 #b");
+  });
+
+  test("a result whose id isn't a known prompt is left out of issues and the summary", async () => {
+    const calls: string[][] = [];
+    const gh = async (args: readonly string[]) => {
+      calls.push([...args]);
+      return args[1] === "list" ? "[]" : "https://github.com/o/r/issues/9\n";
+    };
+    const badId = "x`\n@octocat ![x](https://evil.example/x.png)";
+    const run = sampleRun("2026-12-15T02:00:00Z", [failedResult({ id: badId }), failedResult({ id: "../../etc" })]);
+    const done = await fileIssues(run, new Map(PROMPTS.map((p) => [p.id, p.prompt])), "o/r", gh);
+    expect(done).toHaveLength(2);
+    expect(done.every((d) => d.startsWith("skipped"))).toBe(true);
+    expect(calls).toEqual([]);
+    const md = renderSummary(run);
+    expect(md).not.toContain("octocat");
+    expect(md).not.toContain("../../etc");
+    expect(md).toContain("2 result(s) with an unknown prompt id left out.");
+  });
+
+  test("the job summary neutralizes agent-influenced cells and lists", () => {
+    const run = sampleRun("2026-12-15T02:00:00Z", [
+      failedResult({
+        failure: { reason: "wrong_content", detail: "HTTP 200: @octocat #7 | `x` ![i](https://evil.example/i.png)\nnext" },
+        collisions: ["@team-slug"],
+      }),
+    ]);
+    const md = renderSummary(run);
+    const row = md.split("\n").find((l) => l.startsWith("| `hono-api`"))!;
+    expect(row).toContain("``HTTP 200: @​octocat #​7 \\| `x` ![i](https://evil.example/i.png) next``");
+    expect(md).not.toContain("@octocat");
+    expect(md).not.toContain("@team-slug");
+    expect(md).toContain("- `hono-api`: `@​team-slug`");
+  });
+
+  test("redacts before truncating: a token cut at the limit leaves no 12-hex fragment", () => {
+    const filler = "z".repeat(101);
+    const probe = (body: string) => ({ status: 200, body, finalUrl: "https://a.example/", signInFailed: false, error: "" });
+    const base = {
+      prompt: prompt("static-landing"),
+      agentStatus: "success" as const,
+      agentDetail: "",
+      mcpConnected: true,
+      live: false,
+      health: [],
+    };
+    const deployed = [callTool("mcp__easier__deploy_app", {}, { app: { id: "a", url: "https://a.example" } })];
+    const wrong = classify({ ...base, toolCalls: deployed, lastProbe: probe(`${filler} ${TOKEN} tail`) })!;
+    expect(wrong.reason).toBe("wrong_content");
+    expect(wrong.detail).not.toMatch(HEX12);
+    // A known secret without a token shape, cut at the limit.
+    const secret = "Zq9".repeat(15);
+    const known = classify({ ...base, toolCalls: deployed, lastProbe: probe(`${filler} ${secret}`), secrets: [secret] })!;
+    expect(known.detail).not.toContain(secret.slice(0, 12));
+    // A deploy_app error that isn't JSON.
+    const failed = [callTool("mcp__easier__deploy_app", {}, `${filler} ${TOKEN}`, true)];
+    const err = classify({ ...base, toolCalls: failed, lastProbe: null })!;
+    expect(err.reason).toBe("deploy_error");
+    expect(err.detail).not.toMatch(HEX12);
+  });
+
+  test("redaction: short eas_ tokens, AWS key ids and pieces of known secrets", () => {
+    expect(redact(`x eas_${"ab".repeat(6)} y`)).toBe("x [REDACTED] y");
+    expect(redact("AKIAABCDEFGHIJKLMNOP ASIA0123456789ABCDEF AKIAshort")).toBe("[REDACTED] [REDACTED] AKIAshort");
+    const secret = "sk-proj-0123456789ABCDEFGHIJKLMNOP";
+    // The end of a secret, without its prefix (a tail cut out of a longer buffer).
+    expect(redact(`tail: ${secret.slice(-20)} end`, [secret])).toBe("tail: [REDACTED] end");
+    expect(redact(`short ${secret.slice(-10)}`, [secret])).toBe(`short ${secret.slice(-10)}`);
+  });
+
+  test("the stderr tail is cut where no token is split, and redacted before its last lines are taken", async () => {
+    const long = `x ${TOKEN} ${"y ".repeat(1990)}`;
+    const cut = stderrTail(long);
+    expect(cut.length).toBeLessThanOrEqual(4000);
+    expect(cut).not.toMatch(HEX12);
+    expect(stderrTail(`${TOKEN}\n${"y".repeat(3990)}`)).toBe("y".repeat(3990));
+    expect(stderrTail("7".repeat(5000))).toBe("");
+
+    const bin = join(out, "claude-stderr");
+    writeFileSync(bin, `#!/bin/sh\nprintf 'x %s %s' '${TOKEN}' "$(printf 'y %.0s' $(seq 1 1990))" >&2\necho 'leaked ${TOKEN.slice(10)}' >&2\nexit 1\n`);
+    chmodSync(bin, 0o755);
+    const workDir = join(out, "work");
+    mkdirSync(workDir, { recursive: true });
+    const runner = new ClaudeCodeRunner({ bin, apiKey: "k", bare: true, cacheDir: join(out, "c") });
+    const res = await runner.run({
+      prompt: prompt("static-landing"),
+      workDir,
+      scratchDir: join(out, "scratch"),
+      mcp: mcp(),
+      model: "m",
+      maxTurns: 1,
+      maxBudgetUsd: 1,
+      timeoutMs: 5_000,
+    });
+    expect(res.status).toBe("crashed");
+    expect(res.detail).toContain("leaked [REDACTED]");
+    expect(res.detail).not.toMatch(HEX12);
+  });
+
+  test("history files missing what the trend reads are skipped, not thrown on", () => {
+    const dir = join(out, "history-bad");
+    const good = sampleRun("2026-12-08T02:00:00Z", [sampleResult({})]);
+    const files: Record<string, unknown> = {
+      good: good,
+      "no-cost": { ...good, totals: { ...good.totals, cost_usd: "1.00" } },
+      "no-totals": { ...good, totals: null },
+      "null-result": { ...good, results: [null] },
+      "bad-date": { ...good, started_at: "yesterday" },
+      "bad-result": { ...good, results: [{ ...sampleResult({}), time_to_url_s: "40" }] },
+    };
+    for (const [name, content] of Object.entries(files)) {
+      mkdirSync(join(dir, name), { recursive: true });
+      writeFileSync(join(dir, name, "results.json"), JSON.stringify(content));
+    }
+    const history = loadHistory(dir);
+    expect(history).toHaveLength(1);
+    expect(() => renderSummary(sampleRun("2026-12-15T02:00:00Z", [sampleResult({})]), history)).not.toThrow();
   });
 });

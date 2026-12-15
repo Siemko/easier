@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import type { EvalPrompt } from "./prompts.ts";
+import { redact } from "./redact.ts";
 
 /** How the agent starts the Easier MCP server (stdio). */
 export interface McpServerConfig {
@@ -238,6 +239,17 @@ export function claudeEnv(
   return env;
 }
 
+/**
+ * The last ~4000 characters of stderr, without the partial word the cut lands in: half a token without its `eas_`
+ * prefix would slip past the patterns (redact.ts). Everything up to the first character no token has goes.
+ */
+export function stderrTail(text: string, max = 4000): string {
+  if (text.length <= max) return text;
+  const tail = text.slice(-max);
+  const sep = tail.search(/[^\w-]/);
+  return sep >= 0 ? tail.slice(sep + 1) : "";
+}
+
 export class ClaudeCodeRunner implements AgentRunner {
   constructor(private readonly options: ClaudeRunnerOptions) {}
 
@@ -285,7 +297,7 @@ export class ClaudeCodeRunner implements AgentRunner {
     const transcript: string[] = [];
     let stderr = "";
     child.stderr.on("data", (d: Buffer) => {
-      stderr = (stderr + d.toString()).slice(-4000);
+      stderr = stderrTail(stderr + d.toString());
     });
     const lines = createInterface({ input: child.stdout });
     lines.on("line", (line) => {
@@ -328,7 +340,12 @@ export class ClaudeCodeRunner implements AgentRunner {
       status = parser.status;
     } else {
       status = "crashed";
-      detail = `exit ${exitCode ?? "?"}: ${stderr.trim().split("\n").slice(-5).join(" | ")}`;
+      // Redacted here, before the tail is cut out of it (the harness redacts the detail once more).
+      const secrets = [
+        this.options.apiKey,
+        ...Object.entries(input.mcp.env).filter(([k]) => /TOKEN|KEY|SECRET/i.test(k)).map(([, v]) => v),
+      ];
+      detail = `exit ${exitCode ?? "?"}: ${redact(stderr, secrets).trim().split("\n").slice(-5).join(" | ")}`;
     }
     return {
       status,

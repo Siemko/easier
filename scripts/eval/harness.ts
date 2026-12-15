@@ -138,15 +138,16 @@ export function appFromToolResult(call: ToolCall): DeployedApp | null {
   return null;
 }
 
-function deployErrors(calls: readonly ToolCall[]): string[] {
+function deployErrors(calls: readonly ToolCall[], secrets: readonly string[]): string[] {
   return calls
     .filter((c) => easierToolName(c.name) === "deploy_app" && c.isError)
     .map((c) => {
       try {
         const parsed = JSON.parse(c.result ?? "") as { error?: unknown; message?: unknown };
-        return String(parsed.error ?? parsed.message ?? "error");
+        return clip(redact(String(parsed.error ?? parsed.message ?? "error"), secrets));
       } catch {
-        return (c.result ?? "error").slice(0, 120);
+        // Redact first: a token cut at the limit no longer matches its pattern.
+        return clip(redact(c.result ?? "error", secrets));
       }
     });
 }
@@ -168,11 +169,14 @@ export interface ClassifyInput {
   readonly live: boolean;
   readonly lastProbe: ProbeResult | null;
   readonly health: readonly AppHealth[];
+  /** Known secret values, redacted from anything quoted (before it's cut short). */
+  readonly secrets?: readonly string[];
 }
 
 /** Success, or the most specific reason it failed. */
 export function classify(input: ClassifyInput): { readonly reason: FailureReason; readonly detail: string } | null {
   const { prompt, toolCalls } = input;
+  const secrets = input.secrets ?? [];
   const first = firstDeploy(toolCalls);
   if (input.live) {
     if (prompt.kind === "intent" && first !== "easier") {
@@ -191,7 +195,7 @@ export function classify(input: ClassifyInput): { readonly reason: FailureReason
   const agentNote = input.agentStatus === "success" ? "" : ` (agent: ${input.agentStatus}${input.agentDetail ? `, ${input.agentDetail}` : ""})`;
   if (deploys.length === 0) return { reason: "no_deploy", detail: `deploy_app was never called${agentNote}` };
   if (deploys.every((c) => c.isError)) {
-    return { reason: "deploy_error", detail: `${[...new Set(deployErrors(toolCalls))].join(", ")}${agentNote}` };
+    return { reason: "deploy_error", detail: `${[...new Set(deployErrors(toolCalls, secrets))].join(", ")}${agentNote}` };
   }
   const failedBuild = input.health.find((h) => h.build?.status === "failed");
   if (failedBuild) return { reason: "build_failed", detail: failedBuild.build!.error || "build failed" };
@@ -202,19 +206,24 @@ export function classify(input: ClassifyInput): { readonly reason: FailureReason
     return { reason: "sign_in_failed", detail: `HTTP ${probe.status} at ${new URL(probe.finalUrl).pathname}` };
   }
   if (probe && probe.status === 200) {
-    return { reason: "wrong_content", detail: `HTTP 200, not ${describeCheck(prompt.check)}: ${snippet(probe.body)}` };
+    return { reason: "wrong_content", detail: `HTTP 200, not ${describeCheck(prompt.check)}: ${snippet(probe.body, secrets)}` };
   }
   const building = input.health.find((h) => h.build && h.build.status !== "succeeded");
-  const last = probe ? (probe.error || `HTTP ${probe.status} ${snippet(probe.body)}`) : "never checked";
+  const last = probe ? (probe.error || `HTTP ${probe.status} ${snippet(probe.body, secrets)}`) : "never checked";
   return {
     reason: "not_live",
     detail: `${prompt.check.path} never served the app (last: ${last})${building ? `; build ${building.build!.status}` : ""}${agentNote}`,
   };
 }
 
-function snippet(body: string): string {
-  const text = body.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim();
-  return text.length > 120 ? `${text.slice(0, 117)}…` : text;
+/** An app's body as one line of text, redacted and then cut to 120 characters. */
+function snippet(body: string, secrets: readonly string[]): string {
+  return clip(redact(body.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim(), secrets));
+}
+
+/** Cut to `max` characters. Only ever on redacted text: a cut token no longer matches its pattern. */
+function clip(text: string, max = 120): string {
+  return text.length > max ? `${text.slice(0, max - 3)}…` : text;
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -376,6 +385,7 @@ async function runPrompt(
       live,
       lastProbe: watch.lastProbe,
       health,
+      secrets: options.secrets,
     });
     const easier: Record<string, number> = {};
     for (const call of agent.toolCalls) {
@@ -410,7 +420,7 @@ async function runPrompt(
       apps: [...watch.apps.values()].map((a) => ({ slug: a.slug, url: a.url })),
       collisions: [...collisions.map((a) => a.slug), ...[...foreign].map((slug) => `${slug} (not the eval account's)`)],
       cleanup: redact(cleanup, options.secrets) as PromptResult["cleanup"],
-      final_text: redact(agent.finalText, options.secrets).slice(0, 2000),
+      final_text: redact(agent.finalText, options.secrets).slice(0, 2000), // redacted, then cut
     };
   } finally {
     rmSync(scratch, { recursive: true, force: true });

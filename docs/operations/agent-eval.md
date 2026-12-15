@@ -143,6 +143,12 @@ account is on the `internal` plan (a night creates ~30 apps and more deploys).
    runs the whole harness against a fake Easier, no secrets used), check the summary, and post the first baseline on
    #11.
 
+   A `dry_run` dispatched from any other branch fails before it starts: the job uses the `agent-eval` environment,
+   whose deployment branch rule allows main only, whatever the inputs. To check a branch's harness changes, run
+   `bun scripts/eval/run.ts --dry-run` locally (or rely on CI, which runs the same dry run in `scripts/eval`'s tests).
+   Dry runs stay in the environment's job on purpose: a job without it would be one more place that runs this code on
+   a branch, and the environment keeps the secrets out of reach of every branch but main.
+
 Without either secret the workflow logs a notice and succeeds without doing anything.
 
 ### The eval account
