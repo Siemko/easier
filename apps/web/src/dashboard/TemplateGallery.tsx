@@ -18,6 +18,12 @@ export function TemplateGallery(props: {
 }) {
   const store = useStore();
   const [templates, { refetch }] = createResource(async () => (await apiRequest<{ templates: TemplateSummary[] }>("/v1/templates")).templates);
+  /**
+   * The templates once loaded, read without suspending: the spinner below shows while they load. Calling `templates()`
+   * while it loads would suspend the dashboard's Suspense instead (the whole dashboard swapped out for its loading
+   * screen and back, behind an open dialog too, which then never un-hides it, #45).
+   */
+  const loaded = () => (templates.state === "ready" ? templates.latest : undefined);
   const [busy, setBusy] = createSignal<string | null>(null);
 
   const deploy = async (t: TemplateSummary) => {
@@ -40,7 +46,7 @@ export function TemplateGallery(props: {
         </Callout>
       }
     >
-      <Show when={templates()} fallback={<Spinner label="Loading templates" />}>
+      <Show when={loaded()} fallback={<Spinner label="Loading templates" />}>
         {(list) => (
           <ul class="tpl-grid" aria-label="Templates">
             <For each={list()}>
