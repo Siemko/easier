@@ -35,10 +35,14 @@ revoked person still getting in, a new share not working yet, a quarantined app 
   `route.delete` older than the live route, and an `acl.upsert` at or below the ACL's epoch it holds. A snapshot
   replaces everything. A route's delete, rename, state change or refresh only touches the hostname entry while it is
   still that app's (only a create, or an upsert with a newer `route_version` than the one the IAP holds, takes it:
-  container-state changes and deploys don't bump the version, a rename, delete or restore does), so a late event of
-  one app can't take the route of another that has the hostname now, and the app that took the name last (by version)
-  ends up with it whatever the delivery order. The ACL is published before the route, so a restored route never meets an older
-  ACL. Details: [App domain](app-domain.md) (stale route and ACL events).
+  container-state changes and deploys don't bump the version, a rename, delete or restore does), so a late refresh of
+  one app can't take the route of another that has the hostname now. Versions are per app, so they can't order two
+  apps' claims of one hostname: if an app's older claim were delivered after another app's newer claim of the same
+  name, it would take the name, and that app's later move away would leave the hostname empty until a reconnect loads a
+  snapshot (there is no timed resync). Delivery in commit order rules this out today (a name can only be claimed after
+  its previous holder's move committed, and that move is applied first); a global claim order is tracked in #67. The
+  ACL is published before the route, so a restored route never meets an older ACL. Details: [App domain](app-domain.md)
+  (stale route and ACL events).
 - **A deleted app's name goes to a new app.** Routes, tombstones, ACLs and sign-in cookies are per app id; only the
   hostname index is by name. When an owner creates (or renames to) the name of one of their deleted apps, the deleted
   row moves to `released--<short id>-<id>` (slug and hostname, at most 41 characters, in the same transaction, under the
