@@ -308,12 +308,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				Secure:   s.cfg.SecureCookies,
 				SameSite: http.SameSiteLaxMode,
 			})
-			authURL := fmt.Sprintf("%s/auth/authorize?app=%s&return_to=%s",
-				strings.TrimRight(s.cfg.ControlPlaneURL, "/"),
-				url.QueryEscape(route.AppID),
-				url.QueryEscape(r.URL.RequestURI()),
-			)
-			http.Redirect(w, r, authURL, http.StatusFound)
+			s.redirectToSignIn(w, r, route, r.URL.RequestURI(), false)
 			return
 		}
 	}
@@ -363,6 +358,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // dispatchApp serves a request that passed the IAP's checks; authenticated: with a session, a verified webhook
 // signature or a signed cron (not an anonymous visitor of a public app).
 func (s *Server) dispatchApp(w http.ResponseWriter, r *http.Request, route state.RouteRecord, class activity.Class, authenticated bool) {
+	// From here the request is the app's: the IAP has read its own cookies, which never reach app code.
+	stripIAPCookies(r.Header)
 	if route.RuntimeTier == "container" {
 		// A request to a sleeping app never reaches it: an accepted wake counts as its request (the control plane
 		// records it), a refused one doesn't.
@@ -740,6 +737,10 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request, route st
 	}
 	if code == "" {
 		http.Error(w, "missing auth code", http.StatusBadRequest)
+		return
+	}
+	// Only a callback this browser was sent to sign in for redeems its code (signin_state.go).
+	if !s.checkCallbackState(w, r, route, returnTo) {
 		return
 	}
 

@@ -8,6 +8,12 @@
   API mutations must come from an allowed `Origin`, and so must the auth pages' own form posts (magic-link confirm,
   `/auth/authorize`, request access, sign out: their `Origin` must be the API's own or an allowed one), which blocks
   login CSRF and forced sign-outs. `GET /auth/logout` only shows a confirmation; its form's POST signs out.
+- **Google.** "Continue with Google" (dashboard and app sign-in pages, once configured) ends in the same browser
+  session as a magic link; see [Google sign-in](google-sign-in.md) for the flow, which Google accounts may sign in as
+  whom, and its setup.
+- **App sign-in state.** An app's `/__easier/callback` redeems its code only in the browser that app's IAP sent to sign
+  in (the `__Host-easier_state` cookie against the callback's `state`); a mismatch starts the sign-in over once
+  ([details](google-sign-in.md#app-sign-in-state-iap)).
 - **Tokens at rest.** Only the SHA-256 of every token (browser session, CLI, agent, service) and of every magic link
   and IAP auth code is stored, plus a 12-character display prefix (`eas_1a2b3c4d`) that identifies a token
   (`GET /v1/auth/tokens`, humans only; `DELETE /v1/auth/tokens/<prefix>`; `easier tokens list` / `easier tokens
@@ -47,8 +53,11 @@
   API host itself, so no app can set or overwrite it. The control plane reads only `__Host-easier_cp_sess` in
   production (never the old name, which anyone can toss), treats several different values under that name as no
   session, and answers any request carrying the old `easier_cp_sess` with a `Set-Cookie` that deletes it from the API
-  host (a copy tossed for `easier.sh` is out of its reach, but is never read). The control plane sets no other cookie:
-  the auth pages carry their state (magic-link token, app, `return_to`) in the form or URL, not in cookies.
+  host (a copy tossed for `easier.sh` is out of its reach, but is never read). The only other cookies it sets live 10
+  minutes: `__Host-easier_oauth_<…>`, one per sign-in at Google in progress, and `__Host-easier_signin`, which marks
+  the browser that requested a magic link ([Google sign-in](google-sign-in.md)).
+  Otherwise the auth pages carry their state (magic-link token, app, `return_to`, the IAP's sign-in state) in the form
+  or URL, not in cookies.
 - **`SameSite=Lax`, not Strict.** Apps are on another site (`easierapps.online`): a signed-out visitor is sent from
   the app to `api.easier.sh/auth/authorize` by a top-level navigation, and browsers omit a Strict cookie on it, so
   every app would ask a signed-in user to sign in again. Lax sends the cookie on cross-site top-level GETs only, and
@@ -67,3 +76,12 @@
   other (`SameSite` doesn't separate them). The IAP's session cookie is `__Host-easier_sess` (host-only, `Secure`,
   `Path=/`), the only name it reads, so no other app can set or overwrite it; apps that set cookies of their own
   should use `__Host-` names too. Once `easierapps.online` is on the list, every app hostname is a site of its own.
+- **The IAP's cookies stay out of apps.** The IAP removes its own cookies (`__Host-easier_sess`, the app session, and
+  `__Host-easier_state`, the sign-in state, and their development names) from every request before it reaches the
+  app, whatever the runtime. From the app's responses (WebSocket upgrades included) it drops any `Set-Cookie` that
+  would set or delete them, nameless ones too (`=easier_sess=…`, which browsers send back under that name), and the
+  `"cookies"` directive of `Clear-Site-Data` (a `"*"` keeps everything else). The app gets the viewer's identity only
+  from the `X-Easier-*` headers and the signed assertion, never a credential it could log, leak or replay, and its
+  responses can't set, replace or clear the IAP's cookies. (It can still send a viewer to `/__easier/logout`, which
+  signs them out of that app only, and its JavaScript can set cookies of its own.) Those names (with or without
+  `__Host-`, in any case) are reserved: an app's own cookies by those names are dropped too.

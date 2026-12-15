@@ -145,8 +145,10 @@ func TestEndToEndAuthShareRevokeAndQuarantine(t *testing.T) {
 		t.Fatalf("expected 302 to auth broker, got %d loc=%q", rec1.Code, rec1.Header().Get("Location"))
 	}
 
-	// 2. Callback exchanges code and mints encrypted cookie
-	cbReq := httptest.NewRequest(http.MethodGet, "http://secret-tool.localhost:8080/__easier/callback?code=code_123&return_to=/", nil)
+	// 2. Callback (with the sign-in state the redirect set) exchanges code and mints encrypted cookie
+	signInState, stateCookie := signInStateOf(t, rec1)
+	cbReq := httptest.NewRequest(http.MethodGet, "http://secret-tool.localhost:8080/__easier/callback?code=code_123&return_to=/&state="+signInState, nil)
+	cbReq.AddCookie(stateCookie)
 	cbRec := httptest.NewRecorder()
 	srv.ServeHTTP(cbRec, cbReq)
 	if cbRec.Code != http.StatusFound || len(cbRec.Result().Cookies()) == 0 {

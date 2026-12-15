@@ -1,6 +1,6 @@
 import { createSignal, lazy, Match, Suspense, Switch } from "solid-js";
 import { ApiError, apiRequest, configureApi, describeError } from "./api.ts";
-import type { UserSummary } from "./apps.ts";
+import { CONTROL_PLANE_URL, type UserSummary } from "./apps.ts";
 import {
   forgetLegacyToken,
   sessionEndedNotice,
@@ -43,7 +43,12 @@ export function App() {
   const [user, setUser] = createSignal<UserSummary | null>(null);
   /** Whether the first session check finished (dashboard URLs wait for it instead of flashing the landing page). */
   const [checked, setChecked] = createSignal(false);
-  const [loginEmail, setLoginEmail] = createSignal("alice@acme.com");
+  const [loginEmail, setLoginEmail] = createSignal(import.meta.env.DEV ? "alice@acme.com" : "");
+  /** Whether the API offers Google sign-in (asked once; off until it answers). */
+  const [googleSignIn, setGoogleSignIn] = createSignal(false);
+  void apiRequest<{ google?: boolean }>("/v1/auth/providers")
+    .then((p) => setGoogleSignIn(p.google === true))
+    .catch(() => {});
   const [magicLinkPreview, setMagicLinkPreview] = createSignal("");
   const [statusMsg, setStatusMsg] = createSignal("");
   const [errorMsg, setErrorMsg] = createSignal("");
@@ -138,6 +143,7 @@ export function App() {
           statusMsg={statusMsg()}
           errorMsg={errorMsg()}
           magicLinkPreview={magicLinkPreview()}
+          googleSignInUrl={googleSignIn() ? `${CONTROL_PLANE_URL}/auth/google/start` : ""}
         />
       }
     >

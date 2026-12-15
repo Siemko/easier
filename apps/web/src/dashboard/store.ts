@@ -48,6 +48,8 @@ const ALWAYS_ON_REFUSALS: Readonly<Record<string, string>> = {
 export function createDashboardStore(initialUser: UserSummary, hooks: { readonly onSignedOut: () => void }) {
   const [user, setUser] = createSignal<UserSummary>(initialUser);
   const [publicSharing, setPublicSharing] = createSignal<PublicSharingStatus | null>(null);
+  /** The Google Workspace domain Google vouched for at the user's last Google sign-in ('' if none). */
+  const [googleWorkspaceDomain, setGoogleWorkspaceDomain] = createSignal("");
   // A store, reconciled by id on every refresh: an app or approval keeps its object identity across polls, so `<For>`
   // rows (and their focus, open menus and drafts) survive, and views re-render only what changed.
   const [data, setData] = createStore<{ apps: AppSummary[]; approvals: ApprovalSummary[] }>({ apps: [], approvals: [] });
@@ -83,7 +85,9 @@ export function createDashboardStore(initialUser: UserSummary, hooks: { readonly
     const stale = () => mutations !== mutationsAtStart || seq < appliedRefresh;
     try {
       const [me, appsData, aprData] = await Promise.all([
-        apiRequest<{ user: UserSummary; public_sharing?: PublicSharingStatus }>("/v1/me"),
+        apiRequest<{ user: UserSummary; public_sharing?: PublicSharingStatus; google_workspace_domain?: string }>(
+          "/v1/me",
+        ),
         apiRequest<{ apps: AppSummary[] }>("/v1/apps"),
         apiRequest<{ approvals: ApprovalSummary[] }>("/v1/approvals"),
       ]);
@@ -91,6 +95,7 @@ export function createDashboardStore(initialUser: UserSummary, hooks: { readonly
       appliedRefresh = seq;
       setUser((prev) => (JSON.stringify(prev) === JSON.stringify(me.user) ? prev : me.user));
       if (me.public_sharing) setPublicSharing(me.public_sharing);
+      setGoogleWorkspaceDomain(me.google_workspace_domain ?? "");
       setData("apps", reconcile(withGrantKeys(appsData.apps), { key: "id" }));
       setData("approvals", reconcile(aprData.approvals, { key: "id" }));
       setOffline(null);
@@ -337,6 +342,7 @@ export function createDashboardStore(initialUser: UserSummary, hooks: { readonly
   return {
     user,
     publicSharing,
+    googleWorkspaceDomain,
     apps,
     myApps,
     sharedApps,
