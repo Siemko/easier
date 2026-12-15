@@ -109,3 +109,74 @@ export function planUpload<F extends PickedFile>(picked: readonly F[]): UploadPl
   const suggestedName = root || (picked.length === 1 ? picked[0]!.name.replace(/\.[^.]+$/, "") : "");
   return { kind: "files", files, skipped, suggestedName };
 }
+
+/**
+ * The parts of a dropped item's FileSystemEntry (`DataTransferItem.webkitGetAsEntry()`) a drop needs: a dropped folder
+ * only shows its contents this way (`DataTransfer.files` holds the folder itself, with no bytes). Generic over the file
+ * type so tests can walk a fake tree.
+ */
+export interface DropEntry<F> {
+  readonly isFile: boolean;
+  readonly isDirectory: boolean;
+  readonly name: string;
+  /** "/my-app/src/index.html" */
+  readonly fullPath: string;
+  file?(success: (file: F) => void, error?: (err: unknown) => void): void;
+  createReader?(): { readEntries(success: (entries: DropEntry<F>[]) => void, error?: (err: unknown) => void): void };
+}
+
+/**
+ * Every file under the dropped entries, each with its path from the drop ("my-app/src/index.html") so `planUpload` sees
+ * the same thing as a picked folder. Folders `planUpload` would skip anyway (.git, node_modules…) aren't walked (each
+ * counts as one skipped item), and the walk stops just past the files limit (the plan then says it's too many).
+ */
+export async function readDropEntries<F extends object>(
+  entries: readonly DropEntry<F>[],
+): Promise<{ readonly files: (F & { readonly relativePath: string })[]; readonly skipped: number }> {
+  const files: (F & { relativePath: string })[] = [];
+  let skipped = 0;
+  const walk = async (entry: DropEntry<F>): Promise<void> => {
+    if (files.length > UPLOAD_LIMITS.files) return;
+    const path = entry.fullPath.replace(/^\/+/, "") || entry.name;
+    if (entry.isDirectory && entry.createReader) {
+      if (SKIPPED_DIRS.has(entry.name)) {
+        skipped++;
+        return;
+      }
+      const reader = entry.createReader();
+      // readEntries answers in batches (100 in Chromium) until it answers with none.
+      for (;;) {
+        const batch = await new Promise<DropEntry<F>[]>((resolve, reject) => reader.readEntries(resolve, reject));
+        if (batch.length === 0) break;
+        for (const child of batch) await walk(child);
+      }
+    } else if (entry.isFile && entry.file) {
+      const file = await new Promise<F>((resolve, reject) => entry.file!(resolve, reject));
+      files.push(Object.assign(file, { relativePath: path }));
+    }
+  };
+  for (const entry of entries) await walk(entry);
+  return { files, skipped };
+}
+
+/**
+ * What a drop holds: folders walked through their entries, loose files as they are. Reads the items synchronously
+ * (they're emptied once the drop event returns), then walks. Without the entries API, falls back to the file list.
+ */
+export function droppedFiles(dt: DataTransfer | null): Promise<{ readonly files: File[]; readonly skipped: number }> {
+  if (!dt) return Promise.resolve({ files: [], skipped: 0 });
+  const entries: DropEntry<File>[] = [];
+  for (const item of Array.from(dt.items ?? [])) {
+    if (item.kind !== "file") continue;
+    const entry = (item as DataTransferItem & { webkitGetAsEntry?: () => unknown }).webkitGetAsEntry?.();
+    if (entry) entries.push(entry as DropEntry<File>);
+  }
+  const loose = Array.from(dt.files ?? []);
+  if (entries.length === 0) return Promise.resolve({ files: loose, skipped: 0 });
+  return readDropEntries(entries);
+}
+
+/** True for a drag that carries files (not text or a link dragged from the page). */
+export function dragHasFiles(dt: DataTransfer | null): boolean {
+  return !!dt && Array.from(dt.types ?? []).includes("Files");
+}

@@ -1,0 +1,66 @@
+import { describe, expect, test } from "bun:test";
+import { ApiError, toApiError } from "../api.ts";
+import { explainDeployError } from "./deploy-errors.ts";
+
+/** The Control Plane's error body for a code, as `apiFetch` turns it into an ApiError. */
+const apiError = (status: number, body: Record<string, unknown>): ApiError => toApiError(status, body);
+
+describe("deploy errors in plain words", () => {
+  test("a taken name points at the name field", () => {
+    const p = explainDeployError(apiError(403, { error: "app_slug_taken_or_forbidden" }));
+    expect(p).toMatchObject({ title: "That name is taken", field: "name" });
+    expect(p.fix).toContain("Pick another name");
+  });
+
+  test("a secret names the file and line, and says where secrets go instead", () => {
+    const p = explainDeployError(
+      apiError(422, {
+        error: "secret_leak_detected",
+        message: "Hardcoded secret detected by Varlock scan. Move secrets to environment variables instead.",
+        findings: [{ file: "server.ts", pattern: "aws", line: 12 }, { file: "config.js", line: 3 }],
+      }),
+    );
+    expect(p.title).toBe("Your files contain a password or API key");
+    expect(p.fix).toContain("Config & secrets");
+    expect(p.details).toEqual(["server.ts, line 12", "config.js, line 3"]);
+  });
+
+  test("a plan limit keeps the server's explanation (which limit, and how to raise it)", () => {
+    const message = "You have 10 of 10 active apps on the Free plan. Delete an app you no longer need first.";
+    const p = explainDeployError(apiError(402, { error: "quota_exceeded", message, limit: "active_apps" }));
+    expect(p).toEqual({ title: "You've reached a limit of your plan", fix: message });
+  });
+
+  test("upload problems say what to change", () => {
+    expect(explainDeployError(apiError(413, { error: "payload_too_large", message: "Request body exceeds the 10 MB limit" })).fix).toContain(".zip");
+    expect(explainDeployError(apiError(400, { error: "empty_zip" })).title).toBe("That .zip is empty");
+    expect(explainDeployError(apiError(400, { error: "no_deployable_files_in_zip" })).fix).toContain("index.html");
+    const zip = explainDeployError(apiError(400, { error: "invalid_zip_archive", message: "Zip entry escapes the archive" }));
+    expect(zip.details).toEqual(["Zip entry escapes the archive"]);
+    expect(explainDeployError(apiError(400, { error: "files map required" })).field).toBe("files");
+  });
+
+  test("build and manifest failures show the server's specifics", () => {
+    const build = explainDeployError(apiError(422, { error: "build_failed", message: "bun install failed:\nerror: left-pad not found" }));
+    expect(build.title).toBe("Your app didn't build");
+    expect(build.details?.[0]).toContain("left-pad");
+    expect(explainDeployError(apiError(422, { error: "invalid_manifest", message: "easier.toml is not valid TOML: x" })).details).toEqual([
+      "easier.toml is not valid TOML: x",
+    ]);
+  });
+
+  test("GitHub problems point at the repository field", () => {
+    expect(explainDeployError(apiError(400, { error: "git_clone_failed", message: "not found" })).field).toBe("repo");
+    expect(explainDeployError(apiError(400, { error: "invalid_github_url", message: "Provide a valid URL" })).field).toBe("repo");
+  });
+
+  test("unknown codes fall back to the server's words; bare codes and outages never reach people", () => {
+    expect(explainDeployError(apiError(409, { error: "something_new", message: "Something new happened." })).fix).toBe("Something new happened.");
+    // A bare code isn't a sentence: a generic next step instead.
+    expect(explainDeployError(apiError(400, { error: "weird_code" })).fix).toBe("Try again in a moment.");
+    const outage = explainDeployError(apiError(500, { error: "internal_error" }));
+    expect(outage.title).toBe("Something went wrong on our side");
+    expect(explainDeployError(apiError(429, {})).title).toBe("Too many deploys in a row");
+    expect(explainDeployError(new TypeError("Failed to fetch")).title).toBe("Can't reach Easier");
+  });
+});

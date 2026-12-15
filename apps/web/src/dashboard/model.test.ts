@@ -17,6 +17,7 @@ import {
   usageAdvice,
   usageAmount,
   usageTone,
+  viewerPreview,
   withGrantKeys,
 } from "./model.ts";
 
@@ -69,6 +70,45 @@ describe("dashboard model", () => {
     expect(containerStateHint(null)).toBeUndefined();
   });
 
+  test("states that keep people out say so, and say what happens next", () => {
+    const asleep = appStatus({ state: "active", runtime_tier: "container", container_state: "asleep" });
+    expect(`${asleep.label} — ${asleep.hint.toLowerCase()}`).toBe("Asleep — wakes in about a minute when someone opens it");
+    expect(appStatus({ state: "sleeping" }).hint).toContain("about a minute");
+    expect(appStatus({ state: "active" }).hint).toBe("");
+    expect(appStatus({ state: "quarantined" }).hint).toBe("Nobody can open it until you resume it");
+    expect(appStatus({ state: "quarantined", operator_quarantined: true }).hint).toContain("Easier team");
+    expect(appStatus({ state: "active", runtime_tier: "container", container_state: "failed" }).hint).toContain("logs");
+    // Every state has words; none but Live goes without a hint.
+    for (const state of ["sleeping", "creating", "quarantined", "budget_paused", "deleted"] as const) {
+      expect(appStatus({ state }).hint).not.toBe("");
+    }
+  });
+
+  test("checking what someone sees follows the IAP: their grant, then the org, then the link", () => {
+    const restricted = app({
+      grants: [
+        { principal_type: "user", principal_id: "alice@acme.com", role: "owner" },
+        { principal_type: "invite_email", principal_id: "Sarah@acme.com", role: "user" },
+      ],
+    });
+    expect(viewerPreview(restricted, "not an email")).toBeNull();
+    expect(viewerPreview(restricted, "ALICE@acme.com")?.outcome).toBe("owner");
+    // Added by email (any case): they sign in, then it opens.
+    expect(viewerPreview(restricted, " sarah@acme.com ")).toMatchObject({ outcome: "signs_in", title: "sarah@acme.com can open it" });
+    // Not added: the request-access page.
+    const tom = viewerPreview(restricted, "tom@acme.com");
+    expect(tom).toMatchObject({ outcome: "needs_access", title: "tom@acme.com can't open it yet" });
+    expect(tom?.detail).toContain("Request access");
+
+    const org = app({ visibility: "org" });
+    expect(viewerPreview(org, "tom@acme.com")).toMatchObject({ outcome: "signs_in" });
+    expect(viewerPreview(org, "tom@ACME.com")?.detail).toContain("acme.com email");
+    expect(viewerPreview(org, "tom@acme.com.evil.io")?.outcome).toBe("needs_access");
+    expect(viewerPreview(org, "tom@gmail.com")?.outcome).toBe("needs_access");
+
+    expect(viewerPreview(app({ visibility: "public" }), "anyone@gmail.com")).toMatchObject({ outcome: "opens" });
+  });
+
   test("a container state left over from an earlier tier doesn't describe a static or serverless app", () => {
     // A failed container app redeployed as static files keeps container_state "failed" in the API.
     for (const runtime_tier of ["static", "serverless", undefined] as const) {
@@ -81,14 +121,14 @@ describe("dashboard model", () => {
 
   test("every container state reads plainly, like the app page's Runtime hint, and never as Live unless running", () => {
     const status = (container_state: AppSummary["container_state"]) => appStatus({ state: "active", runtime_tier: "container", container_state });
-    expect(status("waking")).toEqual({ key: "waking", label: "Waking up", tone: "warn" });
+    expect(status("waking")).toMatchObject({ key: "waking", label: "Waking up", tone: "warn" });
     expect(containerStateHint("waking")).toStartWith("Waking up");
-    expect(status("updating")).toEqual({ key: "updating", label: "Updating", tone: "warn" });
-    expect(status("restarting")).toEqual({ key: "restarting", label: "Restarting", tone: "warn" });
+    expect(status("updating")).toMatchObject({ key: "updating", label: "Updating", tone: "warn" });
+    expect(status("restarting")).toMatchObject({ key: "restarting", label: "Restarting", tone: "warn" });
     expect(containerStateHint("restarting")).toBe("Restarting");
-    expect(status("failed")).toEqual({ key: "failed", label: "Not running", tone: "err" });
+    expect(status("failed")).toMatchObject({ key: "failed", label: "Not running", tone: "err" });
     expect(containerStateHint("failed")).toBe("Not running");
-    expect(status("stopped")).toEqual({ key: "stopped", label: "Stopped", tone: "muted" });
+    expect(status("stopped")).toMatchObject({ key: "stopped", label: "Stopped", tone: "muted" });
     expect(containerStateHint("stopped")).toBe("Stopped");
     for (const s of ["waking", "updating", "restarting", "failed", "stopped", "asleep"] as const) {
       expect(status(s).label).not.toBe("Live");
