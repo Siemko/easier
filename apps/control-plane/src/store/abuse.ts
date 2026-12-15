@@ -576,6 +576,13 @@ export class AbuseStore {
     const reporterEmail = (input.reporterEmail ?? "").trim().toLowerCase().slice(0, 200);
     const hostname = app?.hostname ?? (input.appHostnameFallback ?? "").trim().toLowerCase().slice(0, 255);
     await this.db.transaction(async (tx) => {
+      // An open report holds its app's name (`Apps.rename` refuses while one is open), and nothing else ties this insert
+      // to the app: `abuse_reports.app_id` has no foreign key, which would share-lock the row. So share-lock it here,
+      // before the insert and before anything else: a rename that holds the row (FOR UPDATE) makes this wait until it
+      // commits, and one that asks for it later waits for this report to commit and then sees it. Nothing is held while
+      // waiting, and after it only rows of this transaction's own, so it cannot be part of a lock cycle. Reports don't
+      // conflict with each other. SQLite serializes write transactions.
+      if (app && this.db.kind === "postgres") await tx.get("SELECT 1 AS x FROM apps WHERE id = ? FOR SHARE", app.id);
       await tx.run(
         `INSERT INTO abuse_reports
            (id, app_id, app_slug, app_hostname, owner_user_id, owner_email, source, reason, details, page_path,

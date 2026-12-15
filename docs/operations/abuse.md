@@ -193,6 +193,11 @@ so it can't be renamed until the review is done"), because that would free the h
 serve the same content. Releasing it is the usual act: `resume`, `clear-flag` plus `resolve` the scanner report, or
 `resolve` / `dismiss` the report. Nothing else changes about renaming.
 
+Two consequences of counting an open report as a hold. Anyone can file a report (the per-IP report limits are the only
+brake), so a single open report blocks the owner from renaming until an operator closes it. And a refused rename tells
+the app's editors that it is under review, which can mean it has been reported. Both are accepted: an unreviewed
+reported app must not be able to move its URL out from under the review.
+
 ### Running `scripts/ops/abuse.ts` in production
 Run as a one-off task of the control plane's task definition (same `ops` helper as
 [Data-plane tokens](dataplane-tokens.md) and [Quotas and plans](quotas.md)):
