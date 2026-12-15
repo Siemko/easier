@@ -1,0 +1,22 @@
+{
+  "name": "easier",
+  "owner": {
+    "name": "Easier",
+    "url": "https://www.easier.sh"
+  },
+  "metadata": {
+    "description": "Deploy and share Small Software on AWS the way you share a Google Doc."
+  },
+  "plugins": [
+    {
+      "name": "easier",
+      "source": "./plugins/easier",
+      "description": "Deploy, host and share web apps from Claude Code: the Easier MCP server and a deploy-and-share skill. Apps start private; share them with a colleague, your organization or the public.",
+      "category": "deployment",
+      "homepage": "https://www.easier.sh",
+      "repository": "https://github.com/Siemko/easier",
+      "license": "Apache-2.0",
+      "keywords": ["deploy", "hosting", "publish", "share", "aws", "mcp"]
+    }
+  ]
+}

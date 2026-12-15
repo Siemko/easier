@@ -1,0 +1,23 @@
+{
+  "name": "easier",
+  "displayName": "Easier",
+  "version": "0.1.0",
+  "description": "Deploy, host and share web apps on AWS with Easier: private by default, shared like a Google Doc. Adds the Easier MCP server and a deploy-and-share skill.",
+  "author": {
+    "name": "Easier",
+    "url": "https://www.easier.sh"
+  },
+  "homepage": "https://www.easier.sh",
+  "repository": "https://github.com/Siemko/easier",
+  "license": "Apache-2.0",
+  "keywords": ["deploy", "hosting", "publish", "share", "aws", "mcp", "static-site", "internal-tools"],
+  "userConfig": {
+    "agent_token": {
+      "type": "string",
+      "title": "Easier agent token",
+      "description": "Sign in at https://www.easier.sh, then Settings → Create agent token. It starts with eas_.",
+      "sensitive": true,
+      "required": true
+    }
+  }
+}

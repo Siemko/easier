@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "easier": {
+      "command": "npx",
+      "args": ["-y", "easier-sh-mcp"],
+      "env": {
+        "EASIER_AGENT_TOKEN": "${user_config.agent_token}"
+      }
+    }
+  }
+}
