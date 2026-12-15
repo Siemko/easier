@@ -107,6 +107,12 @@ export function explainDeployError(err: unknown, sent?: "zip" | "files" | "githu
         fix: "App names are shared by everyone on Easier, and someone else has this one. Pick another name.",
         field: "name",
       };
+    case "name_held_by_deleted_app":
+      return {
+        title: "That name belongs to a deleted preview",
+        fix: said ?? "A pull request's preview you deleted still holds it, and comes back if the pull request is reopened. Pick another name.",
+        field: "name",
+      };
     case "name or slug required":
     case "invalid_hostname":
       return {

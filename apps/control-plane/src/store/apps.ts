@@ -400,7 +400,7 @@ export class Apps {
     if (q === this.db) return this.db.transaction((tx) => this.createOrGet(owner, slugInput, tx, options));
     const slug = slugify(slugInput);
     const existing = await this.getBySlug(slug, q);
-    if (existing) {
+    if (existing && !(await this.nameReleasable(existing, owner.id, q))) {
       return { app: existing, created: false };
     }
 
@@ -411,6 +411,12 @@ export class Apps {
     await this.quotas?.lock(q, owner.id);
     await this.quotas?.assertCanAddApp(q, owner.id, { preview: options.preview });
     await options.admit?.(q);
+    // The holder of the name, read again under the owner's lock: another create may have taken it since the read above.
+    if (existing) {
+      const holder = await this.getBySlug(slug, q);
+      if (holder && !(await this.nameReleasable(holder, owner.id, q))) return { app: holder, created: false };
+      if (holder) await this.releaseName(holder, owner, q);
+    }
     const now = new Date().toISOString();
 
     await q.run(
@@ -446,6 +452,46 @@ export class Apps {
       q,
     );
     return { app: (await this.getById(id, q))!, created: true };
+  }
+
+  /**
+   * Whether `app`, which holds a name (slug and hostname) someone asks for, is a deleted app of `owner` that gives it
+   * up. Nothing of an app is addressed by its slug or hostname (files, functions, tasks, routes, sign-in cookies and
+   * links all go by its id or short id), so a deleted app's name can go to a new app, which has its own id. Not: another
+   * owner's deleted app (its name stays held, as before), and a PR's preview (a reopened PR restores it under its name).
+   */
+  private async nameReleasable(app: AppRecord, ownerId: string, q: DbQueries): Promise<boolean> {
+    if (app.state !== "deleted" || app.owner_user_id !== ownerId) return false;
+    return (await q.get("SELECT 1 AS x FROM pr_previews WHERE preview_app_id = ?", app.id)) === null;
+  }
+
+  /**
+   * Moves a deleted app off its name inside the transaction, to a tombstone (`deleted-<short id>-<id>-released`: 43
+   * characters, a valid DNS label no slug can be, as `slugify` makes at most `MAX_SLUG_LENGTH`), so the unique slug and
+   * hostname go to a new app. The route version is left as it is: the IAPs' tombstone of the app is by id, and a late
+   * event of the deleted app (its old hostname) is older than it.
+   */
+  private async releaseName(app: AppRecord, actor: UserRecord, q: DbQueries): Promise<void> {
+    const appDomain = app.hostname.startsWith(`${app.slug}.`) ? app.hostname.slice(app.slug.length + 1) : null;
+    const tombstone = `deleted-${app.short_id}-${app.id.replace(/[^a-z0-9]/g, "")}-released`;
+    const hostname = `${tombstone}.${appDomain ?? (await this.lockAppDomain(q, app.env_id))}`;
+    const { changes } = await q.run(
+      "UPDATE apps SET slug = ?, hostname = ? WHERE id = ? AND state = 'deleted' AND slug = ?",
+      tombstone,
+      hostname,
+      app.id,
+      app.slug,
+    );
+    if (changes !== 1) throw new DomainError("app_state_changed", 409, "The name changed hands meanwhile; try again.");
+    await this.audit.record(
+      app.id,
+      actor.email,
+      "human",
+      "app.name.released",
+      `The deleted app's name ${app.slug} (${app.hostname}) went to a new app`,
+      { slug: app.slug, hostname: app.hostname },
+      q,
+    );
   }
 
   /**
@@ -968,10 +1014,21 @@ export class Apps {
     const app = await this.getById(appId, q);
     if (!app) throw new DomainError("app_not_found", 404);
     const existing = await this.getBySlug(newSlug, q);
-    if (existing && existing.id !== appId) {
+    if (existing && existing.id !== appId && !(await this.nameReleasable(existing, app.owner_user_id, q))) {
       throw new DomainError("slug_in_use", 409, `Slug '${newSlug}' is already in use`);
     }
     const hostname = appHostname(newSlug, await this.lockAppDomain(q, app.env_id));
+    // A deleted app of the owner holding the name gives it up (see createOrGet), under the owner's lock.
+    if (existing && existing.id !== appId) {
+      await this.quotas?.lock(q, app.owner_user_id);
+      const holder = await this.getBySlug(newSlug, q);
+      if (holder && holder.id !== appId) {
+        if (!(await this.nameReleasable(holder, app.owner_user_id, q))) {
+          throw new DomainError("slug_in_use", 409, `Slug '${newSlug}' is already in use`);
+        }
+        await this.releaseName(holder, actor, q);
+      }
+    }
     await q.run(
       `UPDATE apps SET slug = ?, hostname = ?, acl_epoch = acl_epoch + 1,
          route_version = route_version + CASE WHEN hostname = ? THEN 0 ELSE 1 END

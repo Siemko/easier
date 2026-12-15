@@ -153,6 +153,17 @@ export function registerAppRoutes(router: AppRouter, ctx: AppContext): void {
     if (!created && !(await store.apps.canEdit(app, session.user))) {
       return jsonResponse({ error: "app_slug_taken_or_forbidden" }, 403);
     }
+    // A deleted app of the owner gives its name up (createOrGet); one that doesn't (a pull request's preview, which a
+    // reopened PR restores) holds it: never answered as if it were the app asked for.
+    if (!created && app.state === "deleted") {
+      return jsonResponse(
+        {
+          error: "name_held_by_deleted_app",
+          message: `The name ${app.slug} belongs to a deleted pull request preview, which comes back if its pull request is reopened. Pick another name.`,
+        },
+        409,
+      );
+    }
     return jsonResponse({ app: await ctx.appPayload(app, session.user), created }, created ? 201 : 200);
   });
 
