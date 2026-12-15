@@ -13,6 +13,7 @@ import { registerAppDataRoutes } from "./routes/app-data.ts";
 import { registerAppRoutes } from "./routes/apps.ts";
 import { registerAuthRoutes } from "./routes/auth.ts";
 import { registerConnectorRoutes } from "./routes/connectors.ts";
+import { registerContactRoutes } from "./routes/contact.ts";
 import { registerDataPlaneRoutes } from "./routes/dataplane.ts";
 import { registerDeployRoutes } from "./routes/deploys.ts";
 import { registerEnvironmentRoutes } from "./routes/environments.ts";
@@ -45,6 +46,7 @@ const ROUTE_MODULES: ReadonlyArray<(router: AppRouter, ctx: AppContext) => void>
   registerUsageRoutes,
   registerOpsRoutes,
   registerAbuseRoutes,
+  registerContactRoutes,
 ];
 
 function errorResponse(err: unknown): Response {

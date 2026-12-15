@@ -33,7 +33,7 @@ export const FAQ: readonly FaqEntry[] = [
   {
     question: "What does Pro add?",
     answer:
-      "Pro is $12 a month for when your tools matter: 100 apps that can all be public, 10 database apps awake at once with one always on, and ten times the build minutes. Free keeps unlimited sharing, SQLite apps and every agent.",
+      "Pro is $12 a month, or $120 a year, for when your tools matter: 100 apps that can all be public, 10 database apps awake at once with one always on, and ten times the build minutes. Free keeps unlimited sharing, SQLite apps and every agent.",
   },
 ];
 

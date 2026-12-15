@@ -38,6 +38,8 @@ export interface Email {
   readonly subject: string;
   readonly html: string;
   readonly text: string;
+  /** Where replies go instead of the From address (e.g. a contact form's visitor). */
+  readonly replyTo?: readonly string[];
 }
 
 /**
@@ -64,6 +66,7 @@ export async function sendEmail(
     const command = new SendEmailCommand({
       FromEmailAddress: fromEmail,
       Destination: { ToAddresses: [...msg.to] },
+      ...(msg.replyTo?.length ? { ReplyToAddresses: [...msg.replyTo] } : {}),
       Content: {
         Simple: {
           Subject: { Data: msg.subject, Charset: "UTF-8" },
@@ -94,7 +97,14 @@ export async function sendEmail(
         Authorization: `Bearer ${resendKey}`,
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({ from: fromEmail, to: msg.to, subject: msg.subject, html: msg.html, text: msg.text }),
+      body: JSON.stringify({
+        from: fromEmail,
+        to: msg.to,
+        subject: msg.subject,
+        html: msg.html,
+        text: msg.text,
+        ...(msg.replyTo?.length ? { reply_to: msg.replyTo } : {}),
+      }),
     });
     if (!res.ok) {
       const message = `Resend API error (${res.status}): ${await res.text()}`;

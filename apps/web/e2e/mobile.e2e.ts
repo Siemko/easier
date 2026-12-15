@@ -124,7 +124,7 @@ test("phone: dialogs fit the screen", async ({ page }) => {
   await expectReflow(page, "the connect AWS dialog");
 });
 
-test("phone: the landing page and its sign-in dialog reflow", async ({ page }) => {
+test("phone: the landing page and its dialogs reflow", async ({ page }) => {
   await page.context().clearCookies();
   await page.goto("/");
   await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
@@ -132,4 +132,15 @@ test("phone: the landing page and its sign-in dialog reflow", async ({ page }) =
   await page.getByRole("banner").getByRole("button", { name: "Start free" }).click();
   await expect(page.getByRole("dialog", { name: "Sign in to Easier" })).toBeVisible();
   await expectReflow(page, "the sign-in dialog");
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog", { name: "Sign in to Easier" })).toBeHidden();
+
+  await page.locator("#pricing").getByRole("button", { name: "Become a design partner" }).click();
+  const partner = page.getByRole("dialog", { name: "Become a design partner" });
+  await expect(partner).toBeVisible();
+  await expectReflow(page, "the design-partner dialog");
+  await partner.getByRole("button", { name: "Send" }).click();
+  await expect(partner.getByRole("alert")).toBeVisible();
+  await expectReflow(page, "the design-partner dialog with an error");
+  await expectAccessible(page);
 });

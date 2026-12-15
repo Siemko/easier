@@ -1089,10 +1089,39 @@ code {
   color: var(--lp-dim);
 }
 
-a.lp-btn-block {
-  display: block;
-  text-align: center;
-  text-decoration: none;
+.lp-tier-alt {
+  margin: -0.2rem 0 0.6rem;
+  font-size: 0.8rem;
+  color: var(--lp-dim);
+}
+
+.lp-tier-actions {
+  display: grid;
+  gap: 0.6rem;
+  justify-items: center;
+}
+
+.lp-tier-link {
+  font-size: 0.82rem;
+  color: var(--lp-muted);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.lp-tier-link:hover {
+  color: #fff;
+}
+
+/* An outline button in the brand color: the Company card's call to action. */
+.lp-btn-outline.lp-btn-outline-pink {
+  border-color: var(--lp-pink-line);
+  color: var(--lp-pink-soft);
+}
+
+.lp-btn-outline.lp-btn-outline-pink:hover {
+  border-color: var(--lp-pink);
+  background: var(--lp-pink-tint);
+  color: #fff;
 }
 
 .lp-ul {
@@ -1264,6 +1293,96 @@ a.lp-btn-block {
 .lp-input:focus {
   border-color: var(--lp-pink);
   box-shadow: 0 0 0 3px rgba(255, 79, 155, 0.2);
+}
+
+.lp-input[aria-invalid="true"] {
+  border-color: #f87171;
+}
+
+/* The design-partner dialog (Kobalte): overlay and positioner like the dashboard's, the box like the sign-in one. */
+
+.lp-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  background: rgba(0, 0, 0, 0.72);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+}
+
+.lp-dialog-positioner {
+  position: fixed;
+  inset: 0;
+  z-index: 51;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  place-items: center;
+  padding: 1rem;
+  pointer-events: none;
+}
+
+.lp-modal-scroll {
+  pointer-events: auto;
+  max-width: 100%;
+  max-height: calc(100vh - 2rem);
+  max-height: calc(100dvh - 2rem);
+  overflow-y: auto;
+}
+
+.lp-modal-scroll:focus {
+  outline: none;
+}
+
+.lp-dp-form {
+  display: flex;
+  flex-direction: column;
+}
+
+.lp-label {
+  margin: 0 0 0.35rem;
+  font-size: 0.82rem;
+  font-weight: 500;
+  color: #d4d4d8;
+}
+
+.lp-dp-form .lp-input {
+  flex: none;
+  width: 100%;
+  margin-bottom: 0.9rem;
+  font-family: inherit;
+}
+
+.lp-select {
+  appearance: auto;
+  color-scheme: dark;
+}
+
+.lp-textarea {
+  resize: vertical;
+  min-height: 5.5rem;
+  line-height: 1.45;
+}
+
+.lp-dp-submit {
+  margin-top: 0.25rem;
+}
+
+.lp-dp-submit:disabled {
+  opacity: 0.6;
+  cursor: progress;
+}
+
+.lp-dp-outcome:focus {
+  outline: none;
+}
+
+/* The honeypot field: off-screen, never shown. */
+.lp-hp {
+  position: absolute;
+  left: -10000px;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
 }
 
 .lp-tier-name {

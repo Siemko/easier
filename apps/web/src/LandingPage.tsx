@@ -1,5 +1,7 @@
 import { createMemo, createSignal, For, Show } from "solid-js";
 import { writeClipboard } from "./clipboard.ts";
+import { SETUP_GUIDE_URL } from "./design-partner.ts";
+import { DesignPartnerDialog } from "./DesignPartnerDialog.tsx";
 import { FAQ } from "./faq.ts";
 import { buildHarnesses, isHarnessId, type HarnessId } from "./mcp-install.ts";
 import { closeOnEscape } from "./modal.ts";
@@ -403,6 +405,7 @@ export function LandingPage(props: {
                 <div class="lp-tier-price">
                   $12 <span>/ month</span>
                 </div>
+                <p class="lp-tier-alt">or $120 / year</p>
                 <p class="lp-p">Everything in Free, with room for tools your team uses every day.</p>
                 <ul class="lp-ul">
                   <li>100 apps, every one can be public</li>
@@ -432,14 +435,12 @@ export function LandingPage(props: {
                 </ul>
                 <p class="lp-tier-note">On the roadmap with design partners: SSO + SCIM, custom domains, managed connectors.</p>
               </div>
-              <a
-                class="lp-btn-outline lp-btn-block"
-                href="https://github.com/Siemko/easier/tree/main/infra/byoc/cloudformation"
-                target="_blank"
-                rel="noreferrer"
-              >
-                Read the setup guide
-              </a>
+              <div class="lp-tier-actions">
+                <DesignPartnerDialog />
+                <a class="lp-tier-link" href={SETUP_GUIDE_URL} target="_blank" rel="noreferrer">
+                  Read the setup guide
+                </a>
+              </div>
             </div>
           </div>
         </section>

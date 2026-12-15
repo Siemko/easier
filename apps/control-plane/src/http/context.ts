@@ -1,5 +1,6 @@
 import type { AclGrant } from "@easier/schema";
 import { notifyOperatorsOfAbuseReport, type EmailSender } from "../abuse-email.ts";
+import type { RateLimits } from "../contact.ts";
 import type { ContainerRuntime } from "../container-runtime.ts";
 import { createDeployPipeline, type DeployPipeline } from "../deploy.ts";
 import type { LambdaRuntime } from "../lambda-runtime.ts";
@@ -72,6 +73,8 @@ export interface ControlPlaneConfig {
   readonly emailSender?: EmailSender;
   /** Google sign-in's OAuth client (`EASIER_GOOGLE_OAUTH`); absent: Google sign-in is off. */
   readonly google?: GoogleSignInConfig;
+  /** Overrides the design-partner form's rate limits (tests; default `DESIGN_PARTNER_RATE_LIMITS`). */
+  readonly designPartnerRateLimits?: RateLimits;
 }
 
 /** Where a sign-in continues once the user is known: an app (through its IAP's callback) or the dashboard. */

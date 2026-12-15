@@ -229,3 +229,17 @@ describe("control-plane template: Aurora to RDS (docs/operations/database.md)", 
     expect(ops).toContain('"arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/easier-${EnvId}-cp-dbcopy:*"');
   });
 });
+
+describe("control-plane template: the design-partner form (docs/operations/contact-form.md)", () => {
+  // The repository is public: the recipient is a deploy-time parameter, and a CI change set that leaves it out keeps
+  // the form off.
+  test("ContactEmail defaults to empty and becomes EASIER_CONTACT_EMAIL only when set", () => {
+    expect(block(template, "ContactEmail")).toContain('    Type: String\n    Default: ""\n');
+    expect(template).toContain('  HasContactEmail: !Not [!Equals [!Ref ContactEmail, ""]]\n');
+    const task = resource(template, "CpTaskDefinition");
+    expect(task).toContain(
+      "            - !If\n              - HasContactEmail\n              - Name: EASIER_CONTACT_EMAIL\n                Value: !Ref ContactEmail\n              - !Ref AWS::NoValue\n",
+    );
+    expect(template.match(/EASIER_CONTACT_EMAIL/g)).toHaveLength(2); // the parameter's description and the task
+  });
+});
