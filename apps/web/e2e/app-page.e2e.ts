@@ -289,6 +289,61 @@ test("renaming an app validates the name, then moves the app to it", async ({ pa
   expect((await api<{ app: { slug: string } }>(page, `/v1/apps/${app.id}/status`)).app.slug).toBe(next);
 });
 
+test("Jobs shows each cron's schedule and its runs, missed and failed ones included", async ({ page }) => {
+  const app = await createStaticApp(page, "cron-history", {
+    "index.html": "<h1>hi</h1>",
+    "easier.toml": '[[crons]]\nname = "digest"\nschedule = "0 9 * * 1-5"\ntimezone = "Europe/Warsaw"\npath = "/__cron/digest"\n',
+  });
+  const iso = (minutesAgo: number) => new Date(Date.now() - minutesAgo * 60_000).toISOString();
+  const run = (status: string, minutesAgo: number, extra: Record<string, unknown> = {}) => ({
+    trigger: "schedule",
+    status,
+    scheduled_at: iso(minutesAgo),
+    started_at: iso(minutesAgo),
+    finished_at: iso(minutesAgo),
+    http_status: null,
+    duration_ms: 0,
+    detail: null,
+    actor_email: null,
+    ...extra,
+  });
+  const runs = [
+    run("missed", 5, { detail: "The app didn't start in time; nothing ran. Try again." }),
+    run("failed", 65, { http_status: 500, duration_ms: 300, detail: "The app answered HTTP 500." }),
+    run("succeeded", 125, { http_status: 200, duration_ms: 120 }),
+  ];
+  // Crons running on schedule (EventBridge), as a control plane with scheduling enabled reports them.
+  await page.route(`**/v1/apps/${app.id}/status`, async (route) => {
+    const response = await route.fetch();
+    const body = (await response.json()) as { crons: Array<Record<string, unknown>> };
+    await route.fulfill({
+      response,
+      json: {
+        ...body,
+        cron_scheduling: "enabled",
+        crons: body.crons.map((c) => ({
+          ...c,
+          scheduling: { state: "active", expression: "cron(0 9 ? * MON,TUE,WED,THU,FRI *)", timezone: "Europe/Warsaw", error: null },
+          last_run: runs[0],
+          recent_runs: runs,
+        })),
+      },
+    });
+  });
+  await page.goto(`/apps/${app.id}?tab=jobs`);
+  const panel = page.getByRole("tabpanel", { name: "Jobs & webhooks" });
+  const row = panel.getByRole("listitem").filter({ hasText: "digest" }).first();
+  await expect(row).toContainText("Scheduled");
+  await expect(row).toContainText("0 9 * * 1-5 · Europe/Warsaw");
+  await expect(row).toContainText("Last run");
+  await expect(row).toContainText("Missed");
+  await expect(row).toContainText("The app didn't start in time");
+  await row.getByText("Recent runs (3)").click();
+  await expect(row.getByText("HTTP 500 · 300 ms")).toBeVisible();
+  await expect(row.getByText("HTTP 200 · 120 ms")).toBeVisible();
+  await expectAccessible(page);
+});
+
 test("a refresh that adds or reorders settings and jobs keeps each row with its item", async ({ page }) => {
   const app = await createStaticApp(page, "keyed-rows");
   const setting = (key: string, set: boolean) => ({ key, type: "string", sensitive: true, required: true, is_set: set });

@@ -123,6 +123,11 @@ export class Releases {
        * (`syncContentFlag`), and a release for an app public-like by now is refused (`content_flagged`).
        */
       readonly contentFlag?: { readonly summary: string; readonly fingerprint: string };
+      /**
+       * While crons are scheduled: the release's crons (how many, the shortest interval), checked against the owner's
+       * plan with the other quotas (`scheduled_crons`, `cron_min_interval_minutes`).
+       */
+      readonly crons?: { readonly count: number; readonly shortestMinutes: number | null };
     },
   ): Promise<ReleaseRecord> {
     const runtimeTier: AppRecord["runtime_tier"] = isDynamicRelease(files)
@@ -166,7 +171,11 @@ export class Releases {
         await this.quotas?.assertCanDeploy(
           tx,
           app.owner_user_id,
-          { bytes, needsBuild: runtimeTier !== "static" },
+          {
+            bytes,
+            needsBuild: runtimeTier !== "static",
+            ...(options.crons ? { crons: { appId: app.id, ...options.crons } } : {}),
+          },
           { self: actor.id === app.owner_user_id },
         );
         // Atomic per-app counter: the row update serializes concurrent deploys on both SQLite and Postgres.

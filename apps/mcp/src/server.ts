@@ -90,7 +90,11 @@ export const EASIER_MCP_TOOLS: readonly McpToolSpec[] = [
       "release's build: queued, building, deploying, succeeded or failed). Apps using SQLite (persistent storage) " +
       "also return `runtime`: state (running, updating, restarting, failed, asleep or waking) and last_error, and " +
       "`app.always_on` (1: the owner keeps it awake, it never sleeps). Agents can't change always on; the owner can, " +
-      "in the dashboard or with `easier always-on <app> on|off`.",
+      "in the dashboard or with `easier always-on <app> on|off`. `crons` lists the app's [[crons]] with `last_run` and " +
+      "`recent_runs` (status succeeded, failed or missed: nothing ran, with `detail` saying why) and, where crons run " +
+      "on their schedules (`cron_scheduling` 'enabled'), `scheduling.state` (active, pending, error or not_scheduled " +
+      "with a reason; `over_plan` true when the owner's plan keeps it off the schedule: it runs too often, or the " +
+      "owner has more crons than the plan schedules).",
     readOnly: true,
   },
   {
@@ -128,7 +132,7 @@ export const EASIER_MCP_TOOLS: readonly McpToolSpec[] = [
     title: "Get plan usage",
     description:
       "Return the account's plan and, for each limit (active apps, deploys in the last 24 hours, build minutes this " +
-      "month, storage, public apps, database apps awake at once, open pull request previews), how much is used and the " +
+      "month, storage, public apps, database apps awake at once, open pull request previews, scheduled crons), how much is used and the " +
       "maximum. A tool refused for a limit answers error 'quota_exceeded' with limit, used, max, plan and a message to " +
       "relay to the user (with upgrade_url, where they can ask for a higher limit); don't retry until something was " +
       "freed (or, for deploys_per_day, until retry_after_s passed).",

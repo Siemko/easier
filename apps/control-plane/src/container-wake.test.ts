@@ -5,7 +5,11 @@ import { sleepAllowlist } from "./container-sleep.ts";
 import { ANONYMOUS_WAKE_LIMITS } from "./container-wake.ts";
 import { containerWake, parseContainerWakeArgs } from "./ops/container-wake.ts";
 import type { PostgresAdapter } from "./db/adapter.ts";
+import { scheduleNameFor } from "./cron-rules.ts";
+import { CronScheduler } from "./cron-scheduler.ts";
+import { appOrigin, cronRunnerDeps } from "./http/context.ts";
 import { containerHarness, type HarnessOptions } from "./testing/fake-ecs.ts";
+import { FakeScheduler } from "./testing/fake-scheduler.ts";
 import { STUCK_WAKE_AFTER_MS } from "./wake-metrics.ts";
 
 const cleanups: Array<() => void> = [];
@@ -520,6 +524,42 @@ for (const engine of ["sqlite", "postgres"] as const)
         globalThis.fetch = realFetch;
       }
       expect(JSON.parse((await audits(h, "app.woke")).at(-1)!.metadata_json)).toMatchObject({ trigger: "run_now" });
+    });
+
+    test("a scheduled cron wakes a sleeping app (trigger cron), waits until it runs, and records the run", async () => {
+      const h = await harness();
+      await asleep(h);
+      await h.store.db.run(
+        "UPDATE apps SET manifest_json = ? WHERE id = ?",
+        JSON.stringify({ crons: [{ name: "nightly", path: "/cron-nightly", schedule: "0 3 * * *" }] }),
+        h.appId,
+      );
+      const aws = new FakeScheduler();
+      const scheduler = new CronScheduler(h.store, aws, cronRunnerDeps(h.store, h.runtime, (host) => appOrigin(host, 8080)), {
+        now: () => h.clock.now,
+      });
+      await scheduler.pass();
+      aws.fire(scheduleNameFor(h.appId, "nightly"), new Date(h.clock.now));
+      const posts: string[] = [];
+      const realFetch = globalThis.fetch;
+      globalThis.fetch = (async (input: string | URL | Request) => {
+        posts.push(String(input));
+        return new Response("done", { status: 200 });
+      }) as typeof fetch;
+      try {
+        const [message] = await aws.receive("runs", 1, 0, new AbortController().signal);
+        const pending = scheduler.handle(message!);
+        await Bun.sleep(50);
+        expect(posts).toEqual([]); // nothing before the app runs
+        await h.settle();
+        await pending;
+        expect(posts).toHaveLength(1);
+      } finally {
+        globalThis.fetch = realFetch;
+      }
+      expect(JSON.parse((await audits(h, "app.woke")).at(-1)!.metadata_json)).toMatchObject({ trigger: "cron" });
+      const runs = await h.store.crons.recentRuns(h.appId);
+      expect(runs.get("nightly")?.map((r) => [r.trigger, r.status, r.http_status])).toEqual([["schedule", "succeeded", 200]]);
     });
 
     test("Run Now gives up with 504 (nothing ran) when the app doesn't start in time", async () => {

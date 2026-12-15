@@ -12,6 +12,7 @@ import { Approvals } from "./approvals.ts";
 import { AuditLog } from "./audit.ts";
 import { Builds } from "./builds.ts";
 import { Connectors } from "./connectors.ts";
+import { CronStore } from "./crons.ts";
 import { ContainerServices } from "./container-services.ts";
 import { DataPlane } from "./dataplane.ts";
 import { DataPlaneTokens } from "./dataplane-tokens.ts";
@@ -30,6 +31,14 @@ import { Users } from "./users.ts";
 export { DomainError } from "../errors.ts";
 export type { AppWithRole, PreviewOf } from "./apps.ts";
 export type { BuildRecord, BuildStatus, BuildSummary } from "./builds.ts";
+export type {
+  CronRunOutcome,
+  CronRunRecord,
+  CronRunStatus,
+  CronRunTrigger,
+  CronScheduleRecord,
+  CronScheduleState,
+} from "./crons.ts";
 export type {
   CapacityLimits,
   CapacityReservation,
@@ -111,6 +120,7 @@ export class ControlPlaneStore {
   readonly containerServices: ContainerServices;
   readonly approvals: Approvals;
   readonly connectors: Connectors;
+  readonly crons: CronStore;
   readonly environments: Environments;
   readonly integrations: IntegrationRequests;
   readonly dataplane: DataPlane;
@@ -170,6 +180,7 @@ export class ControlPlaneStore {
     this.builds = new Builds(db);
     this.approvals = new Approvals(db, this.apps, this.audit);
     this.connectors = new Connectors(db, { documents, defaultEnvId });
+    this.crons = new CronStore(db);
     this.environments = new Environments(db);
     this.integrations = new IntegrationRequests(db);
     this.dataplane = new DataPlane(db, this.apps, this.connectors);

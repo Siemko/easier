@@ -132,7 +132,9 @@ Source (CLI / MCP / Git / Zip)
         v
 [4] Immutable Release activated:
         |  - Lambda alias / ECS task definition / CloudFront origin map updated atomically
-        |  - EventBridge Scheduler rules synced from easier.toml
+        |  - EventBridge Scheduler schedules synced from easier.toml (per cron, its time zone; they send to an SQS
+        |    queue the control plane reads: it wakes the app if needed and sends the signed request; see
+        |    docs/operations/crons.md)
         |  - Previous releases retained (last N=10) for 1-click rollback
         v
 [5] Live HTTPS URL returned (< 30s typical for static/warm builds)
