@@ -3,6 +3,7 @@ package state
 import (
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -545,5 +546,140 @@ func TestInOrderDeleteRenameAndStateKeepWorking(t *testing.T) {
 	}
 	if len(s.Load().RoutesByHost) != 0 || len(s.Load().RoutesByID) != 0 {
 		t.Fatalf("expected empty indexes, got %+v", s.Load())
+	}
+}
+
+// Container state changes go out as route.upsert, so a late upsert of an app that keeps its hostname can arrive after
+// another app took the name. It's at the same version, so it applies to the app's own route, but it must not take the
+// hostname entry of the app that holds the name now (or the app's later rename or delete would drop that entry).
+func TestLateSameHostUpsertKeepsOtherAppsEntry(t *testing.T) {
+	const host = "board.easierapps.online"
+	upsert := func(app string, version int, hostname string) string {
+		return fmt.Sprintf(`{"type":"route.upsert","route":{"app_id":%q,"slug":"x","hostname":%q,"route_version":%d,"state":"active"}}`, app, hostname, version)
+	}
+	seed := func(t *testing.T) *Store {
+		t.Helper()
+		s := NewStore()
+		mustApply(t, s, "snapshot", `{"env_id":"hosted-dev","routes":[
+			{"app_id":"app_a","slug":"board","hostname":"`+host+`","route_version":1,"state":"active"}
+		],"acls":[],"revoked_users":{}}`)
+		mustApply(t, s, "route.upsert", upsert("app_b", 1, host))
+		// A's late upsert (built before B took the name), the same version and hostname.
+		mustApply(t, s, "route.upsert", upsert("app_a", 1, host))
+		if r, ok := s.RouteForHost(host); !ok || r.AppID != "app_b" {
+			t.Fatalf("a late same-host upsert of app_a took app_b's entry, got %+v ok=%v", r, ok)
+		}
+		if _, ok := s.Load().RoutesByID["app_a"]; !ok {
+			t.Fatal("app_a's own route must still be updated")
+		}
+		return s
+	}
+
+	t.Run("then A is renamed", func(t *testing.T) {
+		s := seed(t)
+		mustApply(t, s, "route.upsert", upsert("app_a", 2, "board-2.easierapps.online"))
+		if r, ok := s.RouteForHost(host); !ok || r.AppID != "app_b" {
+			t.Fatalf("app_b unreachable after app_a's rename, got %+v ok=%v", r, ok)
+		}
+		if r, ok := s.RouteForHost("board-2.easierapps.online"); !ok || r.AppID != "app_a" {
+			t.Fatalf("expected app_a on its new hostname, got %+v ok=%v", r, ok)
+		}
+	})
+
+	t.Run("then A is deleted", func(t *testing.T) {
+		s := seed(t)
+		mustApply(t, s, "route.delete", `{"type":"route.delete","app_id":"app_a","route_version":2}`)
+		st := s.Load()
+		if cur, ok := st.RoutesByHost[host]; !ok || cur.AppID != "app_b" {
+			t.Fatalf("app_b's hostname entry gone after app_a's delete, got %+v ok=%v", cur, ok)
+		}
+		if cur, byID := st.RoutesByHost[host], st.RoutesByID["app_b"]; !reflect.DeepEqual(cur, byID) {
+			t.Fatalf("hostname entry %+v differs from RoutesByID %+v", cur, byID)
+		}
+	})
+}
+
+// A hostname entry that's gone isn't brought back by a refresh of the app that used to hold it: an app.state event, or
+// a route.upsert that keeps the hostname. Only a create or a rename claims a name.
+func TestEmptyHostEntryIsNotResurrected(t *testing.T) {
+	const host = "board.easierapps.online"
+	seed := func(t *testing.T) *Store {
+		t.Helper()
+		s := NewStore()
+		mustApply(t, s, "snapshot", `{"env_id":"hosted-dev","routes":[
+			{"app_id":"app_a","slug":"board","hostname":"`+host+`","route_version":1,"state":"active"}
+		],"acls":[],"revoked_users":{}}`)
+		// B takes the name, then goes away: its delete empties the entry while app_a is still in RoutesByID.
+		mustApply(t, s, "route.upsert", `{"type":"route.upsert","route":{"app_id":"app_b","slug":"board","hostname":"`+host+`","route_version":1,"state":"active"}}`)
+		mustApply(t, s, "route.delete", `{"type":"route.delete","app_id":"app_b","route_version":2}`)
+		if _, ok := s.RouteForHost(host); ok {
+			t.Fatal("setup: expected the hostname entry to be empty")
+		}
+		return s
+	}
+
+	t.Run("app.state", func(t *testing.T) {
+		s := seed(t)
+		mustApply(t, s, "app.state", `{"type":"app.state","app_id":"app_a","state":"stopped"}`)
+		if r, ok := s.RouteForHost(host); ok {
+			t.Fatalf("app.state re-added an orphaned app's hostname: %+v", r)
+		}
+		if r := s.Load().RoutesByID["app_a"]; r.State != "stopped" {
+			t.Fatalf("expected app_a's own state updated, got %+v", r)
+		}
+	})
+
+	t.Run("unchanged-host route.upsert", func(t *testing.T) {
+		s := seed(t)
+		mustApply(t, s, "route.upsert", `{"type":"route.upsert","route":{"app_id":"app_a","slug":"board","hostname":"`+host+`","route_version":1,"state":"stopped"}}`)
+		if r, ok := s.RouteForHost(host); ok {
+			t.Fatalf("a refresh re-added an orphaned app's hostname: %+v", r)
+		}
+	})
+
+	t.Run("a rename onto the name claims it", func(t *testing.T) {
+		s := seed(t)
+		mustApply(t, s, "route.upsert", `{"type":"route.upsert","route":{"app_id":"app_a","slug":"x","hostname":"x.easierapps.online","route_version":2,"state":"active"}}`)
+		mustApply(t, s, "route.upsert", `{"type":"route.upsert","route":{"app_id":"app_a","slug":"board","hostname":"`+host+`","route_version":3,"state":"active"}}`)
+		if r, ok := s.RouteForHost(host); !ok || r.AppID != "app_a" {
+			t.Fatalf("expected app_a to claim the empty name, got %+v ok=%v", r, ok)
+		}
+	})
+}
+
+// A create or a rename onto a name always replaces a stale entry of another app's, and an in-order refresh updates the
+// app's own entry.
+func TestRouteUpsertClaimsAndRefreshesHost(t *testing.T) {
+	const host = "board.easierapps.online"
+	s := NewStore()
+	mustApply(t, s, "snapshot", `{"env_id":"hosted-dev","routes":[
+		{"app_id":"app_a","slug":"board","hostname":"`+host+`","route_version":1,"state":"active"},
+		{"app_id":"app_b","slug":"other","hostname":"other.easierapps.online","route_version":1,"state":"active"}
+	],"acls":[],"revoked_users":{}}`)
+
+	// In order: a refresh of the app's own hostname applies.
+	mustApply(t, s, "route.upsert", `{"type":"route.upsert","route":{"app_id":"app_a","slug":"board","hostname":"`+host+`","route_version":1,"state":"stopped"}}`)
+	if r, ok := s.RouteForHost(host); !ok || r.AppID != "app_a" || r.State != "stopped" {
+		t.Fatalf("expected the refresh on app_a's entry, got %+v ok=%v", r, ok)
+	}
+
+	// B's rename onto the name replaces A's entry (A's delete or rename follows).
+	mustApply(t, s, "route.upsert", `{"type":"route.upsert","route":{"app_id":"app_b","slug":"board","hostname":"`+host+`","route_version":2,"state":"active"}}`)
+	if r, ok := s.RouteForHost(host); !ok || r.AppID != "app_b" {
+		t.Fatalf("a rename onto the name must replace the other app's entry, got %+v ok=%v", r, ok)
+	}
+	if _, ok := s.RouteForHost("other.easierapps.online"); ok {
+		t.Fatal("a rename must drop the old hostname")
+	}
+
+	// B's create (no previous route) replaces a stale entry too.
+	mustApply(t, s, "route.upsert", `{"type":"route.upsert","route":{"app_id":"app_c","slug":"board","hostname":"`+host+`","route_version":1,"state":"active"}}`)
+	if r, ok := s.RouteForHost(host); !ok || r.AppID != "app_c" {
+		t.Fatalf("a create must replace the other app's entry, got %+v ok=%v", r, ok)
+	}
+
+	mustApply(t, s, "route.delete", `{"type":"route.delete","app_id":"app_c","route_version":2}`)
+	if _, ok := s.RouteForHost(host); ok {
+		t.Fatal("a delete must remove the route")
 	}
 }

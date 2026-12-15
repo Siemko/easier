@@ -317,11 +317,21 @@ func decodeEvent(eventType string, raw json.RawMessage) (decodedEvent, error) {
 				return
 			}
 			delete(next.Tombstones, payload.Route.AppID)
+			host := strings.ToLower(payload.Route.Hostname)
+			// A create, or a rename onto this name, claims the hostname and replaces whatever entry is there (a stale
+			// one of another app's). A refresh of the hostname the app already has only updates its own entry: if
+			// another app holds it now, that app's create or rename came first and this upsert is the late one; if it
+			// is empty, the app's route was dropped from the index and a refresh doesn't resurrect it.
+			claims := !ok || strings.ToLower(prev.Hostname) != host
+			cur, held := next.RoutesByHost[host]
+			write := claims || (held && cur.AppID == payload.Route.AppID)
 			if ok {
 				next.dropHostOf(prev)
 			}
 			r := withRunningSince(payload.Route, prev, ok, true)
-			next.RoutesByHost[strings.ToLower(r.Hostname)] = r
+			if write {
+				next.RoutesByHost[host] = r
+			}
 			next.RoutesByID[r.AppID] = r
 		}}, nil
 
@@ -382,8 +392,9 @@ func decodeEvent(eventType string, raw json.RawMessage) (decodedEvent, error) {
 			if r, ok := next.RoutesByID[payload.AppID]; ok {
 				r.State = payload.State
 				next.RoutesByID[payload.AppID] = r
-				// Only while the hostname is still this app's: it may have moved to another app since.
-				if cur, held := next.RoutesByHost[strings.ToLower(r.Hostname)]; !held || cur.AppID == r.AppID {
+				// Only while the hostname is still this app's: it may have moved to another app since, or the app may
+				// be gone from the index (an empty entry isn't brought back by a state change).
+				if cur, held := next.RoutesByHost[strings.ToLower(r.Hostname)]; held && cur.AppID == r.AppID {
 					next.RoutesByHost[strings.ToLower(r.Hostname)] = r
 				}
 			}
