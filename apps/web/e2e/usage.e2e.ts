@@ -32,8 +32,10 @@ test("a deploy over a plan limit says which limit and what to do; Settings shows
   const slug = uniqueSlug("one-too-many");
   await dialog.getByLabel("App name").fill(slug);
   await dialog.getByRole("button", { name: "Deploy" }).click();
-  const toast = page.locator(".ui-toast").filter({ hasText: `Could not deploy ${slug}` });
-  await expect(toast).toContainText("You have 10 of 10 active apps on the Free plan. Delete an app you no longer need first.");
+  // Said next to the form, in plain words, with the server's explanation of which limit and what to do.
+  const problem = dialog.getByRole("alert");
+  await expect(problem).toContainText("You've reached a limit of your plan");
+  await expect(problem).toContainText("You have 10 of 10 active apps on the Free plan. Delete an app you no longer need first.");
   await expectAccessible(page);
 
   await page.goto("/settings");

@@ -9,6 +9,7 @@ import { parseSharePromo } from "./share-promo.ts";
 import { WeeklyFunnelEmail } from "./funnel-email.ts";
 import { createContainerAws, createCostTagAws, createRuntimeAws } from "./runtime-aws.ts";
 import { parseGithubAppConfig } from "./github-app.ts";
+import { EVAL_EMAIL, syncEvalAccountFromEnv } from "./eval-account.ts";
 import { parseGoogleOAuthConfig } from "./google-oidc.ts";
 import { createControlPlaneHandler } from "./server.ts";
 import { parseSmokeCredential, SMOKE_EMAIL, syncSmokeAccount } from "./smoke-account.ts";
@@ -93,6 +94,9 @@ if (import.meta.main) {
     console.error(`refusing to start: EASIER_SMOKE_CREDENTIAL: ${(err as Error).message}`);
     process.exit(1);
   }
+  // Optional: a malformed credential disables the eval account with a warning instead of stopping the control plane.
+  const evalAccount = await syncEvalAccountFromEnv(store, process.env["EASIER_EVAL_CREDENTIAL"] || undefined);
+  if (evalAccount.active) console.log(`agent eval service account ready (${EVAL_EMAIL})`);
   const lambdaRuntime = lambdaConfig
     ? new LambdaRuntime(store, sse, createRuntimeAws(lambdaConfig), lambdaConfig)
     : undefined;
