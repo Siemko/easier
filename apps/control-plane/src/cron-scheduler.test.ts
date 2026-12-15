@@ -278,6 +278,45 @@ for (const engine of ["sqlite", "postgres"] as const)
         expect([...h.aws.schedules.keys()]).toEqual([h.name("digest")]);
       });
 
+      test("an unknown schedule isn't deleted once its claim has run out during the reads (council round 3)", async () => {
+        const h = await harness();
+        await h.deploy([DIGEST]);
+        await h.scheduler.pass();
+        await h.aws.putSchedule(
+          { name: "app_stray.0000", expression: "rate(1 minute)", timezone: "UTC", input: "{}", description: "" },
+          new AbortController().signal,
+        );
+        // The re-read of the stray name's record takes most of the claim (a slow database).
+        const schedule = h.store.crons.schedule.bind(h.store.crons);
+        h.store.crons.schedule = async (name: string) => {
+          if (name === "app_stray.0000") h.clock.now += 2 * MINUTE - 10_000;
+          return schedule(name);
+        };
+        h.clock.now += 61 * MINUTE;
+        await h.scheduler.pass();
+        expect(h.aws.schedules.has("app_stray.0000")).toBe(true);
+        h.store.crons.schedule = schedule;
+        // The next hourly check deletes it.
+        h.clock.now += 61 * MINUTE;
+        await h.scheduler.pass();
+        expect(h.aws.schedules.has("app_stray.0000")).toBe(false);
+      });
+
+      test("a placeholder left by a task that died mid-claim is cleaned up once the claim runs out", async () => {
+        const h = await harness();
+        await h.deploy([DIGEST]);
+        await h.scheduler.pass();
+        const now = h.clock.now;
+        expect(await h.store.crons.claimUnknown("app_stray.0000", now + 2 * MINUTE, now)).toBe(true);
+        // Never released (the task died). While the claim holds, a pass leaves it.
+        await h.scheduler.pass();
+        expect(await h.store.crons.schedule("app_stray.0000")).not.toBeNull();
+        h.clock.now += 3 * MINUTE;
+        await h.scheduler.pass();
+        expect(await h.store.crons.schedule("app_stray.0000")).toBeNull();
+        expect([...h.aws.schedules.keys()]).toEqual([h.name("digest")]);
+      });
+
       test("pull request previews don't run crons on schedule", async () => {
         const h = await harness();
         await h.deploy([DIGEST]);

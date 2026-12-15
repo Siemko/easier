@@ -503,10 +503,15 @@ export class CronScheduler {
       if ((await this.desired()).has(name)) return;
       const record = await this.store.crons.schedule(name);
       if (!record || record.app_id !== "" || record.claimed_until !== until) return;
+      // Bound by the claim, not by when the delete starts: the reads above may have used some of it. With less than
+      // half the claim left, it's left for the next check (another task may claim the name once it runs out).
+      const left = until - this.now() - this.claimMs / 2;
+      if (left < 1_000) {
+        this.log(`[crons] not deleting schedule ${name}: its claim is about to run out; the next check will`);
+        return;
+      }
       this.log(`[crons] deleting schedule ${name}: no record of it`);
-      // Stops when the claim would run out, as a pass's write does.
-      const timeout = AbortSignal.timeout(Math.max(1_000, this.claimMs / 2));
-      await this.aws.deleteSchedule(name, AbortSignal.any([signal, timeout]));
+      await this.aws.deleteSchedule(name, AbortSignal.any([signal, AbortSignal.timeout(left)]));
     } finally {
       await this.store.crons.releaseUnknown(name, until);
     }
