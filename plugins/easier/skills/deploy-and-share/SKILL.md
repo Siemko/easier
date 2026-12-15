@@ -40,8 +40,8 @@ the session.
 - From an agent, both answer `status: "approval_required"` with an `approval_url`. That's expected, not an error. Don't
   retry. Give the user the link and ask them to open it and confirm. Then they send the app's URL to the people it's
   shared with. Easier doesn't email them.
-- **Revoke:** `share_app` with `remove_email` applies at once. Send it in a call of its own: in a call that also has a
-  `grant` or widens visibility, that call waits for approval and its `remove_email` is dropped.
+- **Revoke:** `share_app` with `remove_email` applies at once. Send it, and any narrowing, in a call of its own: a call that also has a `grant` or widens
+  visibility waits for approval, its `remove_email` is dropped and a narrowing in it waits too.
 - **Back to private:** `visibility: "restricted"` applies at once and turns off org and public access, but the people
   the app is shared with keep it. For owner-only, also remove each of them with `remove_email` (`get_app_status`
   lists the grants).

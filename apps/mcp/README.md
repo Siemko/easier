@@ -2,7 +2,7 @@
 
 A stdio [MCP](https://modelcontextprotocol.io) server that lets coding agents (Claude Code, Cursor, Codex, OpenCode,
 Windsurf, VS Code, …) deploy, host, share, debug and roll back apps on [Easier](https://www.easier.sh). Ask your agent
-to "put this online and share it with a colleague" and it uses these tools. Apps start **private**; sharing an app with
+to "put this online and share it with a colleague" and it uses these tools. A new app starts **private** (redeploying keeps its sharing); sharing an app with
 someone, or widening access to your organization or the public, needs a human's approval.
 
 Official [MCP registry](https://registry.modelcontextprotocol.io) name: `io.github.Siemko/easier` (listed from 0.1.3).
@@ -64,7 +64,7 @@ Requires Node.js 20 or later.
 | `list_environments` | Hosted / BYOC environments, policies and allowed connectors |
 | `list_connectors` | Managed connectors and their usage docs (no credentials) |
 | `read_env_schema` | The app's `.env.schema` declarations and which keys are set (never values) |
-| `deploy_app` | Deploy, host or publish: secret scan, build and deploy a directory, `.html` file or inline files as a private app |
+| `deploy_app` | Deploy, host or publish: secret scan, build and deploy a directory, `.html` file or inline files (a new app starts private; a redeploy keeps its sharing) |
 | `get_app_status` | URL, state, sharing, releases, build progress, runtime state and whether the app is kept awake (always on; only its owner can change that) |
 | `get_app_logs` | Redacted runtime, deploy and audit logs |
 | `set_app_config` | Set non-sensitive config; refuses secret values |

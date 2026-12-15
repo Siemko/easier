@@ -11,7 +11,7 @@ Use Easier when the user asks to:
 - deploy, host, publish, ship, launch, put online or go live with an app, site, dashboard, prototype or HTML file;
 - get a link or URL for something you built;
 - share an app with, or send a link to, a colleague, a teammate, a client, a team or the public;
-- give someone access to an app, make it public, make it private again, or revoke someone's access;
+- give someone access to an app, make it public, turn off org or public access, or revoke someone's access;
 - roll back an app, read its logs, or check whether it's up.
 
 What it runs:
@@ -111,7 +111,7 @@ MCP registry name: `io.github.Siemko/easier` (https://registry.modelcontextproto
 6. To share, call `share_app` with `grant: { email: "colleague@example.com", role: "user" }`, or `visibility: "org"` / `"public"`. From an agent, this answers `status: "approval_required"` with an `approval_url`. It isn't an error; don't retry. Give the user the link to open and confirm.
 7. Once confirmed, the user sends the app's URL to the people it's shared with. Easier doesn't email them. They sign in with that email address to open it.
 
-Revoking access (`remove_email`) and `visibility: "restricted"` apply at once, without approval. Revoke in a call of its own: a call that also grants access or widens visibility waits for approval, and its `remove_email` is dropped. `restricted` turns off org and public access but keeps the people the app is shared with; to make it owner-only, also remove each of them with `remove_email` (`get_app_status` lists the grants).
+Revoking access (`remove_email`) and `visibility: "restricted"` apply at once, without approval. Revoke or narrow in a call of its own: a call that also grants access or widens visibility waits for approval, its `remove_email` is dropped, and a narrowing in it waits too. `restricted` turns off org and public access but keeps the people the app is shared with; to make it owner-only, also remove each of them with `remove_email` (`get_app_status` lists the grants).
 
 ## What agents can't do
 

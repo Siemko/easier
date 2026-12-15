@@ -78,7 +78,8 @@ must start with `io.github.Siemko/`, case included, because GitHub sign-in grant
 
 **Each MCP release:** bump `version` and `packages[0].version` in `server.json` together with `package.json` (the
 package's tests fail otherwise). After the `verify` job, an `mcp-v*` tag's run publishes `server.json` in the
-`mcp-registry` job. The job runs in the `npm` environment, behind the same tag rules and approval as the npm publish,
+`mcp-registry` job. The job runs in the `npm` environment, behind the same tag rules and reviewer as the npm publish (with a required reviewer, approve it a second time after
+`verify`),
 signs in with GitHub OIDC (`mcp-publisher login github-oidc`, no secret), skips a version the registry already lists,
 and uses a pinned `mcp-publisher` whose sigstore signature it verifies. Nothing else needs setting up first. Check the listing:
 
