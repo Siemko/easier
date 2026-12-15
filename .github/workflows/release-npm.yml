@@ -3,7 +3,8 @@ name: Release
 # Publishes the CLI (easier-sh, tag cli-vX.Y.Z) or the MCP server (easier-sh-mcp, tag mcp-vX.Y.Z) to npm through
 # trusted publishing: npm trusts this workflow file (GitHub OIDC), no npm token is stored anywhere. A CLI release also
 # builds the standalone binaries and creates the GitHub release that install.sh / install.ps1 download from
-# (releases/latest, so only CLI tags create releases).
+# (releases/latest, so only CLI tags create releases). An MCP release then lists the published version in the official
+# MCP registry (apps/mcp/server.json, GitHub OIDC).
 #
 # The tarball is built and tested in a job without id-token; the publish job only downloads that exact tarball and
 # publishes it (no checkout, no dependency install while it can mint a publish credential).
@@ -375,6 +376,77 @@ jobs:
             [ "$actual" = "easier v$VERSION" ] || { echo "::error::npx easier-sh@$VERSION version printed '$actual'"; exit 1; }
           fi
           echo "- verified $NAME@$VERSION from the registry$([ -n "$AUDIT_SIGNATURES" ] && echo ", signatures and provenance audited")" >> "$GITHUB_STEP_SUMMARY"
+
+  # The official MCP registry (registry.modelcontextprotocol.io) lists the MCP server from apps/mcp/server.json once
+  # that npm version is out (verify checked it is): the registry checks the package's mcpName. GitHub OIDC lets this
+  # repository's workflows publish names under io.github.Siemko/*; no registry secret exists. A version the registry
+  # already lists is skipped, so a failed run can be retried like the npm publish.
+  mcp-registry:
+    name: Publish to the MCP registry
+    needs: [plan, verify]
+    if: needs.plan.outputs.package == 'mcp' && needs.plan.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # The same gate as the npm publish: the environment's deployment rules limit it to release tags.
+    environment:
+      name: npm
+      url: https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.Siemko/easier
+    permissions:
+      contents: read
+      id-token: write # MCP registry login (GitHub OIDC)
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      # Bump deliberately; the binary is checked against the registry's release workflow signature below.
+      MCP_PUBLISHER_VERSION: v1.8.21
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: apps/mcp/server.json
+          sparse-checkout-cone-mode: false
+
+      - name: Check server.json against the release
+        id: check
+        run: |
+          file=apps/mcp/server.json
+          name="$(jq -r .name "$file")"
+          if [ "$(jq -r .version "$file")" != "$VERSION" ] || [ "$(jq -r '.packages[0].version' "$file")" != "$VERSION" ]; then
+            echo "::error::$file must name version $VERSION (its version and packages[0].version)"
+            exit 1
+          fi
+          # --retry covers timeouts and 408/429/5xx answers, not a 404.
+          status="$(curl -sS --max-time 30 --retry 3 --retry-connrefused -o /dev/null -w '%{http_code}' \
+            "https://registry.modelcontextprotocol.io/v0.1/servers/$(jq -rn --arg n "$name" '$n|@uri')/versions/$VERSION")"
+          case "$status" in
+            200) echo "::notice::$name $VERSION is already in the MCP registry; nothing to publish"; echo "skip=true" >> "$GITHUB_OUTPUT" ;;
+            404) echo "skip=false" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::The MCP registry answered HTTP $status for $name $VERSION"; exit 1 ;;
+          esac
+
+      - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+        if: steps.check.outputs.skip != 'true'
+
+      - name: Download and verify mcp-publisher
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          archive="mcp-publisher_linux_amd64.tar.gz"
+          base_url="https://github.com/modelcontextprotocol/registry/releases/download/$MCP_PUBLISHER_VERSION"
+          fetch() { curl --fail --location --silent --show-error --max-time 120 --retry 3 --retry-connrefused "$@"; }
+          fetch --output "$RUNNER_TEMP/$archive" "$base_url/$archive"
+          fetch --output "$RUNNER_TEMP/$archive.sigstore.json" "$base_url/$archive.sigstore.json"
+          cosign verify-blob \
+            --bundle "$RUNNER_TEMP/$archive.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/$MCP_PUBLISHER_VERSION" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "$RUNNER_TEMP/$archive"
+          tar xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" mcp-publisher
+
+      - name: Publish
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          "$RUNNER_TEMP/mcp-publisher" login github-oidc
+          "$RUNNER_TEMP/mcp-publisher" publish apps/mcp/server.json
+          echo "- listed $(jq -r .name apps/mcp/server.json) $VERSION in the MCP registry" >> "$GITHUB_STEP_SUMMARY"
 
   github-release:
     name: GitHub release

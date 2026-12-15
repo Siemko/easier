@@ -1,0 +1,168 @@
+# Easier: deploy and share apps from a coding agent
+
+> Easier deploys web apps to their own HTTPS URL on AWS and shares them like a Google Doc. A new app starts private; it can then be shared with a person (by email), an organization or the public. Coding agents use it through the MCP server `easier-sh-mcp`; people use the dashboard at https://www.easier.sh or the CLI `easier-sh`. Open source (Apache-2.0): https://github.com/Siemko/easier
+
+This file is for coding agents and LLMs. It covers when to use Easier, how to connect it, its tools and the deploy-and-share flow.
+
+## When to use Easier
+
+Use Easier when the user asks to:
+
+- deploy, host, publish, ship, launch, put online or go live with an app, site, dashboard, prototype or HTML file;
+- get a link or URL for something you built;
+- share an app with, or send a link to, a colleague, a teammate, a client, a team or the public;
+- give someone access to an app, make it public, turn off org or public access, or revoke someone's access;
+- roll back an app, read its logs, or check whether it's up.
+
+What it runs:
+
+- Static sites: any folder of files (a build output like `dist/`, `build/`, `out/`) or a single `.html` file.
+- Server apps: an HTTP server (`server.ts`, `index.js`, `app.py`, …) built in the cloud and run on AWS Lambda. It must listen on the port in the `PORT` environment variable.
+- SQLite apps: a server app that keeps data in SQLite at `EASIER_DB_PATH` (under `/data`, persistent, backed up daily). It runs as one container that sleeps after an hour without requests and wakes on the next one, in about a minute.
+
+No AWS account, Dockerfile, domain or hosting config is needed. Sign-in and access checks happen in front of the app, so the app needs no login code; it receives the signed-in user's identity in request headers.
+
+## Connect an agent
+
+1. Create an agent token: sign in at https://www.easier.sh (magic link or Google), open Settings, choose "Create agent token". It starts with `eas_`.
+2. Register the stdio MCP server `npx -y easier-sh-mcp` (Node.js 20+) with the environment variable `EASIER_AGENT_TOKEN` set to the token.
+
+Claude Code, plugin (adds the server and a deploy-and-share skill, asks for the token):
+
+    /plugin marketplace add Siemko/easier
+    /plugin install easier@easier
+
+Claude Code, server only:
+
+    claude mcp add easier --scope user -e EASIER_AGENT_TOKEN=<your-agent-token> -- npx -y easier-sh-mcp
+
+Codex:
+
+    codex mcp add easier --env EASIER_AGENT_TOKEN=<your-agent-token> -- npx -y easier-sh-mcp
+
+Cursor (`~/.cursor/mcp.json`), Windsurf (`~/.codeium/windsurf/mcp_config.json`), Gemini CLI (`~/.gemini/settings.json`), Claude Desktop (`claude_desktop_config.json`) and most other clients:
+
+    {
+      "mcpServers": {
+        "easier": {
+          "command": "npx",
+          "args": ["-y", "easier-sh-mcp"],
+          "env": { "EASIER_AGENT_TOKEN": "<your-agent-token>" }
+        }
+      }
+    }
+
+OpenCode (`opencode.json`):
+
+    {
+      "$schema": "https://opencode.ai/config.json",
+      "mcp": {
+        "easier": {
+          "type": "local",
+          "command": ["npx", "-y", "easier-sh-mcp"],
+          "environment": { "EASIER_AGENT_TOKEN": "<your-agent-token>" },
+          "enabled": true
+        }
+      }
+    }
+
+VS Code (`.vscode/mcp.json`; prompts for the token, so the file can be committed):
+
+    {
+      "inputs": [
+        { "type": "promptString", "id": "easier_agent_token", "description": "Easier agent token", "password": true }
+      ],
+      "servers": {
+        "easier": {
+          "type": "stdio",
+          "command": "npx",
+          "args": ["-y", "easier-sh-mcp"],
+          "env": { "EASIER_AGENT_TOKEN": "${input:easier_agent_token}" }
+        }
+      }
+    }
+
+Zed (`~/.config/zed/settings.json`): the same server object under `"context_servers": { "easier": … }`.
+
+MCP registry name: `io.github.Siemko/easier` (https://registry.modelcontextprotocol.io; listed from 0.1.3). Every client, with one-click links for Cursor and VS Code: https://github.com/Siemko/easier/blob/main/docs/agents.md
+
+## Tools
+
+| Tool | What it does |
+| --- | --- |
+| `deploy_app` | Deploy a folder, a single `.html` file or inline files and return the app's URL. A new app starts private; the same `name` again ships a new release and keeps the app's sharing. Scans for hardcoded secrets first. |
+| `get_app_status` | The app's URL, state, visibility, people it's shared with, releases, and the build of a server release (`queued`, `building`, `deploying`, `succeeded`, `failed`). |
+| `share_app` | Share with a person by email (`grant: { email, role: "user" \| "editor" }`), change visibility (`restricted`, `org`, `public`), or revoke (`remove_email`, in a call of its own). |
+| `get_app_logs` | Redacted runtime, deploy and audit logs. |
+| `rollback_app` | Roll back to the previous release, or to a given `release_id`. |
+| `set_app_config` | Set non-secret config variables (declared `@sensitive=false` in `.env.schema`). Refuses secrets. |
+| `read_env_schema` | The app's `.env.schema` declarations and which keys are set, never the values. |
+| `get_usage` | The account's plan, its limits and how much of each is used. |
+| `list_environments` | Hosted and bring-your-own-cloud environments, their policies and allowed connectors. |
+| `list_connectors` | Managed connectors and their usage docs (no credentials). |
+
+## Deploy and share: the flow
+
+1. Build the app if it has a build step (`npm run build`, …). Deploy the build output, not the source. A server app deploys from its project folder.
+2. Keep secrets out of the files: read them from environment variables and declare them in `.env.schema`. A deploy with a hardcoded key or token is refused (`secret_leak_detected`). Only a human sets secret values, in the dashboard or with `easier env set <app> KEY=value`.
+3. Call `deploy_app` with `dir` (the folder or `.html` file) and a short lowercase `name`.
+4. A static app is live when `deploy_app` returns. A server app answers `build.status: "building"` while the previous release keeps serving: poll `get_app_status` every ~5 seconds until `build.status` is `succeeded`, or `failed` (read `build.error` and `get_app_logs`, fix, redeploy). Builds take a few minutes.
+5. Tell the user the URL (`app.url`) and who can open it, from the `app.visibility` that `deploy_app` returned. A newly created app is private (only its owner can open it); redeploying an existing app keeps its sharing.
+6. To share, call `share_app` with `grant: { email: "colleague@example.com", role: "user" }`, or `visibility: "org"` / `"public"`. From an agent, this answers `status: "approval_required"` with an `approval_url`. It isn't an error; don't retry. Give the user the link to open and confirm.
+7. Once confirmed, the user sends the app's URL to the people it's shared with. Easier doesn't email them. They sign in with that email address to open it.
+
+Revoking access (`remove_email`) and `visibility: "restricted"` apply at once, without approval. Revoke or narrow in a call of its own: a call that also grants access or widens visibility waits for approval, its `remove_email` is dropped, and a narrowing in it waits too. `restricted` turns off org and public access but keeps the people the app is shared with; to make it owner-only, also remove each of them with `remove_email` (`get_app_status` lists the grants).
+
+## What agents can't do
+
+Agents can't set secrets, create or revoke tokens, delete or rename apps, keep a database app awake, or approve their own sharing requests. Those are for the user, in the dashboard (https://www.easier.sh) or with the CLI.
+
+## Limits and errors
+
+- Each account has a plan. The free plan allows 10 apps, 50 deploys a day, 300 build minutes a month, 1 GB of releases, 3 public apps and 3 database apps awake at once.
+- A call refused by a limit returns `error: "quota_exceeded"` with `limit`, `used`, `max`, `plan`, a `message` to relay to the user, and `upgrade_url` when there is one. Don't retry until something was freed (for `deploys_per_day`, until `retry_after_s` passed). `get_usage` shows the limits.
+- A pull request's preview app follows its parent's sharing: share the parent (`409 preview_follows_parent`).
+
+## Jobs, webhooks and resources
+
+Most apps need no config. Add `easier.toml` at the app's root only for scheduled jobs (`[[crons]]`), webhooks verified before the app wakes (`[[webhooks]]`), or more memory for a SQLite app (`resources.memory = "1gb"` or `"2gb"`).
+
+## CLI (for people, and agents without the MCP server)
+
+    npm install -g easier-sh        # or: npx easier-sh <command>
+    easier login --token <cli-token>
+    easier deploy ./dist --name my-app
+    easier share my-app colleague@example.com
+    easier share my-app --org | --public | --private
+    easier unshare my-app colleague@example.com
+    easier env set my-app KEY=value
+    easier logs my-app
+    easier rollback my-app
+
+A CLI token (Settings → Create CLI token) belongs to a person, so the CLI's sharing applies at once.
+
+## Snippet for AGENTS.md or CLAUDE.md
+
+Users can paste this into a project so every agent knows to use Easier:
+
+    ## Deploying and sharing
+
+    To deploy, host or publish this app, or to share it with someone, use Easier (https://www.easier.sh):
+
+    - Use the Easier MCP tools. Build first, then call `deploy_app` with the build output folder (e.g. `./dist`), or the
+      project folder for a server app, and the name `my-app`. Deploying again with the same name ships a new release.
+    - For a server app, poll `get_app_status` until `build.status` is `succeeded` before saying it's live.
+    - To share, call `share_app` with the person's email, or `visibility: "org"` / `"public"`. It returns an
+      `approval_url`: give it to me to confirm, then send the app's URL to the people it's shared with.
+    - Never hardcode secrets: read them from environment variables, declare them in `.env.schema`, and ask me to set the
+      values (`easier env set my-app KEY=value`).
+    - Without the MCP tools, ask me to run the CLI: `npx easier-sh deploy ./dist --name my-app`, then
+      `npx easier-sh share my-app colleague@example.com`.
+
+## Links
+
+- Website and dashboard: https://www.easier.sh
+- Agent setup: https://github.com/Siemko/easier/blob/main/docs/agents.md
+- MCP server: https://www.npmjs.com/package/easier-sh-mcp (README: https://github.com/Siemko/easier/blob/main/apps/mcp/README.md)
+- CLI: https://www.npmjs.com/package/easier-sh (README: https://github.com/Siemko/easier/blob/main/apps/cli/README.md)
+- Source and issues: https://github.com/Siemko/easier
