@@ -23,8 +23,8 @@ import { PROMPTS, selectPrompts } from "./prompts.ts";
 import { knownSecrets, redact } from "./redact.ts";
 import { computeTotals, loadHistory, renderSummary, RESULTS_VERSION, type EvalResults } from "./report.ts";
 
-/** The latest Claude model; override with --model or EVAL_MODEL. */
-export const DEFAULT_MODEL = "claude-opus-5-5";
+/** The cheapest current Claude model (keeps the nightly cost low); override with --model or EVAL_MODEL. */
+export const DEFAULT_MODEL = "claude-haiku-5-5";
 const REPO_ROOT = resolve(import.meta.dir, "../..");
 const MCP_PACKAGE = JSON.parse(await Bun.file(join(REPO_ROOT, "apps/mcp/package.json")).text()) as { version: string };
 

@@ -135,7 +135,7 @@ account is on the `internal` plan (a night creates ~30 apps and more deploys).
      | `EASIER_EVAL_TOKEN` | `$TOKEN` from step 1 (the `eas_…` value only, not the JSON) |
 
      Don't add them as repository secrets as well: those any branch's workflow can read.
-   - Optional variables (environment or repository): `EVAL_MODEL` (default `claude-opus-5-5`, the latest Claude model),
+   - Optional variables (environment or repository): `EVAL_MODEL` (default `claude-haiku-5-5`, the cheapest current Claude model, to keep a night cheap; set a larger model to measure it),
      `EVAL_TOTAL_BUDGET_USD` (default 30), `EVAL_FILE_ISSUES` (`true` to file issues nightly), `EASIER_EVAL_API_URL`
      (default `https://api.easier.sh`).
 
