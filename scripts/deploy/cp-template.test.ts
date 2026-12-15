@@ -1,4 +1,8 @@
 import { describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { STATIC_BUILD_QUEUE_MINUTES, STATIC_BUILD_RUN_MINUTES, STATIC_BUILD_URL_EXPIRY_SECONDS } from "../../apps/control-plane/src/lambda-runtime.ts";
 
 const template = await Bun.file(new URL("../../infra/control-plane/easier-control-plane.yaml", import.meta.url)).text();
 const dataPlane = await Bun.file(new URL("../../infra/byoc/cloudformation/easier-dataplane.yaml", import.meta.url)).text();
@@ -375,24 +379,68 @@ describe("static builds (docs/operations/lambda.md#static-sites-with-a-build-scr
     expect(grant).toContain("                Resource: !GetAtt AppBuilderProject.Arn\n");
   });
 
-  test("the builder's role reads and writes only the staging prefix of static builds, and can't list or reach images", () => {
-    const text = role();
-    expect(text).toContain('                Resource: !Sub "${DataBucket.Arn}/_staging/static-builds/*"\n');
-    expect(text).toContain("                  - s3:GetObject\n                  - s3:PutObject\n");
-    // Its log permissions cover its own streams only (`static/…`), not the server builder's in the same group.
-    expect(text).toContain(
-      'Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:${BuildsLogGroup}:log-stream:static/*"',
-    );
-    expect(text).not.toContain("BuildsLogGroup.Arn");
+  /**
+   * The role's policy statements as CloudFormation resolves them for a `StaticBuildS3Access` value (the template's own
+   * `!If` on StaticBuildRoleHasS3 evaluated: the YAML parser keeps an `!If` as [condition, then, else]).
+   */
+  const statements = (access: "role" | "presigned") => {
+    const doc = Bun.YAML.parse(dataPlane) as {
+      Conditions: Record<string, unknown>;
+      Resources: Record<string, { Properties: { Policies: Array<{ PolicyDocument: { Statement: unknown[] } }> } }>;
+    };
+    expect(doc.Conditions["StaticBuildRoleHasS3"]).toEqual(["StaticBuildS3Access", "role"]);
+    const policy = doc.Resources["StaticBuildServiceRole"]!.Properties.Policies[0]!.PolicyDocument.Statement;
+    return policy.flatMap((entry) => {
+      if (!Array.isArray(entry)) return [entry as Record<string, unknown>];
+      expect(entry[0]).toBe("StaticBuildRoleHasS3");
+      const chosen = access === "role" ? entry[1] : entry[2];
+      return chosen === "AWS::NoValue" ? [] : [chosen as Record<string, unknown>];
+    });
+  };
+  const actionsOf = (list: Array<Record<string, unknown>>) => list.flatMap((st) => st["Action"] as string[]).sort();
+
+  test("StaticBuildS3Access: `role` is the default (a CI deploy changes no IAM), `presigned` is chosen by an admin change set", () => {
+    expect(dataPlane).toContain('  StaticBuildS3Access:\n    Type: String\n    Default: role\n    AllowedValues: ["role", "presigned"]\n');
+    expect(dataPlane).toContain('  StaticBuildRoleHasS3: !Equals [!Ref StaticBuildS3Access, "role"]\n');
+    // Only the two S3/KMS statements follow the condition: the role, its trust and its log statement are the same in both.
+    expect(resource(dataPlane, "StaticBuildServiceRole").match(/StaticBuildRoleHasS3/g)).toHaveLength(2);
+    expect(dataPlane.match(/StaticBuildRoleHasS3/g)).toHaveLength(3); // the condition and the two statements
+  });
+
+  test("by default the builder's role reads and writes only the staging prefix of static builds (today's policy, unchanged)", () => {
+    const list = statements("role");
+    expect(list).toHaveLength(3);
+    expect(list[0]).toEqual({
+      Effect: "Allow",
+      Action: ["s3:GetObject", "s3:PutObject"],
+      Resource: "${DataBucket.Arn}/_staging/static-builds/*",
+    });
+    expect(list[1]).toEqual({
+      Effect: "Allow",
+      Action: ["kms:Decrypt", "kms:GenerateDataKey"],
+      Resource: "EnvKmsKey.Arn",
+      Condition: { StringEquals: { "kms:ViaService": "s3.${AWS::Region}.amazonaws.com" } },
+    });
     // Everything it may do: its own prefix, KMS through S3, its own log streams.
-    const actions = [...text.matchAll(/^\s+- ((?:s3|kms|logs|ecr|iam|sts|ec2|secretsmanager|ssm|codebuild|lambda|ecs):[A-Za-z*]+)$/gm)].map((m) => m[1]);
-    expect(actions.sort()).toEqual(["kms:Decrypt", "kms:GenerateDataKey", "logs:CreateLogStream", "logs:PutLogEvents", "s3:GetObject", "s3:PutObject"]);
+    expect(actionsOf(list)).toEqual(["kms:Decrypt", "kms:GenerateDataKey", "logs:CreateLogStream", "logs:PutLogEvents", "s3:GetObject", "s3:PutObject"]);
+    const text = role();
     expect(text).not.toContain("ListBucket");
     expect(text).not.toContain("AppsEcrRepository");
     expect(text).not.toContain('Resource: "*"');
-    expect(text).toContain('"kms:ViaService": !Sub "s3.${AWS::Region}.amazonaws.com"');
     // Not under the server builder's prefix: it can't read their sources.
     expect(text).not.toContain("_staging/builds");
+  });
+
+  test("with StaticBuildS3Access=presigned the role has no S3 or KMS statement: only its own log streams", () => {
+    const list = statements("presigned");
+    expect(list).toHaveLength(1);
+    expect(actionsOf(list)).toEqual(["logs:CreateLogStream", "logs:PutLogEvents"]);
+    // Its log permissions cover its own streams only (`static/…`), not the server builder's in the same group.
+    expect(list[0]!["Resource"]).toBe("arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:${BuildsLogGroup}:log-stream:static/*");
+    expect(JSON.stringify(list)).not.toMatch(/s3:|kms:|DataBucket|EnvKmsKey/);
+    // Same for the logs statement in both modes.
+    expect(statements("role").at(-1)).toEqual(list[0]);
+    expect(role()).not.toContain("BuildsLogGroup.Arn");
   });
 
   test("the builder project has no Docker, no secrets and no network to the VPC, and its own log lines are the build's", () => {
@@ -415,6 +463,17 @@ describe("static builds (docs/operations/lambda.md#static-sites-with-a-build-scr
     expect(text).toContain("      ConcurrentBuildLimit: !Ref StaticBuildConcurrency\n");
     expect(text).toContain("          StreamName: static\n");
     expect(dataPlane).toContain("  StaticBuildConcurrency:\n    Type: Number\n    Default: 5\n");
+  });
+
+  test("the presigned URLs' expiry is tied to the project's queue and run timeouts", () => {
+    // The control plane's URLs (STATIC_BUILD_URL_EXPIRY_SECONDS) must outlast a build that waits its whole queue time and
+    // then runs its whole timeout: change either number in the template and this fails until the constants follow.
+    const properties = (Bun.YAML.parse(dataPlane) as {
+      Resources: { StaticBuilderProject: { Properties: { QueuedTimeoutInMinutes: number; TimeoutInMinutes: number } } };
+    }).Resources.StaticBuilderProject.Properties;
+    expect(properties.QueuedTimeoutInMinutes).toBe(STATIC_BUILD_QUEUE_MINUTES);
+    expect(properties.TimeoutInMinutes).toBe(STATIC_BUILD_RUN_MINUTES);
+    expect(STATIC_BUILD_URL_EXPIRY_SECONDS).toBeGreaterThan((properties.QueuedTimeoutInMinutes + properties.TimeoutInMinutes) * 60);
   });
 
   test("the buildspec installs by lockfile, builds with NODE_ENV=production, and uploads only a successful build's output", () => {
@@ -441,10 +500,153 @@ describe("static builds (docs/operations/lambda.md#static-sites-with-a-build-scr
     // Links aren't archived; the archive is written only after a build that didn't fail.
     expect(spec).toContain("if not os.path.islink(path):");
     expect(spec).toContain("              on-failure: ABORT\n");
+    // A source that can't be fetched or unzipped aborts too: post_build never runs against a missing output.zip.
+    const phases = (Bun.YAML.parse(spec.slice("BuildSpec: |\n".length).replace(/^ {10}/gm, "").replace(/\n {6}Tags:[\s\S]*$/, "")) as {
+      phases: Record<string, Record<string, unknown>>;
+    }).phases;
+    expect(phases["pre_build"]).toMatchObject({ "on-failure": "ABORT" });
+    expect(phases["build"]).toMatchObject({ "on-failure": "ABORT" });
     const post = spec.slice(spec.indexOf("post_build:"));
+    // Presigned (the control plane gave URLs) or, during the rollout, the role's own access.
     expect(post).toContain('aws s3 cp /tmp/output.zip "s3://${DATA_BUCKET}/${OUTPUT_S3_KEY}"');
+    expect(post).toContain('if [ -n "${OUTPUT_UPLOAD_URL:-}" ]; then');
     expect(spec.indexOf("OUTPUT_S3_KEY")).toBeGreaterThan(spec.indexOf("post_build:"));
     expect(spec).toContain('aws s3 cp "s3://${DATA_BUCKET}/${SOURCE_S3_KEY}" /tmp/source.zip');
+    expect(spec).toContain('if [ -n "${SOURCE_URL:-}" ]; then');
+  });
+
+  test("the site's own scripts don't get the presigned URLs, and the buildspec never prints them", () => {
+    const spec = buildSpec();
+    // Unset with the credentials, as defence in depth (the code is root in the container and could read /proc).
+    expect(spec).toContain("AWS_SESSION_TOKEN SOURCE_URL OUTPUT_UPLOAD_URL OUTPUT_UPLOAD_FIELDS");
+    // curl's errors (-f, no -v, never --fail-with-body: its body echoes a signature mismatch's canonical request) don't
+    // name the URL; nothing echoes it; the form goes in on stdin, not on a command line.
+    expect(spec).toContain('curl -fsS --retry 2 -o /tmp/source.zip "$SOURCE_URL"');
+    expect(spec).toContain("| curl -fsS -K - -o /dev/null");
+    expect(spec).not.toMatch(/echo[^\n]*(SOURCE_URL|OUTPUT_UPLOAD)/);
+    expect(spec).not.toMatch(/curl[^\n]*(-v\b|--verbose|--fail-with-body|--trace)/);
+    expect(spec).not.toContain("set -x");
+    expect(spec).not.toContain("set -o xtrace");
+  });
+
+  describe("the buildspec's transfer commands, run for real against a local S3 stand-in", () => {
+    const parsed = () => {
+      const text = project();
+      const raw = text.slice(text.indexOf("BuildSpec: |\n") + "BuildSpec: |\n".length, text.indexOf("      Tags:"));
+      return Bun.YAML.parse(raw.replace(/^ {10}/gm, "")) as { phases: Record<string, { commands: string[] }> };
+    };
+    const download = () => parsed().phases["pre_build"]!.commands.find((c) => c.includes("SOURCE_URL"))!;
+    const upload = () => parsed().phases["post_build"]!.commands.find((c) => c.includes("OUTPUT_UPLOAD_URL"))!;
+    const SECRET = "SECRETSIG123";
+
+    /** Runs a buildspec command with /tmp pointed at a scratch folder; `aws` is a stub that records its arguments. */
+    async function run(command: string, dir: string, env: Record<string, string>) {
+      const bin = join(dir, "bin");
+      mkdirSync(bin, { recursive: true });
+      writeFileSync(join(bin, "aws"), `#!/bin/sh\necho "aws $*" >> "${dir}/aws.log"\n`, { mode: 0o755 });
+      const proc = Bun.spawn(["bash", "-c", command.replaceAll("/tmp/", `${dir}/`)], {
+        env: { PATH: `${bin}:${process.env["PATH"]}`, ...env },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [out, err, code] = [await new Response(proc.stdout).text(), await new Response(proc.stderr).text(), await proc.exited];
+      return { output: out + err, code };
+    }
+
+    async function withServer(
+      handler: (req: Request) => Response | Promise<Response>,
+      body: (base: string, dir: string) => Promise<void>,
+    ) {
+      const dir = mkdtempSync(join(tmpdir(), "easier-buildspec-"));
+      const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: handler });
+      try {
+        await body(`http://127.0.0.1:${server.port}`, dir);
+      } finally {
+        await server.stop(true);
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+
+    test("the source is fetched from SOURCE_URL with curl, never printed, and no aws call is made", async () => {
+      await withServer(
+        (req) => (new URL(req.url).pathname === "/src/source.zip" ? new Response("ZIPBYTES") : new Response(`<Error>${SECRET}</Error>`, { status: 403 })),
+        async (base, dir) => {
+          const ok = await run(download(), dir, { SOURCE_URL: `${base}/src/source.zip?X-Amz-Signature=${SECRET}` });
+          expect(ok.code).toBe(0);
+          expect(readFileSync(join(dir, "source.zip"), "utf8")).toBe("ZIPBYTES");
+          expect(ok.output).not.toContain(SECRET);
+          expect(existsSync(join(dir, "aws.log"))).toBe(false);
+          // A refused URL (expired, wrong key) fails the build, and neither the URL nor the body is printed.
+          const refused = await run(download(), dir, { SOURCE_URL: `${base}/other.zip?X-Amz-Signature=${SECRET}` });
+          expect(refused.code).not.toBe(0);
+          expect(refused.output).not.toContain(SECRET);
+          expect(refused.output).not.toContain("127.0.0.1");
+        },
+      );
+    });
+
+    test("the output is POSTed as a form with every field before the file, never printed, and no aws call is made", async () => {
+      const seen: Array<{ keys: string[]; fields: Record<string, string>; file: string }> = [];
+      await withServer(
+        async (req) => {
+          const form = await req.formData();
+          const file = form.get("file") as File;
+          seen.push({
+            keys: [...form.keys()],
+            fields: Object.fromEntries([...form].filter(([k]) => k !== "file").map(([k, v]) => [k, String(v)])),
+            file: await file.text(),
+          });
+          return String(form.get("X-Amz-Signature")) === SECRET ? new Response(null, { status: 204 }) : new Response(SECRET, { status: 403 });
+        },
+        async (base, dir) => {
+          writeFileSync(join(dir, "output.zip"), "PK-output-archive");
+          const fields = { key: "_staging/static-builds/a/b/output.zip", Policy: "eyJleHBpcmF0aW9uIjoi==", "X-Amz-Signature": SECRET, odd: 'a"b\\c', "@name": "<x;type=y" };
+          const env = { OUTPUT_UPLOAD_URL: `${base}/`, OUTPUT_UPLOAD_FIELDS: JSON.stringify(fields), OUTPUT_S3_KEY: "k", DATA_BUCKET: "b" };
+          const ok = await run(upload(), dir, env);
+          expect(ok.code).toBe(0);
+          expect(ok.output).not.toContain(SECRET);
+          expect(ok.output).not.toContain("127.0.0.1");
+          expect(existsSync(join(dir, "aws.log"))).toBe(false);
+          expect(seen).toHaveLength(1);
+          expect(seen[0]!.keys.at(-1)).toBe("file"); // S3 ignores everything after the file field
+          expect(seen[0]!.fields).toEqual(fields); // values arrive literally: quotes, backslashes, `@`, `<`
+          expect(seen[0]!.file).toBe("PK-output-archive");
+          // The policy refusing it (expired, too large, other key) fails the build without echoing the response.
+          const refused = await run(upload(), dir, { ...env, OUTPUT_UPLOAD_FIELDS: JSON.stringify({ ...fields, "X-Amz-Signature": "bad" }) });
+          expect(refused.code).not.toBe(0);
+          expect(refused.output).not.toContain(SECRET);
+        },
+      );
+    });
+
+    test("an output over 50 MB is refused before the upload", async () => {
+      await withServer(
+        () => new Response(null, { status: 204 }),
+        async (base, dir) => {
+          const big = join(dir, "output.zip");
+          writeFileSync(big, Buffer.alloc(50 * 1024 * 1024 + 1));
+          const result = await run(upload(), dir, { OUTPUT_UPLOAD_URL: `${base}/`, OUTPUT_UPLOAD_FIELDS: "{}" });
+          expect(result.code).not.toBe(0);
+          expect(result.output).toContain("larger than 50 MB");
+        },
+      );
+    });
+
+    test("without the URLs (a control plane from before presigning) it falls back to the role's aws s3 cp", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "easier-buildspec-"));
+      try {
+        writeFileSync(join(dir, "output.zip"), "PK");
+        const env = { DATA_BUCKET: "the-bucket", SOURCE_S3_KEY: "k/source.zip", OUTPUT_S3_KEY: "k/output.zip" };
+        expect((await run(download(), dir, env)).code).toBe(0);
+        expect((await run(upload(), dir, env)).code).toBe(0);
+        expect(readFileSync(join(dir, "aws.log"), "utf8").trim().split("\n")).toEqual([
+          `aws s3 cp s3://the-bucket/k/source.zip ${dir}/source.zip --only-show-errors`,
+          `aws s3 cp ${dir}/output.zip s3://the-bucket/k/output.zip --only-show-errors`,
+        ]);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
   });
 
   test("the buildspec is valid YAML whose every command is valid shell, and its archiver is valid Python", () => {

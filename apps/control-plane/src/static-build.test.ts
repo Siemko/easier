@@ -2,10 +2,11 @@ import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { inspect } from "node:util";
 import { DeleteObjectsCommand, ListObjectsV2Command, PutObjectCommand } from "@aws-sdk/client-s3";
 import { buildProjectIfNeeded, createDeployPipeline, gitBuildMode, BUILDS_REFUSED_MESSAGE } from "./deploy.ts";
 import type { DeployFiles } from "./files.ts";
-import { BuildMayStillRun, LambdaRuntime } from "./lambda-runtime.ts";
+import { BuildMayStillRun, LambdaRuntime, STATIC_BUILD_URL_EXPIRY_SECONDS } from "./lambda-runtime.ts";
 import { createRuntimeAws } from "./runtime-aws.ts";
 import { ORPHAN_DEADLINE_MS } from "./store/quotas.ts";
 import { IapSseHub } from "./sse.ts";
@@ -169,6 +170,81 @@ describe("static sites with a build script build in isolated CodeBuild", () => {
     // Done: nothing more happens.
     await h.reconcile();
     expect(h.builder.staticStarted).toHaveLength(1);
+  });
+
+  test("the build gets presigned URLs for exactly its two objects, valid for its whole queue and run", async () => {
+    const h = await harness();
+    const { release } = await h.publish(source());
+    const [asked] = h.builder.presigned;
+    const [started] = h.builder.staticStarted;
+    // Exactly the source it was uploaded under, and the output key recorded on its build row.
+    expect(h.builder.presigned).toHaveLength(1);
+    expect(asked).toMatchObject({
+      sourceS3Key: started!.sourceS3Key,
+      outputS3Key: started!.outputS3Key,
+      // The signer's STS session names the release (CloudTrail).
+      sessionLabel: release.id,
+    });
+    expect(h.builder.uploads.has(asked!.sourceS3Key)).toBe(true);
+    expect((await h.store.builds.get(release.id))!.output_key).toBe(asked!.outputS3Key);
+    // The output's size cap is the release cap the control plane enforces when it reads the output (50 MB).
+    expect(asked!.maxOutputBytes).toBe(50 * 1024 * 1024);
+    // Queue (15 min) + run (10 min) + a margin: a build that starts as the queue gives up still has its URLs.
+    expect(asked!.expiresInSeconds).toBe(STATIC_BUILD_URL_EXPIRY_SECONDS);
+    expect(asked!.expiresInSeconds).toBeGreaterThanOrEqual((15 + 10 + 1) * 60);
+    // What was signed is what the build is started with.
+    expect(started!.sourceUrl).toContain(started!.sourceS3Key);
+    expect(started!.outputUpload.fields["key"]).toBe(started!.outputS3Key);
+  });
+
+  test("the presigned URLs are never logged, audited or stored, even when the build can't start", async () => {
+    const h = await harness();
+    const logged: string[] = [];
+    // What a console would print for each argument, an error's own properties and cause included.
+    const spies = (["log", "info", "warn", "error", "debug"] as const).map((name) => {
+      const original = console[name];
+      console[name] = (...args: unknown[]) =>
+        void logged.push(args.map((a) => (typeof a === "string" ? a : inspect(a, { depth: 8 }))).join(" "));
+      return () => void (console[name] = original);
+    });
+    try {
+      const { release } = await h.publish(source());
+      await h.reconcile();
+      h.builder.finishStatic(release.id, "FAILED", { log: ["error during build"] });
+      await h.reconcile();
+      // A start that fails after the URLs were made, with an error that carries them (as an SDK error carries its
+      // request): anything that logs the error whole, its properties or its cause leaks them.
+      h.builder.startStaticBuild = async (input) => {
+        throw Object.assign(new Error("AccessDeniedException", { cause: input }), { request: input, input });
+      };
+      await h.publish(source({ "src/other.ts": "x" })).catch(() => {});
+    } finally {
+      for (const restore of spies) restore();
+    }
+    // The failure itself is logged (the operator needs to see why), so the check below is not vacuous.
+    expect(logged.join("\n")).toContain("AccessDeniedException");
+    const secrets = ["fake-source", "fake-output", "fake-policy", "X-Amz-Signature", "https://test-bucket.s3"];
+    const everywhere = JSON.stringify([
+      logged,
+      await h.store.db.all("SELECT * FROM release_builds"),
+      await h.store.audit.listAppLogs(h.app.id, 100),
+      await h.progress(),
+    ]);
+    for (const secret of secrets) expect(everywhere).not.toContain(secret);
+  });
+
+  test("a build whose URLs can't be signed isn't started and leaves no release behind", async () => {
+    const h = await harness();
+    h.builder.presignStaticBuild = async () => {
+      throw new Error("The signing session would expire before the presigned URLs do");
+    };
+    const err = await h.publish(source()).then(
+      () => null,
+      (e: { code?: string; status?: number }) => e,
+    );
+    expect(err).toMatchObject({ code: "build_start_failed", status: 502 });
+    expect(h.builder.staticStarted).toHaveLength(0);
+    expect(await h.store.releases.list(h.app.id)).toHaveLength(0);
   });
 
   test("the build's progress follows queued, building, deploying, succeeded", async () => {
