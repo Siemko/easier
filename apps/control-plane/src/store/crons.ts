@@ -206,7 +206,8 @@ export class CronStore {
 
   /**
    * Whether a later scheduled time of the cron was taken up before `startedBefore` (an older one delivered after it is
-   * then missed; one started since is a backlog handled side by side).
+   * then missed; one started since is a backlog handled side by side). A later firing recorded as missed (it never
+   * reached a run: the dead-letter queue, too late) ran nothing, so it takes no one's place.
    */
   async hasLaterScheduledRun(
     appId: string,
@@ -217,7 +218,7 @@ export class CronStore {
     return Boolean(
       await this.db.get(
         `SELECT 1 AS x FROM cron_runs WHERE app_id = ? AND cron_name = ? AND run_trigger = 'schedule' AND scheduled_at > ?
-           AND started_at < ?
+           AND started_at < ? AND status != 'missed'
          LIMIT 1`,
         appId,
         cronName,
@@ -344,6 +345,40 @@ export class CronStore {
        WHERE schedule_name = ? AND claimed_until = ?`,
       error.slice(0, MAX_DETAIL),
       retryAt,
+      name,
+      claimedUntil,
+    );
+  }
+
+  /**
+   * Claims a schedule no record knows (the hourly check found it in EventBridge), so that deleting it is serialized
+   * with a pass creating it: records a placeholder (no app, no cron) held until `until`. False when a record exists
+   * (it's known now) or another task holds the name. While it's held, a pass recording the cron updates the row but
+   * can't claim it, so it can't write the schedule or mark it applied.
+   */
+  async claimUnknown(name: string, until: number, now: number): Promise<boolean> {
+    const { changes } = await this.db.run(
+      `INSERT INTO cron_schedules (schedule_name, app_id, cron_name, claimed_until, created_at)
+       VALUES (?, '', '', ?, ?) ON CONFLICT (schedule_name) DO NOTHING`,
+      name,
+      until,
+      now,
+    );
+    return changes === 1;
+  }
+
+  /**
+   * Ends a `claimUnknown` claim: the placeholder goes; a row a pass recorded meanwhile stays, unclaimed and with what
+   * EventBridge has unknown (written again on the next pass).
+   */
+  async releaseUnknown(name: string, claimedUntil: number): Promise<void> {
+    await this.db.run(
+      "DELETE FROM cron_schedules WHERE schedule_name = ? AND claimed_until = ? AND app_id = ''",
+      name,
+      claimedUntil,
+    );
+    await this.db.run(
+      "UPDATE cron_schedules SET applied = '', claimed_until = 0 WHERE schedule_name = ? AND claimed_until = ?",
       name,
       claimedUntil,
     );

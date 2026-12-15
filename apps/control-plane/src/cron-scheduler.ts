@@ -24,7 +24,8 @@ import type { QuotaAccount } from "./store/quotas.ts";
  * - a schedule no live cron wants any more (a deploy without it, a deleted, paused or budget-paused app, over plan) is
  *   deleted;
  * - every hour, the group is listed: a recorded schedule EventBridge doesn't have is written again, and one EventBridge
- *   has that no record knows (someone created it by hand) is deleted, unless it's wanted or recorded by then.
+ *   has that no record knows (someone created it by hand) is deleted, under a claim of its name, unless it's wanted
+ *   or recorded by then.
  *
  * Runs: a message is acted on only with a matching token, a `scheduled_at` within [now - 1 day, now + 2 minutes] and a
  * recorded schedule; it runs once per scheduled time (`cron_runs.run_key`), however often SQS delivers it. A run that
@@ -103,6 +104,8 @@ export interface CronSchedulerOptions {
   readonly keepRunsMs?: number;
   /** Long polling of the runs queue (default 20 s, SQS's maximum). */
   readonly waitSeconds?: number;
+  /** After a failed receive, the next one is tried this much later (default 5 s). */
+  readonly receiveRetryMs?: number;
   readonly log?: (line: string) => void;
 }
 
@@ -118,6 +121,12 @@ interface RunMessage {
 }
 
 const MINUTE = 60_000;
+/**
+ * Receives of the runs queue failing for longer than this (since the last one that worked) mean the task wasn't taking
+ * runs: what waited meanwhile is late because of that, and gets `lateAfterMs`, not the backlog's `maxBacklogMs`. A
+ * shorter blip (one failed receive, retried 5 s later) keeps the allowance.
+ */
+const RECEIVE_GAP_MS = MINUTE;
 /** A firing may be this far in the future (clock skew between EventBridge and the task). */
 const EARLY_MS = 2 * MINUTE;
 /** Scheduler's `<aws.scheduler.scheduled-time>`: an ISO 8601 time with its zone, `2026-12-15T09:00:00Z`. */
@@ -174,8 +183,14 @@ export class CronScheduler {
   private consuming: Promise<void> | null = null;
   private again = false;
   private lastVerifiedAt = 0;
-  /** Since when this task has been taking runs off the queue without a break (null: not, or its last receive failed). */
+  /**
+   * Since when this task has been taking runs off the queue without a break (null: not yet). A receive that works more
+   * than `RECEIVE_GAP_MS` after the last one (they failed meanwhile) starts it again; a shorter blip doesn't.
+   */
   private takingRunsSince: number | null = null;
+  /** When the runs queue was last read (or a slot for a run came free after all were taken: busy, not broken). */
+  private lastReceiveOkAt = 0;
+  private readonly receiveRetryMs: number;
   private readonly inFlight = new Set<Promise<void>>();
   private readonly abort = new AbortController();
 
@@ -196,6 +211,7 @@ export class CronScheduler {
     this.maxInFlight = Math.max(1, options.maxInFlight ?? DEFAULT_MAX_IN_FLIGHT);
     this.keepRunsMs = options.keepRunsMs ?? 30 * 24 * 60 * MINUTE;
     this.waitSeconds = options.waitSeconds ?? 20;
+    this.receiveRetryMs = options.receiveRetryMs ?? 5_000;
     this.log = options.log ?? ((line) => console.warn(line));
   }
 
@@ -465,16 +481,35 @@ export class CronScheduler {
       }
     }
     const unknown = [...listed].filter((name) => !known.has(name));
-    // Another task's pass may have recorded and written one of them since the records were read (a deploy brought
-    // the cron back): read again what is wanted, and each record, right before deleting.
-    const desired = unknown.length > 0 ? await this.desired() : new Map<string, Desired>();
     for (const name of unknown) {
       if (signal.aborted) break;
-      if (desired.has(name) || (await this.store.crons.schedule(name))) continue;
-      this.log(`[crons] deleting schedule ${name}: no record of it`);
-      await this.aws.deleteSchedule(name, signal);
+      await this.deleteUnknown(name, signal);
     }
     this.lastVerifiedAt = this.now();
+  }
+
+  /**
+   * Deletes a schedule EventBridge has and no record knows, serialized with a pass creating it (a deploy brought the
+   * cron back since the records were read): under a claim of its name (`claimUnknown`: a recorded schedule can't be
+   * claimed that way, and a pass can't claim it meanwhile, so it can't write it or mark it applied), what is wanted and
+   * its record are read again, and it's deleted only if it is still neither. A pass that recorded it during the delete
+   * finds it unwritten afterwards and writes it again.
+   */
+  private async deleteUnknown(name: string, signal: AbortSignal): Promise<void> {
+    const now = this.now();
+    const until = now + this.claimMs;
+    if (!(await this.store.crons.claimUnknown(name, until, now))) return;
+    try {
+      if ((await this.desired()).has(name)) return;
+      const record = await this.store.crons.schedule(name);
+      if (!record || record.app_id !== "" || record.claimed_until !== until) return;
+      this.log(`[crons] deleting schedule ${name}: no record of it`);
+      // Stops when the claim would run out, as a pass's write does.
+      const timeout = AbortSignal.timeout(Math.max(1_000, this.claimMs / 2));
+      await this.aws.deleteSchedule(name, AbortSignal.any([signal, timeout]));
+    } finally {
+      await this.store.crons.releaseUnknown(name, until);
+    }
   }
 
   private async housekeeping(signal: AbortSignal): Promise<void> {
@@ -521,6 +556,8 @@ export class CronScheduler {
     while (this.running) {
       if (this.inFlight.size >= this.maxInFlight) {
         await Promise.race(this.inFlight);
+        // Busy until now, not broken: a receive failing right after doesn't end the backlog allowance.
+        if (this.takingRunsSince !== null) this.lastReceiveOkAt = this.now();
         continue;
       }
       let messages: readonly QueueMessage[];
@@ -531,13 +568,15 @@ export class CronScheduler {
           this.waitSeconds,
           this.abort.signal,
         );
-        this.takingRunsSince ??= this.now();
+        const now = this.now();
+        if (this.takingRunsSince === null || now - this.lastReceiveOkAt > RECEIVE_GAP_MS) this.takingRunsSince = now;
+        this.lastReceiveOkAt = now;
       } catch (err) {
         if (!this.running) return;
-        // Not taking runs: what waits meanwhile is late because of that, not because this task was busy.
-        this.takingRunsSince = null;
+        // `takingRunsSince` stays: the next receive that works starts it again if this lasted over RECEIVE_GAP_MS (what
+        // waited meanwhile is late because of the outage), and keeps it after a blip (a backlog stays a backlog).
         this.log(`[crons] reading the runs queue failed: ${String(err)}`);
-        await Bun.sleep(5_000);
+        await Bun.sleep(this.receiveRetryMs);
         continue;
       }
       for (const message of messages) {
@@ -638,7 +677,7 @@ export class CronScheduler {
     }
     const runKey = this.runKey(message, scheduledAt);
     const missed = async (detail: string) => {
-      await this.store.crons.recordMissed({
+      const recorded = await this.store.crons.recordMissed({
         appId: app.id,
         cronName: cron.name,
         runKey,
@@ -646,7 +685,8 @@ export class CronScheduler {
         detail,
         now: this.now(),
       });
-      await this.noteTransition(app, cron.name, "missed", detail);
+      // Already recorded (delivered again, or run by another task): the log has its note, if any, already.
+      if (recorded) await this.noteTransition(app, cron.name, "missed", detail);
     };
     const now = this.now();
     const late = now - scheduledAt;

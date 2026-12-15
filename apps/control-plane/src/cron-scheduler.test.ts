@@ -374,6 +374,65 @@ for (const engine of ["sqlite", "postgres"] as const)
         expect([...h.aws.schedules.keys()].sort()).toEqual([h.name("cleanup"), h.name("digest")].sort());
         expect(h.logs.filter((l) => l.includes("no record of it"))).toEqual([]);
       });
+
+      test("an unknown schedule is deleted under a claim: another task can't recreate it meanwhile", async () => {
+        const h = await harness();
+        await h.deploy([DIGEST]);
+        await h.scheduler.pass();
+        // The cron goes (a deploy without it), but its schedule is left in EventBridge with no record (as if a task
+        // stopped between deleting the record and the schedule): the hourly check will find it unknown.
+        await h.deploy([]);
+        await h.store.db.run("DELETE FROM cron_schedules");
+        expect(h.aws.schedules.has(h.name("digest"))).toBe(true);
+        // Another control-plane task, on the same database and group.
+        const runner = cronRunnerDeps(h.store, undefined, (x) => appOrigin(x, 8080), 2_000);
+        const other = new CronScheduler(h.store, h.aws, runner, {
+          now: () => h.clock.now,
+          log: (line) => h.logs.push(`[other] ${line}`),
+          verifyEveryMs: Number.MAX_SAFE_INTEGER,
+        });
+        // Right after this task's last read before the delete, a deploy brings the cron back and the other task's pass
+        // records it, writes it and would mark it applied.
+        const real = h.store.crons.schedule.bind(h.store.crons);
+        let raced: Awaited<ReturnType<typeof other.pass>> | null = null;
+        h.store.crons.schedule = (async (name: string) => {
+          const record = await real(name);
+          if (name === h.name("digest") && !raced) {
+            await h.deploy([DIGEST]);
+            raced = await other.pass();
+          }
+          return record;
+        }) as typeof real;
+        h.clock.now += 61 * MINUTE;
+        await h.scheduler.pass();
+        h.store.crons.schedule = real;
+        // The other task couldn't claim it while the delete was under way: it didn't write it, or record it applied.
+        expect(raced).toMatchObject({ written: [], failed: [] });
+        // Whatever the order, it isn't left recorded as applied while EventBridge lacks it: the next pass (of either
+        // task) writes it, and it survives.
+        const record = (await h.store.crons.schedule(h.name("digest")))!;
+        expect(record.applied === "" || h.aws.schedules.has(h.name("digest"))).toBe(true);
+        await other.pass();
+        expect(h.aws.schedules.has(h.name("digest"))).toBe(true);
+        expect((await h.store.crons.schedule(h.name("digest")))?.state).toBe("active");
+        h.clock.now += 61 * MINUTE;
+        await h.scheduler.pass();
+        expect([...h.aws.schedules.keys()]).toEqual([h.name("digest")]);
+        expect((await h.status()).crons[0].scheduling).toMatchObject({ state: "active" });
+      });
+
+      test("an unknown schedule is deleted under a claim, and a recorded one can't be claimed that way", async () => {
+        const h = await harness();
+        await h.deploy([DIGEST]);
+        await h.scheduler.pass();
+        const now = h.clock.now;
+        expect(await h.store.crons.claimUnknown(h.name("digest"), now + MINUTE, now)).toBe(false);
+        expect(await h.store.crons.claimUnknown("app_stray.0000", now + MINUTE, now)).toBe(true);
+        // While it's held, a pass can't claim it (it would be deleting it as unwanted).
+        expect(await h.store.crons.claim("app_stray.0000", now + 2 * MINUTE, now)).toBe(false);
+        await h.store.crons.releaseUnknown("app_stray.0000", now + MINUTE);
+        expect(await h.store.crons.schedule("app_stray.0000")).toBeNull();
+      });
     });
 
     describe("runs", () => {
@@ -553,6 +612,105 @@ for (const engine of ["sqlite", "postgres"] as const)
         expect(h.posts).toHaveLength(2);
         const runs = (await h.status()).crons[0].recent_runs as Array<{ status: string }>;
         expect(runs.map((r) => r.status)).toEqual(["succeeded", "succeeded"]);
+      });
+
+      test("a later firing recorded as missed (dead-letter queue) doesn't supersede an older, late one", async () => {
+        const h = await harness();
+        await h.deploy([CLEANUP]);
+        await h.scheduler.pass();
+        const older = new Date(h.clock.now - MINUTE);
+        // The later firing's delivery failed: the pass records it as missed.
+        h.aws.fire(h.name("cleanup"), new Date(h.clock.now), { undeliverable: true });
+        await h.scheduler.pass();
+        // The older firing arrives a few minutes late, well after the missed one was recorded: it still runs.
+        h.clock.now += 4 * MINUTE;
+        h.aws.fire(h.name("cleanup"), older);
+        await h.drain();
+        expect(h.posts).toHaveLength(1);
+        const runs = (await h.status()).crons[0].recent_runs as Array<{ status: string; detail: string }>;
+        expect(runs.map((r) => r.status)).toEqual(["missed", "succeeded"]);
+        expect(runs[0]!.detail).toContain("Delivery failed");
+      });
+
+      test("a missed firing delivered again notes the cron failing once", async () => {
+        const h = await harness();
+        await h.deploy([CLEANUP]);
+        await h.scheduler.pass();
+        const at = new Date(h.clock.now - 20 * MINUTE);
+        h.aws.fire(h.name("cleanup"), at);
+        await h.drain();
+        // SQS delivers it again (its delete was lost): already recorded, so no second note.
+        h.aws.fire(h.name("cleanup"), at);
+        await h.drain();
+        const runs = (await h.status()).crons[0].recent_runs as Array<{ status: string }>;
+        expect(runs.map((r) => r.status)).toEqual(["missed"]);
+        const log = await h.store.audit.listAppLogs(h.appId);
+        expect(log.filter((e) => e.event_type === "cron.failing")).toHaveLength(1);
+      });
+
+      test("a firing delayed by the backlog still runs after a brief failure to read the queue", async () => {
+        const h = await harness({ maxInFlight: 1, receiveRetryMs: 5 });
+        const second = { ...CLEANUP, name: "second", path: "/__cron/second" };
+        await h.deploy([CLEANUP, second]);
+        await h.scheduler.pass();
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => (release = resolve));
+        const urls: string[] = [];
+        globalThis.fetch = (async (input: string | URL | Request) => {
+          urls.push(String(input));
+          if (urls.length === 1) await gate;
+          return new Response("done", { status: 200 });
+        }) as typeof fetch;
+        h.scheduler.start();
+        try {
+          await Bun.sleep(60);
+          const at = new Date(h.clock.now + 1_000);
+          h.aws.fire(h.name("cleanup"), at);
+          h.aws.fire(h.name("second"), at);
+          for (let i = 0; i < 100 && urls.length === 0; i++) await Bun.sleep(10);
+          expect(urls).toHaveLength(1);
+          // 20 minutes busy with the one run; then the next receive fails once (a network blip) and is retried.
+          h.clock.now += 20 * MINUTE;
+          h.aws.failNext.set("receive", 1);
+          release();
+          for (let i = 0; i < 100 && urls.length < 2; i++) await Bun.sleep(10);
+          expect(urls).toHaveLength(2);
+        } finally {
+          await h.scheduler.stop();
+        }
+        expect(h.logs.some((l) => l.includes("reading the runs queue failed"))).toBe(true);
+        const crons = (await h.status()).crons as Array<Record<string, any>>;
+        expect(crons.map((c) => c.last_run?.status)).toEqual(["succeeded", "succeeded"]);
+      });
+
+      test("receives failing for over a minute end the backlog allowance: what waited is late, not busy", async () => {
+        const h = await harness({ receiveRetryMs: 5 });
+        await h.deploy([CLEANUP]);
+        await h.scheduler.pass();
+        h.scheduler.start();
+        const failures = () => h.logs.filter((l) => l.includes("reading the runs queue failed")).length;
+        try {
+          await Bun.sleep(60);
+          h.aws.failNext.set("receive", 1_000_000);
+          for (let i = 0; i < 100 && failures() === 0; i++) await Bun.sleep(10);
+          // After the task started taking runs (whole seconds, as Scheduler sends): without the outage, a backlog.
+          h.aws.fire(h.name("cleanup"), new Date(h.clock.now + 1_000));
+          // 20 minutes of failed receives.
+          h.clock.now += 20 * MINUTE;
+          const seen = failures();
+          for (let i = 0; i < 100 && failures() === seen; i++) await Bun.sleep(10);
+          h.aws.failNext.set("receive", 0);
+          for (let i = 0; i < 200; i++) {
+            if (await h.store.db.get("SELECT 1 AS x FROM cron_runs")) break;
+            await Bun.sleep(10);
+          }
+        } finally {
+          await h.scheduler.stop();
+        }
+        expect(h.posts).toHaveLength(0);
+        const run = (await h.status()).crons[0].last_run;
+        expect(run).toMatchObject({ status: "missed" });
+        expect(run.detail).toContain("wasn't taking runs");
       });
 
       test("a firing delayed by the task's own backlog (it was taking runs, just busy) still runs", async () => {

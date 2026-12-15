@@ -251,6 +251,9 @@ function fromRate(body: string): { readonly expression: string; readonly minInte
 export function isValidTimezone(tz: string): boolean {
   if (!tz || tz.length > 64 || !/^[A-Za-z0-9_+\-/]+$/.test(tz)) return false;
   try {
+    // The canonical-spelling check relies on Bun's Intl (JavaScriptCore, what production runs) returning the zone as
+    // spelled when it's canonical, aliases included ('Asia/Calcutta' stays as it is). A runtime that collapses aliases
+    // to their target (V8 / Node returns some as 'Asia/Kolkata') would refuse valid alias spellings here.
     return new Intl.DateTimeFormat("en-US", { timeZone: tz }).resolvedOptions().timeZone === tz;
   } catch {
     return false;

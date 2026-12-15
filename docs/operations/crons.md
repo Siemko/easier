@@ -68,7 +68,17 @@ Each run is recorded in `cron_runs` (kept 30 days) and shown in the Jobs tab: th
 A scheduled time runs at most once (`cron_runs.run_key`), however often SQS delivers it, and a run cut short is never
 run again (it may have done part of its work). Each task runs up to 64 runs at once (`EASIER_CRON_MAX_IN_FLIGHT`), so
 a midnight burst of `@daily` crons is worked through rather than missed; firings of a short backlog handled side by
-side (a later one first) all run. The app's log notes when a cron **starts** failing or missing runs
+side (a later one first) all run. A later firing recorded as missed (say, its delivery failed) doesn't count as having
+run, so an older one delivered after it still runs.
+
+The hour's allowance belongs to a task that has been taking runs since before the firing: a receive of the queue that
+fails briefly keeps it, but receives failing for over a minute end it (what waited is late because of the outage, and
+gets 15 minutes). **A rolling deploy during a backlog** starts new tasks that weren't taking runs when the waiting
+firings were due: they get the strict 15-minute limit, so a firing more than 15 minutes late that a new task takes up
+is recorded as missed, even though the old task would have run it. Avoid deploying the control plane during a large
+burst (around midnight UTC and on the hour, when `@daily` and `@hourly` crons fire), or expect some of them missed.
+
+The app's log notes when a cron **starts** failing or missing runs
 (`cron.failing`) and when it recovers (`cron.recovered`), not every run.
 
 ## Limits
