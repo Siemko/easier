@@ -8,6 +8,7 @@ import { jsonResponse } from "../http/respond.ts";
 import { parseSchedule } from "../cron-expression.ts";
 import { cronPathError, scheduleNameFor, type CronRule } from "../cron-rules.ts";
 import { runsCronsOnSchedule } from "../cron-scheduler.ts";
+import { heldNameMessage } from "../store/apps.ts";
 import type { AppRecord, ContainerServiceRecord, CronRunRecord, ReleaseRecord } from "../store/index.ts";
 
 /**
@@ -146,23 +147,27 @@ export function registerAppRoutes(router: AppRouter, ctx: AppContext): void {
     if (!slugInput) return jsonResponse({ error: "name or slug required" }, 400);
     // A new app's route and ACL events commit with it.
     const { app, created } = await store.db.transaction(async (tx) => {
-      const result = await store.apps.createOrGet(session.user, slugInput, tx);
+      const result = await store.apps.createOrGet(session.user, slugInput, tx, { actorType: session.actorType });
       if (result.created) await publishAppChangeInTx(store, sse, tx, result.app.id, { acl: true, secrets: false });
       return result;
     });
-    if (!created && !(await store.apps.canEdit(app, session.user))) {
-      return jsonResponse({ error: "app_slug_taken_or_forbidden" }, 403);
-    }
-    // A deleted app of the owner gives its name up (createOrGet); one that doesn't (a pull request's preview, which a
-    // reopened PR restores) holds it: never answered as if it were the app asked for.
     if (!created && app.state === "deleted") {
+      // Grants survive an app's delete, so an editor of someone else's deleted app mustn't be told what it is: a taken
+      // name, as before.
+      if (app.owner_user_id !== session.user.id) return jsonResponse({ error: "app_slug_taken_or_forbidden" }, 403);
+      // The caller's own deleted app that didn't give its name up (createOrGet): an operator's hold or an uncleared
+      // content flag, or a pull request's preview a reopened PR restores. Never answered as if it were the app asked for.
+      const hold = await store.apps.nameHold(app);
       return jsonResponse(
         {
-          error: "name_held_by_deleted_app",
-          message: `The name ${app.slug} belongs to a deleted pull request preview, which comes back if its pull request is reopened. Pick another name.`,
+          error: hold === "review" ? "name_held_for_review" : "name_held_by_deleted_app",
+          message: heldNameMessage(app.slug, hold),
         },
         409,
       );
+    }
+    if (!created && !(await store.apps.canEdit(app, session.user))) {
+      return jsonResponse({ error: "app_slug_taken_or_forbidden" }, 403);
     }
     return jsonResponse({ app: await ctx.appPayload(app, session.user), created }, created ? 201 : 200);
   });

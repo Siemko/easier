@@ -37,11 +37,17 @@ revoked person still getting in, a new share not working yet, a quarantined app 
   [App domain](app-domain.md) (stale route and ACL events).
 - **A deleted app's name goes to a new app.** Routes, tombstones, ACLs and sign-in cookies are per app id; only the
   hostname index is by name. When an owner creates (or renames to) the name of one of their deleted apps, the deleted
-  row moves to `deleted-<short id>-<id>-released` (slug and hostname, in the same transaction; audited as
-  `app.name.released`, route version unchanged) and a new app, with a new id, takes the name. The delete's
-  `route.delete` was published first, so an IAP applies it, then the new route; a late event of the old app is at or
-  below its tombstone. Another owner's deleted app, and a deleted PR preview (a reopened PR restores it), keep their
-  names (the create answers 403 / 409 `name_held_by_deleted_app`).
+  row moves to `released--<short id>-<id>` (slug and hostname, at most 41 characters, in the same transaction, under the
+  owner's account lock and the app domains' locks; audited as `app.name.released` with the requester's actor type,
+  route version unchanged) and a new app, with a new id, takes the name. `slugify` never makes that shape, so nobody
+  can ask for it. The delete's `route.delete` was published first, so an IAP applies it, then the new route; a late
+  event of the old app is at or below its tombstone. Some deleted apps keep their name:
+  - Another owner's (the create answers 403 `app_slug_taken_or_forbidden`, whoever else has a grant on it).
+  - One an operator holds (`operator_quarantined`: a reported app, a suspended account's) or a content scan flagged
+    and nobody cleared, so deleting an app under review never hands its URL to a fresh, unheld app (409
+    `name_held_for_review`, for a create and a rename).
+  - A PR preview its PR's close deleted (a reopened PR restores it; 409 `name_held_by_deleted_app`). One its owner
+    deleted by hand is never restored by a claim, so its name is free.
 - **When unsure, resync.** Whenever a control-plane task can't be sure a stream saw every event in order, it closes the
   stream (`[sse] resyncing …`) and the IAP reconnects (after 0.5 s, backing off to 5 s) and loads a fresh snapshot:
   an outbox row that committed after a newer one was delivered (`an older event committed late`), a missing row that

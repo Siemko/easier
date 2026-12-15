@@ -5,7 +5,7 @@
  */
 import { expect, test } from "bun:test";
 import { isValidHostname, isValidSlugLabel } from "./apps.ts";
-import { MAX_SLUG_LENGTH } from "./records.ts";
+import { MAX_SLUG_LENGTH, slugify } from "./records.ts";
 import type { ControlPlaneStore, UserRecord } from "./index.ts";
 
 export interface DeletedAppNameBackend {
@@ -44,7 +44,8 @@ export function deletedAppNameCases(label: string, backend: () => DeletedAppName
     expect(gone.hostname).toBe(`${gone.slug}.${old.hostname.slice(name.length + 1)}`);
     expect(isValidSlugLabel(gone.slug)).toBe(true);
     expect(isValidHostname(gone.hostname)).toBe(true);
-    expect(gone.slug.length).toBeGreaterThan(MAX_SLUG_LENGTH);
+    expect(gone.slug.length).toBeLessThanOrEqual(MAX_SLUG_LENGTH);
+    expect(slugify(gone.slug)).not.toBe(gone.slug);
     expect((await store.audit.listAppLogs(old.id)).map((e) => e.event_type)).toContain("app.name.released");
 
     // Only the new app is listed and routed; the old one is a tombstone by id alone.
@@ -166,5 +167,137 @@ export function deletedAppNameCases(label: string, backend: () => DeletedAppName
     expect(results.every((r) => r.app.id === winner!.app.id)).toBe(true);
     expect(winner!.app.id).not.toBe(old.id);
     expect((await first.apps.getById(old.id))!.state).toBe("deleted");
+  });
+
+  test("an app an operator holds keeps its name when its owner deletes it: no fresh, unheld app at the same URL", async () => {
+    const [store] = backend().stores;
+    const alice = await user(store, "alice");
+    const name = unique("phish");
+    const { app: old } = await store.apps.createOrGet(alice, name);
+    await store.abuse.operatorQuarantineApp(old.id, "ops@easier.test", "reported phishing");
+    await store.apps.delete(old.id, alice);
+    expect(await store.apps.nameHold((await store.apps.getById(old.id))!)).toBe("review");
+
+    const again = await store.apps.createOrGet(alice, name);
+    expect(again.created).toBe(false);
+    expect(again.app).toMatchObject({ id: old.id, slug: name, hostname: old.hostname, state: "deleted" });
+    expect(await store.apps.getById(old.id)).toMatchObject({ slug: name, operator_quarantined: true });
+    expect((await store.audit.listAppLogs(old.id)).map((e) => e.event_type)).not.toContain("app.name.released");
+
+    // Nor by renaming another app to it.
+    const { app: other } = await store.apps.createOrGet(alice, unique("other"));
+    await expect(store.apps.rename(other.id, name, alice)).rejects.toMatchObject({ code: "name_held_for_review", status: 409 });
+    expect((await store.apps.getById(old.id))!.slug).toBe(name);
+    expect((await store.apps.getById(other.id))!.slug).not.toBe(name);
+  });
+
+  test("an app a content scan flagged and nobody cleared keeps its name when deleted; a cleared flag frees it", async () => {
+    const [store] = backend().stores;
+    const alice = await user(store, "alice");
+    const name = unique("flagged");
+    const { app: old } = await store.apps.createOrGet(alice, name);
+    await store.db.run(
+      "UPDATE apps SET content_flagged_at = ?, content_flag_summary = ? WHERE id = ?",
+      Date.now(),
+      "looks like a sign-in page",
+      old.id,
+    );
+    await store.apps.delete(old.id, alice);
+
+    const held = await store.apps.createOrGet(alice, name);
+    expect(held).toMatchObject({ created: false, app: { id: old.id, slug: name } });
+    expect(await store.apps.nameHold(held.app)).toBe("review");
+
+    await store.db.run("UPDATE apps SET content_flagged_at = 0, content_flag_summary = '' WHERE id = ?", old.id);
+    const freed = await store.apps.createOrGet(alice, name);
+    expect(freed.created).toBe(true);
+    expect(freed.app.id).not.toBe(old.id);
+  });
+
+  test("a preview its owner deleted by hand is never restored by a claim, so its name is free; a claim doesn't revive it", async () => {
+    const [store] = backend().stores;
+    const alice = await user(store, "alice");
+    const { app: parent } = await store.apps.createOrGet(alice, unique("tool"));
+    const key = { parentAppId: parent.id, repo: `github:${n}`, prNumber: 8 };
+    const slug = unique("pr-8");
+    const { generation } = await store.prPreviews.record(key, alice, { action: "opened", at: 1_000 });
+    const claim = await store.prPreviews.claim(key, alice, slug, generation);
+    if (claim.kind !== "ready") throw new Error(claim.kind);
+    await store.apps.delete(claim.app.id, alice);
+    expect(await store.apps.nameHold((await store.apps.getById(claim.app.id))!)).toBeNull();
+
+    const { app, created } = await store.apps.createOrGet(alice, slug);
+    expect(created).toBe(true);
+    expect(app.id).not.toBe(claim.app.id);
+    expect((await store.apps.getById(claim.app.id))!.slug).not.toBe(slug);
+
+    // The PR's next event still finds its preview deleted (the claim never restores it), and takes nothing of the new app.
+    const next = await store.prPreviews.record(key, alice, { action: "synchronize", at: 2_000 });
+    expect((await store.prPreviews.claim(key, alice, slug, next.generation)).kind).toBe("deleted");
+    expect((await store.apps.getBySlug(slug))!.id).toBe(app.id);
+  });
+
+  test("a released app's placeholder name can't be asked for: create and rename never make it", async () => {
+    const [store] = backend().stores;
+    const alice = await user(store, "alice");
+    const name = unique("placeholder");
+    const { app: old } = await store.apps.createOrGet(alice, name);
+    await store.apps.delete(old.id, alice);
+    const { app: fresh } = await store.apps.createOrGet(alice, name);
+    const placeholder = (await store.apps.getById(old.id))!.slug;
+
+    expect(placeholder.length).toBeLessThanOrEqual(MAX_SLUG_LENGTH);
+    expect(isValidSlugLabel(placeholder)).toBe(true);
+    expect(slugify(placeholder)).not.toBe(placeholder);
+    expect(slugify(placeholder.toUpperCase())).not.toBe(placeholder);
+    expect(slugify(` ${placeholder}!`)).not.toBe(placeholder);
+
+    const asked = await store.apps.createOrGet(alice, placeholder);
+    expect(asked.created).toBe(true);
+    expect(asked.app.id).not.toBe(old.id);
+    expect(asked.app.slug).toBe(slugify(placeholder));
+    await store.apps.delete(asked.app.id, alice);
+    const renamed = await store.apps.rename(fresh.id, placeholder, alice);
+    expect(renamed.slug).toBe(slugify(placeholder));
+    expect((await store.apps.getById(old.id))!.slug).toBe(placeholder);
+  });
+
+  test("with room for one app, two creates of the only (deleted) app's name make one app and refuse nobody", async () => {
+    const [first, second] = backend().stores;
+    const alice = await user(first, "alice");
+    await first.quotas.setOverrides(alice.id, { active_apps: 1 }, "ops@easier.test", "test");
+    const name = unique("only");
+    const { app: old } = await first.apps.createOrGet(alice, name);
+    await first.apps.delete(old.id, alice);
+
+    // The loser checks nothing against the quota the winner just used: the name is the winner's app by then.
+    const results = await Promise.all([first.apps.createOrGet(alice, name), second.apps.createOrGet(alice, name)]);
+    expect(results.filter((r) => r.created)).toHaveLength(1);
+    expect(results[0]!.app.id).toBe(results[1]!.app.id);
+    expect(results[0]!.app.id).not.toBe(old.id);
+    expect(await first.quotas.activeApps(first.db, alice.id)).toBe(1);
+    // A name that is really over the quota is still refused, and frees nothing of the deleted app's.
+    await first.apps.delete(results[0]!.app.id, alice);
+    const { app: another } = await first.apps.createOrGet(alice, unique("another"));
+    const refused = await first.apps.createOrGet(alice, name).then(
+      () => null,
+      (e: unknown) => e as { code?: string },
+    );
+    expect(refused?.code).toBe("quota_exceeded");
+    expect((await first.apps.getBySlug(name))!.state).toBe("deleted");
+    expect(another.state).toBe("active");
+  });
+
+  test("the audit of a released name records who asked: a person, their agent, or a pull request's event", async () => {
+    const [store] = backend().stores;
+    const alice = await user(store, "alice");
+    for (const actorType of ["human", "agent", "git"] as const) {
+      const name = unique(`audited-${actorType}`);
+      const { app: old } = await store.apps.createOrGet(alice, name);
+      await store.apps.delete(old.id, alice);
+      await store.db.transaction((tx) => store.apps.createOrGet(alice, name, tx, { actorType }));
+      const released = (await store.audit.listAppLogs(old.id)).find((e) => e.event_type === "app.name.released");
+      expect([actorType, released?.actor_type]).toEqual([actorType, actorType]);
+    }
   });
 }

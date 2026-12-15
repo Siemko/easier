@@ -52,6 +52,19 @@ export type FenceDialect = "sqlite" | "postgres";
  * `setContentFlag`, `flagReleaseBeforePublish`) that take the guard's first lock, then the owner's row, then the app's,
  * and only then read the fence. SQLite serializes write transactions, so this only matters on Postgres.
  *
+ * An environment's `app_domains` row (the app domain every hostname write holds until commit: `Apps.lockAppDomain`) comes
+ * after the owner's `users` row and before the apps' rows:
+ *
+ *   (the PR's `pr_previews` row) → the owner's `users` row → the `app_domains` rows → the app's `apps` row.
+ *
+ * So creating an app (`createOrGet`, which a preview's claim calls under its PR row and the owner's row), renaming one
+ * (`rename`) and releasing the name of a deleted app they take (`releaseName`) lock the owner first, whatever they
+ * write, and then the domain: a rename that took the domain first would wait on the owner's row held by a claim that
+ * waits on the domain. A transaction that needs several environments' domains takes them in environment id order
+ * (`lockAppDomains`: the new app's and the deleted app's whose name it takes). An app domain's move
+ * (`Apps.moveAppDomain`) holds the environment's activity row, then the domain's row, then the apps' rows, and never the
+ * owner's.
+ *
  * The container runtime's rows (`container_services`) come last, after the app's row, whatever the operation:
  *
  *   (the environment's activity and capacity rows) → the owner's `users` row → the app's `apps` row → the app's

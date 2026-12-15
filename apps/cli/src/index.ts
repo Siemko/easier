@@ -479,11 +479,11 @@ async function waitForRollback(
 }
 
 /** Refusals whose server message is written for people. */
-const EXPLAINED_REFUSALS = new Set(["quota_exceeded", "upload_timed_out"]);
+const EXPLAINED_REFUSALS = new Set(["quota_exceeded", "upload_timed_out", "name_held_by_deleted_app", "name_held_for_review"]);
 
 /**
- * A refusal for people: the server's message for a quota refusal (it says which limit and how to raise it) or an
- * upload that timed out (what can cause it, what to do).
+ * A refusal for people: the server's message for a quota refusal (it says which limit and how to raise it), an upload
+ * that timed out (what can cause it, what to do) or a name a deleted app still holds (which app, and why).
  */
 export function failureDetail(text: string): string {
   try {

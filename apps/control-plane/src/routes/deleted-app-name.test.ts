@@ -112,6 +112,64 @@ describe("POST /v1/apps with the name of a deleted app", () => {
     expect(body.app).toBeUndefined();
   });
 
+  test("an editor of another owner's deleted app gets the 403 of any taken name, not a 409 that says what it was", async () => {
+    const mine = ((await (await api(aliceToken, "POST", "/v1/apps", { name: "shared-gone" })).json()) as Created).app;
+    const bob = await store.users.upsert("bob@acme.com");
+    // Grants survive an app's delete.
+    await store.db.run(
+      "INSERT INTO app_acl_grants (app_id, principal_type, principal_id, role, granted_by, created_at) VALUES (?, 'user', ?, 'editor', ?, ?)",
+      mine.id,
+      bob.id,
+      alice.id,
+      new Date().toISOString(),
+    );
+    await api(aliceToken, "DELETE", `/v1/apps/${mine.id}`);
+    expect(await store.apps.canEdit((await store.apps.getById(mine.id))!, bob)).toBe(true);
+
+    const res = await api(bobToken, "POST", "/v1/apps", { name: "shared-gone" });
+    expect(res.status).toBe(403);
+    expect(((await res.json()) as { error: string }).error).toBe("app_slug_taken_or_forbidden");
+    expect((await store.apps.getById(mine.id))!.slug).toBe("shared-gone");
+  });
+
+  test("an app an operator holds keeps its name when the owner deletes it: 409 name_held_for_review, no new app", async () => {
+    const phish = ((await (await api(aliceToken, "POST", "/v1/apps", { name: "reported-site" })).json()) as Created).app;
+    await store.abuse.operatorQuarantineApp(phish.id, "ops@easier.test", "reported phishing");
+    expect((await api(aliceToken, "DELETE", `/v1/apps/${phish.id}`)).status).toBe(200);
+
+    const res = await api(aliceToken, "POST", "/v1/apps", { name: "reported-site" });
+    expect(res.status).toBe(409);
+    const body = (await res.json()) as { error: string; message: string; app?: unknown };
+    expect(body.error).toBe("name_held_for_review");
+    expect(body.message).toContain("reported-site");
+    expect(body.message).not.toContain("pull request");
+    expect(body.app).toBeUndefined();
+    expect((await store.apps.getBySlug("reported-site"))!.id).toBe(phish.id);
+
+    // Another owner still can't tell: the plain 403.
+    const bobs = await api(bobToken, "POST", "/v1/apps", { name: "reported-site" });
+    expect([bobs.status, ((await bobs.json()) as { error: string }).error]).toEqual([403, "app_slug_taken_or_forbidden"]);
+
+    // Nor does a rename take it.
+    const live = ((await (await api(aliceToken, "POST", "/v1/apps", { name: "wants-it" })).json()) as Created).app;
+    const renamed = await api(aliceToken, "PATCH", `/v1/apps/${live.id}`, { slug: "reported-site" });
+    expect(renamed.status).toBe(409);
+    expect(((await renamed.json()) as { error: string }).error).toBe("name_held_for_review");
+  });
+
+  test("a preview the owner deleted by hand gives its name up (a claim never restores it)", async () => {
+    const parent = ((await (await api(aliceToken, "POST", "/v1/apps", { name: "hand-parent" })).json()) as Created).app;
+    const key = { parentAppId: parent.id, repo: "github:78", prNumber: 6 };
+    const { generation } = await store.prPreviews.record(key, alice, { action: "opened", at: 1_000 });
+    const claim = await store.prPreviews.claim(key, alice, "pr-6-hand", generation);
+    if (claim.kind !== "ready") throw new Error(claim.kind);
+    await store.apps.delete(claim.app.id, alice);
+
+    const res = await api(aliceToken, "POST", "/v1/apps", { name: "pr-6-hand" });
+    expect(res.status).toBe(201);
+    expect(((await res.json()) as Created).app.id).not.toBe(claim.app.id);
+  });
+
   test("renaming an app to the name of the owner's deleted app works (PATCH)", async () => {
     const gone = ((await (await api(aliceToken, "POST", "/v1/apps", { name: "old-name" })).json()) as Created).app;
     await api(aliceToken, "DELETE", `/v1/apps/${gone.id}`);

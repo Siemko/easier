@@ -20,6 +20,14 @@ describe("deploy errors in plain words", () => {
     expect(p.fix).toContain("pr-5-site");
   });
 
+  test("a name an app under review still holds says so, and points at the name field", () => {
+    const p = explainDeployError(
+      apiError(409, { error: "name_held_for_review", message: "The name site belongs to an app you deleted that Easier is still reviewing." }),
+    );
+    expect(p).toMatchObject({ title: "That name belongs to an app under review", field: "name" });
+    expect(p.fix).toContain("still reviewing");
+  });
+
   test("a secret names the file and line, and says where secrets go instead", () => {
     const p = explainDeployError(
       apiError(422, {

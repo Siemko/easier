@@ -573,6 +573,42 @@ describe("@easier/cli", () => {
     }
   });
 
+  test("a name a deleted app still holds prints the server's explanation, not raw JSON", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "easier-cli-held-name-"));
+    writeFileSync(join(dir, "index.html"), "<h1>hi</h1>");
+    const refusals = [
+      {
+        error: "name_held_by_deleted_app",
+        message: "The name pr-3-site belongs to a deleted pull request preview, which comes back if its pull request is reopened. Pick another name.",
+      },
+      {
+        error: "name_held_for_review",
+        message: "The name site belongs to an app you deleted that Easier is still reviewing, so it can't be used again for now. Pick another name.",
+      },
+    ];
+    try {
+      for (const refusal of refusals) {
+        const cfg = {
+          apiUrl: "https://cp.example.test",
+          configDir: join(dir, "cfg"),
+          fetchImpl: (async (input: string | URL | Request) => {
+            const url = String(input);
+            if (url.endsWith("/v1/me")) return Response.json({ user: { email: "alice@acme.com" }, actor_type: "human" });
+            if (url.endsWith("/v1/apps")) return Response.json(refusal, { status: 409 });
+            throw new Error(`Unexpected network call: ${url}`);
+          }) as typeof fetch,
+        };
+        expect((await runCli(["login", "--token", "eas_cli"], cfg)).exitCode).toBe(0);
+        expect(await runCli(["deploy", join(dir, "index.html"), "--name", "site"], cfg)).toEqual({
+          exitCode: 1,
+          output: `Failed to register app (409): ${refusal.message}`,
+        });
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("always-on turns an app's sleep off and on, shows it, and explains refusals", async () => {
     const configDir = mkdtempSync(join(tmpdir(), "easier-cli-always-on-"));
     writeFileSync(

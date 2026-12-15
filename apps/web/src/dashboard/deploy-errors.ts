@@ -113,6 +113,12 @@ export function explainDeployError(err: unknown, sent?: "zip" | "files" | "githu
         fix: said ?? "A pull request's preview you deleted still holds it, and comes back if the pull request is reopened. Pick another name.",
         field: "name",
       };
+    case "name_held_for_review":
+      return {
+        title: "That name belongs to an app under review",
+        fix: said ?? "An app you deleted that Easier is still reviewing holds this name, so it can't be used again for now. Pick another name.",
+        field: "name",
+      };
     case "name or slug required":
     case "invalid_hostname":
       return {

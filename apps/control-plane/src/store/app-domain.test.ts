@@ -9,10 +9,10 @@ import { appDomainReadOnly, applyAppDomain, parseAppDomainArgs, type AppDomainAr
 import { createControlPlaneHandler } from "../server.ts";
 import { IapSseHub } from "../sse.ts";
 import { pauseBefore, within } from "../testing/pause.ts";
-import { appHostname, isValidAppDomain, MAX_APP_DOMAIN_LENGTH } from "./apps.ts";
+import { appHostname, isValidAppDomain, isValidHostname, isValidSlugLabel, MAX_APP_DOMAIN_LENGTH } from "./apps.ts";
 import { TOMBSTONE_TTL_MS } from "./dataplane.ts";
 import { ControlPlaneStore } from "./index.ts";
-import { slugify } from "./records.ts";
+import { MAX_SLUG_LENGTH, slugify } from "./records.ts";
 
 const OLD = "apps.easier.sh";
 const NEW = "easierapps.online";
@@ -90,6 +90,42 @@ describe("app hostnames", () => {
     );
     // A slug cut at the length limit never ends with a hyphen (not a valid label).
     expect(slugify(`${"a".repeat(41)}-b`)).toBe("a".repeat(41));
+  });
+});
+
+describe("a deleted app's released name under the longest app domain", () => {
+  test("fits, is accepted by a later move (even with rename-invalid) and is never renamed to a slug anyone can ask for", async () => {
+    const store = await sqliteTasks()(OLD);
+    const alice = await store.users.upsert("alice@acme.com");
+    const longest = (last: string) => `${"a".repeat(63)}.${"b".repeat(63)}.${"c".repeat(63)}.${last.repeat(MAX_APP_DOMAIN_LENGTH - 192)}`;
+    const first = longest("d");
+    await store.apps.createOrGet(alice, "anchor");
+    await store.apps.moveAppDomain(ENV, first, OPERATOR, { apply: true });
+
+    // The longest slug under the longest domain: a 253-character hostname, whose deleted app's name is released.
+    const name = "s".repeat(MAX_SLUG_LENGTH);
+    const { app: old } = await store.apps.createOrGet(alice, name);
+    expect(old.hostname).toHaveLength(253);
+    await store.apps.delete(old.id, alice);
+    const { app: fresh, created } = await store.apps.createOrGet(alice, name);
+    expect(created).toBe(true);
+    expect(fresh.hostname).toBe(old.hostname);
+    const released = (await store.apps.getById(old.id))!;
+    expect(released.hostname.length).toBeLessThanOrEqual(253);
+    expect(isValidHostname(released.hostname)).toBe(true);
+    expect(isValidSlugLabel(released.slug)).toBe(true);
+    expect(released.slug.length).toBeLessThanOrEqual(MAX_SLUG_LENGTH);
+    expect(slugify(released.slug)).not.toBe(released.slug);
+
+    // A move to another longest domain takes it as it is: no problem, and the slug stays (nobody can ask for a
+    // truncation of it either: it holds no characters a slug can't).
+    const second = longest("e");
+    const plan = await store.apps.moveAppDomain(ENV, second, OPERATOR, { apply: false, renameInvalid: true });
+    expect(plan.problems).toEqual([]);
+    const moved = await store.apps.moveAppDomain(ENV, second, OPERATOR, { apply: true, renameInvalid: true });
+    expect(moved.apps.filter((a) => a.newSlug)).toEqual([]);
+    expect(await store.apps.getById(old.id)).toMatchObject({ slug: released.slug, hostname: `${released.slug}.${second}` });
+    expect((await store.apps.getById(fresh.id))!.hostname).toBe(`${name}.${second}`);
   });
 });
 

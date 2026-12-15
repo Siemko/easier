@@ -13,6 +13,7 @@ import {
   mapAppRow,
   MAX_SLUG_LENGTH,
   parseJsonOr,
+  releasedSlug,
   slugify,
   type AppRecord,
   type UserRecord,
@@ -55,6 +56,13 @@ export function appHostname(slug: string, appDomain: string): string {
   const hostname = `${slug}.${appDomain}`;
   if (!isValidHostname(hostname)) throw new DomainError("invalid_hostname", 400, `'${hostname}' is not a valid hostname`);
   return hostname;
+}
+
+/** What a deleted app's hold on its name says to its owner (`Apps.nameHold`): the 409 of a create or rename. */
+export function heldNameMessage(slug: string, hold: "review" | "preview" | null): string {
+  return hold === "review"
+    ? `The name ${slug} belongs to an app you deleted that Easier is still reviewing, so it can't be used again for now. Pick another name.`
+    : `The name ${slug} belongs to a deleted pull request preview, which comes back if its pull request is reopened. Pick another name.`;
 }
 
 /** A slug that can be a hostname's first label: 1-63 lowercase letters, digits and inner hyphens. */
@@ -278,6 +286,16 @@ export class Apps {
   }
 
   /**
+   * `lockAppDomain` for several environments (once each), in environment id order, so two transactions that lock the
+   * same domains never wait on each other in a cycle.
+   */
+  private async lockAppDomains(tx: DbQueries, envIds: readonly string[]): Promise<Map<string, string>> {
+    const domains = new Map<string, string>();
+    for (const envId of [...new Set(envIds)].sort()) domains.set(envId, await this.lockAppDomain(tx, envId));
+    return domains;
+  }
+
+  /**
    * Stores the environment's app domain if it has none: the domain its apps' hostnames already use (most of them),
    * else `configured` (`EASIER_APP_DOMAIN`). Never changes a stored one. Returns the stored domain, if any.
    */
@@ -394,7 +412,12 @@ export class Apps {
      * `preview`: a PR's preview app (counts against the owner's `previews`, not `active_apps`). `admit`: more checks
      * that must pass before the app is created, under the owner's account lock (a preview's deploy quotas).
      */
-    options: { readonly preview?: boolean; readonly admit?: (tx: DbQueries) => Promise<void> } = {},
+    options: {
+      readonly preview?: boolean;
+      readonly admit?: (tx: DbQueries) => Promise<void>;
+      /** Who asks, for the audit of a name this create takes from a deleted app of the owner. */
+      readonly actorType?: "human" | "agent" | "git";
+    } = {},
   ): Promise<{ readonly app: AppRecord; readonly created: boolean }> {
     // In a transaction: the hostname is written under the app domain's lock (see lockAppDomain).
     if (q === this.db) return this.db.transaction((tx) => this.createOrGet(owner, slugInput, tx, options));
@@ -406,17 +429,20 @@ export class Apps {
 
     const id = makeId("app");
     const shortId = randomBytes(3).toString("hex");
-    const hostname = appHostname(slug, await this.lockAppDomain(q, this.options.defaultEnvId));
-    // The owner's active apps, counted under their account's lock: concurrent creates can't both pass the limit.
+    // The owner's account lock first, then the app domains' (the lock order in store/deploy-fence.ts): the owner's active
+    // apps are counted under it, so concurrent creates can't both pass the limit.
     await this.quotas?.lock(q, owner.id);
+    // The holder of the name, read again under the owner's lock and before the quota checks: another create may have
+    // taken the name since the read above (then this one is answered with that app, whatever the quota says), and the
+    // holder's hold (an operator's, a flag) can't change under it.
+    const holder = existing ? await this.getBySlug(slug, q) : null;
+    if (holder && !(await this.nameReleasable(holder, owner.id, q))) return { app: holder, created: false };
+    const domains = await this.lockAppDomains(q, [this.options.defaultEnvId, ...(holder ? [holder.env_id] : [])]);
+    const hostname = appHostname(slug, domains.get(this.options.defaultEnvId)!);
     await this.quotas?.assertCanAddApp(q, owner.id, { preview: options.preview });
     await options.admit?.(q);
-    // The holder of the name, read again under the owner's lock: another create may have taken it since the read above.
-    if (existing) {
-      const holder = await this.getBySlug(slug, q);
-      if (holder && !(await this.nameReleasable(holder, owner.id, q))) return { app: holder, created: false };
-      if (holder) await this.releaseName(holder, owner, q);
-    }
+    // Only now that the app is admitted does the deleted one give up its name.
+    if (holder) await this.releaseName(holder, owner, options.actorType ?? "human", q, domains.get(holder.env_id)!);
     const now = new Date().toISOString();
 
     await q.run(
@@ -455,26 +481,48 @@ export class Apps {
   }
 
   /**
-   * Whether `app`, which holds a name (slug and hostname) someone asks for, is a deleted app of `owner` that gives it
-   * up. Nothing of an app is addressed by its slug or hostname (files, functions, tasks, routes, sign-in cookies and
-   * links all go by its id or short id), so a deleted app's name can go to a new app, which has its own id. Not: another
-   * owner's deleted app (its name stays held, as before), and a PR's preview (a reopened PR restores it under its name).
+   * Why a deleted app keeps its name from a new app of its owner (null: it gives it up):
+   *
+   * - `review`: an operator holds it (`operator_quarantined`: a reported app, a suspended account's) or a content scan
+   *   flagged it and nobody cleared the flag (`content_flagged_at`). Deleting the app must not hand its URL to a fresh,
+   *   unheld app: the name stays with the deleted app for as long as the hold lasts.
+   * - `preview`: a pull request's preview its PR's close (or a refused deploy's undo) deleted: a reopened PR restores
+   *   it (`PrPreviews.claim`). A preview deleted by hand (`deleted_by_close = 0`) is never restored by a claim, so its
+   *   name is free.
    */
-  private async nameReleasable(app: AppRecord, ownerId: string, q: DbQueries): Promise<boolean> {
-    if (app.state !== "deleted" || app.owner_user_id !== ownerId) return false;
-    return (await q.get("SELECT 1 AS x FROM pr_previews WHERE preview_app_id = ?", app.id)) === null;
+  async nameHold(app: AppRecord, q: DbQueries = this.db): Promise<"review" | "preview" | null> {
+    if (app.operator_quarantined || (app.content_flagged_at ?? 0) > 0) return "review";
+    const restorable = await q.get("SELECT 1 AS x FROM pr_previews WHERE preview_app_id = ? AND deleted_by_close = 1", app.id);
+    return restorable === null ? null : "preview";
   }
 
   /**
-   * Moves a deleted app off its name inside the transaction, to a tombstone (`deleted-<short id>-<id>-released`: 43
-   * characters, a valid DNS label no slug can be, as `slugify` makes at most `MAX_SLUG_LENGTH`), so the unique slug and
-   * hostname go to a new app. The route version is left as it is: the IAPs' tombstone of the app is by id, and a late
-   * event of the deleted app (its old hostname) is older than it.
+   * Whether `app`, which holds a name (slug and hostname) someone asks for, is a deleted app of `owner` that gives it
+   * up. Nothing of an app is addressed by its slug or hostname (files, functions, tasks, routes, sign-in cookies and
+   * links all go by its id or short id), so a deleted app's name can go to a new app, which has its own id. Not: another
+   * owner's deleted app (its name stays held, as before), and one with a `nameHold`.
    */
-  private async releaseName(app: AppRecord, actor: UserRecord, q: DbQueries): Promise<void> {
-    const appDomain = app.hostname.startsWith(`${app.slug}.`) ? app.hostname.slice(app.slug.length + 1) : null;
-    const tombstone = `deleted-${app.short_id}-${app.id.replace(/[^a-z0-9]/g, "")}-released`;
-    const hostname = `${tombstone}.${appDomain ?? (await this.lockAppDomain(q, app.env_id))}`;
+  private async nameReleasable(app: AppRecord, ownerId: string, q: DbQueries): Promise<boolean> {
+    if (app.state !== "deleted" || app.owner_user_id !== ownerId) return false;
+    return (await this.nameHold(app, q)) === null;
+  }
+
+  /**
+   * Moves a deleted app off its name inside the transaction, to a placeholder (`releasedSlug`, at most 41 characters,
+   * a name `slugify` never makes), so the unique slug and hostname go to a new app. `appDomain` is the app domain of the
+   * deleted app's environment, locked by the caller (`lockAppDomains`: its hostname is written under that lock). The
+   * route version is left as it is: the IAPs' tombstone of the app is by id, and a late event of the deleted app (its
+   * old hostname) is older than it.
+   */
+  private async releaseName(
+    app: AppRecord,
+    actor: UserRecord,
+    actorType: "human" | "agent" | "git",
+    q: DbQueries,
+    appDomain: string,
+  ): Promise<void> {
+    const tombstone = releasedSlug(app);
+    const hostname = appHostname(tombstone, appDomain);
     const { changes } = await q.run(
       "UPDATE apps SET slug = ?, hostname = ? WHERE id = ? AND state = 'deleted' AND slug = ?",
       tombstone,
@@ -486,7 +534,7 @@ export class Apps {
     await this.audit.record(
       app.id,
       actor.email,
-      "human",
+      actorType,
       "app.name.released",
       `The deleted app's name ${app.slug} (${app.hostname}) went to a new app`,
       { slug: app.slug, hostname: app.hostname },
@@ -1013,22 +1061,20 @@ export class Apps {
     const newSlug = slugify(newSlugRaw);
     const app = await this.getById(appId, q);
     if (!app) throw new DomainError("app_not_found", 404);
-    const existing = await this.getBySlug(newSlug, q);
-    if (existing && existing.id !== appId && !(await this.nameReleasable(existing, app.owner_user_id, q))) {
+    // The owner's account lock first, then the app domains' (the lock order in store/deploy-fence.ts, as a PR preview's
+    // claim takes them). The holder of the name is read under it: a deleted app of the owner gives its name up (see
+    // createOrGet), unless it has a hold.
+    await this.quotas?.lock(q, app.owner_user_id);
+    const found = await this.getBySlug(newSlug, q);
+    const holder = found && found.id !== appId ? found : null;
+    if (holder && !(await this.nameReleasable(holder, app.owner_user_id, q))) {
+      const hold = holder.state === "deleted" && holder.owner_user_id === app.owner_user_id ? await this.nameHold(holder, q) : null;
+      if (hold === "review") throw new DomainError("name_held_for_review", 409, heldNameMessage(newSlug, hold));
       throw new DomainError("slug_in_use", 409, `Slug '${newSlug}' is already in use`);
     }
-    const hostname = appHostname(newSlug, await this.lockAppDomain(q, app.env_id));
-    // A deleted app of the owner holding the name gives it up (see createOrGet), under the owner's lock.
-    if (existing && existing.id !== appId) {
-      await this.quotas?.lock(q, app.owner_user_id);
-      const holder = await this.getBySlug(newSlug, q);
-      if (holder && holder.id !== appId) {
-        if (!(await this.nameReleasable(holder, app.owner_user_id, q))) {
-          throw new DomainError("slug_in_use", 409, `Slug '${newSlug}' is already in use`);
-        }
-        await this.releaseName(holder, actor, q);
-      }
-    }
+    const domains = await this.lockAppDomains(q, [app.env_id, ...(holder ? [holder.env_id] : [])]);
+    const hostname = appHostname(newSlug, domains.get(app.env_id)!);
+    if (holder) await this.releaseName(holder, actor, "human", q, domains.get(holder.env_id)!);
     await q.run(
       `UPDATE apps SET slug = ?, hostname = ?, acl_epoch = acl_epoch + 1,
          route_version = route_version + CASE WHEN hostname = ? THEN 0 ELSE 1 END
