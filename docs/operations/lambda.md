@@ -181,8 +181,9 @@ So a chained role session's token (about 1.3 KB) is in the variables three times
 (the real signer, a 1.3 KB token, URLs for typical keys): `SOURCE_URL` 1.8 KB, `OUTPUT_UPLOAD_URL` 0.1 KB,
 `OUTPUT_UPLOAD_FIELDS` 4.0 KB, **5.9 KB in all** (6.1 KB with the other variables); a 2 KB token gives 8.3 KB. Each extra
 100 bytes of token adds about 300 to 400 bytes (more when it holds `+`, `/` or `=`, which the URL percent-encodes). That is
-the largest `StartBuild` override the control plane sends, and whether CodeBuild accepts it is only settled by a real
-build: rollout step 2 below is that gate.
+the largest `StartBuild` override the control plane sends. CodeBuild documents no limit on environment variables; a probe
+on `easier-hosted-dev-static-builder` (2026-12-15) with 8.7 KB of overrides (names and values) was accepted and the
+build reached `PRE_BUILD`. Rollout step 2 below still confirms it with the real URLs.
 
 **Where the URLs are visible.** CloudTrail's `StartBuild` records hold the request parameters, so they hold the URLs, and
 so does `codebuild:BatchGetBuilds` for anyone allowed to call it (the build's environment). Acceptable: each URL grants one
