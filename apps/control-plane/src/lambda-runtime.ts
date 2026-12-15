@@ -223,6 +223,9 @@ class StaticOutputRefused extends Error {}
 /** What a build whose output couldn't be published after all its attempts says (details are in the logs only). */
 const PUBLISH_FAILED_MESSAGE = "Publishing the build output failed. Deploy again in a moment.";
 
+/** How long before a build that may still be running unseen is asked to stop again. */
+const STOP_RETRY_MS = 2 * 60_000;
+
 /** The rollout was overtaken (a rollback or newer activation changed the live release); nothing to commit. */
 class Overtaken extends Error {}
 
@@ -275,6 +278,8 @@ export class LambdaRuntime {
    * retries the read once more.
    */
   private readonly emptyLogSince = new Map<string, number>();
+  /** When each unseen build (by CodeBuild id) was last asked to stop (`settleUnseenBuilds`). */
+  private readonly stopAskedAt = new Map<string, number>();
   /** Per-app operations running in this process (at most one per app). */
   private readonly ops = new Map<string, Promise<void>>();
   private ticking: Promise<void> | null = null;
@@ -424,29 +429,20 @@ export class LambdaRuntime {
       marked = await this.store.builds.markBuilding(release, buildId);
     } catch (err) {
       console.error(`[lambda-runtime] could not start the static build of ${release.id}:`, err);
-      if (buildId) {
-        // CodeBuild accepted it but it isn't tracked: it must not run on unseen. Its id and the fact that it may still
-        // run go on the row first (a minimal write, whatever made `markBuilding` fail), so a supersession can't release
-        // its reservation while it runs, and the reconcile loop can find and stop it (`settleUnseenBuilds`).
-        await this.store.builds
-          .markMayStillRun(release.id, buildId)
-          .catch((markErr: unknown) =>
-            console.error(`[lambda-runtime] recording the untracked build ${buildId} failed:`, describeError(markErr)),
-          );
-        // When it can't be stopped, the release and its build row stay (the caller keeps them), and the reservation
-        // holds until the loop sees the build end, or its deadline passes.
-        try {
-          await this.aws.stopBuild(buildId);
-        } catch (stopErr) {
-          console.error(`[lambda-runtime] stopping the untracked build ${buildId} failed:`, describeError(stopErr));
-          throw new BuildMayStillRun();
-        }
-        await this.store.builds.clearMayStillRun(release.id).catch(() => {});
-      }
+      // CodeBuild accepted it but it isn't tracked: it must not run on unseen. When it can't be stopped, the release and
+      // its build row stay (the caller keeps them), and the reservation holds until the loop sees the build end, or its
+      // deadline passes.
+      if (buildId && !(await this.stopOrRetain(release.id, buildId))) throw new BuildMayStillRun();
       throw new DomainError("build_start_failed", 502, "Could not start the build. Try again in a moment.");
     }
     // From here on the build is tracked: nothing below may make the caller discard its release.
-    await this.stopBuilds(marked.started ? marked.superseded : [buildId]);
+    if (marked.started) {
+      await this.stopBuilds(marked.superseded);
+    } else {
+      // A newer deploy superseded this build's row while it was starting: stop it, and when that fails it keeps its
+      // reservation like any untracked build (its row is no longer queued, so only the mark says it may run).
+      await this.stopOrRetain(release.id, buildId);
+    }
     await this.store.audit
       .record(
         app.id,
@@ -612,6 +608,28 @@ export class LambdaRuntime {
     this.ops.set(appId, run);
   }
 
+  /**
+   * Stops a static build that isn't tracked (or whose row was superseded while it started). Its id and the fact that it
+   * may still run go on the row first (a minimal write, whatever made tracking fail), so a supersession can't release
+   * its reservation while it runs and the reconcile loop can find and stop it (`settleUnseenBuilds`); the mark is
+   * dropped once the stop succeeded. Returns whether it did.
+   */
+  private async stopOrRetain(releaseId: string, buildId: string): Promise<boolean> {
+    await this.store.builds
+      .markMayStillRun(releaseId, buildId)
+      .catch((err: unknown) =>
+        console.error(`[lambda-runtime] recording the untracked build ${buildId} failed:`, describeError(err)),
+      );
+    try {
+      await this.aws.stopBuild(buildId);
+    } catch (err) {
+      console.error(`[lambda-runtime] stopping the untracked build ${buildId} failed:`, describeError(err));
+      return false;
+    }
+    await this.store.builds.clearMayStillRun(releaseId).catch(() => {});
+    return true;
+  }
+
   /** Best-effort: a build we no longer want only wastes builder time if it keeps running. */
   private async stopBuilds(buildIds: readonly string[]): Promise<void> {
     for (const buildId of buildIds) {
@@ -636,15 +654,30 @@ export class LambdaRuntime {
    * Static builds CodeBuild accepted that couldn't be tracked, and whose stop failed (`may_still_run`): each is stopped
    * again while it runs, and once CodeBuild reports it ended (or no longer knows it) its reservation follows its row
    * again; a row still queued then is failed (nothing tracks that build's output). After `ORPHAN_DEADLINE_MS` (its queue
-   * wait and timeout in CodeBuild, plus a margin) the mark is dropped whatever CodeBuild says.
+   * wait and timeout in CodeBuild, plus a margin) the mark is dropped whatever CodeBuild says (even when it can't be
+   * asked). The stop is asked again at most every `STOP_RETRY_MS`, not on every pass.
    */
   private async settleUnseenBuilds(): Promise<void> {
-    const unseen = await this.store.builds.listMayStillRun();
+    const now = Date.now();
+    const unseen: BuildRecord[] = [];
+    for (const build of await this.store.builds.listMayStillRun()) {
+      if (now - Date.parse(build.created_at) < ORPHAN_DEADLINE_MS) {
+        unseen.push(build);
+        continue;
+      }
+      await this.store.builds.clearMayStillRun(build.release_id);
+      await this.failBuild(build, ["queued"], "The build could not be tracked and was stopped.");
+    }
+    for (const id of this.stopAskedAt.keys()) {
+      if (!unseen.some((b) => b.build_id === id)) this.stopAskedAt.delete(id);
+    }
     if (unseen.length === 0) return;
+    // When CodeBuild can't be asked the marks stay (the step logs it); the deadline above still ends them.
     const statuses = new Map((await this.aws.getBuilds(unseen.map((b) => b.build_id))).map((s) => [s.id, s]));
     for (const build of unseen) {
-      const pastDeadline = Date.now() - Date.parse(build.created_at) >= ORPHAN_DEADLINE_MS;
-      if (statuses.get(build.build_id)?.status === "IN_PROGRESS" && !pastDeadline) {
+      if (statuses.get(build.build_id)?.status === "IN_PROGRESS") {
+        if (now - (this.stopAskedAt.get(build.build_id) ?? 0) < STOP_RETRY_MS) continue;
+        this.stopAskedAt.set(build.build_id, now);
         await this.stopBuilds([build.build_id]); // confirmed ended on a later pass
         continue;
       }

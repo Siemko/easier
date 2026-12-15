@@ -749,7 +749,17 @@ describe("a build that can't be tracked", () => {
     h.builder.builds.set(o.buildId, { id: o.buildId, status: "FAILED" });
     await h.reconcile();
     expect((await h.store.builds.get(o.release.id))!.may_still_run).toBe(0);
-    expect(await o.minutes()).toBe(11);
+    // The orphan's row alone counts again: pin its times (the clock ticks in ms) to 2 minutes, next to the other's 10.
+    const created = new Date(Date.now() - 5 * 60_000).toISOString();
+    const finished = new Date(Date.parse(created) + 2 * 60_000).toISOString();
+    await h.store.db.run(
+      "UPDATE release_builds SET created_at = ?, finished_at = ?, updated_at = ? WHERE release_id = ?",
+      created,
+      finished,
+      finished,
+      o.release.id,
+    );
+    expect(await o.minutes()).toBe(12);
     expect((await h.store.builds.get(next.release.id))!.status).toBe("building");
     expect(await rejected(h.pipeline.publish(other, h.owner, "human", source(), { build: true }))).toBeNull();
   });
@@ -771,6 +781,91 @@ describe("a build that can't be tracked", () => {
     expect(await o.minutes()).toBe(10);
     // Past the deadline (queue wait + timeout + margin) the row decides: it ended when it was failed.
     expect(await o.minutes(Date.now() + ORPHAN_DEADLINE_MS + 60_000)).toBeLessThanOrEqual(1);
+  });
+
+  test("a build CodeBuild accepted late, after a newer deploy superseded its row, keeps its reservation when it can't be stopped", async () => {
+    const h = await harness();
+    const startStatic = h.builder.startStaticBuild!.bind(h.builder);
+    let open!: () => void;
+    const gate = new Promise<void>((resolve) => (open = resolve));
+    let calls = 0;
+    // The first deploy's StartBuild succeeds but its response is slow.
+    h.builder.startStaticBuild = async (input) => {
+      const started = await startStatic(input);
+      if (calls++ === 0) await gate;
+      return started;
+    };
+    h.builder.stopBuild = async () => {
+      throw new Error("AccessDenied");
+    };
+    const first = h.publish(source());
+    while (h.builder.staticStarted.length === 0) await Bun.sleep(1);
+    const second = await h.publish(source()); // supersedes the first one's queued row
+    open();
+    const { release: late } = await first;
+    const lateId = `easier-test-env-static-builder:${late.id}`;
+
+    expect(await h.store.builds.get(late.id)).toMatchObject({ status: "failed", superseded: 1, build_id: lateId, may_still_run: 1 });
+    // Both builds' minutes are reserved (before the fix the late one's row ended at once: 11 instead of 20).
+    expect(await h.store.quotas.buildMinutes(h.store.db, h.owner.id, Date.now())).toBe(20);
+    expect((await h.store.builds.get(second.release.id))!.status).toBe("building");
+
+    // The loop sees CodeBuild end it: the reservation follows its row again.
+    h.builder.builds.set(lateId, { id: lateId, status: "FAILED" });
+    await h.reconcile();
+    expect((await h.store.builds.get(late.id))!.may_still_run).toBe(0);
+  });
+
+  test("a late build that is stopped at once keeps no mark", async () => {
+    const h = await harness();
+    const startStatic = h.builder.startStaticBuild!.bind(h.builder);
+    let open!: () => void;
+    const gate = new Promise<void>((resolve) => (open = resolve));
+    let calls = 0;
+    h.builder.startStaticBuild = async (input) => {
+      const started = await startStatic(input);
+      if (calls++ === 0) await gate;
+      return started;
+    };
+    const first = h.publish(source());
+    while (h.builder.staticStarted.length === 0) await Bun.sleep(1);
+    await h.publish(source());
+    open();
+    const { release: late } = await first;
+    expect(h.builder.stopped).toEqual([`easier-test-env-static-builder:${late.id}`]);
+    expect(await h.store.builds.get(late.id)).toMatchObject({ status: "failed", may_still_run: 0 });
+  });
+
+  test("marks past their deadline end even when CodeBuild can't be asked, and stop counting against the owner's cap", async () => {
+    const h = await harness();
+    const releases = [];
+    for (const name of ["a2", "a3"]) {
+      const { release } = await h.publish(source(), (await h.store.apps.createOrGet(h.owner, name)).app);
+      await h.store.builds.markMayStillRun(release.id, `cb-${release.id}`);
+      await h.store.builds.markFailed(release.id, ["building"], "Superseded");
+      releases.push(release);
+    }
+    // Fresh marks count: the owner is at its cap of 2.
+    expect(await rejected(h.publish(source()))).toMatchObject({ code: "too_many_builds", status: 429 });
+
+    // Past the deadline they no longer do, whether or not the loop has run.
+    const old = new Date(Date.now() - ORPHAN_DEADLINE_MS - 60_000).toISOString();
+    for (const r of releases) await h.store.db.run("UPDATE release_builds SET created_at = ? WHERE release_id = ?", old, r.id);
+    expect((await h.publish(source())).build).toMatchObject({ status: "building" });
+
+    // And the loop drops them though BatchGetBuilds keeps failing.
+    h.builder.getBuilds = async () => {
+      throw new Error("ThrottlingException");
+    };
+    await h.reconcile();
+    for (const r of releases) expect((await h.store.builds.get(r.id))!.may_still_run).toBe(0);
+  });
+
+  test("an unseen build still running is asked to stop every few minutes, not on every pass", async () => {
+    const h = await harness();
+    await orphan(h);
+    for (let i = 0; i < 3; i++) await h.reconcile();
+    expect(h.builder.stopped).toHaveLength(1);
   });
 
   test("a failure after the build is tracked (recording its audit event) never discards it", async () => {

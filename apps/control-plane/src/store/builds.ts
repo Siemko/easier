@@ -1,5 +1,6 @@
 import type { DbAdapter, DbQueries } from "../db/adapter.ts";
 import { DomainError } from "../errors.ts";
+import { ORPHAN_DEADLINE_MS } from "./quotas.ts";
 
 /**
  * queued → building → deploying → succeeded, or → failed from any non-final state.
@@ -87,16 +88,17 @@ export async function createStaticBuild(
 ): Promise<void> {
   if (limit?.maxInFlight !== undefined) {
     // The owner's builds that are running CodeBuild now, or are about to (queued or building; a published-in-progress
-    // build uses none), plus any that may still run unseen (`may_still_run`). Of this app's own, the ones already
+    // build uses none), plus any that may still run unseen (`may_still_run`, until its deadline like `buildMinutes`). Of this app's own, the ones already
     // building are left out: this release supersedes (and stops) them when it starts. Its queued ones aren't: they
     // haven't started, so nothing is superseded yet, and a burst of deploys to one app counts together.
     const running = await q.get<{ n: number | string }>(
       `SELECT COUNT(*) AS n FROM release_builds b JOIN apps a ON a.id = b.app_id
        WHERE a.owner_user_id = ? AND b.output_key != '' AND (
-         b.may_still_run = 1
+         (b.may_still_run = 1 AND b.created_at > ?)
          OR (a.id != ? AND b.status IN ('queued', 'building'))
          OR (a.id = ? AND b.status = 'queued'))`,
       limit.ownerId,
+      new Date(Date.now() - ORPHAN_DEADLINE_MS).toISOString(),
       appId,
       appId,
     );
