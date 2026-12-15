@@ -39,7 +39,7 @@ built in the cloud; `deploy` waits for the build and prints its log tail if it f
 | `easier logout [--all [--agent-tokens]]` | Sign out here; `--all` signs out everywhere; `--agent-tokens` revokes agent tokens too |
 | `easier tokens list` / `easier tokens revoke <prefix>` | List your sessions and tokens, revoke one by its prefix |
 | `easier init [template] [dir] [--name <slug>] [--deploy]` | Write a starter template (prototype page, CSV dashboard, form → SQLite, webhook logger) into a folder; `--deploy` deploys it too. No template: list them |
-| `easier deploy [dir\|file] [--name <slug>] [--yes]` | Secret scan and deploy (static or server app), private by default. The app's name: `--name`, else `name` in `easier.toml`, else the folder's name. It says which app before deploying; a name only `easier.toml` gives deploys over an app that already exists only with `--name <that app>` or `--yes` |
+| `easier deploy [dir\|file] [--name <slug>] [--yes]` | Secret scan and deploy (static or server app), private by default. The app's name: `--name`, else `name` in `easier.toml`, else the folder's name. It says which app before deploying; a name only `easier.toml` gives deploys over an app that already exists only if this folder deployed it before (`.easier/app.json`, never uploaded or committed), with `--name <that app>` or with `--yes` |
 | `easier apps` | Your apps and the apps shared with you |
 | `easier whoami` / `easier usage` | Who you're signed in as; your plan's limits and how much of each you use |
 | `easier share <app> <email> [--role user\|editor]` | Share with a colleague |

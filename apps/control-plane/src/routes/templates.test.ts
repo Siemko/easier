@@ -54,10 +54,10 @@ describe("templates (issue #14)", () => {
     expect(res.body["templates"].map((t: Body) => t["id"])).toEqual([...TEMPLATE_IDS]);
     const prototype = res.body["templates"][0];
     expect(prototype).toMatchObject({ id: "prototype", runtime: "static", available: true, unavailable_reason: null });
-    expect(prototype["files"]).toEqual(["index.html"]);
+    expect(prototype["files"]).toEqual([".gitignore", "index.html"]);
     // One template's files on request.
     const one = await api("GET", "/v1/templates/csv-dashboard");
-    expect(Object.keys(one.body["template"]["files"]).sort()).toEqual(["data.csv", "index.html"]);
+    expect(Object.keys(one.body["template"]["files"]).sort()).toEqual([".gitignore", "data.csv", "index.html"]);
     expect((await api("GET", "/v1/templates/nope")).status).toBe(404);
   });
 

@@ -11,6 +11,11 @@
   whether it's new) before deploying, and when only `easier.toml` names the app and that app already exists (a copied
   folder, a cloned repo), it refuses instead of replacing the app's live release: "easier.toml names an existing app
   X; deploy with --name X to update it". `--name X` or `--yes` deploys over it.
+- **A folder remembers the app it deployed to** (`.easier/app.json`: the app's id and slug, the API's URL and the
+  folder's path; no token). When easier.toml names an existing app that this same folder deployed before, on the same
+  API, `deploy` updates it without asking, so `easier init` → `easier deploy` → edit → `easier deploy` just works. A
+  cloned repo or a copied folder (no `.easier/`, or one naming another app, API or folder) is still refused as above.
+  `.easier/` is never uploaded, has its own `.gitignore` (`*`), and every template's `.gitignore` names it.
 - `init --name` checks the name the way the API names apps (lowercase letters, digits and dashes, at most 42
   characters) and suggests one that is.
 

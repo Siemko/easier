@@ -1,9 +1,17 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TEMPLATE_IDS } from "@easier/templates";
-import { appNameProblem, formatTemplateList, manifestName, runCli } from "./index.ts";
+import {
+  appNameProblem,
+  collectStaticFiles,
+  deployedApp,
+  formatTemplateList,
+  gitignoreWithFolderState,
+  manifestName,
+  runCli,
+} from "./index.ts";
 
 function tempDir(): string {
   return mkdtempSync(join(tmpdir(), "easier-cli-init-"));
@@ -23,7 +31,8 @@ describe("easier init (issue #14)", () => {
       const target = join(dir, "kpis");
       const res = await runCli(["init", "csv-dashboard", target], { apiUrl: "http://x", configDir: join(dir, "cfg") });
       expect(res.exitCode).toBe(0);
-      expect(readdirSync(target).sort()).toEqual(["data.csv", "easier.toml", "index.html"]);
+      expect(readdirSync(target).sort()).toEqual([".gitignore", "data.csv", "easier.toml", "index.html"]);
+      expect(readFileSync(join(target, ".gitignore"), "utf8")).toContain(".easier/");
       const name = manifestName(readFileSync(join(target, "easier.toml"), "utf8"));
       expect(name).toMatch(/^csv-dashboard-[0-9a-f]{4}$/);
       expect(res.output).toContain(`It deploys to the app ${name}`);
@@ -41,7 +50,7 @@ describe("easier init (issue #14)", () => {
       const toml = readFileSync(join(target, "easier.toml"), "utf8");
       expect(manifestName(toml)).toBe("my-hooks");
       expect(toml).toContain("[[webhooks]]");
-      expect(readdirSync(target).sort()).toEqual([".env.schema", "easier.toml", "server.ts"]);
+      expect(readdirSync(target).sort()).toEqual([".env.schema", ".gitignore", "easier.toml", "server.ts"]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -91,7 +100,11 @@ describe("easier init (issue #14)", () => {
       expect(res.output).toContain("Next:");
       expect(calls.find((c) => c.url.endsWith("/v1/apps"))?.body).toEqual({ name: "my-proto" });
       const deployed = calls.find((c) => c.url.endsWith("/deploy-static"))?.body.files;
-      expect(Object.keys(deployed).sort()).toEqual(["easier.toml", "index.html"]);
+      expect(Object.keys(deployed).sort()).toEqual([".gitignore", "easier.toml", "index.html"]);
+      // The folder remembers the app it created (no token in it).
+      const remembered = readFileSync(join(dir, "proto", ".easier", "app.json"), "utf8");
+      expect(JSON.parse(remembered)).toMatchObject({ app_id: "app_1", slug: "my-proto", api_url: "http://localhost:4000" });
+      expect(Object.keys(JSON.parse(remembered)).sort()).toEqual(["api_url", "app_id", "folder", "slug"]);
       // --name on deploy still wins over easier.toml.
       await runCli(["deploy", join(dir, "proto"), "--name", "other"], cfg);
       expect(calls.filter((c) => c.url.endsWith("/v1/apps")).at(-1)?.body).toEqual({ name: "other" });
@@ -174,7 +187,7 @@ describe("easier deploy: which app it deploys to", () => {
       return path;
     };
     const deploys = () => calls.filter((c) => c.url.endsWith("/deploy-static")).map((c) => c.url);
-    return { dir, cfg, folder, deploys, progress, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+    return { dir, cfg, calls, folder, deploys, progress, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
   }
 
   test("a copied folder or cloned repo whose easier.toml names an existing app is refused, not deployed over", async () => {
@@ -222,11 +235,10 @@ describe("easier deploy: which app it deploys to", () => {
       expect(res.exitCode).toBe(0);
       expect(t.deploys()).toEqual(["http://localhost:4000/v1/apps/app_brand-new/deploy-static"]);
       expect(t.progress).toContain("Deploying to brand-new (a new app), named by easier.toml…");
-      // Deploying the same folder again now names an existing app: refused without --name/--yes.
+      // Deploying the same folder again updates the app it created (.easier/app.json remembers it).
       const again = await runCli(["deploy", fresh], t.cfg);
-      expect(again.exitCode).toBe(1);
-      expect(again.output).toContain("--name brand-new");
-      expect((await runCli(["deploy", fresh, "--name", "brand-new"], t.cfg)).exitCode).toBe(0);
+      expect(again.exitCode).toBe(0);
+      expect(t.progress.at(-1)).toContain("named by easier.toml (this folder deployed it before)");
       // No name in easier.toml: the folder's name, never refused (as before).
       const plain = t.folder("plain-site", 'runtime = "auto"\n');
       expect((await runCli(["deploy", plain], t.cfg)).exitCode).toBe(0);
@@ -234,6 +246,103 @@ describe("easier deploy: which app it deploys to", () => {
       expect(t.progress.at(-1)).toContain("Deploying to plain-site (an existing app");
     } finally {
       t.cleanup();
+    }
+  });
+  test("init → deploy → edit → deploy: the folder that created the app updates it without asking", async () => {
+    const t = await setup([]);
+    try {
+      const path = join(t.dir, "proto");
+      expect((await runCli(["init", "prototype", path, "--name", "my-proto"], t.cfg)).exitCode).toBe(0);
+      expect((await runCli(["deploy", path], t.cfg)).exitCode).toBe(0);
+      expect(t.progress.at(-1)).toContain("Deploying to my-proto (a new app), named by easier.toml…");
+      const remembered = deployedApp(path);
+      expect(remembered).toEqual({
+        app_id: "app_my-proto",
+        slug: "my-proto",
+        api_url: "http://localhost:4000",
+        folder: realpathSync(path),
+      });
+      // .easier/ stays out of git even without the folder's .gitignore.
+      expect(readFileSync(join(path, ".easier", ".gitignore"), "utf8")).toContain("*");
+      writeFileSync(join(path, "index.html"), "<h1>edited</h1>");
+      const again = await runCli(["deploy", path], t.cfg);
+      expect(again.exitCode).toBe(0);
+      expect(again.output).toContain("Deployed my-proto");
+      expect(t.progress.at(-1)).toContain(
+        "Deploying to my-proto (an existing app: this replaces its live release), named by easier.toml (this folder deployed it before)…",
+      );
+      expect(t.deploys()).toEqual([
+        "http://localhost:4000/v1/apps/app_my-proto/deploy-static",
+        "http://localhost:4000/v1/apps/app_my-proto/deploy-static",
+      ]);
+      // .easier/ is never uploaded.
+      for (const c of t.calls.filter((c) => c.url.endsWith("/deploy-static"))) {
+        expect(Object.keys(c.body.files).filter((p) => p.startsWith(".easier"))).toEqual([]);
+      }
+    } finally {
+      t.cleanup();
+    }
+  });
+
+  test("a copied folder is refused, also when its .easier/ names another API or app; deleting .easier/ refuses again", async () => {
+    const t = await setup([]);
+    try {
+      const original = t.folder("original", 'name = "team-dash"\n');
+      expect((await runCli(["deploy", original], t.cfg)).exitCode).toBe(0);
+      expect(existsSync(join(original, ".easier", "app.json"))).toBe(true);
+      const refused = async (path: string) => {
+        const before = t.deploys().length;
+        const res = await runCli(["deploy", path], t.cfg);
+        expect(res.exitCode).toBe(1);
+        expect(res.output).toContain("easier.toml names an existing app team-dash; deploy with --name team-dash to update it");
+        expect(t.deploys().length).toBe(before);
+      };
+      // A copy with .easier/ as is: another folder, so it didn't deploy team-dash.
+      const copy = join(t.dir, "copy");
+      cpSync(original, copy, { recursive: true });
+      await refused(copy);
+      // A copy whose .easier/ names this folder but another API origin, or another app id.
+      const record = { ...deployedApp(original)!, folder: realpathSync(copy) };
+      const writeRecord = (r: object) => writeFileSync(join(copy, ".easier", "app.json"), JSON.stringify(r));
+      writeRecord({ ...record, api_url: "https://api.easier.sh" });
+      await refused(copy);
+      writeRecord({ ...record, app_id: "app_someone-else" });
+      await refused(copy);
+      writeRecord({ ...record, app_id: "app_team-dash" });
+      writeFileSync(join(copy, ".easier", "app.json"), "not json");
+      await refused(copy);
+      // The original folder still deploys; without its .easier/ it's refused again until --name says which app.
+      expect((await runCli(["deploy", original], t.cfg)).exitCode).toBe(0);
+      rmSync(join(original, ".easier"), { recursive: true });
+      await refused(original);
+      expect((await runCli(["deploy", original, "--name", "team-dash"], t.cfg)).exitCode).toBe(0);
+      expect((await runCli(["deploy", original], t.cfg)).exitCode).toBe(0);
+    } finally {
+      t.cleanup();
+    }
+  });
+
+  test(".easier/ is never collected for upload, and init's .gitignore always names it", async () => {
+    const dir = tempDir();
+    try {
+      writeFileSync(join(dir, "index.html"), "<h1>hi</h1>");
+      mkdirSync(join(dir, ".easier"));
+      writeFileSync(join(dir, ".easier", "app.json"), "{}");
+      expect(Object.keys(collectStaticFiles(dir))).toEqual(["index.html"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    expect(gitignoreWithFolderState(undefined)).toBe(".easier/\n");
+    expect(gitignoreWithFolderState("node_modules")).toBe("node_modules\n.easier/\n");
+    expect(gitignoreWithFolderState("dist/\n/.easier\n")).toBe("dist/\n/.easier\n");
+    for (const id of TEMPLATE_IDS) {
+      const d = tempDir();
+      try {
+        expect((await runCli(["init", id, join(d, id)])).exitCode).toBe(0);
+        expect(readFileSync(join(d, id, ".gitignore"), "utf8").split("\n")).toContain(".easier/");
+      } finally {
+        rmSync(d, { recursive: true, force: true });
+      }
     }
   });
 });

@@ -63,7 +63,11 @@ and running `streamlit run app.py --server.port $PORT --server.address 0.0.0.0`,
   (works signed out) with `name = "<slug>-xxxx"` in `easier.toml`, which `easier deploy` uses as the app's name.
   `deploy` prints the app it deploys to first; when only `easier.toml` names it and that app already exists (a
   copied folder, a cloned repo), it refuses unless given `--name <app>` or `--yes`, so a copy never replaces someone's
-  live app by accident.
+  live app by accident. The exception is the folder that deployed that app: after each deploy (and when a deploy
+  creates the app) the CLI writes `.easier/app.json` there (app id, slug, API URL, the folder's path; no token), and a
+  later deploy whose easier.toml name resolves to that same app id, on the same API, from the same folder goes ahead
+  without asking. `.easier/` is skipped by the upload, ignored by git (its own `.gitignore`, and every template's), so
+  a clone or a copy doesn't carry a match.
 - **MCP server**: `list_templates` (and one template's files) and `deploy_template` (the deploy endpoint).
 
 ### Who can deploy which

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { findTemplate, type Template, TEMPLATES } from "@easier/templates";
@@ -30,7 +30,9 @@ interface SavedCredentials {
 
 export type DeployFileContent = string | { readonly encoding: "base64"; readonly content: string };
 
-const IGNORED_NAMES = new Set([".git", "node_modules", ".turbo", ".easier-dev", ".DS_Store"]);
+/** `.easier/`: which app this folder deployed to ({@link rememberDeployedApp}); local to the folder, never uploaded. */
+const FOLDER_STATE_DIR = ".easier";
+const IGNORED_NAMES = new Set([".git", "node_modules", ".turbo", ".easier-dev", FOLDER_STATE_DIR, ".DS_Store"]);
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 export function defaultCliConfig(): CliConfig {
@@ -199,6 +201,77 @@ export function appNameProblem(name: string): string | null {
   return slug ? `${rule}. Try --name ${slug}` : `${rule}.`;
 }
 
+/**
+ * What a folder remembers about the app it deployed to, in `.easier/app.json` (no token or other secret): the app's
+ * id and slug, the API it lives on, and the folder itself (a copy elsewhere isn't the folder that deployed it).
+ */
+export interface DeployedApp {
+  readonly app_id: string;
+  readonly slug: string;
+  readonly api_url: string;
+  readonly folder: string;
+}
+
+function deployedAppPath(folder: string): string {
+  return join(folder, FOLDER_STATE_DIR, "app.json");
+}
+
+function canonicalFolder(folder: string): string {
+  try {
+    return realpathSync(folder);
+  } catch {
+    return resolve(folder);
+  }
+}
+
+/** The app `folder` remembers deploying to, if it remembers one (unreadable or malformed: none). */
+export function deployedApp(folder: string): DeployedApp | null {
+  try {
+    const v = JSON.parse(readFileSync(deployedAppPath(folder), "utf8")) as Partial<DeployedApp>;
+    if (typeof v.app_id !== "string" || typeof v.slug !== "string" || typeof v.api_url !== "string" || typeof v.folder !== "string") {
+      return null;
+    }
+    return v as DeployedApp;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Remembers that `folder` deploys to `app` on `apiUrl` (`.easier/app.json`), so the next `easier deploy` there updates
+ * it without asking. `.easier/.gitignore` keeps the folder out of git even where no .gitignore names it. Best effort:
+ * a folder that can't be written to just keeps asking.
+ */
+export function rememberDeployedApp(folder: string, app: { readonly id: string; readonly slug: string }, apiUrl: string): void {
+  try {
+    const dir = join(folder, FOLDER_STATE_DIR);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, ".gitignore"), "# Written by easier deploy: local to this folder, never committed.\n*\n");
+    const record: DeployedApp = { app_id: app.id, slug: app.slug, api_url: apiOrigin(apiUrl), folder: canonicalFolder(folder) };
+    writeFileSync(deployedAppPath(folder), `${JSON.stringify(record, null, 2)}\n`);
+  } catch {}
+}
+
+/** Whether `folder` remembers deploying to exactly `appId` on `apiUrl` (and is that same folder, not a copy). */
+function folderDeployedTo(folder: string, appId: string, apiUrl: string): boolean {
+  const known = deployedApp(folder);
+  return (
+    known !== null && known.app_id === appId && known.api_url === apiOrigin(apiUrl) && known.folder === canonicalFolder(folder)
+  );
+}
+
+function apiOrigin(apiUrl: string): string {
+  return apiUrl.replace(/\/+$/, "");
+}
+
+/** A .gitignore that ignores `.easier/`: `existing` with the line added when it lacks one. */
+export function gitignoreWithFolderState(existing: string | undefined): string {
+  const line = `${FOLDER_STATE_DIR}/`;
+  if (existing === undefined || existing === "") return `${line}\n`;
+  if (existing.split(/\r?\n/).some((l) => [FOLDER_STATE_DIR, line, `/${FOLDER_STATE_DIR}`, `/${line}`].includes(l.trim()))) return existing;
+  return `${existing}${existing.endsWith("\n") ? "" : "\n"}${line}\n`;
+}
+
 /** easier.toml for a template written to a folder: its own (if any), with `name` set first. */
 function manifestWithName(existing: string | undefined, name: string): string {
   const head = `# The app this folder deploys to (easier deploy). Change it to deploy a separate copy.\nname = "${name}"\n`;
@@ -210,7 +283,11 @@ export function writeTemplate(t: Template, dir: string, name: string): readonly 
   if (existsSync(dir) && (!statSync(dir).isDirectory() || readdirSync(dir).length > 0)) {
     throw new Error(`${dir} already exists and isn't empty. Pick another folder: easier init ${t.id} <dir>`);
   }
-  const files: Record<string, string> = { ...t.files, "easier.toml": manifestWithName(t.files["easier.toml"], name) };
+  const files: Record<string, string> = {
+    ...t.files,
+    "easier.toml": manifestWithName(t.files["easier.toml"], name),
+    ".gitignore": gitignoreWithFolderState(t.files[".gitignore"]),
+  };
   for (const [rel, content] of Object.entries(files)) {
     const full = join(dir, rel);
     mkdirSync(dirname(full), { recursive: true });
@@ -495,8 +572,7 @@ export async function runCli(
         "",
         "Next:",
         `  cd ${shown}`,
-        `  easier deploy          # live and private to you; open ${t.main_file} to make it yours`,
-        `  easier deploy --name ${name}   # to deploy again once it exists`,
+        `  easier deploy          # live and private to you; open ${t.main_file} to make it yours, then deploy again`,
         ...t.next_steps.map((s) => `  - ${s}`),
       ].join("\n"),
     };
@@ -727,18 +803,24 @@ async function runAuthenticated(
       created?: boolean;
     };
     // A name only easier.toml gave (a copied folder, a cloned repo) never deploys over an app that already exists
-    // unless asked to: --name says which app on purpose, --yes accepts easier.toml's.
-    if (created === false && nameSource === "easier.toml" && !rest.includes("--yes")) {
+    // unless asked to: --name says which app on purpose, --yes accepts easier.toml's, and a folder that deployed this
+    // very app before (.easier/app.json: same app id, same API, same folder) updates it as usual.
+    const folder = statSync(absTarget).isDirectory() ? absTarget : null;
+    const deployedHereBefore = folder !== null && folderDeployedTo(folder, app.id, apiUrl);
+    if (created === false && nameSource === "easier.toml" && !deployedHereBefore && !rest.includes("--yes")) {
       return {
         exitCode: 1,
         output: [
           `easier.toml names an existing app ${app.slug}; deploy with --name ${app.slug} to update it.`,
-          `(Nothing was deployed. To make a separate app instead, change name in easier.toml or pass --name <new-name>.)`,
+          `(Nothing was deployed: this folder didn't deploy ${app.slug} before. To make a separate app instead, change name in easier.toml or pass --name <new-name>.)`,
         ].join("\n"),
       };
     }
+    // An app this deploy just created belongs to this folder even if its first build fails.
+    if (folder !== null && created === true) rememberDeployedApp(folder, app, apiUrl);
+    const why = nameSource === "easier.toml" && deployedHereBefore ? " (this folder deployed it before)" : "";
     cfg.onProgress?.(
-      `Deploying to ${app.slug}${created === false ? " (an existing app: this replaces its live release)" : created ? " (a new app)" : ""}, named by ${nameSource}…`,
+      `Deploying to ${app.slug}${created === false ? " (an existing app: this replaces its live release)" : created ? " (a new app)" : ""}, named by ${nameSource}${why}…`,
     );
 
     const depRes = await doFetch(`${apiUrl}/v1/apps/${app.id}/deploy-static`, {
@@ -774,6 +856,7 @@ async function runAuthenticated(
       }
     }
 
+    if (folder !== null) rememberDeployedApp(folder, app, apiUrl);
     return {
       exitCode: 0,
       output: [
