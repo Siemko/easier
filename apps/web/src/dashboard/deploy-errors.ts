@@ -16,6 +16,8 @@ export interface DeployProblem {
   readonly field?: "name" | "repo" | "branch" | "files";
   /** A plan limit the account can lift by upgrading (billing on, on Free: `upgrade_plan` "pro"): link to the plan card. */
   readonly upgrade?: { readonly label: string; readonly href: string };
+  /** A page to go and look at (an app's Settings tab) when the dialog can't settle what happened itself. */
+  readonly action?: { readonly label: string; readonly href: string };
 }
 
 const MB = (bytes: number) => `${Math.round(bytes / (1024 * 1024))} MB`;

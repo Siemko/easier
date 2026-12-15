@@ -14,6 +14,7 @@ import {
   filterRepositories,
   isDashboardPath,
   isGithubRepoUrl,
+  isValidBranchName,
   landingRedirect,
   parseAppTab,
   signedOutReturnPath,
@@ -486,5 +487,50 @@ describe("connected repositories", () => {
     expect(filterRepositories(many, "", 50)).toMatchObject({ total: 120 });
     expect(filterRepositories(many, "", 50).shown).toHaveLength(50);
     expect(filterRepositories(many, "repo-11", 50).total).toBe(11);
+  });
+
+  test("the chosen repository stays in the list, even when the search or the cap would hide it", () => {
+    const many = Array.from({ length: 120 }, (_, i) => ({ full_name: `acme/repo-${i}` }));
+    const chosen = many[100]!;
+    const capped = filterRepositories(many, "", 50, chosen);
+    expect(capped.shown).toHaveLength(51);
+    expect(capped.shown[0]).toBe(chosen);
+    expect(capped.total).toBe(120);
+    expect(filterRepositories(many, "repo-5", 50, chosen).shown.map((r) => r.full_name)).toContain("acme/repo-100");
+    // Already shown: not repeated, not moved.
+    const inList = filterRepositories(many, "", 50, many[3]!);
+    expect(inList.shown).toHaveLength(50);
+    expect(inList.shown[3]).toBe(many[3]!);
+  });
+});
+
+describe("isValidBranchName", () => {
+  test("accepts what the control plane accepts", () => {
+    for (const ok of ["main", "release/1.2", "feature/a_b-c", "v1.0.0", "a".repeat(200), "a.lockfile"]) {
+      expect(isValidBranchName(ok)).toBe(true);
+    }
+  });
+
+  test("refuses what its isValidBranchName refuses", () => {
+    for (const bad of [
+      "",
+      "a".repeat(201),
+      "-main",
+      "/main",
+      "main/",
+      "main.",
+      "a//b",
+      "a..b",
+      "has space",
+      "tilde~1",
+      "colon:name",
+      ".hidden",
+      "a/.hidden",
+      "topic.lock",
+      "a/topic.lock/b",
+      "é",
+    ]) {
+      expect(isValidBranchName(bad)).toBe(false);
+    }
   });
 });

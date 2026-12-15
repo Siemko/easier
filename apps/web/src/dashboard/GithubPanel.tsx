@@ -8,7 +8,7 @@
  */
 import { A, useSearchParams } from "@solidjs/router";
 import GitBranch from "lucide-solid/icons/git-branch";
-import { createSignal, For, onMount, Show } from "solid-js";
+import { createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import { apiRequest, describeError } from "../api.ts";
 import type { AppSummary } from "../apps.ts";
 import { useUi } from "./Dashboard.tsx";
@@ -148,43 +148,61 @@ export function GithubCard() {
 }
 
 /**
- * An app's Overview: where it deploys from, and while its first deploy from a just-linked repository is still on its
- * way (the link deploys the branch's head in the background), a note that says so instead of an app with nothing in it.
+ * An app's Overview: where it deploys from. "Deploying…" is said only while a deploy is expected: this tab linked the
+ * app moments ago and the link queued one. Without a release and without one queued (a branch with no commits, or a
+ * deploy that failed) it says there is nothing to deploy yet, instead of promising one that never comes.
  */
 export function GithubDeployNotice(props: { readonly app: AppSummary }) {
+  const store = useStore();
   const [link, setLink] = createSignal<GithubLink | null>(null);
+  const [now, setNow] = createSignal(Date.now());
   onMount(() => {
     void apiRequest<{ link: GithubLink | null }>(`/v1/apps/${props.app.id}/github`)
       .then((res) => setLink(res.link ?? null))
       .catch(() => undefined);
+    const timer = setInterval(() => setNow(Date.now()), 10_000);
+    onCleanup(() => clearInterval(timer));
   });
+  const deploying = () => {
+    const until = store.githubDeployUntil(props.app.id);
+    return until !== undefined && now() < until;
+  };
+  const logs = (
+    <A href={`/apps/${props.app.id}?tab=logs`} class="ui-btn ui-btn-secondary ui-btn-sm">
+      Logs
+    </A>
+  );
   return (
     <Show when={link()}>
       {(current) => (
         <Show
-          when={props.app.active_release_id}
+          when={!props.app.active_release_id}
           fallback={
-            <Callout
-              tone="info"
-              role="status"
-              title="Deploying from GitHub"
-              actions={
-                <A href={`/apps/${props.app.id}?tab=logs`} class="ui-btn ui-btn-secondary ui-btn-sm">
-                  Logs
-                </A>
-              }
-            >
+            <p class="ui-muted">
+              Deploys from <code>{current().full_name}</code>, branch <code>{current().branch}</code>, on every push.
+            </p>
+          }
+        >
+          <Show
+            when={deploying()}
+            fallback={
+              <Callout tone="info" role="status" title="Nothing deployed from GitHub yet" actions={logs}>
+                <p>
+                  <code>{current().full_name}</code> is linked, but branch <code>{current().branch}</code> has no release
+                  here. Push a commit to that branch, or change the branch in this app's Settings tab. If a deploy
+                  failed, the logs say why.
+                </p>
+              </Callout>
+            }
+          >
+            <Callout tone="info" role="status" title="Deploying from GitHub" actions={logs}>
               <p>
                 Deploying the latest commit of <code>{current().branch}</code> in <code>{current().full_name}</code>.
                 The first release appears here within a minute or two. If it doesn't, the logs say why: a repository
-                with a <code>build</code> script can't deploy in production yet.
+                whose <code>package.json</code> has a <code>build</code> script can't deploy in production yet.
               </p>
             </Callout>
-          }
-        >
-          <p class="ui-muted">
-            Deploys from <code>{current().full_name}</code>, branch <code>{current().branch}</code>, on every push.
-          </p>
+          </Show>
         </Show>
       )}
     </Show>
@@ -222,10 +240,13 @@ export function AppGithubCard(props: { readonly app: AppSummary }) {
     const repo = selected();
     if (!repo) return;
     const ok = await store.run(`Could not link ${repo.full_name}`, async () => {
-      await apiRequest(`/v1/apps/${props.app.id}/github`, {
+      const name = branch().trim() || repo.default_branch;
+      const res = await apiRequest<{ queued?: number }>(`/v1/apps/${props.app.id}/github`, {
         method: "PUT",
-        body: JSON.stringify({ repository_id: repo.id, branch: branch().trim() || repo.default_branch }),
+        body: JSON.stringify({ repository_id: repo.id, branch: name }),
       });
+      if (res?.queued === 0) return `Linked ${repo.full_name}, but branch ${name} doesn't exist or has no commits: nothing deployed yet`;
+      store.expectGithubDeploy(props.app.id);
       return `Deploying ${repo.full_name} to ${props.app.slug}`;
     });
     if (ok) await load();

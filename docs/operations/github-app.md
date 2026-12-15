@@ -12,8 +12,10 @@ configured**: without it the dashboard shows no GitHub cards and the webhook ans
 **Repositories with a `build` script don't deploy in production.** If the repository's `package.json` has a `build`
 script, the deploy is refused and the app's log says `In-process builds are disabled in production`. The control plane
 won't run untrusted build steps itself ([`buildProjectIfNeeded`](../../apps/control-plane/src/deploy.ts)): builds run
-in-process only in development (`EASIER_ALLOW_INPROCESS_BUILD=true`). In production, link repositories whose committed
-files are what should be served (a built `dist/` committed, or plain static files).
+in-process only in development (`EASIER_ALLOW_INPROCESS_BUILD=true`). Committing a built `dist/` doesn't help while
+`package.json` still has `scripts.build`: the script is what is refused. In production, either deploy the built output
+with **Upload** (or the CLI), or link a branch whose root holds the files to serve (plain static files, or a built
+output committed at the root) and whose `package.json` has no `build` script.
 
 **Creating an app from a repository.** Two entry points run the same flow. In **New app → GitHub**, a connected
 person gets a searchable list of the repositories they can link (private ones marked), a branch field that defaults to
@@ -21,12 +23,21 @@ the repository's default branch, and an app name suggested from the repository's
 listed repository has a **Create app** button that opens that same dialog with the repository chosen. **Create and
 deploy** creates the app (private, like every new app), then links it (`PUT /v1/apps/:id/github`), which deploys the
 branch's head in the background, and opens the app's page, where the Overview says that the first deploy is on its
-way. If linking fails (no write access on GitHub, GitHub not answering, the repository no longer reachable), the dialog
+way (only while one was queued: later visits without a release say there is nothing deployed yet). The branch is
+checked in the dialog before anything is created, with the control plane's own rules (`isValidBranchName`).
+If the branch doesn't exist on GitHub or has no commits, the link answers `202` with `queued: 0`: the app is linked but
+nothing deploys. The dialog then stays open with the problem on the **Branch** field; correcting the branch and
+choosing **Create and deploy** again re-links the same app (a new `PUT` replaces the link) instead of creating another.
+If linking fails (no write access on GitHub, GitHub not answering, the repository no longer reachable), the dialog
 says why in plain words. The empty app is **kept, never deleted**: creating an app under a name the person already uses
 returns that app (`200`, not `201`), so a delete could destroy a real one. For that reason the dialog refuses a name
 that is already one of the person's apps before linking anything. A retry under
-the same name links the app it just created instead of creating another; otherwise the app can be linked later from its
-**Settings** tab or deleted from there. A person who isn't connected sees **Connect GitHub** in the dialog (it returns
+the same name links the app it just created instead of creating another, after reading the app's current link
+(`GET /v1/apps/:id/github`): a link to a different repository is never replaced from the dialog. If the answer to the
+link request is lost (a network error), the dialog reads the link too: linked to the chosen repository counts as done;
+otherwise it says the outcome is unknown and points to the app's **Settings** tab. **Cancelling the dialog after a
+failure leaves that empty app behind** (or the linked one with no release, after `queued: 0`); link it later from its
+**Settings** tab or delete it from there. A person who isn't connected sees **Connect GitHub** in the dialog (it returns
 to Settings, where the **Create app** buttons are) and, under "Or deploy a public repository once", the public
 address field. Where GitHub deploys are off, the tab only has that field.
 

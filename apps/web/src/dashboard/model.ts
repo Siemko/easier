@@ -253,10 +253,25 @@ export function filterRepositories<T extends { readonly full_name: string }>(
   repos: readonly T[],
   query: string,
   limit = 50,
+  /** The chosen repository: always shown (first when the search or the cap would hide it), so the choice stays visible. */
+  pinned: T | null = null,
 ): { readonly shown: readonly T[]; readonly total: number } {
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
   const matches = words.length ? repos.filter((r) => words.every((w) => r.full_name.toLowerCase().includes(w))) : repos;
-  return { shown: matches.slice(0, limit), total: matches.length };
+  const shown = matches.slice(0, limit);
+  if (pinned && !shown.some((r) => r.full_name === pinned.full_name)) shown.unshift(pinned);
+  return { shown, total: matches.length };
+}
+
+/**
+ * Whether `name` is a branch name the control plane accepts when linking an app (`PUT /v1/apps/:id/github`): the same
+ * rules as its `isValidBranchName` (apps/control-plane/src/routes/github.ts), so a typo is caught before an app is created.
+ */
+export function isValidBranchName(name: string): boolean {
+  if (!/^[A-Za-z0-9._/-]{1,200}$/.test(name)) return false;
+  if (name.startsWith("-") || name.startsWith("/") || name.endsWith("/") || name.endsWith(".")) return false;
+  if (name.includes("//") || name.includes("..")) return false;
+  return name.split("/").every((part) => !part.startsWith(".") && !part.endsWith(".lock"));
 }
 
 export function isGithubRepoUrl(url: string): boolean {

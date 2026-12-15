@@ -26,6 +26,7 @@ import {
   type GithubRepository,
   type GithubState,
   isGithubRepoUrl,
+  isValidBranchName,
   slugFromRepository,
   slugFromRepoUrl,
   slugify,
@@ -147,7 +148,16 @@ export function NewAppDialog(props: {
   const connected = () => github()?.connection ?? null;
   /** Whether Deploy creates the app from a connected repository (rather than cloning a public address, or other tabs). */
   const fromRepository = () => method() === "github" && !!connected() && !byAddress();
-  const repositories = createMemo(() => filterRepositories(github()?.repositories ?? [], repoQuery(), REPO_LIST_LIMIT));
+  const repositories = createMemo(() =>
+    filterRepositories(github()?.repositories ?? [], repoQuery(), REPO_LIST_LIMIT, selected()),
+  );
+  // Switching between the list and the public address replaces the view the focus was in: it moves to the new view's first field.
+  let searchInput: HTMLInputElement | undefined;
+  let addressInput: HTMLInputElement | undefined;
+  const showAddress = (byAddr: boolean) => {
+    setByAddress(byAddr);
+    queueMicrotask(() => (byAddr ? addressInput : searchInput)?.focus());
+  };
 
   createEffect(
     on(
@@ -307,6 +317,10 @@ export function NewAppDialog(props: {
     const chosen = selected();
     if (fromRepository()) {
       if (!chosen) errs.repo = "Choose the repository to deploy.";
+      else if (!isValidBranchName(branch().trim() || chosen.default_branch)) {
+        errs.branch =
+          "That isn't a valid branch name. Use letters, digits, dots, dashes, underscores and slashes, with no “..” or “//”, and no leading “-” or “/”.";
+      }
     } else if (m === "github" && !isGithubRepoUrl(repo())) {
       errs.repo = "Paste a public repo URL like https://github.com/owner/repo.";
     }
@@ -335,13 +349,28 @@ export function NewAppDialog(props: {
         if (result.ok) {
           app = result.app;
         } else if (result.app) {
-          // Created but not linked: the app stays (it may have been one the person already had, so it is never deleted).
+          // The app stays (it may have been one the person already had, so it is never deleted), and a retry reuses it.
           setUnlinked(result.app);
-          setProblem({
-            ...result.problem,
-            field: undefined,
-            fix: `${result.problem.fix} The app ${slug} was created without a repository: try again, or link it later from its Settings tab.`,
-          });
+          const { field } = result.problem;
+          const created = `The app ${slug} was created without a repository`;
+          if (field === "branch") {
+            // The Branch field shows what is wrong; an app created but not linked says so beside it.
+            setErrors({ branch: `${result.problem.title}. ${result.problem.fix}` });
+            setProblem(
+              result.state === "unlinked"
+                ? { title: created, fix: "Fix the branch above and try again, or link it later from its Settings tab." }
+                : null,
+            );
+          } else {
+            setProblem({
+              ...result.problem,
+              field: undefined,
+              fix:
+                result.state === "unlinked"
+                  ? `${result.problem.fix} ${created}: try again, or link it later from its Settings tab.`
+                  : result.problem.fix,
+            });
+          }
         } else {
           showProblem(result.problem, m);
         }
@@ -382,7 +411,7 @@ export function NewAppDialog(props: {
   const showProblem = (problem: DeployProblem, sent: Method) => {
     const { field, ...rest } = problem;
     const p: DeployProblem = field === "files" && sent !== "upload" ? rest : problem;
-    if (p.field === "name" || p.field === "repo") {
+    if (p.field === "name" || p.field === "repo" || p.field === "branch") {
       setErrors({ [p.field]: `${p.title}. ${p.fix}` });
       setProblem(null);
     } else {
@@ -483,6 +512,7 @@ export function NewAppDialog(props: {
                   {/* Enter in the search or on a radio must not submit the form: it would create an app. */}
                   <fieldset
                     class="newapp-repos"
+                    aria-describedby={errors().repo ? "newapp-repo-error" : undefined}
                     onKeyDown={(e) => {
                       if (e.key === "Enter") e.preventDefault();
                     }}
@@ -493,6 +523,7 @@ export function NewAppDialog(props: {
                       placeholder="owner/name"
                       value={repoQuery()}
                       onChange={setRepoQuery}
+                      ref={(el) => (searchInput = el)}
                       mono
                     />
                     <Show
@@ -535,7 +566,7 @@ export function NewAppDialog(props: {
                       </p>
                     </Show>
                     <Show when={errors().repo}>
-                      <p class="ui-error" role="alert">
+                      <p id="newapp-repo-error" class="ui-error" role="alert">
                         {errors().repo}
                       </p>
                     </Show>
@@ -555,25 +586,27 @@ export function NewAppDialog(props: {
                   </Show>
                   <p class="ui-help">
                     Not in the list?{" "}
-                    <button type="button" class="newapp-textbtn" onClick={() => setByAddress(true)}>
+                    <button type="button" class="newapp-textbtn" onClick={() => showAddress(true)}>
                       Deploy a public repository by its address once
                     </button>
                     .
                   </p>
                 </Match>
                 <Match when={github() && !connected()}>
-                  <div class="newapp-connect">
-                    <p>
-                      <strong>Connect GitHub</strong> to create the app from one of your repositories, private ones
-                      included. Pushes then deploy it, and pull requests get a preview link.
-                    </p>
-                    <p class="ui-help">You'll come back to Settings, where each repository has a Create app button.</p>
-                    {/* Submits the form below (a form can't nest in this one): it posts to the API like Settings does. */}
-                    <Button type="submit" form="github-connect" variant="primary">
-                      Connect GitHub
-                    </Button>
-                  </div>
-                  <h3 class="newapp-or">Or deploy a public repository once</h3>
+                  <Show when={github()?.connect_url}>
+                    <div class="newapp-connect">
+                      <p>
+                        <strong>Connect GitHub</strong> to create the app from one of your repositories, private ones
+                        included. Pushes then deploy it, and pull requests get a preview link.
+                      </p>
+                      <p class="ui-help">You'll come back to Settings, where each repository has a Create app button.</p>
+                      {/* Submits the form below (a form can't nest in this one): it posts to the API like Settings does. */}
+                      <Button type="submit" form="github-connect" variant="primary">
+                        Connect GitHub
+                      </Button>
+                    </div>
+                    <h3 class="newapp-or">Or deploy a public repository once</h3>
+                  </Show>
                   <Field
                     label="Public GitHub repository"
                     placeholder="https://github.com/owner/repo"
@@ -584,6 +617,7 @@ export function NewAppDialog(props: {
                     }}
                     error={errors().repo}
                     description="We clone the default branch once and detect the runtime. It doesn't deploy again when you push."
+                    ref={(el) => (addressInput = el)}
                     mono
                   />
                 </Match>
@@ -597,6 +631,7 @@ export function NewAppDialog(props: {
                       suggest(slugFromRepoUrl(v));
                     }}
                     error={errors().repo}
+                    ref={(el) => (addressInput = el)}
                     description={
                       github() === null
                         ? "We clone the default branch once and detect the runtime. It doesn't deploy again when you push. For a private repository, use the CLI."
@@ -606,7 +641,7 @@ export function NewAppDialog(props: {
                   />
                   <Show when={connected()}>
                     <p class="ui-help">
-                      <button type="button" class="newapp-textbtn" onClick={() => setByAddress(false)}>
+                      <button type="button" class="newapp-textbtn" onClick={() => showAddress(false)}>
                         Choose from your repositories instead
                       </button>
                     </p>
@@ -615,7 +650,8 @@ export function NewAppDialog(props: {
               </Switch>
               <p class="ui-help newapp-build-note">
                 A repository whose <code>package.json</code> has a <code>build</code> script can't deploy in production
-                yet: commit the built files (a <code>dist/</code> folder) or plain static files.
+                yet, even with a <code>dist/</code> folder committed. Deploy the built output with Upload, or link a
+                branch whose root holds the files to serve and has no <code>build</code> script.
               </p>
             </Show>
           </Tabs.Content>
@@ -747,7 +783,7 @@ function ProblemBox(props: { readonly problem: DeployProblem; readonly onLeave: 
           <For each={props.problem.details}>{(d) => <li>{d}</li>}</For>
         </ul>
       </Show>
-      <Show when={props.problem.upgrade}>
+      <Show when={props.problem.upgrade ?? props.problem.action}>
         {(u) => (
           <p class="newapp-problem-fix">
             {/* The dialog stays mounted across pages: it closes before the page changes (not left behind a modal). */}
