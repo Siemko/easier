@@ -6,10 +6,12 @@ import FolderUp from "lucide-solid/icons/folder-up";
 import GitBranch from "lucide-solid/icons/git-branch";
 import Terminal from "lucide-solid/icons/terminal";
 import Upload from "lucide-solid/icons/upload";
-import { createSignal, Match, Show, Switch } from "solid-js";
-import { SAMPLE_FULLSTACK_SQLITE_SERVER, SAMPLE_PROTOTYPE_HTML } from "../apps.ts";
+import { createComputed, createSignal, For, Match, on, Show, Switch } from "solid-js";
+import { type AppSummary, SAMPLE_FULLSTACK_SQLITE_SERVER, SAMPLE_PROTOTYPE_HTML } from "../apps.ts";
 import {
   deployBodyBytes,
+  dragHasFiles,
+  droppedFiles,
   encodeFile,
   planUpload,
   UPLOAD_LIMITS,
@@ -17,12 +19,60 @@ import {
   type DeployFiles,
   type UploadPlan,
 } from "../files.ts";
+import { type DeployProblem, localProblem } from "./deploy-errors.ts";
 import { isGithubRepoUrl, slugFromRepoUrl, slugify } from "./model.ts";
-import { type DeploySource, useStore } from "./store.ts";
+import { type DeploySource, type DeployStep, useStore } from "./store.ts";
 import { Button, CodeLine, Field, Modal } from "./ui.tsx";
 
 type Picked = File & { readonly relativePath?: string };
 type Method = "upload" | "github" | "starter" | "cli";
+
+/** Files dropped on the apps page, handed to the dialog it opens. */
+export interface DroppedFiles {
+  readonly files: readonly Picked[];
+  /** Folders not walked (.git, node_modules…). */
+  readonly skipped: number;
+  /** The folder walk stopped at the files limit: more was dropped than `files` holds. */
+  readonly truncated: boolean;
+  /** Reading the drop failed: `files` is empty because of that, not because nothing was dropped. */
+  readonly failed?: boolean;
+}
+
+const DROP_READ_FAILED = ["Couldn't read what you dropped", "Drop it again, or use Choose folder instead."] as const;
+
+/** Why what was picked can't be deployed, or null when it can. `empty` words an empty pick (after a pick, or on Deploy). */
+function planProblem(p: UploadPlan<Picked>, truncated: boolean, empty: readonly [string, string]): DeployProblem | null {
+  // A walk cut short at the limit is too many files, even when leaving out env files brings the rest under it.
+  if (truncated) {
+    return localProblem(
+      "Too big to upload from the browser",
+      `That's more than ${UPLOAD_LIMITS.files} files; a release can have at most ${UPLOAD_LIMITS.files}. Deploy it with the CLI instead.`,
+    );
+  }
+  if (p.kind === "empty") return localProblem(...empty);
+  if (p.kind === "clash") {
+    return localProblem(
+      "Drop one folder, or files from one folder",
+      `Two of the files you picked would both be published as ${p.path}. Pick the folder that holds your app's files, or the files inside it.`,
+    );
+  }
+  const tooBig = uploadBudgetError(p);
+  return tooBig ? localProblem("Too big to upload from the browser", tooBig) : null;
+}
+
+/** Where a deploy is, for the progress bar: reading the files (`done` of `total`), then each API step. */
+type Progress = { readonly step: "reading"; readonly done: number; readonly total: number } | { readonly step: DeployStep };
+
+function progressText(p: Progress, method: Method): string {
+  switch (p.step) {
+    case "reading":
+      return "Reading your files…";
+    case "creating":
+      return "Setting up the app…";
+    case "uploading":
+      return method === "github" ? "Downloading from GitHub and publishing…" : "Uploading and publishing…";
+  }
+}
 
 function pickedFrom(list: FileList | null): Picked[] {
   return Array.from(list ?? []).map((f) =>
@@ -40,6 +90,8 @@ export function NewAppDialog(props: {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
   readonly returnFocusTo?: () => HTMLElement | null | undefined;
+  /** Files dropped on the page that opened the dialog: picked already, ready to deploy. */
+  readonly dropped?: DroppedFiles | null;
 }) {
   const store = useStore();
   const navigate = useNavigate();
@@ -51,57 +103,125 @@ export function NewAppDialog(props: {
   const [starter, setStarter] = createSignal<"static" | "sqlite">("static");
   const [dragging, setDragging] = createSignal(false);
   const [busy, setBusy] = createSignal(false);
-  const [errors, setErrors] = createSignal<{ name?: string; repo?: string; files?: string }>({});
+  /** A dropped folder is being read: its files aren't picked yet. */
+  const [reading, setReading] = createSignal(false);
+  /** The last pick was a folder walk cut short at the files limit. */
+  const [truncated, setTruncated] = createSignal(false);
+  /**
+   * Bumped by every new pick, drop and reset: a slow folder read that finishes after one of those is stale, and drops
+   * its result instead of replacing the newer pick (or filling a dialog closed and opened again since).
+   */
+  let generation = 0;
+  const [progress, setProgress] = createSignal<Progress | null>(null);
+  const [errors, setErrors] = createSignal<{ name?: string; repo?: string }>({});
+  /** What stops the deploy, and what to do about it: one box, announced once. */
+  const [problem, setProblem] = createSignal<DeployProblem | null>(null);
 
   const reset = () => {
+    generation++;
+    setReading(false);
+    setTruncated(false);
     setName("");
     setNameTouched(false);
     setPlan({ kind: "empty" });
     setRepo("");
     setErrors({});
+    setProblem(null);
     setBusy(false);
+    setProgress(null);
   };
 
   const suggest = (suggestion: string) => {
     if (!nameTouched() && suggestion) setName(slugify(suggestion));
   };
 
-  const pick = (list: FileList | null) => {
-    const next = planUpload(pickedFrom(list));
+  const pickFiles = (dropped: DroppedFiles) => {
+    setReading(false);
+    if (dropped.failed) {
+      setPlan({ kind: "empty" });
+      setTruncated(false);
+      setProblem(localProblem(...DROP_READ_FAILED));
+      return;
+    }
+    const planned = planUpload(dropped.files);
+    const next = planned.kind === "files" ? { ...planned, skipped: planned.skipped + dropped.skipped } : planned;
     setPlan(next);
-    setErrors((e) => ({
-      ...e,
-      files: next.kind === "empty" ? "Nothing to deploy in that selection." : (uploadBudgetError(next) ?? undefined),
-    }));
-    if (next.kind !== "empty") suggest(next.suggestedName);
+    setTruncated(dropped.truncated);
+    setProblem(
+      planProblem(next, dropped.truncated, [
+        "Nothing to deploy in that selection",
+        "Pick the folder that holds your app's files (for a website, the one with index.html), a .zip of it, or an .html file.",
+      ]),
+    );
+    if (next.kind === "files" || next.kind === "zip") suggest(next.suggestedName);
+  };
+  const pick = (list: FileList | null) => {
+    generation++;
+    pickFiles({ files: pickedFrom(list), skipped: 0, truncated: false });
   };
 
-  /** Reads the picked files into a deploy source; throws a message for the user when that fails. */
+  // Opened by a drop on the apps page: start from what was dropped.
+  createComputed(
+    on([() => props.open, () => props.dropped], ([open, dropped]) => {
+      if (!open || !dropped) return;
+      generation++;
+      setMethod("upload");
+      pickFiles(dropped);
+    }),
+  );
+
+  const onDrop = (e: DragEvent) => {
+    e.preventDefault();
+    setDragging(false);
+    if (busy()) return;
+    setMethod("upload");
+    const gen = ++generation;
+    setReading(true);
+    void droppedFiles(e.dataTransfer ?? null).then(
+      (dropped) => {
+        if (gen === generation) pickFiles(dropped);
+      },
+      () => {
+        if (gen === generation) pickFiles({ files: [], skipped: 0, truncated: false, failed: true });
+      },
+    );
+  };
+
+  /** Reads the picked files into a deploy source; throws a `DeployProblem` when that fails. */
   const readUpload = async (p: UploadPlan<Picked>): Promise<DeploySource | null> => {
     // Limits first, so an oversized pick is never read into memory.
     const tooBig = uploadBudgetError(p);
-    if (tooBig) throw new Error(tooBig);
-    if (p.kind === "empty") return null;
+    if (tooBig) throw localProblem("Too big to upload from the browser", tooBig);
+    if (p.kind === "empty" || p.kind === "clash") return null;
     let source: DeploySource;
     try {
       if (p.kind === "zip") {
+        setProgress({ step: "reading", done: 0, total: 1 });
         source = { kind: "zip", zip: await p.file.arrayBuffer() };
       } else {
         const files: DeployFiles = {};
-        for (const [path, file] of p.files) files[path] = await encodeFile(file);
+        let done = 0;
+        for (const [path, file] of p.files) {
+          setProgress({ step: "reading", done: done++, total: p.files.size });
+          files[path] = await encodeFile(file);
+        }
         source = { kind: "files", files };
       }
     } catch (err) {
       const detail = err instanceof Error && err.message ? ` (${err.message})` : "";
-      throw new Error(`Couldn't read the files you picked${detail}. Pick them again and retry.`);
+      throw localProblem("Couldn't read the files you picked", `Pick them again and retry${detail}.`);
     }
     if (source.kind === "files" && deployBodyBytes(source.files) > UPLOAD_LIMITS.deployBodyBytes) {
-      throw new Error("Those files are too large to upload from the browser. Upload a .zip or deploy with the CLI instead.");
+      throw localProblem(
+        "Too big to upload from the browser",
+        "Those files are too large to upload from the browser. Upload a .zip or deploy with the CLI instead.",
+      );
     }
     return source;
   };
 
   const selectionSummary = () => {
+    if (reading()) return "Reading what you dropped…";
     const p = plan();
     if (p.kind === "zip") return `${p.file.name} · ${formatBytes(p.file.size)}`;
     if (p.kind === "files") {
@@ -115,17 +235,25 @@ export function NewAppDialog(props: {
   const submit = async (e: SubmitEvent) => {
     e.preventDefault();
     const m = method();
-    if (m === "cli") return;
+    if (m === "cli" || busy() || reading()) return;
     const slug = slugify(name() || (m === "starter" ? (starter() === "static" ? "team-kpi-pulse" : "standup-notes") : ""));
-    const errs: { name?: string; repo?: string; files?: string } = {};
+    const errs: { name?: string; repo?: string } = {};
     if (!slug || slug.length < 3) errs.name = "Use at least 3 letters, digits or dashes.";
     if (m === "github" && !isGithubRepoUrl(repo())) errs.repo = "Paste a public repo URL like https://github.com/owner/repo.";
-    if (m === "upload" && plan().kind === "empty") errs.files = "Choose files, a folder or a .zip to deploy.";
     setErrors(errs);
+    // What was picked is checked again (a refusal from the last try may be fixed now; an oversized pick never is).
+    if (m === "upload") {
+      const planned = planProblem(plan(), truncated(), ["Nothing chosen yet", "Choose files, a folder or a .zip to deploy."]);
+      if (planned) {
+        setProblem(planned);
+        return;
+      }
+    }
+    setProblem(null);
     if (Object.keys(errs).length) return;
 
     setBusy(true);
-    let app: Awaited<ReturnType<typeof store.deploy>> = null;
+    let app: AppSummary | null = null;
     try {
       let source: DeploySource | null;
       if (m === "github") {
@@ -138,11 +266,16 @@ export function NewAppDialog(props: {
       } else {
         source = await readUpload(plan());
       }
-      if (source) app = await store.deploy(slug, source);
+      if (source) {
+        const result = await store.deploy(slug, source, (step) => setProgress({ step }));
+        if (result.ok) app = result.app;
+        else showProblem(result.problem, m);
+      }
     } catch (err) {
-      setErrors({ files: err instanceof Error ? err.message : String(err) });
+      showProblem(isProblem(err) ? err : localProblem("Couldn't deploy", err instanceof Error ? err.message : String(err)), m);
     } finally {
       setBusy(false);
+      setProgress(null);
     }
     if (app) {
       props.onOpenChange(false);
@@ -151,19 +284,56 @@ export function NewAppDialog(props: {
     }
   };
 
+  /**
+   * A problem with one field shows on that field; any other in the box under the tabs. `field: "files"` marks a problem
+   * with the picked files, which only an upload sends: a GitHub or Starter deploy refused for its files (a secret, a bad
+   * manifest, too many files) is about what that deploy sent, so it loses the mark and shows on its own tab.
+   */
+  const showProblem = (problem: DeployProblem, sent: Method) => {
+    const { field, ...rest } = problem;
+    const p: DeployProblem = field === "files" && sent !== "upload" ? rest : problem;
+    if (p.field === "name" || p.field === "repo") {
+      setErrors({ [p.field]: `${p.title}. ${p.fix}` });
+      setProblem(null);
+    } else {
+      setProblem(p);
+    }
+  };
+
+  /** Closing, by Cancel or the dialog's own close: starts the next opening afresh. Not while a deploy is running. */
+  const setOpen = (open: boolean) => {
+    if (busy()) return;
+    if (!open) reset();
+    props.onOpenChange(open);
+  };
+
   return (
     <Modal
       returnFocusTo={props.returnFocusTo}
       open={props.open}
-      onOpenChange={(open) => {
-        if (!open && !busy()) reset();
-        if (!busy()) props.onOpenChange(open);
-      }}
+      onOpenChange={setOpen}
       size="lg"
       title="New app"
       description="Apps start private: only you can open them until you share them."
     >
-      <form id="new-app-form" class="newapp" onSubmit={submit} novalidate>
+      {/* The whole dialog takes a drop (not only the box), so a near miss doesn't open the file in the browser. */}
+      <form
+        id="new-app-form"
+        class="newapp"
+        onSubmit={submit}
+        novalidate
+        onDragOver={(e) => {
+          if (!dragHasFiles(e.dataTransfer ?? null)) return;
+          e.preventDefault();
+          setDragging(true);
+        }}
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragging(false);
+        }}
+        onDrop={(e) => {
+          if (dragHasFiles(e.dataTransfer ?? null)) onDrop(e);
+        }}
+      >
         <Tabs value={method()} onChange={(v) => setMethod(v as Method)} class="ui-tabs">
           {/* Scrolls sideways on narrow screens rather than widening the dialog. */}
           <div class="ui-tabs-scroll">
@@ -185,19 +355,7 @@ export function NewAppDialog(props: {
           </div>
 
           <Tabs.Content value="upload" class="ui-tab-panel">
-            <div
-              class={`newapp-drop ${dragging() ? "dragging" : ""} ${errors().files ? "invalid" : ""}`}
-              onDragOver={(e) => {
-                e.preventDefault();
-                setDragging(true);
-              }}
-              onDragLeave={() => setDragging(false)}
-              onDrop={(e) => {
-                e.preventDefault();
-                setDragging(false);
-                pick(e.dataTransfer?.files ?? null);
-              }}
-            >
+            <div class={`newapp-drop ${dragging() ? "dragging" : ""} ${problem()?.field === "files" ? "invalid" : ""}`}>
               <FolderUp size={28} aria-hidden="true" class="newapp-drop-icon" />
               <p class="newapp-drop-title">Drop a folder, a .zip or an .html file</p>
               <p class="ui-help">or pick one:</p>
@@ -225,11 +383,6 @@ export function NewAppDialog(props: {
               <p class="newapp-selection" role="status">
                 {selectionSummary()}
               </p>
-              <Show when={errors().files}>
-                <p class="ui-error" role="alert">
-                  {errors().files}
-                </p>
-              </Show>
             </div>
           </Tabs.Content>
 
@@ -281,6 +434,11 @@ export function NewAppDialog(props: {
           </Tabs.Content>
         </Tabs>
 
+        {/* A problem with the picked files belongs to the Upload tab: other tabs don't deploy them (showProblem). */}
+        <Show when={method() !== "cli" && (method() === "upload" || problem()?.field !== "files") && problem()}>
+          {(p) => <ProblemBox problem={p()} />}
+        </Show>
+
         <Show when={method() !== "cli"}>
           <div class="newapp-foot">
             <Field
@@ -296,11 +454,34 @@ export function NewAppDialog(props: {
               description="Lowercase letters, digits and dashes; it becomes part of the app's address. Reusing one of your app names deploys a new release to it."
               mono
             />
+            <Show when={progress()}>
+              {(p) => (
+                <div class="newapp-progress">
+                  {/* Two elements: an indeterminate bar has no value at all (setting `max` to nothing throws). */}
+                  <Show
+                    when={(() => { const v = p(); return v.step === "reading" ? v : null; })()}
+                    fallback={<progress class="ui-progress" aria-label="Deploy progress" />}
+                  >
+                    {(r) => (
+                      <progress
+                        class="ui-progress"
+                        aria-label="Deploy progress"
+                        max={Math.max(r().total, 1)}
+                        value={r().done}
+                      />
+                    )}
+                  </Show>
+                  <p class="ui-help" role="status">
+                    {progressText(p(), method())}
+                  </p>
+                </div>
+              )}
+            </Show>
             <div class="ui-row ui-row-end">
-              <Button variant="ghost" onClick={() => props.onOpenChange(false)} disabled={busy()}>
+              <Button variant="ghost" onClick={() => setOpen(false)} disabled={busy()}>
                 Cancel
               </Button>
-              <Button type="submit" variant="primary" disabled={busy()}>
+              <Button type="submit" variant="primary" disabled={busy() || reading()}>
                 <Switch fallback="Deploy">
                   <Match when={busy()}>Deploying…</Match>
                 </Switch>
@@ -310,5 +491,24 @@ export function NewAppDialog(props: {
         </Show>
       </form>
     </Modal>
+  );
+}
+
+function isProblem(value: unknown): value is DeployProblem {
+  return !!value && typeof value === "object" && typeof (value as DeployProblem).title === "string" && typeof (value as DeployProblem).fix === "string";
+}
+
+/** What went wrong, what to do about it, and the specifics (a file with a secret, a build's last lines). */
+function ProblemBox(props: { readonly problem: DeployProblem }) {
+  return (
+    <div class="newapp-problem" role="alert">
+      <p class="newapp-problem-title">{props.problem.title}</p>
+      <p class="newapp-problem-fix">{props.problem.fix}</p>
+      <Show when={props.problem.details?.length}>
+        <ul class="newapp-problem-details">
+          <For each={props.problem.details}>{(d) => <li>{d}</li>}</For>
+        </ul>
+      </Show>
+    </div>
   );
 }

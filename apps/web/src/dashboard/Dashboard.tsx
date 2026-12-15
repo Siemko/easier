@@ -26,7 +26,7 @@ import { ConnectorsPage } from "./ConnectorsPage.tsx";
 import "./dashboard.css";
 import { EnvironmentsPage } from "./EnvironmentsPage.tsx";
 import { landingRedirect } from "./model.ts";
-import { NewAppDialog } from "./NewAppDialog.tsx";
+import { type DroppedFiles, NewAppDialog } from "./NewAppDialog.tsx";
 import { OpsAbusePage } from "./OpsAbusePage.tsx";
 import { createOperatorFlag, OpsFunnelPage } from "./OpsFunnelPage.tsx";
 import { SettingsPage } from "./SettingsPage.tsx";
@@ -36,8 +36,16 @@ import { Avatar, Button, Callout, type ConfirmRequest, createConfirm, openerOf, 
 
 interface DashboardUi {
   readonly confirm: (request: ConfirmRequest) => void;
-  /** Pass the click event (or the opening element) so focus returns there when the dialog closes. */
-  readonly openNewApp: (from?: Event | HTMLElement) => void;
+  /**
+   * Pass the click event (or the opening element) so focus returns there when the dialog closes; `dropped`, files
+   * dropped on the page, opens it with them picked.
+   */
+  readonly openNewApp: (from?: Event | HTMLElement, dropped?: DroppedFiles) => void;
+  /**
+   * How many times New app has been opened. A page drop read in the background compares it before opening the dialog:
+   * once the dialog was opened since (and files maybe picked or dropped there), the late read is stale.
+   */
+  readonly newAppOpenings: () => number;
   readonly openShare: (app: AppSummary, from?: Event | HTMLElement) => void;
   /** Closes the app-wide dialogs (on navigation: a confirmation must not outlive the page it was asked on). */
   readonly closeDialogs: () => void;
@@ -62,12 +70,14 @@ export function Dashboard(props: {
   const store = createDashboardStore(props.user, { onSignedOut: props.onSignedOut });
   const confirm = createConfirm();
   const [newAppOpen, setNewAppOpen] = createSignal(false);
+  const [newAppDropped, setNewAppDropped] = createSignal<DroppedFiles | null>(null);
   // The share dialog stays mounted and closes (rather than unmounting), so focus returns to the button that opened
   // it; it follows the live app because grants change while it is open.
   const [sharingId, setSharingId] = createSignal<string | null>(null);
   const [shareOpen, setShareOpen] = createSignal(false);
   let shareOpener: HTMLElement | null = null;
   let newAppOpener: HTMLElement | null = null;
+  let newAppOpenings = 0;
   const sharingApp = () => {
     const id = sharingId();
     return id ? store.appById(id) : null;
@@ -76,10 +86,13 @@ export function Dashboard(props: {
   const ui: DashboardUi = {
     confirm: confirm.confirm,
     isOperator: createOperatorFlag(),
-    openNewApp: (from) => {
+    openNewApp: (from, dropped) => {
+      newAppOpenings++;
       newAppOpener = openerOf(from);
+      setNewAppDropped(dropped ?? null);
       setNewAppOpen(true);
     },
+    newAppOpenings: () => newAppOpenings,
     openShare: (app, from) => {
       shareOpener = openerOf(from);
       setSharingId(app.id);
@@ -96,7 +109,12 @@ export function Dashboard(props: {
   const Shell = (routeProps: RouteSectionProps) => (
     <>
       <ShellLayout onSwitchUser={props.onSwitchUser}>{routeProps.children}</ShellLayout>
-      <NewAppDialog open={newAppOpen()} onOpenChange={setNewAppOpen} returnFocusTo={() => newAppOpener} />
+      <NewAppDialog
+        open={newAppOpen()}
+        onOpenChange={setNewAppOpen}
+        returnFocusTo={() => newAppOpener}
+        dropped={newAppDropped()}
+      />
       <Show when={sharingApp()}>
         {(app) => <ShareDialog app={app()} open={shareOpen()} onOpenChange={setShareOpen} returnFocusTo={() => shareOpener} />}
       </Show>
