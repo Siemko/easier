@@ -17,6 +17,7 @@
       },
       "devDependencies": {
         "@easier/schema": "workspace:*",
+        "@easier/templates": "workspace:*",
         "@easier/varlock-bridge": "workspace:*",
         "@types/bun": "^1.2.0",
         "effect": "^3.14.0",
@@ -33,6 +34,7 @@
         "@aws-sdk/client-sqs": "^3.780.0",
         "@easier/aws-reconciler": "workspace:*",
         "@easier/schema": "workspace:*",
+        "@easier/templates": "workspace:*",
         "@easier/varlock-bridge": "workspace:*",
         "effect": "^3.14.0",
         "openid-client": "6.9.1",
@@ -46,7 +48,7 @@
     },
     "apps/mcp": {
       "name": "easier-sh-mcp",
-      "version": "0.1.2",
+      "version": "0.1.3",
       "bin": {
         "easier-mcp": "./dist/index.mjs",
       },
@@ -126,6 +128,15 @@
         "typescript": "^5.8.2",
       },
     },
+    "packages/templates": {
+      "name": "@easier/templates",
+      "version": "0.0.1",
+      "devDependencies": {
+        "@easier/varlock-bridge": "workspace:*",
+        "@types/bun": "^1.2.0",
+        "typescript": "^5.8.2",
+      },
+    },
     "packages/varlock-bridge": {
       "name": "@easier/varlock-bridge",
       "version": "0.0.1",
@@ -133,6 +144,14 @@
         "effect": "^3.14.0",
       },
       "devDependencies": {
+        "@types/bun": "^1.2.0",
+        "typescript": "^5.8.2",
+      },
+    },
+    "scripts/eval": {
+      "name": "@easier/agent-eval",
+      "devDependencies": {
+        "@modelcontextprotocol/sdk": "^1.12.0",
         "@types/bun": "^1.2.0",
         "typescript": "^5.8.2",
       },
@@ -267,6 +286,8 @@
 
     "@corvu/utils": ["@corvu/utils@0.4.2", "", { "dependencies": { "@floating-ui/dom": "^1.6.11" }, "peerDependencies": { "solid-js": "^1.8" } }, "sha512-Ox2kYyxy7NoXdKWdHeDEjZxClwzO4SKM8plAaVwmAJPxHMqA0rLOoAsa+hBDwRLpctf+ZRnAd/ykguuJidnaTA=="],
 
+    "@easier/agent-eval": ["@easier/agent-eval@workspace:scripts/eval"],
+
     "@easier/aws-reconciler": ["@easier/aws-reconciler@workspace:packages/aws-reconciler"],
 
     "@easier/control-plane": ["@easier/control-plane@workspace:apps/control-plane"],
@@ -278,6 +299,8 @@
     "@easier/runtime-shim": ["@easier/runtime-shim@workspace:services/runtime-shim"],
 
     "@easier/schema": ["@easier/schema@workspace:packages/schema"],
+
+    "@easier/templates": ["@easier/templates@workspace:packages/templates"],
 
     "@easier/varlock-bridge": ["@easier/varlock-bridge@workspace:packages/varlock-bridge"],
 

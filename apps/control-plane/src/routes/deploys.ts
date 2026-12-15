@@ -16,7 +16,8 @@ import { LIMITS } from "../limits.ts";
 import { makeId, type BuildRecord } from "../store/index.ts";
 import { extractZip } from "../zip.ts";
 
-function buildPayload(build: BuildRecord) {
+/** A build as deploy responses report it (also the template deploy's). */
+export function buildPayload(build: BuildRecord) {
   return {
     release_id: build.release_id,
     status: build.status,

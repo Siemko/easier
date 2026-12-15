@@ -45,6 +45,7 @@
   },
   "devDependencies": {
     "@easier/schema": "workspace:*",
+    "@easier/templates": "workspace:*",
     "@easier/varlock-bridge": "workspace:*",
     "@types/bun": "^1.2.0",
     "effect": "^3.14.0",

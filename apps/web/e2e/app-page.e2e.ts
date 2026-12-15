@@ -115,7 +115,10 @@ test("sharing: validation, invite, general access, and focus back on Share", asy
 
   const dialog = page.getByRole("dialog", { name: `Share “${app.slug}”` });
   await expect(dialog).toBeVisible();
+  // Nobody else can open it yet: the dialog asks who should, first.
+  await dialog.getByRole("button", { name: /^Specific people/ }).click();
   const email = dialog.getByLabel("Add people by email");
+  await expect(email).toBeFocused();
   await email.fill("not-an-email");
   await dialog.getByRole("button", { name: "Invite" }).click();
   await expect(dialog.getByText("Enter an email address, like bob@acme.com.")).toBeVisible();
@@ -125,6 +128,9 @@ test("sharing: validation, invite, general access, and focus back on Share", asy
   await dialog.getByRole("button", { name: "Invite" }).click();
   await expect(dialog.getByRole("button", { name: "Remove bob@acme.com" })).toBeVisible();
   await expect(email).toHaveValue("");
+  // Done: who can open it now, and the link to send them.
+  await expect(dialog.getByText("bob@acme.com can open it now")).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "Copy the link" })).toBeVisible();
 
   // General access is staged: arrowing through the radios (which selects as it goes) sends nothing.
   const shareCalls: string[] = [];

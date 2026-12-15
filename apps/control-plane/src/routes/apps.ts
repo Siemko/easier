@@ -1,6 +1,7 @@
 import { publishAppChangeInTx, publishRouteDeleteInTx } from "../app-events.ts";
 import { idleWindow, sleepDecision, type ContainerSleepMode } from "../container-sleep.ts";
 import { DomainError } from "../errors.ts";
+import { mayDeleteApps } from "../eval-account.ts";
 import { optionalString, readJson } from "../http/body.ts";
 import type { AppContext, AppRouter } from "../http/context.ts";
 import { jsonResponse } from "../http/respond.ts";
@@ -227,7 +228,8 @@ export function registerAppRoutes(router: AppRouter, ctx: AppContext): void {
   });
 
   router.delete("/v1/apps/:id", "session", async ({ params, session }) => {
-    if (session.actorType === "agent") return jsonResponse({ error: "agents_cannot_delete_apps" }, 403);
+    // Except the eval account's harness, cleaning up after its agents (eval-account.ts).
+    if (!mayDeleteApps(session)) return jsonResponse({ error: "agents_cannot_delete_apps" }, 403);
     const app = await ctx.loadApp(params["id"]!, session, "view");
     if (app instanceof Response) return app;
     if (app.owner_user_id !== session.user.id) return jsonResponse({ error: "only_owner_can_delete" }, 403);

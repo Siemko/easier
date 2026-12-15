@@ -325,6 +325,9 @@ function AppWorkspace(props: { readonly app: AppSummary }) {
                 )
               }
             </Show>
+            <Show when={!pendingBuild() && status().hint}>
+              <span class="apps-status-hint">{status().hint}</span>
+            </Show>
             <a href={url()} target="_blank" rel="noreferrer" class="app-head-url">
               {url().replace(/^https?:\/\//, "")}
               <ExternalLink size={13} aria-hidden="true" />

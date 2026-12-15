@@ -18,6 +18,8 @@ export interface AppStatus {
     | "archived";
   readonly label: string;
   readonly tone: StatusTone;
+  /** What the state means for the people who open the app, in a few plain words ("" when "Live" says it all). */
+  readonly hint: string;
 }
 
 /**
@@ -29,20 +31,20 @@ function activeStatus(containerState: AppSummary["container_state"]): AppStatus 
     case undefined:
     case "":
     case "running":
-      return { key: "live", label: "Live", tone: "ok" };
+      return { key: "live", label: "Live", tone: "ok", hint: "" };
     case "asleep":
-      return { key: "sleeping", label: "Asleep", tone: "muted" };
+      return { key: "sleeping", label: "Asleep", tone: "muted", hint: "Wakes in about a minute when someone opens it" };
     case "waking":
-      return { key: "waking", label: "Waking up", tone: "warn" };
+      return { key: "waking", label: "Waking up", tone: "warn", hint: "Ready in about a minute" };
     case "restarting":
-      return { key: "restarting", label: "Restarting", tone: "warn" };
+      return { key: "restarting", label: "Restarting", tone: "warn", hint: "Back in a moment" };
     case "failed":
-      return { key: "failed", label: "Not running", tone: "err" };
+      return { key: "failed", label: "Not running", tone: "err", hint: "It stopped with an error; its logs say why" };
     case "stopped":
-      return { key: "stopped", label: "Stopped", tone: "muted" };
+      return { key: "stopped", label: "Stopped", tone: "muted", hint: "Not running right now" };
     default:
       // "updating", and any state this dashboard doesn't know yet (the IAP serves those as "updating" too).
-      return { key: "updating", label: "Updating", tone: "warn" };
+      return { key: "updating", label: "Updating", tone: "warn", hint: "Starting its new version" };
   }
 }
 
@@ -51,20 +53,27 @@ function activeStatus(containerState: AppSummary["container_state"]): AppStatus 
  * still `state: "active"`; only its `container_state` says what it is doing. Only a container app's: an app that moved
  * to another tier keeps its last `container_state`, which no longer describes it.
  */
-export function appStatus(app: Pick<AppSummary, "state" | "container_state" | "runtime_tier">): AppStatus {
+export function appStatus(
+  app: Pick<AppSummary, "state" | "container_state" | "runtime_tier" | "operator_quarantined">,
+): AppStatus {
   switch (app.state) {
     case "active":
       return activeStatus(app.runtime_tier === "container" ? app.container_state : "");
     case "sleeping":
-      return { key: "sleeping", label: "Asleep", tone: "muted" };
+      return { key: "sleeping", label: "Asleep", tone: "muted", hint: "Wakes in about a minute when someone opens it" };
     case "creating":
-      return { key: "creating", label: "Creating", tone: "warn" };
+      return { key: "creating", label: "Creating", tone: "warn", hint: "Getting its address ready" };
     case "quarantined":
-      return { key: "paused", label: "Paused", tone: "err" };
+      return {
+        key: "paused",
+        label: "Paused",
+        tone: "err",
+        hint: app.operator_quarantined ? "Paused by the Easier team; nobody can open it" : "Nobody can open it until you resume it",
+      };
     case "budget_paused":
-      return { key: "budget", label: "Budget paused", tone: "err" };
+      return { key: "budget", label: "Budget paused", tone: "err", hint: "It used up its plan's budget; nobody can open it" };
     default:
-      return { key: "archived", label: "Archived", tone: "muted" };
+      return { key: "archived", label: "Archived", tone: "muted", hint: "No longer online" };
   }
 }
 
@@ -82,6 +91,68 @@ export function accessLabel(app: Pick<AppSummary, "visibility" | "grants" | "org
   if (app.visibility === "org") return `Anyone at ${app.org_domain}`;
   const people = app.grants.length;
   return people <= 1 ? "Only you" : `${people} people`;
+}
+
+/** What happens when someone opens the app, for the share dialog's "Check what someone sees". */
+export interface ViewerPreview {
+  readonly outcome: "blocked" | "owner" | "opens" | "signs_in" | "needs_access";
+  /** One line, e.g. "sarah@acme.com can open it". */
+  readonly title: string;
+  /** What they see, step by step, in plain words. */
+  readonly detail: string;
+}
+
+/**
+ * What a person with this email sees when they open the app's link, worked out from what the share dialog already
+ * shows (the app's general access and its people), the same way the IAP decides (`EvaluateRole`): a grant for their
+ * email, then everyone at the organization, then anyone with the link. A paused app (quarantined or budget-paused) is
+ * refused before any of that (the IAP checks those states first), whoever asks. Nothing is opened or impersonated.
+ * Null while the email isn't one.
+ */
+export function viewerPreview(
+  app: Pick<AppSummary, "state" | "operator_quarantined" | "visibility" | "grants" | "org_domain" | "owner_email">,
+  rawEmail: string,
+): ViewerPreview | null {
+  const email = rawEmail.trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return null;
+  switch (app.state) {
+    case "quarantined":
+    case "budget_paused":
+      return { outcome: "blocked", title: "Nobody can open it while it's paused", detail: `${appStatus(app).hint}.` };
+    // A deleted app's route is gone from the IAP. An archived one isn't refused by state: it's decided like any other.
+    case "deleted":
+      return { outcome: "blocked", title: "Nobody can open it: it's been deleted", detail: "Its address no longer opens anything." };
+  }
+  if (email === app.owner_email.toLowerCase()) {
+    return { outcome: "owner", title: "That's the owner", detail: "The owner can always open the app and change who else can." };
+  }
+  if (app.visibility === "public") {
+    return { outcome: "opens", title: `${email} can open it`, detail: "Anyone can open it right away, without signing in." };
+  }
+  // People are added by email (`invite_email` grants); a `user` grant names an account id, not an email.
+  const grant = app.grants.find((g) => g.principal_type === "invite_email" && g.principal_id.toLowerCase() === email);
+  if (grant) {
+    const role = grant.role === "editor" ? "an editor" : grant.role === "owner" ? "an owner" : "a user";
+    return {
+      outcome: "signs_in",
+      title: `${email} can open it`,
+      detail: `They sign in with ${email}, then the app opens. They were added as ${role}.`,
+    };
+  }
+  const domain = email.slice(email.lastIndexOf("@") + 1);
+  if (app.visibility === "org" && app.org_domain && domain === app.org_domain.toLowerCase()) {
+    return {
+      outcome: "signs_in",
+      title: `${email} can open it`,
+      detail: `They sign in with their ${app.org_domain} email, then the app opens. Everyone at ${app.org_domain} can.`,
+    };
+  }
+  return {
+    outcome: "needs_access",
+    title: `${email} can't open it yet`,
+    detail:
+      "After signing in they see a “You need access” page with a Request access button, which asks you. Add them above to let them straight in.",
+  };
 }
 
 export function runtimeLabel(app: Pick<AppSummary, "runtime_tier" | "db_engine">): string {
@@ -176,7 +247,7 @@ export function landingRedirect(search: string): string {
   return "/apps";
 }
 
-export const DASHBOARD_PATHS = ["/apps", "/shared", "/approvals", "/connectors", "/environments", "/settings", "/ops"] as const;
+export const DASHBOARD_PATHS = ["/apps", "/shared", "/templates", "/approvals", "/connectors", "/environments", "/settings", "/ops"] as const;
 
 export function isDashboardPath(pathname: string): boolean {
   return DASHBOARD_PATHS.some((p) => pathname === p || pathname.startsWith(`${p}/`));
