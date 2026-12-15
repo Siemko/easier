@@ -124,12 +124,16 @@ export function shellSegments(command: string): string[] {
   let wordStart = true;
   while (i < command.length) {
     const ch = command[i]!;
-    const startsWord = wordStart;
+    const startsWord: boolean = wordStart;
     wordStart = false;
     if (ch === "#" && startsWord) {
       // A comment, to (not through) the newline, so heredocs opened earlier on the line still take their bodies.
       const end = command.indexOf("\n", i);
       i = end < 0 ? command.length : end;
+    } else if (ch === "\\" && command[i + 1] === "\n") {
+      // A line continuation: the shell removes it, so the command goes on and whether a word starts is unchanged.
+      i += 2;
+      wordStart = startsWord;
     } else if (ch === "\\") {
       current += command.slice(i, i + 2);
       i += 2;

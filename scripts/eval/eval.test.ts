@@ -1032,6 +1032,15 @@ describe("public output and detection (council round 3)", () => {
     expect(shellSegments("a # b; c\nd")).toEqual(["a ", "d"]);
   });
 
+  test("a line continuation keeps the comment boundary (council round 5)", () => {
+    // `\<newline>` is removed by the shell: the next line continues the command, and a `#` after the space before
+    // the backslash still starts a comment.
+    expect(otherDeployTool("echo ok \\\n# Don't forget to share\nvercel --prod")).toBe("vercel");
+    expect(otherDeployTool("echo ok \\\n# do not deploy; vercel --prod")).toBeNull();
+    // Inside a word the continuation joins it (`ver\<newline>cel`), so no new word or segment starts.
+    expect(shellSegments("echo a\\\nb; c")).toEqual(["echo ab", " c"]);
+  });
+
   test("a backslash before a pipe can't break out of a summary table cell", () => {
     const run = sampleRun("2026-12-15T02:00:00Z", [
       sampleResult({ id: "hono-api", ok: false, failure: { reason: "wrong_content", detail: "a\\|b [l](http://e)" } }),
