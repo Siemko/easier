@@ -30,3 +30,4 @@ coverage.out
 # Playwright (apps/web e2e)
 test-results/
 playwright-report/
+eval-out/

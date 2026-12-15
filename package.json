@@ -7,7 +7,8 @@
     "apps/*",
     "packages/*",
     "services/*",
-    "infra/alchemy"
+    "infra/alchemy",
+    "scripts/eval"
   ],
   "scripts": {
     "dev": "turbo run dev",
@@ -16,6 +17,7 @@
     "test": "turbo run test",
     "infra:preflight": "bun infra/alchemy/preflight.ts",
     "smoke": "bun scripts/smoke.ts",
+    "eval": "bun scripts/eval/run.ts",
     "clean": "turbo run clean && rm -rf .turbo"
   },
   "devDependencies": {

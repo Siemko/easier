@@ -15,8 +15,9 @@ export interface SmokeCredential {
 }
 
 /**
- * Parses `EASIER_SMOKE_CREDENTIAL`: the whole Secrets Manager secret (`{"token":"eas_…","generation":N}`), injected
- * as ONE value so the token and its generation always come from the same secret version.
+ * Parses `EASIER_SMOKE_CREDENTIAL` (and `EASIER_EVAL_CREDENTIAL`, same shape): the whole Secrets Manager secret
+ * (`{"token":"eas_…","generation":N}`), injected as ONE value so the token and its generation always come from the
+ * same secret version.
  */
 export function parseSmokeCredential(raw: string | undefined): SmokeCredential | undefined {
   if (!raw) return undefined;

@@ -127,6 +127,15 @@ Parameters:
       Optional Secrets Manager secret ARN (full ARN) holding {"token":"eas_..."}; provisions the smoke@smoke.invalid
       agent service account used by the production smoke test. Unset it to revoke the account's tokens. A secret
       encrypted with a customer-managed KMS key would also need kms:Decrypt on the execution role.
+  EvalTokenSecretArn:
+    Type: String
+    Default: ""
+    AllowedPattern: '^$|^arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+-[A-Za-z0-9]{6}$'
+    ConstraintDescription: must be empty or a FULL secret ARN (including the 6-character random suffix)
+    Description: >-
+      Optional Secrets Manager secret ARN (full ARN) holding {"token":"eas_...","generation":N}; provisions the
+      eval@eval.invalid agent service account used by the nightly agent evaluation (docs/operations/agent-eval.md).
+      Unset it to revoke the account's tokens.
   GoogleOAuthSecretArn:
     Type: String
     Default: ""
@@ -317,6 +326,7 @@ Conditions:
   HasHttpsCert: !Not [!Equals [!Ref CertificateArn, ""]]
   CircuitBreakerRollbackEnabled: !Equals [!Ref CircuitBreakerRollback, "true"]
   HasSmokeToken: !Not [!Equals [!Ref SmokeTokenSecretArn, ""]]
+  HasEvalToken: !Not [!Equals [!Ref EvalTokenSecretArn, ""]]
   HasGoogleOAuth: !Not [!Equals [!Ref GoogleOAuthSecretArn, ""]]
   HasPolar: !Not [!Equals [!Ref PolarSecretArn, ""]]
   EnableLambdaRuntime: !Equals [!Ref DynamicRuntime, "lambda"]
@@ -326,8 +336,8 @@ Conditions:
   HasRuntimeShimVersion: !Not [!Equals [!Ref RuntimeShimVersion, ""]]
   # The execution role reads the RDS password from the instance's creation on (the copy task needs it before the
   # switch); the control-plane container gets it once DATABASE_URL points at RDS.
-  HasTaskSecrets: !Or [!Condition HasSmokeToken, !Condition EnableLambdaRuntime, !Condition HasRds, !Condition HasGoogleOAuth, !Condition HasPolar]
-  HasContainerSecrets: !Or [!Condition HasSmokeToken, !Condition EnableLambdaRuntime, !Condition UseRds, !Condition HasGoogleOAuth, !Condition HasPolar]
+  HasTaskSecrets: !Or [!Condition HasSmokeToken, !Condition HasEvalToken, !Condition EnableLambdaRuntime, !Condition HasRds, !Condition HasGoogleOAuth, !Condition HasPolar]
+  HasContainerSecrets: !Or [!Condition HasSmokeToken, !Condition HasEvalToken, !Condition EnableLambdaRuntime, !Condition UseRds, !Condition HasGoogleOAuth, !Condition HasPolar]
   HasLegacyDataPlaneToken: !Not [!Equals [!Ref DataPlaneToken, ""]]
   HasOperatorEmails: !Not [!Equals [!Ref OperatorEmails, ""]]
   CreateDedicatedAlb: !Equals [!Ref DedicatedAlb, "enabled"]
@@ -726,6 +736,7 @@ Resources:
                   Action: secretsmanager:GetSecretValue
                   Resource:
                     - !If [HasSmokeToken, !Ref SmokeTokenSecretArn, !Ref AWS::NoValue]
+                    - !If [HasEvalToken, !Ref EvalTokenSecretArn, !Ref AWS::NoValue]
                     - !If [HasGoogleOAuth, !Ref GoogleOAuthSecretArn, !Ref AWS::NoValue]
                     - !If [HasPolar, !Ref PolarSecretArn, !Ref AWS::NoValue]
                     - !If [EnableLambdaRuntime, !Ref EnvExternalIdSecretArn, !Ref AWS::NoValue]
@@ -959,6 +970,11 @@ Resources:
                 # The whole JSON secret as ONE value: token and generation always come from the same secret version.
                 - Name: EASIER_SMOKE_CREDENTIAL
                   ValueFrom: !Ref SmokeTokenSecretArn
+                - !Ref AWS::NoValue
+              - !If
+                - HasEvalToken
+                - Name: EASIER_EVAL_CREDENTIAL
+                  ValueFrom: !Ref EvalTokenSecretArn
                 - !Ref AWS::NoValue
               # Google sign-in's OAuth client, the whole JSON secret as ONE value (client id and secret together).
               - !If
