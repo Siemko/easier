@@ -664,4 +664,87 @@ describe.skipIf(!databaseUrl)("ControlPlaneStore on Postgres", () => {
     await reportVersusWalk("suspend-account", "preview-first");
     await reportVersusWalk("suspend-account", "parent-first");
   });
+
+  // An app-domain move (an operator's script) rewrites an environment's apps, an account's suspension quarantines them,
+  // on two control-plane connections. Two apps, the one with the smaller id created first, then the other's
+  // `created_at` set earlier: the move's plan (creation order) visits the larger id first, the suspension (id order)
+  // the smaller. The move pauses after its first app update; unordered, the suspension takes the other app's row and
+  // each then waits for the other's.
+  test("an app-domain move while an account is suspended, the apps' ids against their creation order: no deadlock, both finish", async () => {
+    const admin = new SQL(databaseUrl!);
+    await admin.unsafe("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+    const dir = mkdtempSync(join(tmpdir(), "easier-pg-domain-lockorder-"));
+    const opened: ControlPlaneStore[] = [];
+    try {
+      const open = async () => {
+        const s = await ControlPlaneStore.open({ dbPath: ":memory:", databaseUrl, storageDir: dir, defaultEnvId: "pg-env" });
+        opened.push(s);
+        return s;
+      };
+      const [a, b] = [await open(), await open()];
+      const alice = await a.users.upsert("alice@acme.com");
+      const created = [(await a.apps.createOrGet(alice, "pg-one")).app, (await a.apps.createOrGet(alice, "pg-two")).app];
+      const [low, high] = [...created].sort((x, y) => (x.id < y.id ? -1 : 1));
+      // `high` (the larger id) was created first.
+      await a.db.run("UPDATE apps SET created_at = ? WHERE id = ?", "2026-01-01T00:00:00.000Z", high!.id);
+      await a.db.run("UPDATE apps SET created_at = ? WHERE id = ?", "2026-01-02T00:00:00.000Z", low!.id);
+
+      let firstRowUpdated!: () => void;
+      const updated = new Promise<void>((r) => (firstRowUpdated = r));
+      let resume!: () => void;
+      const gate = new Promise<void>((r) => (resume = r));
+      let paused = false;
+      const transaction = a.db.transaction.bind(a.db);
+      a.db.transaction = ((fn: Parameters<typeof transaction>[0]) =>
+        transaction((tx) =>
+          fn(
+            new Proxy(tx, {
+              get(target, prop) {
+                if (prop !== "run") {
+                  const v = Reflect.get(target, prop);
+                  return typeof v === "function" ? v.bind(target) : v;
+                }
+                return async (sql: string, ...params: unknown[]) => {
+                  const res = await target.run(sql, ...params);
+                  if (!paused && sql.includes("UPDATE apps SET slug = ?, hostname = ?")) {
+                    paused = true;
+                    firstRowUpdated();
+                    await gate;
+                  }
+                  return res;
+                };
+              },
+            }),
+          ),
+        )) as typeof transaction;
+
+      const moving = a.apps.moveAppDomain("pg-env", "moved.example.com", "operator@acme.com", { apply: true });
+      await updated;
+      const suspending = b.abuse.suspendAccount(alice.id, "operator@acme.com", "abuse");
+      // The suspension now waits: for the environment's activity lock, or (unordered) for the row the move holds.
+      let waiting = false;
+      for (let i = 0; i < 60 && !waiting; i++) {
+        const [r] = await admin.unsafe(
+          "SELECT count(*)::int AS n FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND datname = current_database()",
+        );
+        waiting = r.n > 0;
+        if (!waiting) await Bun.sleep(50);
+      }
+      expect(waiting).toBe(true);
+      resume();
+
+      const [moved, suspended] = await Promise.allSettled([moving, suspending]);
+      expect(moved.status === "rejected" ? String(moved.reason) : "ok").toBe("ok");
+      expect(suspended.status === "rejected" ? String(suspended.reason) : "ok").toBe("ok");
+      for (const app of [low!, high!]) {
+        const row = (await a.apps.getById(app.id))!;
+        expect(row.state).toBe("quarantined");
+        expect(row.hostname).toEndWith(".moved.example.com");
+      }
+    } finally {
+      await admin.close();
+      await Promise.all(opened.map((s) => (s.db as PostgresAdapter).close()));
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -73,9 +73,22 @@ export type FenceDialect = "sqlite" | "postgres";
  * - Or it holds nothing but its environment's activity lock and writes the rows in app-id order: the activity report
  *   (`IapActivity.report`), whatever order the IAP listed the apps in.
  *
- * The apps such a walk visits are read in app-id order too, so the walks agree where they overlap. Without this, a
- * report of `[preview, parent]` (the preview's row, then the parent's) and the quarantine of the parent (the parent's
- * row, then its preview's) each waited for the row the other held: `deadlock detected`.
+ * The apps such a walk visits are also read in app-id order, and written in it. The activity lock is what keeps an
+ * activity report from interleaving with a walk of the first kind; the sort is defence in depth, not a guarantee (the
+ * database's `ORDER BY id` follows its collation, the report's JavaScript sort compares code units, and the two can
+ * disagree on some ids). Without either, a report of `[preview, parent]` (the preview's row, then the parent's) and
+ * the quarantine of the parent (the parent's row, then its preview's) each waited for the row the other held:
+ * `deadlock detected`.
+ *
+ * The same holds for the `apps` rows themselves, which several transactions write in bulk:
+ *
+ * - An app-domain move (`AppStore.moveAppDomain`) rewrites every app of an environment. It takes that environment's
+ *   activity lock first (so it queues behind, and ahead of, the two walks above), then the app domain's row, and
+ *   updates the apps in app-id order. It holds no owner's row, so a transaction that writes several of one owner's
+ *   apps under the owner's row alone must write them in app-id order too (or lock them in it up front): a plan
+ *   downgrade clearing always-on (`BillingStore.enforceAlwaysOn`), and a parent's sharing change or deletion with its
+ *   PR previews (`AppStore.lockParentAndPreviews`: the parent's row and its previews', in app-id order, before the
+ *   first write).
  *
  * `lockFenceHead` takes the first row of the fence's order (a preview's PR row); `lockAppRow` the app's.
  */
@@ -90,6 +103,9 @@ export async function lockFenceHead(q: DbQueries, raw: string | null | undefined
     fence.prNumber,
   );
 }
+
+/** The order transactions write several apps' rows in: by id, compared as JavaScript strings (not the database's collation). */
+export const compareAppIds = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 
 /** Locks the app's `apps` row until the caller's transaction ends (a no-op update), in the order described above. */
 export async function lockAppRow(q: DbQueries, appId: string): Promise<void> {

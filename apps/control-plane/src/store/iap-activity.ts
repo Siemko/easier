@@ -1,4 +1,6 @@
 import type { DbAdapter, DbQueries } from "../db/adapter.ts";
+import { DomainError } from "../errors.ts";
+import { compareAppIds } from "./deploy-fence.ts";
 
 /** An IAP task that registered with the control plane (docs/design/4b-ecs-efs.md §6.4). */
 export interface IapMemberRecord {
@@ -161,7 +163,11 @@ export async function withActivityLocks<T>(
       wanted = [...envs, ...err.envIds];
     }
   }
-  throw new Error("the environments to lock kept changing");
+  throw new DomainError(
+    "activity_locks_contended",
+    409,
+    "The apps' environments kept changing while their locks were being taken; try again.",
+  );
 }
 
 /** Thrown inside `withActivityLocks` when the transaction found it needs environments beyond the ones it locked. */
@@ -273,7 +279,7 @@ export class IapActivity {
       await tx.run("DELETE FROM iap_activity WHERE task_arn = ?", report.task_arn);
       // In app-id order, whatever order the report lists them in: this transaction holds each `container_services` row
       // it has updated until it commits (store/deploy-fence.ts).
-      for (const [appId, line] of Object.entries(report.apps).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+      for (const [appId, line] of Object.entries(report.apps).sort(([a], [b]) => compareAppIds(a, b))) {
         if (!containerApps.has(appId)) continue;
         const lastRequest = now - line.ms_since_last_request;
         const lastAuth =
