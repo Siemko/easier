@@ -8,91 +8,168 @@ export const MCP_VERSION: string = pkg.version;
 
 export interface McpToolSpec {
   readonly name: string;
+  /** Short display name, shown by clients that list tools. */
+  readonly title: string;
   readonly description: string;
+  /** The tool only reads (MCP `readOnlyHint`). */
+  readonly readOnly?: boolean;
+  /** MCP `destructiveHint` for a tool that writes; omitted means the MCP default (true). */
+  readonly destructive?: false;
   readonly requiresHumanApprovalWhen?: string;
 }
+
+/**
+ * What the server tells the agent when it connects (MCP `instructions`). Agents decide from this and the tool
+ * descriptions whether Easier is the tool for a request, so both name the words users actually say: deploy, host,
+ * publish, put online, share with, send a link to.
+ */
+export const EASIER_MCP_INSTRUCTIONS =
+  "Easier deploys and shares web apps (static sites, single HTML files, Node/Bun/Python server apps, SQLite apps) " +
+  "on AWS and returns an HTTPS URL. Use these tools whenever the user asks to deploy, host, publish, ship, put online, " +
+  "go live or get a link for an app, or to share it with, or send a link to, a colleague, a team, a client or the " +
+  "public. No AWS account, Dockerfile or hosting config is needed.\n\n" +
+  "Typical flow: build the app if it has a build step; call deploy_app with its folder (a static site's build " +
+  "output, e.g. ./dist, or the project folder of a server app); for a server app, poll get_app_status until the " +
+  "build succeeded; then call share_app with the person's email. A newly created app starts private; deploying to " +
+  "an existing app keeps its sharing, so tell the user the visibility deploy_app returns (app.visibility). Sharing " +
+  "asked for by an agent needs the user's confirmation: share_app returns an approval_url, which the user opens; " +
+  "then send the app's URL to the people it's shared with (they sign in with that email; the app needs no login " +
+  "code). Revoke access (remove_email) in a share_app call of its own. To start from scratch, list_templates and " +
+  "deploy_template create a new private app from a starter (a page, a CSV dashboard, a SQLite form, a webhook " +
+  "logger). Never put secrets " +
+  "in deployed files: declare them in .env.schema and ask the user to set the values in the dashboard " +
+  "(www.easier.sh) or with `easier env set`.";
 
 export const EASIER_MCP_TOOLS: readonly McpToolSpec[] = [
   {
     name: "list_environments",
+    title: "List environments",
     description: "List available Hosted/BYOC Environments, policies, and allowed Connectors.",
+    readOnly: true,
   },
   {
     name: "list_connectors",
+    title: "List connectors",
     description: "List available Managed Connectors and their usage docs (zero credentials).",
+    readOnly: true,
   },
   {
     name: "read_env_schema",
+    title: "Read env schema",
     description: "Read Varlock .env.schema declarations and key presence flags (never secret values).",
+    readOnly: true,
   },
   {
     name: "deploy_app",
+    title: "Deploy, host or publish an app",
     description:
-      "Run varlock scan, build, and deploy a directory or inline files as a Private Small Software app. Static apps " +
-      "are live when this returns. Server apps return build.status 'building': the release is NOT live yet (the " +
-      "previous one keeps serving), so poll get_app_status until build.status is 'succeeded' or 'failed' (see " +
-      "build.error), every ~5 seconds; builds take a few minutes.",
+      "Deploy, host or publish a web app and get its HTTPS URL: a static site or build output (e.g. ./dist), a " +
+      "single .html file, inline files, or a server app (server.ts, index.js, app.py, …; built in the cloud). Use it " +
+      "whenever the user asks to deploy, host, publish, ship, put online, go live or get a link for something you " +
+      "built; no AWS account, Dockerfile or hosting config is needed. Deploying again with the same name ships a new " +
+      "release of that app and keeps its sharing as it is. A newly created app starts private (only its owner can " +
+      "open it); report the visibility this returns (app.visibility) rather than assuming it. To give someone " +
+      "access, call share_app next. Files are scanned for hardcoded secrets before upload. Static apps are live " +
+      "when this returns. Server apps return build.status 'building': the release is NOT live yet (the previous one keeps " +
+      "serving), so poll get_app_status until build.status is 'succeeded' or 'failed' (see build.error), every ~5 " +
+      "seconds; builds take a few minutes.",
+    // A deploy adds a release; the previous one stays and rollback_app restores it.
+    destructive: false,
   },
   {
     name: "get_app_logs",
+    title: "Get app logs",
     description: "Fetch redacted runtime, deploy, and audit logs for debugging.",
+    readOnly: true,
   },
   {
     name: "get_app_status",
+    title: "Get app URL and status",
     description:
-      "Return app state, URL, visibility, releases, grants, env schema status, and `build` (the latest server " +
+      "Return the app's URL, state, visibility, releases, grants, env schema status, and `build` (the latest server " +
       "release's build: queued, building, deploying, succeeded or failed). Apps using SQLite (persistent storage) " +
       "also return `runtime`: state (running, updating, restarting, failed, asleep or waking) and last_error, and " +
       "`app.always_on` (1: the owner keeps it awake, it never sleeps). Agents can't change always on; the owner can, " +
       "in the dashboard or with `easier always-on <app> on|off`.",
+    readOnly: true,
   },
   {
     name: "set_app_config",
+    title: "Set app config",
     description: "Set non-sensitive (@sensitive=false) config variables; refuses secret values.",
   },
   {
     name: "share_app",
+    title: "Share an app or send a link",
     description:
-      "Grant user/editor access or request human confirmation when widening visibility to org/public. A pull request's preview app (is_preview true; preview_of names the parent when you can see it) follows its parent's sharing: share the parent instead (409 preview_follows_parent).",
-    requiresHumanApprovalWhen: "visibility widened to 'org' or 'public'",
+      "Share an app with a colleague, teammate or client by email, or change who can open it: 'restricted' (only " +
+      "people it's shared with), 'org' (everyone at the owner's organization) or 'public' (anyone with the link). Use " +
+      "it when the user asks to share with someone, send someone a link, give or invite someone access, let a team " +
+      "see the app, make it public, or revoke someone's access (remove_email applies at once). Revoke in a call of " +
+      "its own: when a call also grants access or widens visibility it needs approval, and its remove_email is " +
+      "dropped. 'restricted' turns off org and public access but keeps the people it's shared with; to make the " +
+      "app owner-only, also remove each of them (get_app_status lists the grants). Granting access or " +
+      "widening visibility from an agent needs the user's confirmation: the call answers status " +
+      "'approval_required' with an approval_url. That isn't an error and shouldn't be retried: give the link to the " +
+      "user to open, then send the app's URL (get_app_status) to the people it's shared with; they sign in with that " +
+      "email. A pull request's preview app (is_preview true; preview_of names the parent when you can see it) " +
+      "follows its parent's sharing: share the parent instead (409 preview_follows_parent).",
+    requiresHumanApprovalWhen: "a person is granted access, or visibility is widened to 'org' or 'public'",
   },
   {
     name: "rollback_app",
+    title: "Roll back an app",
     description:
       "Atomically roll back an app to a previous release. For apps using SQLite (persistent storage) it answers " +
       "rollback.status 'pending': the release goes live once its task is running (poll get_app_status).",
   },
   {
     name: "get_usage",
+    title: "Get plan usage",
     description:
       "Return the account's plan and, for each limit (active apps, deploys in the last 24 hours, build minutes this " +
       "month, storage, public apps, database apps awake at once, open pull request previews), how much is used and the " +
       "maximum. A tool refused for a limit answers error 'quota_exceeded' with limit, used, max, plan and a message to " +
       "relay to the user (with upgrade_url, where they can ask for a higher limit); don't retry until something was " +
       "freed (or, for deploys_per_day, until retry_after_s passed).",
+    readOnly: true,
   },
   {
     name: "list_templates",
+    title: "List starter templates",
     description:
       "List starter templates (a prototype page, a dashboard from a CSV, a form saving to SQLite, a webhook logger): " +
       "id, name, summary, runtime (static: live in seconds; server/sqlite: built first, a few minutes), files, and " +
       "whether this account can deploy it here (available, unavailable_reason). Pass `template` to get its files' " +
       "contents, to customize them and deploy with deploy_app.",
+    readOnly: true,
   },
   {
     name: "deploy_template",
+    title: "Deploy a starter template",
     description:
       "Create a new private app from a starter template and deploy it in one step (it never redeploys an existing " +
       "app). Returns the app (url), the release, next_steps for the user, and `build` for server templates: then the " +
       "app is NOT live yet; poll get_app_status until build.status is 'succeeded' or 'failed'. To show it to someone " +
       "else, share it with share_app.",
+    // It only creates a new private app; it never touches an existing one.
+    destructive: false,
   },
 ] as const;
 
-function toolDescription(name: string): string {
+/** The registration fields (title, description, annotations) a tool takes from its spec. */
+function toolMeta(name: string) {
   const spec = EASIER_MCP_TOOLS.find((t) => t.name === name);
-  if (!spec) throw new Error(`unknown tool ${name}`);
-  return spec.description;
+  if (!spec) throw new Error(`No spec for MCP tool ${name}`);
+  return {
+    title: spec.title,
+    description: spec.description,
+    annotations: {
+      title: spec.title,
+      readOnlyHint: spec.readOnly ?? false,
+      ...(spec.destructive === false ? { destructiveHint: false } : {}),
+    },
+  };
 }
 
 function jsonResult(payload: unknown, isError = false) {
@@ -108,15 +185,20 @@ function jsonResult(payload: unknown, isError = false) {
 }
 
 export function createEasierMcpServer(client: EasierMcpClient): McpServer {
-  const server = new McpServer({
-    name: "easier-mcp",
-    version: MCP_VERSION,
-  });
+  const server = new McpServer(
+    {
+      name: "easier-mcp",
+      title: "Easier",
+      version: MCP_VERSION,
+      websiteUrl: "https://www.easier.sh",
+    },
+    { instructions: EASIER_MCP_INSTRUCTIONS },
+  );
 
   server.registerTool(
     "list_environments",
     {
-      description: EASIER_MCP_TOOLS[0]!.description,
+      ...toolMeta("list_environments"),
       inputSchema: {},
     },
     async () => {
@@ -128,7 +210,7 @@ export function createEasierMcpServer(client: EasierMcpClient): McpServer {
   server.registerTool(
     "list_connectors",
     {
-      description: EASIER_MCP_TOOLS[1]!.description,
+      ...toolMeta("list_connectors"),
       inputSchema: {
         env: z.string().optional().describe("Optional Environment slug"),
       },
@@ -142,7 +224,7 @@ export function createEasierMcpServer(client: EasierMcpClient): McpServer {
   server.registerTool(
     "read_env_schema",
     {
-      description: EASIER_MCP_TOOLS[2]!.description,
+      ...toolMeta("read_env_schema"),
       inputSchema: {
         app: z.string().min(1).describe("App slug or ID"),
       },
@@ -156,10 +238,20 @@ export function createEasierMcpServer(client: EasierMcpClient): McpServer {
   server.registerTool(
     "deploy_app",
     {
-      description: EASIER_MCP_TOOLS[3]!.description,
+      ...toolMeta("deploy_app"),
       inputSchema: {
-        name: z.string().optional().describe("App slug/name (inferred from dir if omitted)"),
-        dir: z.string().optional().describe("Local directory or single .html file path to deploy"),
+        name: z
+          .string()
+          .optional()
+          .describe(
+            "App slug/name; an existing app's name ships a new release of it (inferred from dir if omitted)",
+          ),
+        dir: z
+          .string()
+          .optional()
+          .describe(
+            "Local directory (e.g. ./dist, or a server app's project folder) or single .html file path to deploy",
+          ),
         files: z
           .record(
             z.string(),
@@ -228,7 +320,7 @@ export function createEasierMcpServer(client: EasierMcpClient): McpServer {
   server.registerTool(
     "get_app_logs",
     {
-      description: EASIER_MCP_TOOLS[4]!.description,
+      ...toolMeta("get_app_logs"),
       inputSchema: {
         app: z.string().min(1).describe("App slug or ID"),
         limit: z.number().int().min(1).max(200).optional().describe("Max number of log entries (default 50)"),
@@ -244,7 +336,7 @@ export function createEasierMcpServer(client: EasierMcpClient): McpServer {
   server.registerTool(
     "get_app_status",
     {
-      description: EASIER_MCP_TOOLS[5]!.description,
+      ...toolMeta("get_app_status"),
       inputSchema: {
         app: z.string().min(1).describe("App slug or ID"),
       },
@@ -258,7 +350,7 @@ export function createEasierMcpServer(client: EasierMcpClient): McpServer {
   server.registerTool(
     "set_app_config",
     {
-      description: EASIER_MCP_TOOLS[6]!.description,
+      ...toolMeta("set_app_config"),
       inputSchema: {
         app: z.string().min(1).describe("App slug or ID"),
         vars: z.record(z.string(), z.string()).describe("Map of @sensitive=false config key/value pairs"),
@@ -273,21 +365,28 @@ export function createEasierMcpServer(client: EasierMcpClient): McpServer {
   server.registerTool(
     "share_app",
     {
-      description: EASIER_MCP_TOOLS[7]!.description,
+      ...toolMeta("share_app"),
       inputSchema: {
         app: z.string().min(1).describe("App slug or ID"),
         visibility: z
           .enum(["restricted", "org", "public"])
           .optional()
-          .describe("General access level (widening to org/public requires human approval)"),
+          .describe(
+            "Who can open the app: restricted (only people it's shared with; keeps their grants), org or public " +
+              "(widening to org/public needs the user's approval)",
+          ),
         grant: z
           .object({
             email: z.string().email(),
             role: z.enum(["user", "editor"]).default("user"),
           })
           .optional()
-          .describe("Individual colleague grant"),
-        remove_email: z.string().email().optional().describe("Email to revoke immediately"),
+          .describe("Share with one person by email (needs the user's approval); role 'user' opens the app, 'editor' can edit it"),
+        remove_email: z
+          .string()
+          .email()
+          .optional()
+          .describe("Email to revoke immediately; send it in a call without grant or a widening visibility"),
       },
     },
     async ({ app, visibility, grant, remove_email }) => {
@@ -305,7 +404,7 @@ export function createEasierMcpServer(client: EasierMcpClient): McpServer {
   server.registerTool(
     "rollback_app",
     {
-      description: EASIER_MCP_TOOLS[8]!.description,
+      ...toolMeta("rollback_app"),
       inputSchema: {
         app: z.string().min(1).describe("App slug or ID"),
         release_id: z.string().optional().describe("Optional target release ID; defaults to previous release"),
@@ -320,7 +419,7 @@ export function createEasierMcpServer(client: EasierMcpClient): McpServer {
   server.registerTool(
     "get_usage",
     {
-      description: EASIER_MCP_TOOLS[9]!.description,
+      ...toolMeta("get_usage"),
       inputSchema: {},
     },
     async () => {
@@ -332,7 +431,7 @@ export function createEasierMcpServer(client: EasierMcpClient): McpServer {
   server.registerTool(
     "list_templates",
     {
-      description: toolDescription("list_templates"),
+      ...toolMeta("list_templates"),
       inputSchema: {
         template: z.string().optional().describe("A template id: returns its files' contents"),
       },
@@ -348,7 +447,7 @@ export function createEasierMcpServer(client: EasierMcpClient): McpServer {
   server.registerTool(
     "deploy_template",
     {
-      description: toolDescription("deploy_template"),
+      ...toolMeta("deploy_template"),
       inputSchema: {
         template: z.string().min(1).describe("Template id from list_templates (e.g. 'prototype')"),
         name: z

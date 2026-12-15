@@ -5,6 +5,18 @@
 
 export const MCP_PACKAGE = "easier-sh-mcp";
 export const TOKEN_PLACEHOLDER = "<your-agent-token>";
+/** The Claude Code plugin marketplace in this repository (`.claude-plugin/marketplace.json`). */
+export const PLUGIN_MARKETPLACE = "Siemko/easier";
+/** VS Code prompts for the token (a password input) instead of a link or a committed file holding it. */
+const VSCODE_TOKEN_INPUT = "easier_agent_token";
+const VSCODE_INPUTS = [
+  {
+    type: "promptString",
+    id: VSCODE_TOKEN_INPUT,
+    description: "Easier agent token (www.easier.sh → Settings)",
+    password: true,
+  },
+];
 
 export type HarnessId =
   | "claude-code"
@@ -62,6 +74,10 @@ export function buildHarnesses(token: string = TOKEN_PLACEHOLDER): readonly Harn
           code: `claude mcp add easier --scope user \\\n  -e EASIER_AGENT_TOKEN=${token} \\\n  -- npx -y ${MCP_PACKAGE}`,
         },
         { title: "Check it's connected", code: "claude mcp list" },
+        {
+          title: "Or install the Easier plugin: the server plus a deploy-and-share skill (it asks for the token)",
+          code: `/plugin marketplace add ${PLUGIN_MARKETPLACE}\n/plugin install easier@easier`,
+        },
       ],
     },
     {
@@ -105,7 +121,11 @@ export function buildHarnesses(token: string = TOKEN_PLACEHOLDER): readonly Harn
       kind: "ide",
       deepLink: {
         label: "Install in VS Code",
-        href: `vscode:mcp/install?${encodeURIComponent(JSON.stringify({ name: "easier", ...stdio(token) }))}`,
+        // The form the README and docs/agents.md use: VS Code asks for the token when it installs the server.
+        href:
+          "https://vscode.dev/redirect/mcp/install?name=easier" +
+          `&inputs=${encodeURIComponent(JSON.stringify(VSCODE_INPUTS))}` +
+          `&config=${encodeURIComponent(JSON.stringify(stdio(`\${input:${VSCODE_TOKEN_INPUT}}`)))}`,
       },
       steps: [
         {
@@ -113,9 +133,12 @@ export function buildHarnesses(token: string = TOKEN_PLACEHOLDER): readonly Harn
           code: `code --add-mcp '${JSON.stringify({ name: "easier", ...stdio(token) })}'`,
         },
         {
-          title: "Or commit it to your workspace",
+          title: "Or commit it to your workspace: each person is asked for their own token",
           file: ".vscode/mcp.json",
-          code: json({ servers: { easier: { type: "stdio", ...stdio(token) } } }),
+          code: json({
+            inputs: VSCODE_INPUTS,
+            servers: { easier: { type: "stdio", ...stdio(`\${input:${VSCODE_TOKEN_INPUT}}`) } },
+          }),
         },
       ],
     },

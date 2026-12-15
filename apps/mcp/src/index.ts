@@ -12,7 +12,7 @@ export {
   mcpClientOptionsFromEnv,
   type DeployFileContent,
 } from "./client.ts";
-export { EASIER_MCP_TOOLS, createEasierMcpServer } from "./server.ts";
+export { EASIER_MCP_INSTRUCTIONS, EASIER_MCP_TOOLS, createEasierMcpServer } from "./server.ts";
 
 if (import.meta.main) {
   let client: EasierMcpClient;
