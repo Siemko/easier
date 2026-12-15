@@ -18,6 +18,8 @@ export const QUOTA_LIMITS = [
   "public_apps",
   "awake_containers",
   "previews",
+  "scheduled_crons",
+  "cron_min_interval_minutes",
 ] as const;
 
 export type QuotaLimit = (typeof QUOTA_LIMITS)[number];
@@ -46,6 +48,11 @@ export interface PlanDefinition {
  *   ARM, EFS); apps sleep after 60 idle minutes, so the typical cost is far lower, but 3 always-on apps on the
  *   largest size is ~$3/day: the free plan's biggest exposure.
  * - previews 5: open pull request previews (not counted as active apps); each is deleted when its PR closes.
+ * - scheduled_crons 5, cron_min_interval_minutes 15 (proposed): a run is an EventBridge Scheduler invocation and an SQS
+ *   message (~$1.40 per million together), so 5 crons every 15 minutes (~14,400 runs/month) cost ~$0.02. What a run
+ *   costs on the app's side is the real exposure: a run wakes a sleeping database app (and keeps it awake for the
+ *   60-minute sleep window), which `awake_containers` bounds; the interval keeps one cron from turning into a load test.
+ *   A floor, not a cap: it bounds each cron's shortest time between runs, and isn't counted.
  */
 export const PLANS = {
   free: {
@@ -58,6 +65,8 @@ export const PLANS = {
       public_apps: 3,
       awake_containers: 3,
       previews: 5,
+      scheduled_crons: 5,
+      cron_min_interval_minutes: 15,
     },
   },
   /** Service accounts (the production smoke test deploys every 30 minutes) and the operators' own accounts. */
@@ -71,6 +80,8 @@ export const PLANS = {
       public_apps: 100,
       awake_containers: 10,
       previews: 50,
+      scheduled_crons: 100,
+      cron_min_interval_minutes: 1,
     },
   },
 } as const satisfies Record<string, PlanDefinition>;
@@ -95,6 +106,11 @@ export const LIMIT_INFO: {
     readonly window: "rolling_24h" | "calendar_month" | null;
     /** 429 for the rate-like daily deploys (retry later), 402 for plan caps (free something up or upgrade). */
     readonly status: 402 | 429;
+    /**
+     * A floor rather than a cap: the smallest value something may have (a cron's interval), never counted as usage;
+     * left out of the usage report, refused with `used` the value asked for and `max` the floor.
+     */
+    readonly floor?: true;
   };
 } = {
   active_apps: { label: "Active apps", unit: "count", window: null, status: 402 },
@@ -104,7 +120,18 @@ export const LIMIT_INFO: {
   public_apps: { label: "Public apps", unit: "count", window: null, status: 402 },
   awake_containers: { label: "Database apps awake at once", unit: "count", window: null, status: 402 },
   previews: { label: "Open pull request previews", unit: "count", window: null, status: 402 },
+  scheduled_crons: { label: "Scheduled crons", unit: "count", window: null, status: 402 },
+  cron_min_interval_minutes: {
+    label: "Shortest time between a cron's runs",
+    unit: "minutes",
+    window: null,
+    status: 402,
+    floor: true,
+  },
 };
+
+/** The limits counted as usage (`GET /v1/me/usage`): every limit but the floors. */
+export const USAGE_LIMITS: readonly QuotaLimit[] = QUOTA_LIMITS.filter((limit) => !LIMIT_INFO[limit].floor);
 
 /** Validates operator overrides: known limits only, each a whole number ≥ 0. Returns an error message otherwise. */
 export function validateOverrides(value: unknown): QuotaOverrides | string {

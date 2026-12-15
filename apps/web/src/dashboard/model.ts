@@ -253,7 +253,78 @@ export function usageAdvice(limit: UsageLimit, locale?: string): string | null {
       return "Let an app sleep, or pause one, before waking another.";
     case "previews":
       return "Close or merge a pull request (its preview goes with it) to get a new preview.";
+    case "scheduled_crons":
+      return "Remove [[crons]] from an app's easier.toml (and deploy it) before adding more.";
     default:
       return "Limit reached.";
+  }
+}
+
+/** One run of a cron, scheduled or "Run now" (`GET /v1/apps/:id/status`, `crons[].recent_runs`). */
+export interface CronRun {
+  readonly trigger: "schedule" | "manual";
+  readonly status: "running" | "succeeded" | "failed" | "missed";
+  readonly scheduled_at: string | null;
+  readonly started_at: string | null;
+  readonly finished_at: string | null;
+  readonly http_status: number | null;
+  readonly duration_ms: number;
+  readonly detail: string | null;
+  readonly actor_email: string | null;
+}
+
+/** A cron's schedule in EventBridge, when crons run on schedule here (`crons[].schedule`). */
+export interface CronScheduleState {
+  readonly state: "pending" | "active" | "error" | "not_scheduled";
+  readonly expression?: string;
+  readonly timezone?: string;
+  readonly error?: string | null;
+  readonly reason?: string;
+}
+
+/** How a run went, in a word, and its tone. */
+export function cronRunStatus(run: Pick<CronRun, "status">): { readonly tone: "ok" | "warn" | "err" | "muted"; readonly label: string } {
+  switch (run.status) {
+    case "succeeded":
+      return { tone: "ok", label: "Succeeded" };
+    case "failed":
+      return { tone: "err", label: "Failed" };
+    case "missed":
+      return { tone: "warn", label: "Missed" };
+    default:
+      return { tone: "muted", label: "Running" };
+  }
+}
+
+/** "Scheduled · HTTP 200 · 120 ms", "Run now by alice@acme.com · HTTP 500 · 2.1 s", "Scheduled". */
+export function cronRunSummary(run: CronRun): string {
+  const parts = [run.trigger === "manual" ? `Run now${run.actor_email ? ` by ${run.actor_email}` : ""}` : "Scheduled"];
+  if (run.http_status) parts.push(`HTTP ${run.http_status}`);
+  if (run.status !== "running" && run.status !== "missed" && run.duration_ms > 0) {
+    parts.push(run.duration_ms < 1000 ? `${run.duration_ms} ms` : `${(run.duration_ms / 1000).toFixed(1)} s`);
+  }
+  return parts.join(" · ");
+}
+
+/** When a run was for: its scheduled time, else when it started. */
+export function cronRunTime(run: Pick<CronRun, "scheduled_at" | "started_at">): string | null {
+  return run.scheduled_at ?? run.started_at;
+}
+
+/** The schedule's badge: whether the cron runs on its own, and why not. */
+export function cronScheduleBadge(schedule: CronScheduleState): {
+  readonly tone: "ok" | "warn" | "err" | "muted";
+  readonly label: string;
+  readonly detail: string | null;
+} {
+  switch (schedule.state) {
+    case "active":
+      return { tone: "ok", label: "Scheduled", detail: null };
+    case "pending":
+      return { tone: "muted", label: "Scheduling…", detail: null };
+    case "error":
+      return { tone: "err", label: "Not scheduled", detail: schedule.error ? `Scheduling failed (retried): ${schedule.error}` : null };
+    default:
+      return { tone: "muted", label: "Not scheduled", detail: schedule.reason ?? null };
   }
 }

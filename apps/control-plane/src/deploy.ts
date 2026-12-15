@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { EasierManifest } from "@easier/schema";
+import { checkCrons } from "./cron-rules.ts";
 import { parseEnvSchema, scanTextForSecrets } from "@easier/varlock-bridge";
 import { Either, ParseResult, Schema } from "effect";
 import { publishAppChangeInTx } from "./app-events.ts";
@@ -191,7 +192,14 @@ export function createDeployPipeline(
   /** The bucket releases are uploaded to (tests); default `EASIER_S3_BUCKET`. */
   bucket?: { readonly client: Pick<S3Client, "send">; readonly name: string; readonly uploadDeadlineMs?: number },
   /** Hooks for safety/abuse notifications when a deploy is refused by the static scan. */
-  hooks?: { readonly onContentFlagged?: (app: AppRecord, summary: string) => Promise<string> },
+  hooks?: {
+    readonly onContentFlagged?: (app: AppRecord, summary: string) => Promise<string>;
+    /**
+     * Crons are scheduled (cron-scheduler.ts): a release's `[[crons]]` must be schedulable (422 `invalid_cron`) and
+     * fit the owner's plan. Off, they're stored as written and only "Run now" runs them, as before scheduling.
+     */
+    readonly cronsScheduled?: boolean;
+  },
 ): DeployPipeline {
   const s3Bucket = bucket?.name ?? process.env["EASIER_S3_BUCKET"] ?? "";
   const s3 = bucket?.client ?? (s3Bucket ? new S3Client({ region: process.env["AWS_REGION"] ?? "eu-west-1" }) : null);
@@ -247,6 +255,8 @@ export function createDeployPipeline(
       const scan = scanForPhishing(files);
       const finding = scan.flagged ? { summary: describeScan(scan), fingerprint: scanFingerprint(scan) } : null;
       const manifest = parseManifest(files);
+      // Checked before anything else changes; counted against the plan when the release is created.
+      const crons = hooks?.cronsScheduled ? checkCrons(manifest?.crons) : null;
       const dynamic = isDynamicRelease(files);
       if (dynamic && lambdaRuntime && !lambdaAllowed(app)) {
         throw new DomainError(
@@ -301,6 +311,14 @@ export function createDeployPipeline(
           uploading: uploads,
           ...(container ? { serverTier: "container" as const } : {}),
           ...(finding ? { contentFlag: finding } : {}),
+          ...(crons
+            ? {
+                crons: {
+                  count: crons.length,
+                  shortestMinutes: crons.length ? Math.min(...crons.map((c) => c.schedule.minIntervalMinutes)) : null,
+                },
+              }
+            : {}),
         })
         .catch(async (err: unknown) => {
           if (finding && err instanceof DomainError && err.code === "content_flagged") {

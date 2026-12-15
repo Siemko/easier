@@ -16,6 +16,7 @@ profiles are that deployment's; adapt them for your own.
 | [Production smoke test](smoke-test.md) | `scripts/smoke.ts`, its schedule and alerts, and the smoke service account's credential. |
 | [Server apps on AWS Lambda](lambda.md) | `DynamicRuntime=lambda`: builds, ECR repositories, the runtime shim, build isolation, known gaps. |
 | [SQLite apps on ECS Fargate + EFS](containers.md) | `ContainerRuntime=ecs`: the reconciler, sleep and wake, kill switches, maintenance hold, restoring data, DNS check. |
+| [Scheduled crons](crons.md) | `CronScheduler=enabled`: EventBridge Scheduler → SQS → the control plane, how schedules follow releases, runs and missed runs, limits, enabling it with an admin change set, turning it off. |
 | [Wake alarms](wake-alarms.md) | The failed-wake and slow-wake alarms and first steps when they fire. |
 | [Activation funnel](funnel.md) | Sign-up → deploy → share → viewer → day 7, `GET /v1/ops/funnel`, `scripts/ops/funnel.ts`, the weekly email, operators, the "Shared with Easier" line's clicks (`/go/easier`). |
 | [Quotas and plans](quotas.md) | Per-account limits (apps, previews, deploys, build minutes, storage, public and awake apps), release pruning, the refusal, `scripts/ops/quota.ts` for exceptions and plans, `scripts/ops/releases.ts`. |

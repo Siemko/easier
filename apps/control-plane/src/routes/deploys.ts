@@ -1,8 +1,9 @@
-import { createHmac } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { publishAppChangeInTx } from "../app-events.ts";
+import { cronPathError } from "../cron-rules.ts";
+import { runCron } from "../cron-runner.ts";
 import { buildProjectIfNeeded, cloneRepo } from "../deploy.ts";
 import { DomainError } from "../errors.ts";
 import { contentFlaggedError, isPublicLikeVisibility } from "../guardrails.ts";
@@ -12,11 +13,8 @@ import { readBody, readJson } from "../http/body.ts";
 import type { AppContext, AppRouter } from "../http/context.ts";
 import { jsonResponse } from "../http/respond.ts";
 import { LIMITS } from "../limits.ts";
-import type { BuildRecord } from "../store/index.ts";
+import { makeId, type BuildRecord } from "../store/index.ts";
 import { extractZip } from "../zip.ts";
-
-const RUN_NOW_TIMEOUT_MS = 120_000;
-const RUN_NOW_POLL_MS = 1_000;
 
 function buildPayload(build: BuildRecord) {
   return {
@@ -40,6 +38,8 @@ export function registerDeployRoutes(router: AppRouter, ctx: AppContext): void {
       if ("error" in files) return jsonResponse({ error: files.error }, 400);
 
       const { app: updated, release, build } = await deploys.publish(app, session.user, session.actorType, files);
+      // The release's crons are scheduled once it's live (a pass now, and every minute).
+      ctx.config.cronScheduler?.kick();
       // While building, the app still runs its previous release: report what the new release will need.
       const envSchema = build ? { ...updated, env_schema_json: release.env_schema_json } : updated;
       return jsonResponse(
@@ -63,6 +63,7 @@ export function registerDeployRoutes(router: AppRouter, ctx: AppContext): void {
     const files = extractZip(bytes);
     if (Object.keys(files).length === 0) return jsonResponse({ error: "no_deployable_files_in_zip" }, 400);
     const { app: updated, release, build } = await deploys.publish(app, session.user, session.actorType, files);
+    ctx.config.cronScheduler?.kick();
     return jsonResponse(
       { app: await ctx.appPayload(updated, session.user), release, ...(build ? { build: buildPayload(build) } : {}) },
       build ? 202 : 200,
@@ -90,6 +91,7 @@ export function registerDeployRoutes(router: AppRouter, ctx: AppContext): void {
       if (Object.keys(files).length === 0) return jsonResponse({ error: "no_deployable_files_in_repo" }, 400);
 
       const { app: updated, release, build } = await deploys.publish(app, session.user, "git", files);
+      ctx.config.cronScheduler?.kick();
       await store.apps.setGitRepo(app.id, repoUrl);
       return jsonResponse(
         { app: await ctx.appPayload(updated, session.user), release, ...(build ? { build: buildPayload(build) } : {}) },
@@ -183,102 +185,45 @@ export function registerDeployRoutes(router: AppRouter, ctx: AppContext): void {
     // Without a Lambda version for that release, the reconcile loop republishes it from its image.
     runtime?.kick();
     containers?.kick();
+    // The release rolled back to has its own crons.
+    ctx.config.cronScheduler?.kick();
     const payload = { app: await ctx.appView(rolled.app, session.user), release: rolled.release };
     return rolled.deferred ? jsonResponse({ ...payload, rollback: { status: "pending" } }, 202) : jsonResponse(payload);
   });
 
-  // Manual "Run Now" cron trigger (routes through the IAP with a signed X-Easier-Cron-Signature)
+  // Manual "Run Now" cron trigger: the same run as a scheduled one (cron-runner.ts), recorded in the cron's runs.
   router.post("/v1/apps/:id/crons/:cron/run", "session", async ({ params, session }) => {
     const app = await ctx.loadApp(params["id"]!, session, "edit");
     if (app instanceof Response) return app;
     const cron = (store.apps.manifest(app).crons ?? []).find((c) => c.name === params["cron"]);
     if (!cron) return jsonResponse({ error: "cron_not_found" }, 404);
-    if (!/^\/[^/\\@]*$/.test(cron.path) || cron.path.includes("..")) {
-      return jsonResponse({ error: "invalid_cron_path" }, 400);
-    }
-    const baseOrigin = ctx.appUrl(app.hostname);
-    const targetUrl = new URL(cron.path, baseOrigin);
-    if (targetUrl.origin !== new URL(baseOrigin).origin) return jsonResponse({ error: "invalid_cron_origin" }, 400);
-
-    const cronSecret = process.env["EASIER_CRON_SECRET"] ?? (ctx.isProduction ? "" : "dev-local-cron-secret");
-    if (!cronSecret) return jsonResponse({ error: "cron_secret_not_configured" }, 503);
-    // Bounded at 120 s overall, waking the app included (the control plane's ALB idle timeout is 130 s).
-    const started = Date.now();
-    const deadline = started + (ctx.config.runNowTimeoutMs ?? RUN_NOW_TIMEOUT_MS);
-    const notRun = (message: string) =>
-      jsonResponse({ error: "app_starting", message: `${message}; nothing ran. Try again.` }, 504);
-    // A sleeping container app is woken first, and the cron sent only once it serves (§6.7).
-    if (app.runtime_tier === "container" && ctx.containerRuntime) {
-      const answer = await ctx.containerRuntime.wake(app, { trigger: "run_now", anonymous: false });
-      if (answer.state === "refused" || answer.state === "failed") {
-        return jsonResponse(
-          {
-            error: "app_not_started",
-            reason: answer.state === "refused" ? answer.reason : "failed",
-            message: answer.message,
-          },
-          answer.state === "failed" ? 503 : 409,
-        );
-      }
-      // Until it runs; it stops early once the wake ended without starting it (a failed wake, a dropped one).
-      for (;;) {
-        const row = await store.containerServices.get(app.id);
-        if (row?.state === "running") break;
-        const settled = row?.phase === "idle" && !row.next_op_kind;
-        const ended = !row || row.state === "failed" || row.state === "stopped" || (row.state === "asleep" && settled);
-        if (ended) {
-          const cooling = row && row.wake_failed_until > ctx.containerRuntime.now();
-          return jsonResponse(
-            {
-              error: "app_not_started",
-              reason: cooling || row?.state === "failed" ? "failed" : (row?.state ?? "not_found"),
-              message: `${row?.last_error || "The app didn't start"}; nothing ran.`,
-            },
-            cooling || row?.state === "failed" ? 503 : 409,
-          );
-        }
-        if (Date.now() >= deadline) return notRun("The app didn't start in time");
-        await Bun.sleep(RUN_NOW_POLL_MS);
-      }
-    }
-    try {
-      for (;;) {
-        // Never past the deadline: not a single POST after it (the caller is told nothing ran).
-        const left = deadline - Date.now();
-        if (left <= 0) return notRun("The app didn't take the request in time");
-        // Minted only now: signatures are valid for ±60 s, and waking may have taken longer.
-        const ts = Math.floor(Date.now() / 1000).toString();
-        const sig = createHmac("sha256", cronSecret).update(`${ts}:${app.id}:${cron.path}`).digest("hex");
-        const res = await fetch(targetUrl.toString(), {
-          method: "POST",
-          headers: { "X-Easier-Cron-Signature": `t=${ts},v1=${sig}` },
-          // The app's answer, a redirect included, is final: following it would send the signed POST elsewhere.
-          redirect: "manual",
-          signal: AbortSignal.timeout(left),
-        });
-        const body = await res.text();
-        // The IAP answered for an app that never saw the request (starting, a stale route): safe to send again.
-        if (res.headers.get("X-Easier-Undelivered") === "1") {
-          if (Date.now() + RUN_NOW_POLL_MS >= deadline) return notRun("The app didn't take the request in time");
-          await Bun.sleep(RUN_NOW_POLL_MS);
-          continue;
-        }
-        const durationMs = Date.now() - started;
-        await store.audit.record(
-          app.id,
-          session.user.email,
-          session.actorType,
-          "cron.ran",
-          `Cron '${cron.name}' executed -> HTTP ${res.status} (${durationMs}ms)`,
-          { cron: cron.name, status: res.status, duration_ms: durationMs },
-        );
-        return jsonResponse({ ok: res.ok, status: res.status, duration_ms: durationMs, body: body.slice(0, 1000) });
-      }
-    } catch (err) {
+    if (cronPathError(cron.path)) return jsonResponse({ error: "invalid_cron_path" }, 400);
+    const ran = await runCron(ctx.cronRunner, app, cron, {
+      trigger: "manual",
+      runKey: `manual:${makeId("run")}`,
+      actorEmail: session.user.email,
+    });
+    const result = ran!.result;
+    if (result.kind === "not_run") {
       return jsonResponse(
-        { error: "cron_invoke_failed", message: err instanceof Error ? err.message : String(err) },
-        502,
+        { error: result.error, ...(result.reason ? { reason: result.reason } : {}), message: result.message },
+        result.httpStatus,
       );
     }
+    if (result.kind === "error") return jsonResponse({ error: "cron_invoke_failed", message: result.message }, 502);
+    await store.audit.record(
+      app.id,
+      session.user.email,
+      session.actorType,
+      "cron.ran",
+      `Cron '${cron.name}' executed -> HTTP ${result.status} (${result.durationMs}ms)`,
+      { cron: cron.name, status: result.status, duration_ms: result.durationMs },
+    );
+    return jsonResponse({
+      ok: result.status >= 200 && result.status < 300,
+      status: result.status,
+      duration_ms: result.durationMs,
+      body: result.body.slice(0, 1000),
+    });
   });
 }

@@ -147,21 +147,22 @@ describe("control-plane template: Aurora to RDS (docs/operations/database.md)", 
     );
     expect(task.slice(0, task.indexOf("          Secrets:"))).not.toContain("Name: PGPASSWORD");
     expect(template).toContain(
-      "  HasContainerSecrets: !Or [!Condition HasSmokeToken, !Condition EnableLambdaRuntime, !Condition UseRds, !Condition HasGoogleOAuth]\n",
+      "  HasContainerSecrets: !Or [!Condition HasSmokeToken, !Condition EnableLambdaRuntime, !Condition UseRds, !Condition HasGoogleOAuth, !Condition HasCronSecret]\n",
     );
     expect(task).toContain("          Secrets: !If\n            - HasContainerSecrets\n");
   });
 
   test("the execution role may read exactly that secret, from the instance's creation on", () => {
     expect(template).toContain(
-      "  HasTaskSecrets: !Or [!Condition HasSmokeToken, !Condition EnableLambdaRuntime, !Condition HasRds, !Condition HasGoogleOAuth]\n",
+      "  HasTaskSecrets: !Or [!Condition HasSmokeToken, !Condition EnableLambdaRuntime, !Condition HasRds, !Condition HasGoogleOAuth, !Condition HasCronSecret]\n",
     );
     const role = resource(template, "CpExecutionRole");
     const statement = role.slice(role.indexOf("Action: secretsmanager:GetSecretValue"));
     expect(statement).toContain("                    - !If [HasRds, !Ref CpDbMasterSecret, !Ref AWS::NoValue]\n");
-    expect(role.match(/Action:/g)).toHaveLength(2); // sts:AssumeRole (trust) and secretsmanager:GetSecretValue
+    // sts:AssumeRole (trust), secretsmanager:GetSecretValue, and kms:Decrypt for the cron secret (below).
+    expect(role.match(/Action:/g)).toHaveLength(3);
     expect(role).not.toContain('Resource: "*"');
-    expect(role).not.toContain("kms:");
+    expect(role.match(/kms:[A-Za-z*]+/g)).toEqual(["kms:Decrypt", "kms:ViaService", "kms:ResourceAliases"]);
     // The deploy role GitHub Actions assumes reads no secret.
     expect(resource(ops, "GitHubDeployRole")).not.toContain("secretsmanager");
   });
@@ -227,5 +228,51 @@ describe("control-plane template: Aurora to RDS (docs/operations/database.md)", 
     expect(copy).toContain("          Image: public.ecr.aws/docker/library/postgres:16\n");
     expect(ops).toContain('"arn:aws:rds:${AWS::Region}:${AWS::AccountId}:db:easier-${EnvId}-cp-db"');
     expect(ops).toContain('"arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/easier-${EnvId}-cp-dbcopy:*"');
+  });
+});
+
+describe("control-plane template: scheduled crons (docs/operations/crons.md)", () => {
+  const conditional = ["CronRunsDeadLetterQueue", "CronRunsQueue", "CronRunsQueuePolicy", "CronScheduleGroup", "CronSchedulerRole"];
+
+  // A CI change set leaves new parameters out: their defaults must change nothing (no IAM change CI can't make).
+  test("off by default: no secret, no scheduler, nothing created", () => {
+    expect(template).toContain('  CronScheduler:\n    Type: String\n    Default: disabled\n    AllowedValues: ["disabled", "enabled"]\n');
+    expect(block(template, "CronSecretArn")).toContain('    Default: ""\n');
+    for (const name of conditional) expect(resource(template, name)).toContain("    Condition: EnableCronScheduler\n");
+    const taskRole = resource(template, "CpTaskRole");
+    expect(taskRole).toContain("        - !If\n          - EnableCronScheduler\n          - PolicyName: EasierCpCronScheduler\n");
+    const task = resource(template, "CpTaskDefinition");
+    for (const name of ["EASIER_CRON_SCHEDULER", "EASIER_CRON_QUEUE_URL", "EASIER_CRON_SCHEDULER_ROLE_ARN"]) {
+      expect(task).toContain(`              - EnableCronScheduler\n              - Name: ${name}\n`);
+    }
+    expect(template).toContain("  CronSchedulerNeedsSecret:\n    RuleCondition: !Equals [!Ref CronScheduler, \"enabled\"]\n");
+  });
+
+  test("the cron secret comes only from its secret, read by the execution role when configured", () => {
+    const task = resource(template, "CpTaskDefinition");
+    const secrets = task.slice(task.indexOf("          Secrets:"));
+    expect(secrets).toContain(
+      '                - HasCronSecret\n                - Name: EASIER_CRON_SECRET\n                  ValueFrom: !Sub "${CronSecretArn}:cron_secret::"\n',
+    );
+    expect(task.slice(0, task.indexOf("          Secrets:"))).not.toContain("EASIER_CRON_SECRET");
+    expect(resource(template, "CpExecutionRole")).toContain("                    - !If [HasCronSecret, !Ref CronSecretArn, !Ref AWS::NoValue]\n");
+    expect(dataPlane).toContain("  IapCronSecretArn:\n    Condition: DeployIapService\n");
+  });
+
+  test("only the schedules send runs; the control plane manages its own group's schedules and reads its queues", () => {
+    const role = resource(template, "CronSchedulerRole");
+    expect(role).toContain("              Service: scheduler.amazonaws.com\n");
+    expect(role).toContain('                aws:SourceArn: !Sub "arn:aws:scheduler:${AWS::Region}:${AWS::AccountId}:schedule/easier-${EnvId}-crons/*"\n');
+    expect(role.match(/Action:/g)).toHaveLength(2); // sts:AssumeRole and sqs:SendMessage
+    const policy = resource(template, "CronRunsQueuePolicy");
+    expect(policy).toContain("            Effect: Deny\n            Principal: \"*\"\n            Action: sqs:SendMessage\n");
+    expect(policy).toContain("                aws:PrincipalArn: !GetAtt CronSchedulerRole.Arn\n");
+    const taskRole = resource(template, "CpTaskRole");
+    const cron = taskRole.slice(taskRole.indexOf("PolicyName: EasierCpCronScheduler"));
+    expect(cron).toContain('Resource: !Sub "arn:aws:scheduler:${AWS::Region}:${AWS::AccountId}:schedule/easier-${EnvId}-crons/*"');
+    expect(cron).toContain("                      iam:PassedToService: scheduler.amazonaws.com\n");
+    expect(cron).not.toContain("sqs:SendMessage");
+    // Above a run's 120 s, so a run in progress isn't handed to another task.
+    expect(resource(template, "CronRunsQueue")).toContain("      VisibilityTimeout: 300\n");
   });
 });
