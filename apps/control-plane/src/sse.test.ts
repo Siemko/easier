@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, jest, test } from "bun:test";
 import { SQL } from "bun";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -74,8 +74,53 @@ function sseReader(res: Response) {
 
 const cleanups: Array<() => unknown> = [];
 afterEach(async () => {
+  // Real timers first: a hub left running by a failed fake-clock test must stop on the real clock.
+  jest.useRealTimers();
   for (const fn of cleanups.splice(0).reverse()) await fn();
 });
+
+/**
+ * Switches to Bun's fake clock (Date.now, performance.now, setTimeout/setInterval, Bun.sleep), for tests whose
+ * assertions are about timing: time moves only when the test moves it, so a loaded machine can't stretch a read or a
+ * poll interval, or make the hub see a stall that isn't there. Real timers come back in `afterEach`.
+ */
+function fakeClock() {
+  jest.useFakeTimers();
+  // A message is a real macrotask (not faked): awaiting one drains every pending microtask, however deep the chain.
+  // Between two timers a hub on SQLite only runs microtasks (bun:sqlite is synchronous), and so do the SSE streams.
+  const channel = new MessageChannel();
+  cleanups.push(() => channel.port1.close());
+  const settle = () =>
+    new Promise<void>((resolve) => {
+      channel.port1.onmessage = () => resolve();
+      channel.port2.postMessage(null);
+    });
+  const tick = async () => {
+    jest.advanceTimersByTime(1);
+    await settle();
+  };
+  return {
+    /** Moves the clock `ms` forward, 1 ms at a time, letting what each timer starts settle in between. */
+    async advance(ms: number): Promise<void> {
+      await settle();
+      for (let i = 0; i < ms; i++) await tick();
+    },
+    /** Moves the clock 1 ms at a time until `p` settles (failing after `maxMs` of fake time); returns its result. */
+    async drive<T>(p: Promise<T>, maxMs = 10_000): Promise<T> {
+      let settled = false;
+      p.then(
+        () => (settled = true),
+        () => (settled = true),
+      );
+      await settle();
+      for (let ms = 0; !settled; ms++) {
+        if (ms >= maxMs) throw new Error(`still pending after ${maxMs} ms of fake time`);
+        await tick();
+      }
+      return p;
+    },
+  };
+}
 
 async function openStore(dir: string, databaseUrl?: string): Promise<ControlPlaneStore> {
   const store = await ControlPlaneStore.open({ dbPath: join(dir, "cp.db"), databaseUrl, storageDir: join(dir, "storage") });
@@ -454,6 +499,8 @@ describe("IapSseHub outbox", () => {
       /** Runs right before each prune's DELETE (e.g. a row committing at that moment). */
       readonly beforePrune?: () => Promise<void>;
       readonly prunes?: { started: number; active: number };
+      /** Runs as each `all` (an outbox read) starts. */
+      readonly onRead?: () => void;
     },
   ): DbAdapter {
     return {
@@ -464,6 +511,7 @@ describe("IapSseHub outbox", () => {
         return db.get(sql, ...params);
       },
       all: async (sql, ...params) => {
+        delays.onRead?.();
         const hang = delays.hang?.();
         if (hang === true) return new Promise(() => {});
         if (hang) await hang;
@@ -496,33 +544,52 @@ describe("IapSseHub outbox", () => {
     const store = await openStore(tempDir());
     const interval = 150;
     const read = 40;
-    const h = hub(silentListener(store.db, { read, prune: 300 }), {
-      pollIntervalMs: interval,
-      safetyPollIntervalMs: interval,
-      pruneIntervalMs: 0,
-    });
+    // The first prune doesn't end until the test lets it: a read that waited for it would deliver nothing meanwhile.
+    let endPrune!: () => void;
+    const pruneHeld = new Promise<void>((resolve) => (endPrune = resolve));
+    const prunes = { started: 0, active: 0 };
+    const readStarts: number[] = [];
+    const h = hub(
+      silentListener(store.db, { read, beforePrune: () => pruneHeld, prunes, onRead: () => readStarts.push(Date.now()) }),
+      { pollIntervalMs: interval, safetyPollIntervalMs: interval, pruneIntervalMs: 0 },
+    );
     const original = console.warn;
     console.warn = () => {};
     try {
-      await h.start();
+      // Fake time: a read takes exactly `read` ms and a row's wait is measured exactly, however loaded the machine.
+      const clock = fakeClock();
+      await clock.drive(h.start());
       const sub = sseReader(h.subscribe("env-a", emptySnapshot("env-a")));
-      await sub.until((f) => f.length === 1);
+      await clock.drive(sub.until((f) => f.length === 1));
       const latencies: number[] = [];
       for (let i = 0; i < 8; i++) {
-        await Bun.sleep(Math.random() * interval);
-        const at = performance.now();
+        // Inserted at different points of the read cycle; right after a delivery (0) is the worst case.
+        await clock.advance((i * 37) % interval);
+        const at = Date.now();
         await store.db.run(
           "INSERT INTO iap_events (env_id, event_json, created_at) VALUES (?, ?, ?)",
           "env-a",
           JSON.stringify(del(`app_${i}`)),
           Date.now(),
         );
-        await sub.until((f) => f.length === i + 2);
-        latencies.push(performance.now() - at);
+        await clock.drive(sub.until((f) => f.length === i + 2));
+        latencies.push(Date.now() - at);
       }
-      // Measured from the pass's end (with the 300 ms prune awaited) it would be up to ~500 ms.
-      expect(Math.max(...latencies)).toBeLessThan(interval + read + 70);
+      expect(Math.max(...latencies)).toBeLessThanOrEqual(interval + read);
+      // Start to start: each read starts one interval after the previous one started, not after it ended (that would
+      // be interval + read apart) nor after the prune it started. The first read is left out: the listener's
+      // subscription woke it during start(), and it queued behind the initialization's read.
+      const reads = readStarts.slice(1);
+      const gaps = reads.slice(1).map((at, i) => at - reads[i]!);
+      expect(gaps.length).toBeGreaterThanOrEqual(6); // each of the 8 rows needed its own read
+      expect(new Set(gaps)).toEqual(new Set([interval]));
+      // Every row was delivered while the first prune was still running, and no second one started meanwhile.
+      expect(prunes).toEqual({ started: 1, active: 1 });
+
       await sub.cancel();
+      endPrune();
+      await clock.drive(h.stop());
+      expect(prunes.active).toBe(0);
     } finally {
       console.warn = original;
     }
@@ -531,27 +598,34 @@ describe("IapSseHub outbox", () => {
   test("a read that hangs resyncs every stream after stallResyncMs, without waiting for it to return", async () => {
     const store = await openStore(tempDir());
     let hang = false;
+    const pollIntervalMs = 20;
+    const stallResyncMs = 100;
     const h = new IapSseHub(silentListener(store.db, { hang: () => hang }), {
-      pollIntervalMs: 20,
-      safetyPollIntervalMs: 20,
-      stallResyncMs: 100,
+      pollIntervalMs,
+      safetyPollIntervalMs: pollIntervalMs,
+      stallResyncMs,
     });
-    await h.start();
+    // Fake time: on a loaded machine real polls can be > stallResyncMs apart, a stall the hub rightly reports.
+    const clock = fakeClock();
+    await clock.drive(h.start());
     const sub = sseReader(h.subscribe("env-a", emptySnapshot("env-a")));
-    await sub.until((f) => f.length === 1);
+    await clock.drive(sub.until((f) => f.length === 1));
     const original = console.warn;
     const warnings: unknown[] = [];
     console.warn = (...args: unknown[]) => void warnings.push(args);
     try {
       hang = true;
       const hungAt = Date.now();
-      await sub.end(1_000);
-      expect(Date.now() - hungAt).toBeLessThan(500);
+      await clock.drive(sub.end(1_000));
+      // The last good read ended at most one poll interval before the hang; the stall watch checks every
+      // stallResyncMs / 4.
+      expect(Date.now() - hungAt).toBeGreaterThan(stallResyncMs - pollIntervalMs);
+      expect(Date.now() - hungAt).toBeLessThanOrEqual(stallResyncMs + stallResyncMs / 4);
     } finally {
       console.warn = original;
     }
     expect(warnings.map(String).join("\n")).toContain("outbox poller stalled");
-    await h.stop(50);
+    await clock.drive(h.stop(50));
   });
 
   test("while the reader is stalled new streams are refused (503); once it reads again they are accepted", async () => {
@@ -563,24 +637,27 @@ describe("IapSseHub outbox", () => {
       safetyPollIntervalMs: 20,
       stallResyncMs: 100,
     });
-    await h.start();
+    // Fake time: on a loaded machine real polls can be > stallResyncMs apart once the reader recovers, and the hub
+    // then rightly resyncs (closes) the stream this test reads.
+    const clock = fakeClock();
+    await clock.drive(h.start());
     const original = console.warn;
     const warnings: unknown[] = [];
     console.warn = (...args: unknown[]) => void warnings.push(args);
     try {
       hang = new Promise<void>((r) => (release = r));
-      await Bun.sleep(250);
+      await clock.advance(250);
       for (const res of [
         h.subscribe("env-a", emptySnapshot("env-a")),
-        (await h.subscribeAuthorized("env-a", async () => true, emptySnapshot("env-a")))!,
+        (await clock.drive(h.subscribeAuthorized("env-a", async () => true, emptySnapshot("env-a"))))!,
       ]) {
         expect(res.status).toBe(503);
-        expect(await res.json()).toEqual({ error: "outbox_stalled" });
+        expect(await clock.drive(res.json())).toEqual({ error: "outbox_stalled" });
       }
       expect(h.subscriberCount()).toBe(0);
       // A snapshot-only request still works (it gets no events to miss).
       const oneshot = sseReader(h.subscribe("env-a", emptySnapshot("env-a"), false));
-      await oneshot.end();
+      await clock.drive(oneshot.end());
       expect(warnings.map(String).join("\n")).toContain("refusing new IAP streams");
 
       hang = false;
@@ -588,15 +665,16 @@ describe("IapSseHub outbox", () => {
       const deadline = Date.now() + 1_000;
       let res = h.subscribe("env-a", emptySnapshot("env-a"));
       while (res.status === 503 && Date.now() < deadline) {
-        await Bun.sleep(20);
+        await clock.advance(20);
         res = h.subscribe("env-a", emptySnapshot("env-a"));
       }
       expect(res.status).toBe(200);
       const sub = sseReader(res);
-      await sub.until((f) => f.length === 1);
-      await h.broadcast(del("after"), "env-a");
-      await sub.until((f) => f.length === 2);
+      await clock.drive(sub.until((f) => f.length === 1));
+      await clock.drive(h.broadcast(del("after"), "env-a"));
+      await clock.drive(sub.until((f) => f.length === 2));
       await sub.cancel();
+      await clock.drive(h.stop());
     } finally {
       console.warn = original;
     }
@@ -610,16 +688,19 @@ describe("IapSseHub outbox", () => {
       safetyPollIntervalMs: 20,
       stallResyncMs: 200,
     });
-    await h.start();
+    // Fake time: on a loaded machine real polls can be > stallResyncMs apart, a stall that would close the stream.
+    const clock = fakeClock();
+    await clock.drive(h.start());
     initDelay = 0;
     const res = h.subscribe("env-a", emptySnapshot("env-a"));
     expect(res.status).toBe(200);
     const sub = sseReader(res);
-    await sub.until((f) => f.length === 1);
-    await Bun.sleep(100);
-    await h.broadcast(del("x"), "env-a");
-    await sub.until((f) => f.length === 2);
+    await clock.drive(sub.until((f) => f.length === 1));
+    await clock.advance(100);
+    await clock.drive(h.broadcast(del("x"), "env-a"));
+    await clock.drive(sub.until((f) => f.length === 2));
     await sub.cancel();
+    await clock.drive(h.stop());
   });
 
   test("stop() returns only after the read loop ended and its last prune finished; no prune starts after it", async () => {
