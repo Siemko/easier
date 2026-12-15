@@ -180,9 +180,6 @@ test("a deploy refused by a plan limit offers the upgrade next to the form", asy
     });
   });
   await page.goto("/apps");
-  // The first-run checklist out of the way: with it on the page, closing the dialog after a failed deploy leaves the
-  // dashboard aria-hidden (a bug of main's checklist, whatever the failure; not billing's).
-  await page.getByRole("button", { name: "Dismiss the checklist" }).click();
   await page.getByRole("button", { name: "New app" }).first().click();
   const dialog = page.getByRole("dialog", { name: "New app" });
   await dialog.getByRole("tab", { name: "Starter" }).click();
