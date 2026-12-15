@@ -70,6 +70,8 @@ export interface ControlPlaneConfig {
   readonly webOrigin: string;
   /** How long a manual cron run may take, waking the app included (default 120 s; tests shorten it). */
   readonly runNowTimeoutMs?: number;
+  /** How often a manual cron run checks whether the app it woke runs yet (default 1 s; tests shorten it). */
+  readonly runNowPollMs?: number;
   /** How long the outbox reader may stay stalled, the database answering, before `/healthz` fails (default 3 min). */
   readonly stalledReaderUnhealthyMs?: number;
   /** Overrides outbound operator notification email delivery (tests). */
@@ -220,6 +222,7 @@ export function cronRunnerDeps(
   containerRuntime: ContainerRuntime | undefined,
   appUrl: (hostname: string) => string,
   timeoutMs?: number,
+  pollMs?: number,
 ): CronRunnerDeps {
   return {
     store,
@@ -229,6 +232,7 @@ export function cronRunnerDeps(
       return cronSecretFromEnv();
     },
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    ...(pollMs !== undefined ? { pollMs } : {}),
   };
 }
 
@@ -309,7 +313,7 @@ export function createAppContext(
       onContentFlagged: reportContentFlag,
       cronsScheduled: Boolean(config.cronScheduler),
     }),
-    cronRunner: cronRunnerDeps(store, containerRuntime, appUrl, config.runNowTimeoutMs),
+    cronRunner: cronRunnerDeps(store, containerRuntime, appUrl, config.runNowTimeoutMs, config.runNowPollMs),
     lambdaRuntime,
     containerRuntime,
     config,

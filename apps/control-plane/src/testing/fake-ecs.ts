@@ -720,6 +720,8 @@ export interface HarnessOptions {
   readonly sleepAllowlist?: string;
   /** ControlPlaneConfig.runNowTimeoutMs. */
   readonly runNowTimeoutMs?: number;
+  /** ControlPlaneConfig.runNowPollMs (default 10 ms here: a poll of the production 1 s is real time a test waits for). */
+  readonly runNowPollMs?: number;
   /** ContainerRuntimeOptions.beforeSleepWrites. */
   readonly beforeSleepWrites?: () => Promise<void>;
   /** ContainerRuntimeSettings.wakeFastPath. */
@@ -796,7 +798,12 @@ export async function containerHarness(options: HarnessOptions) {
   const handle = createControlPlaneHandler(
     store,
     sse,
-    { iapPort: 8080, webOrigin: "http://localhost:3000", runNowTimeoutMs: options.runNowTimeoutMs },
+    {
+      iapPort: 8080,
+      webOrigin: "http://localhost:3000",
+      runNowTimeoutMs: options.runNowTimeoutMs,
+      runNowPollMs: options.runNowPollMs ?? 10,
+    },
     lambda,
     runtime,
   );
