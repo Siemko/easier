@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -721,6 +721,9 @@ describe("a build that can't be tracked", () => {
   }
 
   test("a newer deploy superseding the orphan doesn't release its reservation while CodeBuild may still run it", async () => {
+    // Build minutes count per calendar month: freeze the clock mid-month so the pinned interval below never straddles one.
+    setSystemTime(new Date("2026-06-15T12:00:00Z"));
+    cleanups.push(() => setSystemTime());
     const h = await harness();
     const o = await orphan(h);
     expect(await o.minutes()).toBe(10);
