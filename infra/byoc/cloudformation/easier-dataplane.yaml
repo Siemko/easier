@@ -1482,3 +1482,9 @@ Outputs:
     Value: !Ref AppCertificate
   DataPlaneTokenSecretArn:
     Value: !Ref DataPlaneTokenSecret
+  IapCronSecretArn:
+    Condition: DeployIapService
+    Description: >-
+      The IAPs' cron secret (JSON key cron_secret): the control-plane stack's CronSecretArn, so the control plane signs
+      cron requests ("Run now", scheduled crons) the IAPs accept.
+    Value: !Ref IapCronSecret

@@ -850,6 +850,48 @@ async function migrateSchema(db: DbAdapter, options: { readonly defaultEnvId: st
     await tx.run("UPDATE apps SET always_on_grandfathered = 1 WHERE always_on = 1");
     await tx.run("DELETE FROM migration_markers WHERE name = ?", grandfatherPending);
   });
+  // Scheduled crons (issue #12; cron-scheduler.ts, docs/operations/crons.md). `cron_schedules`: the EventBridge
+  // schedules this control plane manages, one per (app, cron), recorded before each is created so none is ever
+  // unknown to it; `applied` is the signature of what EventBridge has ('' unknown: written again), `state` 'pending',
+  // 'active' or 'error' (`last_error`, retried after `retry_at`). No foreign key: a row outlives its app until its
+  // schedule is deleted. `cron_runs`: each run, scheduled or "Run now", with its outcome ('running', 'succeeded',
+  // 'failed' or 'missed': nothing ran); `run_key` makes a scheduled time run once however often it is delivered.
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS cron_schedules (
+      schedule_name TEXT PRIMARY KEY,
+      app_id TEXT NOT NULL,
+      cron_name TEXT NOT NULL,
+      expression TEXT NOT NULL DEFAULT '',
+      timezone TEXT NOT NULL DEFAULT 'UTC',
+      applied TEXT NOT NULL DEFAULT '',
+      state TEXT NOT NULL DEFAULT 'pending',
+      last_error TEXT NOT NULL DEFAULT '',
+      attempts INTEGER NOT NULL DEFAULT 0,
+      retry_at BIGINT NOT NULL DEFAULT 0,
+      claimed_until BIGINT NOT NULL DEFAULT 0,
+      applied_at BIGINT NOT NULL DEFAULT 0,
+      created_at BIGINT NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS cron_schedules_app_idx ON cron_schedules (app_id, cron_name);
+
+    CREATE TABLE IF NOT EXISTS cron_runs (
+      id TEXT PRIMARY KEY,
+      app_id TEXT NOT NULL,
+      cron_name TEXT NOT NULL,
+      run_trigger TEXT NOT NULL,
+      run_key TEXT NOT NULL UNIQUE,
+      scheduled_at BIGINT NOT NULL DEFAULT 0,
+      started_at BIGINT NOT NULL,
+      finished_at BIGINT NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'running',
+      http_status INTEGER NOT NULL DEFAULT 0,
+      duration_ms INTEGER NOT NULL DEFAULT 0,
+      detail TEXT NOT NULL DEFAULT '',
+      actor_email TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX IF NOT EXISTS cron_runs_app_idx ON cron_runs (app_id, cron_name, started_at);
+    CREATE INDEX IF NOT EXISTS cron_runs_status_idx ON cron_runs (status, started_at);
+  `);
 
   // Rows created before env scoping defaulted to 'local'; adopt them into this deployment's environment.
   if (options.defaultEnvId !== "local") {

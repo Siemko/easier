@@ -261,6 +261,24 @@ Parameters:
     Type: String
     Default: ""
     Description: With ContainerRuntime=ecs, the data plane's output EfsFileSystemId.
+  CronSecretArn:
+    Type: String
+    Default: ""
+    AllowedPattern: '^$|^arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+-[A-Za-z0-9]{6}$'
+    ConstraintDescription: must be empty or a FULL secret ARN (including the 6-character random suffix)
+    Description: >-
+      Full ARN of the data plane's IAP cron secret (easier/<EnvId>/iap-cron-secret, the data-plane stack's output
+      IapCronSecretArn; JSON key cron_secret). The control plane signs cron requests with it: "Run now" and scheduled
+      crons. Empty: crons can't run in production (503 cron_secret_not_configured). Required by CronScheduler=enabled.
+  CronScheduler:
+    Type: String
+    Default: disabled
+    AllowedValues: ["disabled", "enabled"]
+    Description: >-
+      "enabled" runs apps' [[crons]] on their schedules: one EventBridge Scheduler schedule per cron in the group
+      easier-<EnvId>-crons, each sending its firings to the queue easier-<EnvId>-cron-runs that the control plane reads
+      (docs/operations/crons.md); deploys then check crons against the plan. "disabled" creates none of it, and crons only
+      run with "Run now". Before going back to "disabled", see the runbook (schedules left in the group keep firing).
   CircuitBreakerRollback:
     Type: String
     Default: "true"
@@ -301,6 +319,11 @@ Rules:
       # The parameter's pattern only admits versions >= 0.2.0.
       - Assert: !Not [!Equals [!Ref RuntimeShimVersion, ""]]
         AssertDescription: ContainerRuntime=ecs requires RuntimeShimVersion (0.2.0 or later)
+  CronSchedulerNeedsSecret:
+    RuleCondition: !Equals [!Ref CronScheduler, "enabled"]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref CronSecretArn, ""]]
+        AssertDescription: CronScheduler=enabled requires CronSecretArn (the data plane's IAP cron secret)
   AuroraEngineNeedsAurora:
     RuleCondition: !Equals [!Ref DatabaseEngine, "aurora"]
     Assertions:
@@ -334,10 +357,12 @@ Conditions:
   WakeFastPathDisabled: !Equals [!Ref WakeFastPath, "disabled"]
   CloudMapOnlyInstanceDisabled: !Equals [!Ref CloudMapOnlyInstance, "disabled"]
   HasRuntimeShimVersion: !Not [!Equals [!Ref RuntimeShimVersion, ""]]
+  HasCronSecret: !Not [!Equals [!Ref CronSecretArn, ""]]
+  EnableCronScheduler: !Equals [!Ref CronScheduler, "enabled"]
   # The execution role reads the RDS password from the instance's creation on (the copy task needs it before the
   # switch); the control-plane container gets it once DATABASE_URL points at RDS.
-  HasTaskSecrets: !Or [!Condition HasSmokeToken, !Condition HasEvalToken, !Condition EnableLambdaRuntime, !Condition HasRds, !Condition HasGoogleOAuth, !Condition HasPolar]
-  HasContainerSecrets: !Or [!Condition HasSmokeToken, !Condition HasEvalToken, !Condition EnableLambdaRuntime, !Condition UseRds, !Condition HasGoogleOAuth, !Condition HasPolar]
+  HasTaskSecrets: !Or [!Condition HasSmokeToken, !Condition HasEvalToken, !Condition EnableLambdaRuntime, !Condition HasRds, !Condition HasGoogleOAuth, !Condition HasCronSecret, !Condition HasPolar]
+  HasContainerSecrets: !Or [!Condition HasSmokeToken, !Condition HasEvalToken, !Condition EnableLambdaRuntime, !Condition UseRds, !Condition HasGoogleOAuth, !Condition HasCronSecret, !Condition HasPolar]
   HasLegacyDataPlaneToken: !Not [!Equals [!Ref DataPlaneToken, ""]]
   HasOperatorEmails: !Not [!Equals [!Ref OperatorEmails, ""]]
   CreateDedicatedAlb: !Equals [!Ref DedicatedAlb, "enabled"]
@@ -741,6 +766,20 @@ Resources:
                     - !If [HasPolar, !Ref PolarSecretArn, !Ref AWS::NoValue]
                     - !If [EnableLambdaRuntime, !Ref EnvExternalIdSecretArn, !Ref AWS::NoValue]
                     - !If [HasRds, !Ref CpDbMasterSecret, !Ref AWS::NoValue]
+                    - !If [HasCronSecret, !Ref CronSecretArn, !Ref AWS::NoValue]
+                # The cron secret is encrypted with the data plane's environment key (alias/easier-<EnvId>, whose key
+                # policy defers to IAM): that key only, and only for Secrets Manager.
+                - !If
+                  - HasCronSecret
+                  - Effect: Allow
+                    Action: kms:Decrypt
+                    Resource: !Sub "arn:aws:kms:${AWS::Region}:${AWS::AccountId}:key/*"
+                    Condition:
+                      StringEquals:
+                        kms:ViaService: !Sub "secretsmanager.${AWS::Region}.amazonaws.com"
+                      ForAnyValue:StringEquals:
+                        kms:ResourceAliases: !Sub "alias/easier-${EnvId}"
+                  - !Ref AWS::NoValue
         - !Ref AWS::NoValue
 
   CpTaskRole:
@@ -794,6 +833,146 @@ Resources:
                 Condition:
                   StringEquals:
                     kms:ViaService: !Sub "s3.${AWS::Region}.amazonaws.com"
+        # Scheduled crons (cron-aws.ts): the schedules of its own group only, passing them the role that may send to
+        # the runs queue, and reading that queue and its dead-letter queue.
+        - !If
+          - EnableCronScheduler
+          - PolicyName: EasierCpCronScheduler
+            PolicyDocument:
+              Version: "2012-10-17"
+              Statement:
+                - Effect: Allow
+                  Action:
+                    - scheduler:CreateSchedule
+                    - scheduler:UpdateSchedule
+                    - scheduler:DeleteSchedule
+                  Resource: !Sub "arn:aws:scheduler:${AWS::Region}:${AWS::AccountId}:schedule/easier-${EnvId}-crons/*"
+                # ListSchedules has no resource-level permissions; the code lists its group only.
+                - Effect: Allow
+                  Action: scheduler:ListSchedules
+                  Resource: "*"
+                - Effect: Allow
+                  Action: iam:PassRole
+                  Resource: !GetAtt CronSchedulerRole.Arn
+                  Condition:
+                    StringEquals:
+                      iam:PassedToService: scheduler.amazonaws.com
+                - Effect: Allow
+                  Action:
+                    - sqs:ReceiveMessage
+                    - sqs:DeleteMessage
+                    - sqs:ChangeMessageVisibility
+                    - sqs:GetQueueAttributes
+                  Resource:
+                    - !GetAtt CronRunsQueue.Arn
+                    - !GetAtt CronRunsDeadLetterQueue.Arn
+          - !Ref AWS::NoValue
+
+  # Scheduled crons (docs/operations/crons.md): EventBridge Scheduler sends each firing of an app's cron to the runs
+  # queue, as CronSchedulerRole; the control plane takes it from there (wakes the app if needed, sends the signed
+  # request). What Scheduler can't deliver (after retrying for 5 minutes), and what the control plane fails on 5 times,
+  # goes to the dead-letter queue, which the control plane records as missed runs.
+  CronRunsDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Condition: EnableCronScheduler
+    Properties:
+      QueueName: !Sub "easier-${EnvId}-cron-runs-dlq"
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  CronRunsQueue:
+    Type: AWS::SQS::Queue
+    Condition: EnableCronScheduler
+    Properties:
+      QueueName: !Sub "easier-${EnvId}-cron-runs"
+      # Above a run's 120 s (waking the app included), so a run in progress isn't delivered to another task.
+      VisibilityTimeout: 300
+      # A firing older than 15 minutes is recorded as missed anyway; a day covers a long control-plane outage.
+      MessageRetentionPeriod: 86400
+      ReceiveMessageWaitTimeSeconds: 20
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt CronRunsDeadLetterQueue.Arn
+        maxReceiveCount: 5
+
+  # Only the schedules (their role) put runs on the queue: anything else in the account is denied, whatever its IAM
+  # policies say. The control plane also checks each message's token (an HMAC under the cron secret).
+  CronRunsQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Condition: EnableCronScheduler
+    Properties:
+      Queues:
+        - !Ref CronRunsQueue
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: OnlyCronSchedulesSend
+            Effect: Deny
+            Principal: "*"
+            Action: sqs:SendMessage
+            Resource: !GetAtt CronRunsQueue.Arn
+            Condition:
+              ArnNotEquals:
+                aws:PrincipalArn: !GetAtt CronSchedulerRole.Arn
+
+  # The dead-letter queue's messages are recorded as missed runs: only the schedules (their role, for what Scheduler
+  # couldn't deliver) and SQS's redrive from the runs queue put messages on it.
+  CronRunsDeadLetterQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Condition: EnableCronScheduler
+    Properties:
+      Queues:
+        - !Ref CronRunsDeadLetterQueue
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: OnlyCronSchedulesAndRedriveSend
+            Effect: Deny
+            Principal: "*"
+            Action: sqs:SendMessage
+            Resource: !GetAtt CronRunsDeadLetterQueue.Arn
+            # Denied unless the sender is the schedules' role or the source is the runs queue: both keys under one
+            # operator must hold for the deny, and a key the request doesn't carry counts as not equal.
+            Condition:
+              ArnNotEquals:
+                aws:PrincipalArn: !GetAtt CronSchedulerRole.Arn
+                aws:SourceArn: !GetAtt CronRunsQueue.Arn
+
+  CronScheduleGroup:
+    Type: AWS::Scheduler::ScheduleGroup
+    Condition: EnableCronScheduler
+    Properties:
+      Name: !Sub "easier-${EnvId}-crons"
+
+  CronSchedulerRole:
+    Type: AWS::IAM::Role
+    Condition: EnableCronScheduler
+    Properties:
+      RoleName: !Sub "EasierCronSchedulerRole-${EnvId}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+            # Only for schedules of this account's cron group (no confused deputy): Scheduler sets aws:SourceArn to
+            # the schedule GROUP's ARN, not the schedule's.
+            # https://docs.aws.amazon.com/scheduler/latest/UserGuide/cross-service-confused-deputy-prevention.html
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+                aws:SourceArn: !GetAtt CronScheduleGroup.Arn
+      Policies:
+        - PolicyName: SendCronRuns
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: sqs:SendMessage
+                Resource:
+                  - !GetAtt CronRunsQueue.Arn
+                  - !GetAtt CronRunsDeadLetterQueue.Arn
 
   CpTaskDefinition:
     Type: AWS::ECS::TaskDefinition
@@ -963,6 +1142,42 @@ Resources:
               - Name: EASIER_CLOUDMAP_ONLY_INSTANCE
                 Value: !If [CloudMapOnlyInstanceDisabled, "0", "1"]
               - !Ref AWS::NoValue
+            # Scheduled crons (cron-scheduler.ts); unset: crons only run with "Run now".
+            - !If
+              - EnableCronScheduler
+              - Name: EASIER_CRON_SCHEDULER
+                Value: "enabled"
+              - !Ref AWS::NoValue
+            - !If
+              - EnableCronScheduler
+              - Name: EASIER_CRON_SCHEDULE_GROUP
+                Value: !Ref CronScheduleGroup
+              - !Ref AWS::NoValue
+            - !If
+              - EnableCronScheduler
+              - Name: EASIER_CRON_QUEUE_URL
+                Value: !Ref CronRunsQueue
+              - !Ref AWS::NoValue
+            - !If
+              - EnableCronScheduler
+              - Name: EASIER_CRON_QUEUE_ARN
+                Value: !GetAtt CronRunsQueue.Arn
+              - !Ref AWS::NoValue
+            - !If
+              - EnableCronScheduler
+              - Name: EASIER_CRON_DLQ_URL
+                Value: !Ref CronRunsDeadLetterQueue
+              - !Ref AWS::NoValue
+            - !If
+              - EnableCronScheduler
+              - Name: EASIER_CRON_DLQ_ARN
+                Value: !GetAtt CronRunsDeadLetterQueue.Arn
+              - !Ref AWS::NoValue
+            - !If
+              - EnableCronScheduler
+              - Name: EASIER_CRON_SCHEDULER_ROLE_ARN
+                Value: !GetAtt CronSchedulerRole.Arn
+              - !Ref AWS::NoValue
           Secrets: !If
             - HasContainerSecrets
             - - !If
@@ -992,6 +1207,12 @@ Resources:
                 - EnableLambdaRuntime
                 - Name: EASIER_ENV_EXTERNAL_ID
                   ValueFrom: !Ref EnvExternalIdSecretArn
+                - !Ref AWS::NoValue
+              # The cron secret the IAPs check (the data plane's secret's JSON key), resolved by ECS at every task start.
+              - !If
+                - HasCronSecret
+                - Name: EASIER_CRON_SECRET
+                  ValueFrom: !Sub "${CronSecretArn}:cron_secret::"
                 - !Ref AWS::NoValue
               # The RDS password (CpDbMasterSecret's JSON key), resolved by ECS at every task start.
               - !If
@@ -1061,6 +1282,10 @@ Outputs:
   RdsEndpoint:
     Condition: HasRds
     Value: !GetAtt ControlPlaneRdsInstance.Endpoint.Address
+  CronRunsDeadLetterQueueUrl:
+    Condition: EnableCronScheduler
+    Description: Cron runs that couldn't be delivered (docs/operations/crons.md); the control plane drains it.
+    Value: !Ref CronRunsDeadLetterQueue
   DbCopyTaskDefinitionArn:
     Condition: DbCopyAvailable
     Value: !Ref DbCopyTaskDefinition

@@ -17,6 +17,7 @@ profiles are that deployment's; adapt them for your own.
 | [Agent evaluation](agent-eval.md) | The nightly first-try deploy evaluation through MCP (`scripts/eval`): prompts, success, results and weekly trend, cost bounds, the eval service account and its secrets. |
 | [Server apps on AWS Lambda](lambda.md) | `DynamicRuntime=lambda`: builds, ECR repositories, the runtime shim, build isolation, known gaps. |
 | [SQLite apps on ECS Fargate + EFS](containers.md) | `ContainerRuntime=ecs`: the reconciler, sleep and wake, kill switches, maintenance hold, restoring data, DNS check. |
+| [Scheduled crons](crons.md) | `CronScheduler=enabled`: EventBridge Scheduler → SQS → the control plane, how schedules follow releases, runs and missed runs, limits, enabling it with an admin change set, turning it off. |
 | [Wake alarms](wake-alarms.md) | The failed-wake and slow-wake alarms and first steps when they fire. |
 | [Activation funnel](funnel.md) | Sign-up → deploy → share → viewer → day 7, `GET /v1/ops/funnel`, `scripts/ops/funnel.ts`, the weekly email, operators, the "Shared with Easier" line's clicks (`/go/easier`). |
 | [Templates and the first-run checklist](templates.md) | Starter templates (`@easier/templates`, `/v1/templates`, `easier init`, MCP), who can deploy which, adding one, the checklist, reading the 60-second goal from the funnel. |

@@ -180,6 +180,7 @@ describe("quota refusals over the API", () => {
       ["awake_containers", 0, 3],
       ["previews", 0, 5],
       ["always_on_apps", 0, 0],
+      ["scheduled_crons", 0, 5],
     ]);
     expect(limits[0]).toMatchObject({ label: "Active apps", unit: "count", overridden: true, window: null });
     expect((await handle(new Request(`${BASE}/v1/me/usage`))).status).toBe(401);

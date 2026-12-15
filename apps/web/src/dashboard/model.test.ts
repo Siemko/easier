@@ -4,6 +4,11 @@ import { deployBodyBytes, planUpload, UPLOAD_LIMITS, uploadBudgetError } from ".
 import {
   accessLabel,
   appStatus,
+  type CronRun,
+  cronRunStatus,
+  cronRunSummary,
+  cronRunTime,
+  cronScheduleBadge,
   containerStateHint,
   filterApps,
   isDashboardPath,
@@ -404,5 +409,50 @@ describe("plan usage", () => {
         always_on_apps: 1,
       }),
     ).toBe("100 apps, 200 deploys a day, 3,000 build minutes, 20 GB, 100 public apps and one always-on app.");
+  });
+});
+
+describe("cron runs and schedules", () => {
+  const run = (over: Partial<CronRun>): CronRun => ({
+    trigger: "schedule",
+    status: "succeeded",
+    scheduled_at: "2026-12-15T09:00:00.000Z",
+    started_at: "2026-12-15T09:00:01.000Z",
+    finished_at: "2026-12-15T09:00:02.000Z",
+    http_status: 200,
+    duration_ms: 120,
+    detail: null,
+    actor_email: null,
+    ...over,
+  });
+
+  test("status words and tones; missed runs stand out from failures", () => {
+    expect(cronRunStatus(run({}))).toEqual({ tone: "ok", label: "Succeeded" });
+    expect(cronRunStatus(run({ status: "failed" }))).toEqual({ tone: "err", label: "Failed" });
+    expect(cronRunStatus(run({ status: "missed" }))).toEqual({ tone: "warn", label: "Missed" });
+  });
+
+  test("summaries say who ran it and how it answered", () => {
+    expect(cronRunSummary(run({}))).toBe("Scheduled · HTTP 200 · 120 ms");
+    expect(cronRunSummary(run({ trigger: "manual", actor_email: "a@b.co", http_status: 500, duration_ms: 2100 }))).toBe(
+      "Run now by a@b.co · HTTP 500 · 2.1 s",
+    );
+    expect(cronRunSummary(run({ status: "missed", http_status: null, duration_ms: 5 }))).toBe("Scheduled");
+  });
+
+  test("a run's time is its scheduled time, else when it started", () => {
+    expect(cronRunTime(run({}))).toBe("2026-12-15T09:00:00.000Z");
+    expect(cronRunTime(run({ scheduled_at: null }))).toBe("2026-12-15T09:00:01.000Z");
+  });
+
+  test("schedule badges explain why a cron doesn't run on its own", () => {
+    expect(cronScheduleBadge({ state: "active" }).label).toBe("Scheduled");
+    expect(cronScheduleBadge({ state: "error", error: "AccessDenied" })).toMatchObject({ tone: "err", detail: "Scheduling failed (retried): AccessDenied" });
+    expect(cronScheduleBadge({ state: "not_scheduled", reason: "The app is quarantined." }).detail).toBe("The app is quarantined.");
+    expect(cronScheduleBadge({ state: "not_scheduled", reason: "Over plan: it runs every 5 minutes.", over_plan: true })).toEqual({
+      tone: "warn",
+      label: "Not scheduled: over plan",
+      detail: "Over plan: it runs every 5 minutes.",
+    });
   });
 });

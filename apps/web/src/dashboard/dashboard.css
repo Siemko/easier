@@ -2810,3 +2810,49 @@ div.ui-dialog-body.ui-dialog-desc {
     background: CanvasText;
   }
 }
+
+/* ── Jobs tab: crons' schedules and runs ─────────────── */
+
+.cron-row {
+  align-items: flex-start;
+}
+
+.cron-head {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.cron-last,
+.cron-runs li {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  font-size: 0.8rem;
+}
+
+.cron-runs {
+  list-style: none;
+  margin: 0.4rem 0 0;
+  padding: 0;
+  display: grid;
+  gap: 0.35rem;
+}
+
+.cron-detail {
+  flex-basis: 100%;
+  overflow-wrap: anywhere;
+}
+
+.cron-error {
+  color: var(--ui-err);
+  font-size: 0.8rem;
+  overflow-wrap: anywhere;
+}
+
+.cron-note {
+  margin: 0 0 0.6rem;
+  font-size: 0.82rem;
+}

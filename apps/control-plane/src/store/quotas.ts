@@ -9,12 +9,13 @@ import {
   LIMIT_INFO,
   parseOverrides,
   PLANS,
-  QUOTA_LIMITS,
+  USAGE_LIMITS,
   type PlanId,
   type PlanLimits,
   type QuotaLimit,
   type QuotaOverrides,
 } from "../plans.ts";
+import { schedulableCrons, type CronRule } from "../cron-rules.ts";
 import type { AuditLog } from "./audit.ts";
 
 const MINUTE_MS = 60_000;
@@ -223,6 +224,17 @@ function plural(n: number, one: string, many = `${one}s`): string {
   return `${n} ${n === 1 ? one : many}`;
 }
 
+/**
+ * A release's crons, as `assertCanDeploy` checks them against the plan (only while crons are scheduled, see
+ * cron-scheduler.ts): how many it has and the shortest time between two runs of any of them.
+ */
+export interface CronDemand {
+  readonly appId: string;
+  readonly count: number;
+  /** null when the release has no crons. */
+  readonly shortestMinutes: number | null;
+}
+
 /** Excludes PR previews (they have their own allowance). */
 const NOT_PREVIEW = "id NOT IN (SELECT preview_app_id FROM pr_previews)";
 
@@ -419,6 +431,34 @@ export class Quotas {
     return Number(row?.n ?? 0);
   }
 
+  /**
+   * Crons that run on a schedule, of the owner's apps that aren't deleted (paused ones too, like `active_apps`) except
+   * `exceptAppId`; PR previews' crons aren't scheduled and don't count. From each app's live manifest.
+   */
+  async scheduledCrons(q: DbQueries, userId: string, exceptAppId = ""): Promise<number> {
+    const rows = await q.all<{ manifest_json: string | null }>(
+      `SELECT manifest_json FROM apps
+       WHERE owner_user_id = ? AND state != 'deleted' AND id != ? AND ${NOT_PREVIEW} AND manifest_json LIKE '%"crons"%'`,
+      userId,
+      exceptAppId,
+    );
+    let n = 0;
+    for (const row of rows) {
+      try {
+        const manifest = JSON.parse(row.manifest_json ?? "{}") as { crons?: CronRule[] };
+        n += schedulableCrons(Array.isArray(manifest.crons) ? manifest.crons : []).length;
+      } catch {
+        // An unreadable manifest schedules nothing.
+      }
+    }
+    return n;
+  }
+
+  /** Whether the app is a pull request's preview (its crons aren't scheduled). */
+  private async isPreview(q: DbQueries, appId: string): Promise<boolean> {
+    return Boolean(await q.get("SELECT 1 AS x FROM pr_previews WHERE preview_app_id = ?", appId));
+  }
+
   /** Every limit's used/max for the account (`GET /v1/me/usage`, the ops script). */
   async usage(userId: string): Promise<UsageReport> {
     const now = this.clock();
@@ -433,6 +473,8 @@ export class Quotas {
       awake_containers: account.email ? await this.awakeContainers(this.db, account.email) : 0,
       previews: await this.openPreviews(this.db, userId),
       always_on_apps: await this.alwaysOnApps(this.db, userId),
+      scheduled_crons: await this.scheduledCrons(this.db, userId),
+      cron_min_interval_minutes: 0,
     };
     const resets: Partial<Record<QuotaLimit, string>> = {
       ...(deploys.oldest !== null ? { deploys_per_day: new Date(deploys.oldest + DAY_MS).toISOString() } : {}),
@@ -448,12 +490,13 @@ export class Quotas {
       previews: "Preview apps of open pull requests; a preview is deleted when its pull request closes.",
       always_on_apps:
         "Apps with a database you keep awake (they never sleep). Apps kept always on before this limit existed keep it.",
+      scheduled_crons: `[[crons]] of your apps that run on a schedule (pull request previews' don't). Each runs at most every ${plural(account.limits.cron_min_interval_minutes, "minute")}.`,
     };
     const billing = await this.billingSummary(userId);
     const { url, checkout } = upgradeFor(account.plan, billing?.status ?? "");
     return {
       plan: { id: account.plan, name: PLANS[account.plan].name },
-      limits: QUOTA_LIMITS.map((name) => ({
+      limits: USAGE_LIMITS.map((name) => ({
         name,
         label: LIMIT_INFO[name].label,
         unit: LIMIT_INFO[name].unit,
@@ -538,7 +581,7 @@ export class Quotas {
   async assertCanDeploy(
     q: DbQueries,
     userId: string,
-    release: { readonly bytes: number; readonly needsBuild: boolean },
+    release: { readonly bytes: number; readonly needsBuild: boolean; readonly crons?: CronDemand },
     who: Requester = SELF,
     app?: { readonly id: string; readonly created_at: string },
   ): Promise<void> {
@@ -546,6 +589,9 @@ export class Quotas {
     const account = await this.account(userId, q);
     const planName = PLANS[account.plan].name;
     if (app) await this.assertAppWithinPlan(q, account, app, who);
+    if (release.crons && release.crons.count > 0 && !(await this.isPreview(q, release.crons.appId))) {
+      await this.assertCronsFit(q, userId, account, release.crons, who);
+    }
     const deploys = await this.recentDeploys(q, userId, now);
     const maxDeploys = account.limits.deploys_per_day;
     if (deploys.count >= maxDeploys) {
@@ -674,6 +720,46 @@ export class Quotas {
         max === 0
           ? `The ${planName} plan doesn't keep apps always on: they sleep when idle and wake on the next visit.`
           : `${who.self ? "You keep" : "This app's owner keeps"} ${used} of ${plural(max, "always-on app")} on the ${planName} plan; turn always on off for one of them first.`,
+    });
+  }
+
+  /**
+   * A release's crons against the plan: each runs at most every `cron_min_interval_minutes`, and the owner's scheduled
+   * crons (this app's other releases' replaced by this one's) stay within `scheduled_crons`.
+   */
+  private async assertCronsFit(
+    q: DbQueries,
+    userId: string,
+    account: QuotaAccount,
+    crons: CronDemand,
+    who: Requester,
+  ): Promise<void> {
+    const planName = PLANS[account.plan].name;
+    const floor = account.limits.cron_min_interval_minutes;
+    if (crons.shortestMinutes !== null && crons.shortestMinutes < floor) {
+      throw quotaExceeded({
+        limit: "cron_min_interval_minutes",
+        used: crons.shortestMinutes,
+        max: floor,
+        plan: account.plan,
+        billingStatus: account.billingStatus,
+        who,
+        message: `A cron in this release runs every ${plural(crons.shortestMinutes, "minute")}; the ${planName} plan runs crons at most every ${plural(floor, "minute")}. Schedule it less often.`,
+        extra: { requested: crons.shortestMinutes },
+      });
+    }
+    const others = await this.scheduledCrons(q, userId, crons.appId);
+    const max = account.limits.scheduled_crons;
+    if (others + crons.count <= max) return;
+    throw quotaExceeded({
+      limit: "scheduled_crons",
+      used: others,
+      max,
+      plan: account.plan,
+      billingStatus: account.billingStatus,
+      who,
+      message: `This release has ${plural(crons.count, "cron")}, and ${who.self ? "your" : "this app's owner's"} other apps have ${others}: more than the ${plural(max, "scheduled cron")} of the ${planName} plan. Remove crons (here or from other apps) first.`,
+      extra: { requested: crons.count },
     });
   }
 

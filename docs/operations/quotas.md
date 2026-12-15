@@ -22,6 +22,8 @@ moves accounts between `free` and `pro` ($12/month) as their Polar subscriptions
 | `public_apps` | The owner's apps with `visibility = public` (not deleted); a PR preview mirroring a public parent doesn't count; one made public on its own (only possible before [#24](https://github.com/Siemko/easier/issues/24) refused sharing changes on previews) does. Previews mirror their parent: narrowing or deleting the parent narrows them with it. Organization-wide and per-person sharing don't count (wording for org sharing on consumer domains comes with issue #4). | 3 | 100 | 100 | 402 |
 | `awake_containers` | "Database apps awake at once": the owner's apps with persistent storage holding a capacity slot (running, starting, or always on; sleeping apps don't count), across every environment | 3 | 10 | 10 | 402 |
 | `always_on_apps` | The owner's apps kept always on (not deleted), grandfathered ones included, see below | 0 | 1 | 10 | 402 |
+| `scheduled_crons` | `[[crons]]` in the live releases of the owner's apps that aren't deleted (paused ones too), PR previews excepted (their crons aren't scheduled); only checked while crons are scheduled ([Scheduled crons](crons.md)) | 5 | 50 | 100 | 402 |
+| `cron_min_interval_minutes` | A floor, not counted: the shortest time allowed between two runs of one cron; the refusal's `used` is the cron's interval, `max` the floor | 15 | 5 | 1 | 402 |
 
 **Free-plan rationale** (costs on the hosted account; reviewed by the owner):
 
@@ -40,10 +42,15 @@ moves accounts between `free` and `pro` ($12/month) as their Polar subscriptions
   60 idle minutes, so the typical cost is far lower.
 - `always_on_apps` 0: an always-on app holds a container all day (~$11–32/month), the free plan's biggest exposure
   before this limit. Free apps sleep when idle and wake on the next visit.
+- `scheduled_crons` 5, `cron_min_interval_minutes` 15 (proposed, to be reviewed by the owner): a run is an EventBridge
+  Scheduler invocation and an SQS message (~$1.40 per million together), so 5 crons every 15 minutes (~14,400
+  runs/month) cost ~$0.02. The real exposure is on the app's side: a run wakes a sleeping database app (bounded by
+  `awake_containers`), and the floor keeps one cron from becoming a load test on the app and the IAP.
 
 **Pro** (the owner's decision, $12/month): ten times Free's apps and build minutes, 4× the previews and daily deploys,
-20 GiB, 100 public apps, 10 database apps awake at once and **one** always-on app (at most ~$32/month of container time
-on the largest size; typically far less).
+20 GiB, 100 public apps, 10 database apps awake at once, **one** always-on app (at most ~$32/month of container time
+on the largest size; typically far less), 50 scheduled crons running at most every 5 minutes (proposed with the
+merge of scheduled crons, #41: to be reviewed by the owner).
 
 ### Always-on apps
 
@@ -146,6 +153,12 @@ Server-side, in the store, so every channel (dashboard, CLI, MCP and the API its
   their ACL events committed with it), as does deleting the parent (to private); a preview copying its parent's
   visibility (each deploy) reads the parent under the same lock.
 - **Turning always on on**: `always_on_apps` (above).
+- **Every deploy, while crons are scheduled** (`CronScheduler=enabled`): its crons against `cron_min_interval_minutes`
+  and, with the owner's other apps' crons, `scheduled_crons`, in the same transaction as the other deploy quotas
+  (`store.releases.create`). PR previews' releases aren't checked (their crons aren't scheduled). This is early
+  feedback: what is actually scheduled is decided by the scheduler's pass, which applies both limits again to the live
+  apps (a rollback, a downgrade, apps deployed before the limits or two deploys at once can't exceed them; the crons
+  over the plan show "Not scheduled: over plan"). See [Scheduled crons](crons.md#limits).
 - **Waking or starting a database app** (deploy, rollback, resume, always on, a visitor's wake, `container-wake.ts`):
   `awake_containers`, from the owner's plan, across environments. `EASIER_CONTAINER_CAP_PER_OWNER`, when set, is a
   ceiling on every plan's cap (unset: the plan alone). The environment's own cap (`EASIER_CONTAINER_CAP_PER_ENV`, 25)
@@ -188,7 +201,10 @@ until the test lets it go). Narrowing never refuses.
   [`.github/ISSUE_TEMPLATE/limit-increase.yml`](../../.github/ISSUE_TEMPLATE/limit-increase.yml): no email needed, and
   it asks people not to post private details. An empty value means none (the message says to ask the Easier team).
 - Extras: `storage_bytes` adds `requested` (the release's bytes); `build_minutes_per_month` `resets_at` and
-  `reservation`; `awake_containers` `scope: "owner"`.
+  `reservation`; `awake_containers` `scope: "owner"`; `scheduled_crons` and `cron_min_interval_minutes` `requested`
+  (the release's crons, or the cron's interval in minutes).
+- `cron_min_interval_minutes` is a floor: it isn't in the usage report (`GET /v1/me/usage`); `scheduled_crons`' note
+  there says it.
 
 ## Showing and changing an account
 

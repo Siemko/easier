@@ -5,6 +5,10 @@ import { LIMITS } from "./limits.ts";
 import { ReleasePruner, s3ReleaseArtifacts, startReleaseSweep } from "./release-pruning.ts";
 import { S3Client } from "@aws-sdk/client-s3";
 import { CostTagger } from "./cost-tagger.ts";
+import { createCronSchedulerAws } from "./cron-aws.ts";
+import { cronSecretFromEnv } from "./cron-runner.ts";
+import { CronScheduler, loadCronSchedulerConfig } from "./cron-scheduler.ts";
+import { appOrigin, cronRunnerDeps } from "./http/context.ts";
 import { parseSharePromo } from "./share-promo.ts";
 import { WeeklyFunnelEmail } from "./funnel-email.ts";
 import { Billing, BillingLoop } from "./billing.ts";
@@ -56,9 +60,11 @@ if (import.meta.main) {
   );
   let lambdaConfig: ReturnType<typeof loadLambdaRuntimeConfig>;
   let containerConfig: ReturnType<typeof loadContainerRuntimeConfig>;
+  let cronConfig: ReturnType<typeof loadCronSchedulerConfig>;
   try {
     lambdaConfig = loadLambdaRuntimeConfig(process.env);
     containerConfig = loadContainerRuntimeConfig(process.env, lambdaConfig);
+    cronConfig = loadCronSchedulerConfig(process.env, cronSecretFromEnv());
   } catch (err) {
     console.error(`refusing to start: ${(err as Error).message}`);
     process.exit(1);
@@ -117,6 +123,18 @@ if (import.meta.main) {
       )
     : undefined;
   costTagger?.start();
+  // Scheduled crons (docs/operations/crons.md): EventBridge Scheduler schedules kept in step with apps' crons, and the
+  // runs they send, taken off the queue by every task. Off: crons only run with "Run now".
+  const cronScheduler = cronConfig
+    ? new CronScheduler(
+        store,
+        createCronSchedulerAws(cronConfig),
+        cronRunnerDeps(store, containerRuntime, (hostname) => appOrigin(hostname, iapPort)),
+        { maxInFlight: cronConfig.maxInFlight },
+      )
+    : undefined;
+  cronScheduler?.start();
+  console.log(cronScheduler ? "scheduled crons are on" : "scheduled crons are off (EASIER_CRON_SCHEDULER unset)");
   // The weekly activation-funnel email to the operators, sent by one task (docs/operations/funnel.md).
   const funnelEmail = new WeeklyFunnelEmail(store.db);
   funnelEmail.start();
@@ -127,7 +145,14 @@ if (import.meta.main) {
   const handler = createControlPlaneHandler(
     store,
     sse,
-    { iapPort, webOrigin, sharePromo: parseSharePromo(process.env["EASIER_SHARE_PROMO"]), ...(google ? { google } : {}), ...(billing ? { billing } : {}) },
+    {
+      iapPort,
+      webOrigin,
+      sharePromo: parseSharePromo(process.env["EASIER_SHARE_PROMO"]),
+      ...(google ? { google } : {}),
+      ...(cronScheduler ? { cronScheduler } : {}),
+      ...(billing ? { billing } : {}),
+    },
     lambdaRuntime,
     containerRuntime,
   );
@@ -183,6 +208,7 @@ if (import.meta.main) {
         lambdaRuntime?.stop(3_000),
         containerRuntime?.stop(3_000),
         costTagger?.stop(3_000),
+        cronScheduler?.stop(3_000),
         funnelEmail.stop(3_000),
         billingLoop?.stop(3_000),
       ]);

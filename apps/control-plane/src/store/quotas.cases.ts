@@ -647,6 +647,7 @@ export function quotaCases(label: string, backend: () => QuotaBackend): void {
       "awake_containers",
       "previews",
       "always_on_apps",
+      "scheduled_crons",
     ]);
     expect(by["active_apps"]).toMatchObject({ used: 1, max: 10, overridden: false });
     expect(by["deploys_per_day"]).toMatchObject({ used: 1, max: 7, overridden: true, window: "rolling_24h" });
@@ -661,5 +662,65 @@ export function quotaCases(label: string, backend: () => QuotaBackend): void {
     // Billing off and never subscribed: no billing block, no upgrade to Pro.
     expect(usage.billing).toBeUndefined();
     expect(usage.upgrade_plan).toBeUndefined();
+  });
+
+  /** A live release of `app` with `count` crons (each every `everyMinutes`), as a deploy would check and activate it. */
+  const deployCrons = async (store: ControlPlaneStore, user: UserRecord, app: AppRecord, count: number, everyMinutes = 60) => {
+    const crons = Array.from({ length: count }, (_, i) => ({
+      name: `job-${i}`,
+      schedule: `rate(${everyMinutes} minutes)`,
+      path: `/__cron/job-${i}`,
+    }));
+    const release = await store.releases.create(app, user, staticFiles(), {
+      actorType: "human",
+      manifest: { runtime: "auto", crons } as never,
+      crons: { count, shortestMinutes: count ? everyMinutes : null },
+    });
+    return store.releases.activate(app, release, user, "human", "deployed");
+  };
+
+  test("scheduled crons: each runs at most every cron_min_interval_minutes (402, used = the interval asked for)", async () => {
+    const [store] = backend().stores;
+    const user = await account();
+    const { app } = await store.apps.createOrGet(user, slug("often"));
+    const err = await refusal(deployCrons(store, user, app, 1, 5));
+    expectRefusal(err, "cron_min_interval_minutes", 402, 5, 15);
+    expect(err.details).toMatchObject({ requested: 5 });
+    expect(err.message).toContain("every 15 minutes");
+    expect(await store.releases.list(app.id)).toHaveLength(0);
+    await deployCrons(store, user, app, 1, 15);
+  });
+
+  test("scheduled crons: counted across the owner's live apps; a redeploy replaces its own; previews don't count", async () => {
+    const [store] = backend().stores;
+    const user = await account();
+    const a = (await store.apps.createOrGet(user, slug("crons-a"))).app;
+    const b = (await store.apps.createOrGet(user, slug("crons-b"))).app;
+    await deployCrons(store, user, a, 3);
+    // Redeploying a: its own 3 crons are replaced, not added.
+    await deployCrons(store, user, a, 3);
+    const err = await refusal(deployCrons(store, user, b, 3));
+    expectRefusal(err, "scheduled_crons", 402, 3, 5);
+    expect(err.details).toMatchObject({ requested: 3 });
+    await deployCrons(store, user, b, 2);
+    expect(await store.quotas.scheduledCrons(store.db, user.id)).toBe(5);
+    const usage = await store.quotas.usage(user.id);
+    expect(usage.limits.find((l) => l.name === "scheduled_crons")).toMatchObject({ used: 5, max: 5 });
+    // The floor isn't usage.
+    expect(usage.limits.some((l) => l.name === "cron_min_interval_minutes")).toBe(false);
+    // A pull request's preview runs no crons on schedule: nothing is checked or counted for it.
+    const { app: preview } = await openPreview(store, user, a);
+    await deployCrons(store, user, preview, 4, 1);
+    expect(await store.quotas.scheduledCrons(store.db, user.id)).toBe(5);
+    // A deleted app's crons free their slots.
+    await store.apps.delete(a.id, user);
+    await deployCrons(store, user, b, 5);
+  });
+
+  test("scheduled crons: an operator override lowers the floor for one account", async () => {
+    const [store] = backend().stores;
+    const user = await account({ cron_min_interval_minutes: 1, scheduled_crons: 20 });
+    const { app } = await store.apps.createOrGet(user, slug("ops-crons"));
+    await deployCrons(store, user, app, 20, 1);
   });
 }
