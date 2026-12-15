@@ -1,4 +1,5 @@
 import type { DbAdapter, DbQueries } from "../db/adapter.ts";
+import { DomainError } from "../errors.ts";
 
 /**
  * queued → building → deploying → succeeded, or → failed from any non-final state.
@@ -70,7 +71,30 @@ export interface LeaseFence {
  * The build of a static release, created in the transaction that creates the release (its build minutes are reserved
  * with it, see Quotas.assertCanDeploy). Its output goes to `outputKey`.
  */
-export async function createStaticBuild(q: DbQueries, appId: string, releaseId: string, outputKey: string): Promise<void> {
+export async function createStaticBuild(
+  q: DbQueries,
+  appId: string,
+  releaseId: string,
+  outputKey: string,
+  limit?: { readonly ownerId: string; readonly maxInFlight?: number },
+): Promise<void> {
+  if (limit?.maxInFlight !== undefined) {
+    // Builds of the owner's other apps that are running CodeBuild now (queued or building; a published-in-progress
+    // build uses none). This app's own are superseded by this release, so they aren't counted.
+    const running = await q.get<{ n: number | string }>(
+      `SELECT COUNT(*) AS n FROM release_builds b JOIN apps a ON a.id = b.app_id
+       WHERE a.owner_user_id = ? AND a.id != ? AND b.output_key != '' AND b.status IN ('queued', 'building')`,
+      limit.ownerId,
+      appId,
+    );
+    if (Number(running?.n ?? 0) >= limit.maxInFlight) {
+      throw new DomainError(
+        "too_many_builds",
+        429,
+        `You already have ${limit.maxInFlight} builds running. Wait for one to finish, then deploy again.`,
+      );
+    }
+  }
   const now = new Date().toISOString();
   await q.run(
     `INSERT INTO release_builds (release_id, app_id, status, output_key, created_at, updated_at)
@@ -102,6 +126,18 @@ export class Builds {
   async get(releaseId: string, q: DbQueries = this.db): Promise<BuildRecord | null> {
     const row = await q.get<Record<string, unknown>>("SELECT * FROM release_builds WHERE release_id = ?", releaseId);
     return row ? mapBuild(row) : null;
+  }
+
+  /**
+   * Whether the build is still being deployed (the release's output is being published): read through `q`, a
+   * transaction's, and on Postgres locked `FOR SHARE` until it commits, so a supersession (which updates the row) waits
+   * for the change this guards, or has been seen by it.
+   */
+  async isDeploying(q: DbQueries, releaseId: string): Promise<boolean> {
+    const share = this.db.kind === "postgres" ? " FOR SHARE" : "";
+    return Boolean(
+      await q.get(`SELECT 1 AS ok FROM release_builds WHERE release_id = ? AND status = 'deploying'${share}`, releaseId),
+    );
   }
 
   /** Whether any build is queued, building or deploying (the reconcile loop's cheap check while idle). */

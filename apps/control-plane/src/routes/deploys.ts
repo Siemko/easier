@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { publishAppChangeInTx } from "../app-events.ts";
 import { cronPathError } from "../cron-rules.ts";
 import { runCron } from "../cron-runner.ts";
-import { buildProjectIfNeeded, cloneRepo } from "../deploy.ts";
+import { buildProjectIfNeeded, cloneRepo, gitBuildMode } from "../deploy.ts";
 import { DomainError } from "../errors.ts";
 import { contentFlaggedError, isPublicLikeVisibility } from "../guardrails.ts";
 import { isClearedFor } from "../store/abuse.ts";
@@ -13,7 +13,7 @@ import { readBody, readJson } from "../http/body.ts";
 import type { AppContext, AppRouter } from "../http/context.ts";
 import { jsonResponse } from "../http/respond.ts";
 import { LIMITS } from "../limits.ts";
-import { isDynamicRelease, makeId, type BuildRecord } from "../store/index.ts";
+import { makeId, type BuildRecord } from "../store/index.ts";
 import { extractZip } from "../zip.ts";
 
 /** A build as deploy responses report it (also the template deploy's). */
@@ -29,16 +29,27 @@ export function buildPayload(build: BuildRecord) {
 export function registerDeployRoutes(router: AppRouter, ctx: AppContext): void {
   const { store, sse, deploys } = ctx;
 
-  // Deploy from a files map (auto-detects static vs. dynamic; Varlock scan, manifest + .env.schema extraction)
+  // Deploy from a files map (auto-detects static vs. dynamic; Varlock scan, manifest + .env.schema extraction). An upload
+  // is published as it is, as always: `/deploy` builds a static site's `build` script only when asked (`build: true` in
+  // the request, or `build = true` in its easier.toml); `/deploy-static` never builds.
   for (const pattern of ["/v1/apps/:id/deploy", "/v1/apps/:id/deploy-static"]) {
+    const never = pattern.endsWith("-static");
     router.post(pattern, "session", async ({ req, params, session }) => {
       const app = await ctx.loadApp(params["id"]!, session, "edit");
       if (app instanceof Response) return app;
-      const body = await readJson<{ files: unknown }>(req, LIMITS.deployBodyBytes);
+      const body = await readJson<{ files: unknown; build?: unknown }>(req, LIMITS.deployBodyBytes);
       const files = decodeDeployFiles(body?.files);
       if ("error" in files) return jsonResponse({ error: files.error }, 400);
+      if (body?.build !== undefined && typeof body.build !== "boolean") {
+        return jsonResponse({ error: "invalid_build", message: "`build` must be true or false" }, 400);
+      }
+      const wanted = never ? false : body?.build;
 
-      const { app: updated, release, build } = await deploys.publish(app, session.user, session.actorType, files);
+      const {
+        app: updated,
+        release,
+        build,
+      } = await deploys.publish(app, session.user, session.actorType, files, wanted === undefined ? {} : { build: wanted });
       // The release's crons are scheduled once it's live (a pass now, and every minute).
       ctx.config.cronScheduler?.kick();
       // While building, the app still runs its previous release: report what the new release will need.
@@ -88,12 +99,13 @@ export function registerDeployRoutes(router: AppRouter, ctx: AppContext): void {
     try {
       const repoDir = join(tmpDir, "repo");
       await cloneRepo(repoUrl, repoDir, branch);
-      // Production builds a static site's source in CodeBuild (publish does); a server app is never built by its script.
-      const codeBuild = deploys.buildsStatically(app) && !isDynamicRelease(collectDirFiles(repoDir));
-      const files = collectDirFiles(await buildProjectIfNeeded(repoDir, { codeBuild }));
+      // A repository with a build script is built (in CodeBuild in production: `publish` does) unless its easier.toml
+      // says `build = false`; a server app is never built by its script.
+      const source = collectDirFiles(repoDir);
+      const files = gitBuildMode(deploys, app, source) === "local" ? collectDirFiles(await buildProjectIfNeeded(repoDir)) : source;
       if (Object.keys(files).length === 0) return jsonResponse({ error: "no_deployable_files_in_repo" }, 400);
 
-      const { app: updated, release, build } = await deploys.publish(app, session.user, "git", files);
+      const { app: updated, release, build } = await deploys.publish(app, session.user, "git", files, { source: "git" });
       ctx.config.cronScheduler?.kick();
       await store.apps.setGitRepo(app.id, repoUrl);
       return jsonResponse(

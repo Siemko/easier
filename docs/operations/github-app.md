@@ -9,15 +9,19 @@ linking to it. The control plane talks to GitHub with [Octokit](https://github.c
 (the user authorization) and `@octokit/webhooks-methods` (webhook signatures). GitHub deploys are **off until the App is
 configured**: without it the dashboard shows no GitHub cards and the webhook answers 503.
 
-**Repositories with a `build` script are built in CodeBuild.** If the repository's `package.json` has a `build`
+**Repositories with a `build` script are built in CodeBuild** (for the owners the rollout allowlist names;
+[Static sites with a build script](lambda.md#static-sites-with-a-build-script) has the controls). A git source is built by
+default; `build = false` in its `easier.toml` publishes the files as they are instead (uploads, by contrast, are never
+built unless they ask). If the repository's `package.json` has a `build`
 script (a Vite, Astro or Create React App site), the control plane never runs it itself. It hands the commit's source
 to the isolated static builder ([Static sites with a build script](lambda.md#static-sites-with-a-build-script)), which
 installs the dependencies and runs the script, and publishes the output folder (`dist`, `build`, `out`,
-`.output/public` or `public`: the first with an `index.html`) once the build succeeds, through the same scans and
-limits as an upload. The deploy answers like a server app's: the app keeps its current release until the build is
+`.output/public` or `public`: the first with an `index.html`, or the folder `[static] output` in `easier.toml` names) once
+the build succeeds, through the same scans and limits as an upload. The build doesn't see the app's environment variables
+(`VITE_*` and the like). The deploy answers like a server app's: the app keeps its current release until the build is
 done, the dashboard shows "Building #n", and a failed build's log tail is in the app's build status. The build counts
 against the owner's `build_minutes_per_month` and `deploys_per_day`. Where no static builder is set up (the
-environment's `StaticBuilds` is off), the deploy is refused as before and the app's log says `In-process builds are
+environment's `StaticBuilds` is off, or the owner isn't on its allowlist), the deploy is refused as before and the app's log says `In-process builds are
 disabled in production`; then deploy the built output with **Upload** (or the CLI), or link a branch whose root holds
 the files to serve and whose `package.json` has no `build` script. A repository with a server entrypoint
 (`server.ts`, `app.py`, …) is a server app and is built from its Dockerfile on deploy, never by its `build` script.
@@ -278,4 +282,5 @@ considered:
   Redelivering a pull request event can build the preview a second time: the earlier build's publish is fenced out, so
   the only cost is one extra build. A preview of a repository with a `build` script is built in CodeBuild too (and counts
   its build minutes against the owner); it goes live when the build is published, and a PR that closes meanwhile deletes
-  the preview, so the output is never published.
+  the preview, so the output is never published. The PR comment says the preview is building and that the preview app's logs
+  show the build's progress and any error; it is not edited when the build ends.

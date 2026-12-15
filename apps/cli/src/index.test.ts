@@ -207,6 +207,46 @@ describe("@easier/cli", () => {
     }
   });
 
+  test("deploy sends the files as they are (/deploy-static); --build asks /deploy to run the build script", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "easier-cli-build-flag-"));
+    try {
+      writeFileSync(join(dir, "package.json"), JSON.stringify({ scripts: { build: "vite build" } }));
+      writeFileSync(join(dir, "index.html"), "<h1>hi</h1>");
+      const run = async (args: string[]) => {
+        const posts: Array<{ url: string; body: Record<string, unknown> }> = [];
+        const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+          const url = String(input);
+          if (url.endsWith("/v1/auth/login")) {
+            return Response.json({ token: "t", user: { email: "alice@acme.com", display_name: "Alice" } });
+          }
+          if (url.endsWith("/v1/apps")) return Response.json({ app: { id: "app_1", slug: "site" } }, { status: 201 });
+          if (url.includes("/deploy")) {
+            posts.push({ url, body: JSON.parse(String(init?.body)) });
+            return Response.json({
+              app: { slug: "site", url: "https://site.example.test", visibility: "restricted" },
+              release: { id: "rel_1", seq_num: 1, file_count: 2 },
+            });
+          }
+          throw new Error(`Unexpected network call: ${url}`);
+        }) as typeof fetch;
+        const cfg = { apiUrl: "https://cp.example.test", configDir: dir, fetchImpl: mockFetch };
+        await runCli(["login", "--email", "alice@acme.com"], cfg);
+        const res = await runCli(["deploy", dir, "--name", "site", ...args], cfg);
+        return { res, posts };
+      };
+      const plain = await run([]);
+      expect(plain.res.exitCode).toBe(0);
+      expect(plain.posts.map((p) => p.url)).toEqual(["https://cp.example.test/v1/apps/app_1/deploy-static"]);
+      expect(plain.posts[0]!.body["build"]).toBeUndefined();
+      const asked = await run(["--build"]);
+      expect(asked.res.exitCode).toBe(0);
+      expect(asked.posts.map((p) => p.url)).toEqual(["https://cp.example.test/v1/apps/app_1/deploy"]);
+      expect(asked.posts[0]!.body["build"]).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("deploying an app with persistent storage reports the ECS rollout and what happened to the app", async () => {
     const dir = mkdtempSync(join(tmpdir(), "easier-cli-ecs-"));
     try {

@@ -158,7 +158,8 @@ export function formatHelp(): string {
     "  easier tokens list                                 Your sessions and tokens (prefix, kind, expiry, last use)",
     "  easier tokens revoke <prefix>                      Revoke one token by its prefix",
     "  easier init [template] [dir] [--name <slug>] [--deploy]  Start from a template (no template: list them)",
-    "  easier deploy [dir|file] [--name <slug>] [--yes]   Varlock scan + deploy (static, or a server app) (Private by default)",
+    "  easier deploy [dir|file] [--name <slug>] [--yes] [--build]   Varlock scan + deploy (static, or a server app) (Private by default)",
+    "                                     --build runs the folder's package.json build script on Easier first",
     "  easier apps                                        List your apps and shared apps",
     "  easier whoami                                      Who you're signed in as, your plan and its usage",
     "  easier usage                                       Your plan's limits and how much of each you use",
@@ -927,10 +928,12 @@ async function runAuthenticated(
       `Deploying to ${app.slug}${created === false ? " (an existing app: this replaces its live release)" : created ? " (a new app)" : ""}, named by ${nameSource}${why}…`,
     );
 
-    const depRes = await doFetch(`${apiUrl}/v1/apps/${app.id}/deploy-static`, {
+    // As it is, unless --build asks for a static site's `build` script to run on Easier (then /deploy, which builds).
+    const build = rest.includes("--build");
+    const depRes = await doFetch(`${apiUrl}/v1/apps/${app.id}/${build ? "deploy" : "deploy-static"}`, {
       method: "POST",
       headers: authHeaders,
-      body: JSON.stringify({ files }),
+      body: JSON.stringify(build ? { files, build: true } : { files }),
     });
     if (!depRes.ok) {
       return {

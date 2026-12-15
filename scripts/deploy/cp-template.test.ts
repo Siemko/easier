@@ -351,6 +351,10 @@ describe("static builds (docs/operations/lambda.md#static-sites-with-a-build-scr
   const role = () => noComments(resource(dataPlane, "StaticBuildServiceRole"));
   const project = () => noComments(resource(dataPlane, "StaticBuilderProject"));
   const buildSpec = () => project().slice(project().indexOf("BuildSpec: |"));
+  const buildSpecWithComments = () => {
+    const raw = resource(dataPlane, "StaticBuilderProject");
+    return raw.slice(raw.indexOf("BuildSpec: |"));
+  };
 
   // A CI change set leaves a new parameter out, so the defaults must change nothing (and so need no admin).
   test("off by default: the data plane's new resources, grant and output follow StaticBuilds", () => {
@@ -375,7 +379,12 @@ describe("static builds (docs/operations/lambda.md#static-sites-with-a-build-scr
     const text = role();
     expect(text).toContain('                Resource: !Sub "${DataBucket.Arn}/_staging/static-builds/*"\n');
     expect(text).toContain("                  - s3:GetObject\n                  - s3:PutObject\n");
-    // Everything it may do: its own prefix, KMS through S3, its log group.
+    // Its log permissions cover its own streams only (`static/…`), not the server builder's in the same group.
+    expect(text).toContain(
+      'Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:${BuildsLogGroup}:log-stream:static/*"',
+    );
+    expect(text).not.toContain("BuildsLogGroup.Arn");
+    // Everything it may do: its own prefix, KMS through S3, its own log streams.
     const actions = [...text.matchAll(/^\s+- ((?:s3|kms|logs|ecr|iam|sts|ec2|secretsmanager|ssm|codebuild|lambda|ecs):[A-Za-z*]+)$/gm)].map((m) => m[1]);
     expect(actions.sort()).toEqual(["kms:Decrypt", "kms:GenerateDataKey", "logs:CreateLogStream", "logs:PutLogEvents", "s3:GetObject", "s3:PutObject"]);
     expect(text).not.toContain("ListBucket");
@@ -399,7 +408,11 @@ describe("static builds (docs/operations/lambda.md#static-sites-with-a-build-scr
     expect(text).toContain('      Name: !Sub "easier-${EnvId}-static-builder"\n');
     expect(text).toContain("          GroupName: !Ref BuildsLogGroup\n");
     expect(text).toContain("      ServiceRole: !GetAtt StaticBuildServiceRole.Arn\n");
-    expect(text).toContain("      TimeoutInMinutes: 20\n");
+    // The timeout is what the control plane reserves per build (BUILD_RESERVATION_MINUTES), and builds are capped.
+    expect(text).toContain("      TimeoutInMinutes: 10\n");
+    expect(text).toContain("      ConcurrentBuildLimit: !Ref StaticBuildConcurrency\n");
+    expect(text).toContain("          StreamName: static\n");
+    expect(dataPlane).toContain("  StaticBuildConcurrency:\n    Type: Number\n    Default: 5\n");
   });
 
   test("the buildspec installs by lockfile, builds with NODE_ENV=production, and uploads only a successful build's output", () => {
@@ -413,6 +426,11 @@ describe("static builds (docs/operations/lambda.md#static-sites-with-a-build-scr
     expect(spec.match(/NODE_ENV/g)).toHaveLength(4);
     // The same output folders as the in-process build, the first with an index.html.
     expect(spec).toContain("for d in dist build out .output/public public; do");
+    // A folder named by easier.toml's [static] output (OUTPUT_DIR) wins, and can't leave the project.
+    expect(spec).toContain('if [ -n "${OUTPUT_DIR:-}" ]; then');
+    expect(spec).toContain("/*|*..*) echo");
+    // The comments say what the in-container hardening is worth: nothing against the site's own code.
+    expect(buildSpecWithComments()).toContain("defence in depth only");
     expect(spec).toContain('if [ -f "$d/index.html" ]; then');
     // The site's scripts don't see the project's AWS credentials.
     expect(spec).toContain("unset AWS_CONTAINER_CREDENTIALS_RELATIVE_URI AWS_CONTAINER_CREDENTIALS_FULL_URI");
@@ -464,5 +482,17 @@ describe("static builds (docs/operations/lambda.md#static-sites-with-a-build-scr
     expect(block(template, "StaticBuildsNeedLambdaRuntime")).toContain('Assert: !Equals [!Ref DynamicRuntime, "lambda"]');
     // Only the data plane's parameter creates anything: this stack adds no IAM for it.
     expect(template).not.toContain("EasierStaticBuildRole");
+  });
+
+  test("the control-plane template: who is built is an allowlist, empty (nobody) by default, set only with static builds", () => {
+    expect(template).toContain('  StaticBuildsAllowlist:\n    Type: String\n    Default: ""\n');
+    expect(template).toContain(
+      "  EnableStaticBuildsAllowlist: !And\n    - !Condition EnableStaticBuilds\n    - !Not [!Equals [!Ref StaticBuildsAllowlist, \"\"]]\n",
+    );
+    expect(template).toContain(
+      "            - !If\n              - EnableStaticBuildsAllowlist\n              - Name: EASIER_STATIC_BUILD_ALLOWLIST\n                Value: !Ref StaticBuildsAllowlist\n              - !Ref AWS::NoValue\n",
+    );
+    // Enabling builds without an allowlist is valid: it builds for nobody (unlike the Lambda runtime's, which needs one).
+    expect(template).not.toContain("StaticBuildsNeedAllowlist");
   });
 });

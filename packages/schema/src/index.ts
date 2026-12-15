@@ -83,9 +83,17 @@ export const EasierManifest = Schema.Struct({
       files: Schema.optionalWith(Schema.Boolean, { default: () => false }),
     }),
   ),
+  /**
+   * Whether a static site's `package.json` `build` script runs on Easier (in an isolated build) before it is published.
+   * Git sources (a linked repository, deploy-github) are built unless `false`; uploads (dashboard, CLI, MCP, API) are
+   * published as they are unless `true` (or the request asks for a build).
+   */
+  build: Schema.optional(Schema.Boolean),
   static: Schema.optional(
     Schema.Struct({
       spa_fallback: Schema.optionalWith(Schema.Boolean, { default: () => true }),
+      /** The folder a build publishes (relative to the project root); default: the first of dist, build, out, .output/public, public with an index.html. */
+      output: Schema.optional(Schema.String),
     }),
   ),
   connectors: Schema.optional(Schema.Record({ key: Schema.String, value: ConnectorBindingConfig })),

@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { publishRouteDeleteInTx } from "../app-events.ts";
-import { buildProjectIfNeeded, hasBuildScript, type DeployPipeline } from "../deploy.ts";
+import { buildProjectIfNeeded, gitBuildMode, type DeployPipeline } from "../deploy.ts";
 import { DomainError } from "../errors.ts";
 import { collectDirFiles, fileText } from "../files.ts";
 import { canDeployWith, type GithubApp, type InstallationRepo } from "../github-app.ts";
@@ -148,14 +148,13 @@ export async function githubSourceFiles(
   github: GithubApp,
   repo: InstallationRepo,
   ref: string,
-  deploys: Pick<DeployPipeline, "buildsStatically">,
-  app: Pick<AppRecord, "env_id">,
+  deploys: Pick<DeployPipeline, "needsBuild">,
+  app: Pick<AppRecord, "env_id" | "owner_email">,
 ): Promise<DeployFiles> {
   const files = extractZip(await github.zipball(repo, ref, LIMITS.githubArchiveBytes));
-  if (!hasBuildScript(files)) return files;
-  // Server apps (an entrypoint) are built from their Dockerfile on deploy, not by their build script.
-  const codeBuild = deploys.buildsStatically(app) && !isDynamicRelease(files);
-  if (codeBuild) return files;
+  // Without a build script (or with `build = false`), as it is; in CodeBuild, `publish` builds it (server apps, with an
+  // entrypoint, are built from their Dockerfile on deploy, not by their build script).
+  if (gitBuildMode(deploys, app, files) !== "local") return files;
   const tmpDir = mkdtempSync(join(tmpdir(), "easier-gh-src-"));
   try {
     for (const [path, bytes] of Object.entries(files)) {
@@ -290,6 +289,7 @@ export async function deployBranchCommit(
     if (await ctx.store.github.isLatestBranchDeploy(app.id, link.linkId, seq)) {
       try {
         await ctx.deploys.publish(current.app, current.owner, "git", files, {
+          source: "git",
           fence: { kind: "github_branch", appId: app.id, linkId: link.linkId, seq },
         });
         return;
@@ -504,7 +504,7 @@ export function registerGithubWebhookRoutes(router: AppRouter, ctx: AppContext):
             if (Object.keys(files).length === 0) return recordEmptyArchive(ctx, parent, label, prSha);
             const release = {
               bytes: Object.values(files).reduce((sum, content) => sum + content.byteLength, 0),
-              needsBuild: isDynamicRelease(files) || ctx.deploys.needsBuild(parent, files),
+              needsBuild: isDynamicRelease(files) || ctx.deploys.needsBuild(parent, files, { source: "git" }),
             };
             let preview: AppRecord | null = null;
             let building = false;
@@ -527,6 +527,7 @@ export function registerGithubWebhookRoutes(router: AppRouter, ctx: AppContext):
                   // Fenced: the release goes live only while this update is the PR's latest, the PR is open and the
                   // parent is still linked as `link` (store/deploy-fence.ts), whenever its activation happens.
                   const published = await deploys.publish(app, owner, "git", files, {
+                    source: "git",
                     fence: {
                       kind: "github_preview",
                       parentAppId: parent.id,
@@ -553,7 +554,8 @@ export function registerGithubWebhookRoutes(router: AppRouter, ctx: AppContext):
               const body =
                 `**Preview of \`${parent.slug}\`:** ${url}\n\n` +
                 (building
-                  ? `Building ${prSha.slice(0, 7)}; the preview shows it once the build finishes. `
+                  ? `Building ${prSha.slice(0, 7)}; the preview shows it once the build finishes. The preview app's ` +
+                    "logs show the build's progress and any error. "
                   : `Deployed from ${prSha.slice(0, 7)}. `) +
                 `Only people who can open \`${parent.slug}\` can open it; it's deleted when this pull request closes.`;
               await commentOnPr(ctx, github, repo, parent, keyFor(parent), body, true);

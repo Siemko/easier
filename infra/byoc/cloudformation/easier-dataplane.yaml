@@ -87,6 +87,16 @@ Parameters:
       it. Adds IAM, so an admin deploys it (docs/operations/lambda.md). "disabled" leaves everything as it was (sites with a
       build script are refused in production).
 
+  StaticBuildConcurrency:
+    Type: Number
+    Default: 5
+    MinValue: 1
+    MaxValue: 20
+    Description: >-
+      With StaticBuilds=enabled: the most static builds running at once across the environment (the static builder's
+      ConcurrentBuildLimit); more wait in CodeBuild's queue or fail to start. Keep it at or below the account's
+      concurrent-build quota for the instance type, or CodeBuild refuses the project.
+
 Conditions:
   EnableStaticBuilds: !Equals [!Ref StaticBuilds, "enabled"]
   DeployIapService: !Not [!Equals [!Ref IapImageUri, ""]]
@@ -761,11 +771,13 @@ Resources:
                 Condition:
                   StringEquals:
                     "kms:ViaService": !Sub "s3.${AWS::Region}.amazonaws.com"
+              # Only its own streams (StaticBuilderProject's LogsConfig names the prefix `static`): it can't write into the
+              # server builder's.
               - Effect: Allow
                 Action:
                   - logs:CreateLogStream
                   - logs:PutLogEvents
-                Resource: !GetAtt BuildsLogGroup.Arn
+                Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:${BuildsLogGroup}:log-stream:static/*"
       Tags:
         - Key: easier:managed
           Value: "true"
@@ -779,19 +791,25 @@ Resources:
       Name: !Sub "easier-${EnvId}-static-builder"
       Description: !Sub "Ephemeral ARM64 builder of static sites for Easier (${EnvId}): no secrets, no Docker"
       ServiceRole: !GetAtt StaticBuildServiceRole.Arn
-      TimeoutInMinutes: 20
+      # As long as the control plane reserves per build (BUILD_RESERVATION_MINUTES in store/quotas.ts): a build never
+      # runs past what the owner's build minutes were held for. Keep the two equal.
+      TimeoutInMinutes: 10
+      ConcurrentBuildLimit: !Ref StaticBuildConcurrency
       Artifacts:
         Type: NO_ARTIFACTS
       LogsConfig:
         CloudWatchLogs:
           Status: ENABLED
           GroupName: !Ref BuildsLogGroup
+          # Streams are `static/<build id>`: what the role's log permissions are scoped to.
+          StreamName: static
       Environment:
         Type: ARM_CONTAINER
         ComputeType: BUILD_GENERAL1_SMALL
         Image: aws/codebuild/amazonlinux-aarch64-standard:3.0
         PrivilegedMode: false
-        # Nothing secret: the bucket's name and CI. StartBuild adds APP_ID, RELEASE_ID, SOURCE_S3_KEY and OUTPUT_S3_KEY.
+        # Nothing secret: the bucket's name and CI. StartBuild adds APP_ID, RELEASE_ID, SOURCE_S3_KEY, OUTPUT_S3_KEY and
+        # (when easier.toml names one) OUTPUT_DIR. The app's own environment variables (VITE_* and the like) aren't passed.
         EnvironmentVariables:
           - Name: DATA_BUCKET
             Value: !Ref DataBucket
@@ -816,8 +834,12 @@ Resources:
               on-failure: ABORT
               commands:
                 - |
-                  # The site's own install and build scripts run here. In a subshell, without this project's AWS
-                  # credentials in its environment (defence in depth: the role can only touch the staging prefix anyway).
+                  # The site's own install and build scripts run here, as root, in a container whose credentials
+                  # endpoint they can reach. Unsetting the credential variables below, and leaving symlinks out of the
+                  # archive further down, are defence in depth only: untrusted code can read them back (from /proc, or
+                  # the endpoint) and write whatever it likes. The real boundary is the role: the staging prefix of
+                  # static builds, its own log streams, nothing else. The output is never trusted either (the control
+                  # plane scans and limits it like an upload). The app's own environment variables aren't here.
                   (
                     set -e
                     cd /tmp/app
@@ -844,11 +866,23 @@ Resources:
                       yarn) NODE_ENV=production yarn run build ;;
                       npm) NODE_ENV=production npm run build ;;
                     esac
-                    # The first folder with an index.html is the site.
+                    # The folder easier.toml's [static] output names (OUTPUT_DIR, checked by the control plane), else the
+                    # first of the usual ones with an index.html is the site.
                     OUT=""
-                    for d in dist build out .output/public public; do
-                      if [ -f "$d/index.html" ]; then OUT="$d"; break; fi
-                    done
+                    if [ -n "${OUTPUT_DIR:-}" ]; then
+                      case "$OUTPUT_DIR" in
+                        /*|*..*) echo "Easier: the output folder must be inside the project" >&2; exit 1 ;;
+                      esac
+                      if [ ! -f "$OUTPUT_DIR/index.html" ]; then
+                        echo "Easier: the build finished, but the output folder $OUTPUT_DIR holds no index.html" >&2
+                        exit 1
+                      fi
+                      OUT="$OUTPUT_DIR"
+                    else
+                      for d in dist build out .output/public public; do
+                        if [ -f "$d/index.html" ]; then OUT="$d"; break; fi
+                      done
+                    fi
                     if [ -z "$OUT" ]; then
                       echo "Easier: the build finished, but none of dist, build, out, .output/public or public holds an index.html" >&2
                       exit 1
@@ -864,7 +898,8 @@ Resources:
                       for root, _, names in os.walk(src):
                           for name in names:
                               path = os.path.join(root, name)
-                              # Links could point anywhere in this container: only the site's own files go in.
+                              # Links could point anywhere in this container: only the site's own files go in (defence in
+                              # depth: the code that wrote them runs as root and could copy what it wants into the site).
                               if not os.path.islink(path):
                                   archive.write(path, os.path.relpath(path, src))
                   PY

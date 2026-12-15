@@ -385,17 +385,26 @@ export class AbuseStore {
    * - `refused`: the app is public-like now. The release must not go live; the app isn't flagged (the live release
    *   didn't change) but keeps the findings for an operator's clearance, and the caller files a report.
    * - otherwise the app is flagged with these findings, so it can't be widened while they may be live.
+   * With `guard` (a static build's output: the build must still be the current one), nothing changes when it doesn't
+   * hold inside the transaction: `superseded`, and the caller drops the release.
    */
   async flagReleaseBeforePublish(
     appId: string,
     finding: { readonly summary: string; readonly fingerprint: string },
     actorEmail: string,
-  ): Promise<{ readonly app: AppRecord; readonly cleared: boolean; readonly refused: boolean }> {
+    guard?: (tx: DbQueries) => Promise<boolean>,
+  ): Promise<{
+    readonly app: AppRecord;
+    readonly cleared: boolean;
+    readonly refused: boolean;
+    readonly superseded?: boolean;
+  }> {
     return this.db.transaction(async (tx) => {
       const owner = await tx.get<{ owner_user_id: string }>("SELECT owner_user_id FROM apps WHERE id = ?", appId);
       if (!owner) throw new DomainError("app_not_found", 404);
       await this.quotas.lock(tx, owner.owner_user_id);
       const app = mapAppRow((await tx.get<Record<string, unknown>>("SELECT * FROM apps WHERE id = ?", appId))!);
+      if (guard && !(await guard(tx))) return { app, cleared: false, refused: false, superseded: true };
       if (isClearedFor(app, finding.fingerprint)) return { app, cleared: true, refused: false };
       if (isPublicLikeVisibility(app.visibility, app.org_domain)) {
         // Not flagged (nothing changes on the live app), but the findings are kept as the app's latest: what an

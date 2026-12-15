@@ -661,8 +661,11 @@ export function NewAppDialog(props: {
                 >
                   A repository whose <code>package.json</code> has a <code>build</code> script is built on Easier first,
                   in an isolated build that takes a minute or two and uses your plan's build minutes. What's served is
-                  the first of <code>dist</code>, <code>build</code>, <code>out</code> and <code>public</code> that has an{" "}
-                  <code>index.html</code>. A repository without a <code>build</code> script is served as it is.
+                  the first of <code>dist</code>, <code>build</code>, <code>out</code>, <code>.output/public</code> and{" "}
+                  <code>public</code> that has an <code>index.html</code> (or the folder <code>[static] output</code> in{" "}
+                  <code>easier.toml</code> names). The build doesn't see your app's environment variables. A repository
+                  without a <code>build</code> script, or whose <code>easier.toml</code> says <code>build = false</code>,
+                  is served as it is.
                 </Show>
               </p>
             </Show>

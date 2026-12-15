@@ -5,6 +5,7 @@ import {
   AwsReconcilerStubLive,
   CONCURRENT_CHANGE,
   deployFunctionWith,
+  readBuildOutputWith,
   sendConfiguration,
   type DeployLambdaImageInput,
   type LambdaApi,
@@ -173,5 +174,33 @@ describe("deployFunctionWith (conditional writes)", () => {
     await expect(deployFunctionWith(lambda, rollout)).rejects.toThrow(CONCURRENT_CHANGE);
     expect(lambda.image).toBe("repo:stale");
     expect(lambda.versions).toEqual([]);
+  });
+});
+
+describe("readBuildOutputWith (a static build's output archive)", () => {
+  const input = { bucketName: "b", key: "_staging/static-builds/app/abc/output.zip", maxBytes: 10 };
+  const body = (...chunks: number[]) => (async function* () { for (const n of chunks) yield new Uint8Array(n).fill(7); })();
+  const s3 = (respond: () => unknown) => ({ send: async () => respond() }) as never;
+
+  test("an object that isn't there is null, other errors pass through", async () => {
+    expect(await readBuildOutputWith(s3(() => { throw awsError("NoSuchKey"); }), input)).toBeNull();
+    await expect(readBuildOutputWith(s3(() => { throw awsError("AccessDenied"); }), input)).rejects.toThrow("AccessDenied");
+  });
+
+  test("its bytes are returned whole when within the limit", async () => {
+    const out = await readBuildOutputWith(s3(() => ({ ContentLength: 10, Body: body(4, 6) })), input);
+    expect(out).toEqual(new Uint8Array(10).fill(7));
+  });
+
+  test("a declared size over the limit is refused without reading the body", async () => {
+    let read = false;
+    const lazy = { [Symbol.asyncIterator]: () => { read = true; return body(1)[Symbol.asyncIterator](); } };
+    await expect(readBuildOutputWith(s3(() => ({ ContentLength: 11, Body: lazy })), input)).rejects.toThrow("BuildOutputTooLarge");
+    expect(read).toBe(false);
+  });
+
+  test("a stream longer than it declared is cut off at the limit", async () => {
+    await expect(readBuildOutputWith(s3(() => ({ ContentLength: 3, Body: body(4, 4, 4) })), input)).rejects.toThrow("BuildOutputTooLarge");
+    await expect(readBuildOutputWith(s3(() => ({ Body: body(11) })), input)).rejects.toThrow("BuildOutputTooLarge");
   });
 });

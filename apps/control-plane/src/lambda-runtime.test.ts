@@ -34,6 +34,9 @@ class FakeAws implements RuntimeAws {
   /** Published versions: ARN → the spec it froze. */
   readonly versions = new Map<string, FunctionSpec>();
   failStart = false;
+  async readBuildOutput(): Promise<Uint8Array | null> {
+    return null;
+  }
   /** Runs inside StartBuild, e.g. to let a newer deploy win the race. */
   startHook: ((releaseId: string) => Promise<void>) | null = null;
   /** Runs between updating `$LATEST` and publishing, e.g. to block or fail the rollout. */

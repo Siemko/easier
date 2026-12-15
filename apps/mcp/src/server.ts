@@ -70,9 +70,12 @@ export const EASIER_MCP_TOOLS: readonly McpToolSpec[] = [
       "release of that app and keeps its sharing as it is. A newly created app starts private (only its owner can " +
       "open it); report the visibility this returns (app.visibility) rather than assuming it. To give someone " +
       "access, call share_app next. Files are scanned for hardcoded secrets before upload. Static apps are live " +
-      "when this returns. Server apps return build.status 'building': the release is NOT live yet (the previous one keeps " +
+      "when this returns. Files are published as they are: a static site's package.json build script is NOT run " +
+      "unless you pass build: true (or its easier.toml has build = true), so deploy the build output (e.g. ./dist) " +
+      "or pass build: true with the project's source folder. Server apps, and static sites deployed with build: " +
+      "true, return build.status 'building' (HTTP 202): the release is NOT live yet (the previous one keeps " +
       "serving), so poll get_app_status until build.status is 'succeeded' or 'failed' (see build.error), every ~5 " +
-      "seconds; builds take a few minutes.",
+      "seconds; builds take a few minutes. A build doesn't see the app's environment variables (no VITE_* values).",
     // A deploy adds a release; the previous one stays and rollback_app restores it.
     destructive: false,
   },
@@ -267,9 +270,17 @@ export function createEasierMcpServer(client: EasierMcpClient): McpServer {
           .describe(
             "Inline map of relative file paths to UTF-8 text contents, or { encoding: 'base64', content } for binary files (e.g. { 'index.html': '<h1>Hi</h1>' })",
           ),
+        build: z
+          .boolean()
+          .optional()
+          .describe(
+            "true: run the static site's package.json build script on Easier and publish its output (dist, build, out, " +
+              ".output/public or public); the release is built first (build.status 'building', not live yet). Omit to " +
+              "publish the files as they are.",
+          ),
       },
     },
-    async ({ name, dir, files: inlineFiles }) => {
+    async ({ name, dir, files: inlineFiles, build }) => {
       let files: Record<string, DeployFileContent> = {};
       let resolvedName = name;
 
@@ -314,10 +325,11 @@ export function createEasierMcpServer(client: EasierMcpClient): McpServer {
         return jsonResult(createRes.data, true);
       }
 
+      // As they are (/deploy-static never builds), unless a build was asked for (/deploy builds then).
       const depRes = await client.request(
         "POST",
-        `/v1/apps/${encodeURIComponent(createRes.data.app.id)}/deploy-static`,
-        { files },
+        `/v1/apps/${encodeURIComponent(createRes.data.app.id)}/${build ? "deploy" : "deploy-static"}`,
+        build ? { files, build: true } : { files },
       );
       return jsonResult(depRes.data, !depRes.ok);
     },

@@ -170,6 +170,29 @@ describe("@easier/mcp", () => {
       // Agents must not report a server deploy as live before its build finished.
       const deployTool = tools.find((t) => t.name === "deploy_app")!;
       expect(deployTool.description).toContain("poll get_app_status until build.status");
+      // A build is opt-in, answers 202 'building' and is not live yet.
+      expect(deployTool.description).toContain("unless you pass build: true");
+      expect(deployTool.description).toContain("HTTP 202");
+      expect(deployTool.description).toContain("NOT live yet");
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test("deploy_app publishes a site with a build script as it is; build: true asks for a build, refused where none can run", async () => {
+    const { client, cleanup } = await setupMcpIntegration();
+    try {
+      const files = {
+        "package.json": JSON.stringify({ scripts: { build: "vite build" } }),
+        "index.html": "<h1>as it is</h1>",
+      };
+      const plain = await client.callTool({ name: "deploy_app", arguments: { name: "as-is-site", files } });
+      expect(plain.isError).toBeFalsy();
+      expect(parseToolText(plain)["build"]).toBeUndefined();
+      // No static builder here (and builds aren't allowed in-process): asking for one is an error, not a silent skip.
+      const asked = await client.callTool({ name: "deploy_app", arguments: { name: "as-is-site", files, build: true } });
+      expect(asked.isError).toBe(true);
+      expect(parseToolText(asked)["error"]).toBe("build_unavailable");
     } finally {
       await cleanup();
     }

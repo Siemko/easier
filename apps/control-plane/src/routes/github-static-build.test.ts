@@ -43,6 +43,8 @@ let aliceCookie: string;
 let app: AppRecord;
 
 beforeAll(async () => {
+  // Builds are rolled out by owner allowlist: everyone here.
+  process.env["EASIER_STATIC_BUILD_ALLOWLIST"] = "*";
   dir = mkdtempSync(join(tmpdir(), "easier-github-static-build-test-"));
   store = await ControlPlaneStore.open({
     dbPath: ":memory:",
@@ -74,6 +76,12 @@ beforeAll(async () => {
   gh.grant("alice-gh", REPO_ID);
   gh.addRepo({ id: 3002, installationId: INSTALLATION, fullName: "acme/other-site", private: true, defaultBranch: "main" }, sourceFiles("x"));
   gh.grant("alice-gh", 3002);
+  // A repository that opts out of being built.
+  gh.addRepo({ id: 3003, installationId: INSTALLATION, fullName: "acme/prebuilt", private: true, defaultBranch: "main" }, {
+    ...sourceFiles("prebuilt"),
+    "easier.toml": enc.encode("build = false\n"),
+  });
+  gh.grant("alice-gh", 3003);
   app = (await store.apps.createOrGet(alice, "vite-site")).app;
 
   // Connect alice's GitHub account (the link checks it before every deploy).
@@ -83,7 +91,10 @@ beforeAll(async () => {
   await handle(new Request(callback, { headers: { Cookie: `${aliceCookie}; ${flow}` } }));
 });
 
-afterAll(() => rmSync(dir, { recursive: true, force: true }));
+afterAll(() => {
+  delete process.env["EASIER_STATIC_BUILD_ALLOWLIST"];
+  rmSync(dir, { recursive: true, force: true });
+});
 
 const api = (path: string, init: RequestInit = {}) =>
   handle(
@@ -277,5 +288,64 @@ describe("without a static build project", () => {
     expect(failed.message).toContain("In-process builds are disabled in production");
     expect(await store.releases.list(other.id)).toHaveLength(0);
     expect(noBuilds.staticStarted).toHaveLength(0);
+  });
+});
+
+describe("uploads are published as they are unless they ask to be built", () => {
+  const filesBody = (extra: Record<string, string> = {}, flags: Record<string, unknown> = {}) =>
+    JSON.stringify({
+      files: Object.fromEntries(
+        Object.entries({ ...Object.fromEntries(Object.entries(sourceFiles("up")).map(([k, v]) => [k, new TextDecoder().decode(v)])), ...extra }),
+      ),
+      ...flags,
+    });
+  const manifest = (build: boolean) => ({ "easier.toml": `build = ${build}\n` });
+  const before = () => builder.staticStarted.length;
+
+  test("/deploy-static serves a site with a build script as it is, whatever the manifest or the request says", async () => {
+    const upload = (await store.apps.createOrGet(alice, "static-upload")).app;
+    const started = before();
+    for (const body of [filesBody(), filesBody(manifest(true)), filesBody(manifest(true), { build: true })]) {
+      const res = await api(`/v1/apps/${upload.id}/deploy-static`, { method: "POST", body });
+      expect(res.status).toBe(200);
+      const json = (await res.json()) as { build?: unknown; release: { id: string } };
+      expect(json.build).toBeUndefined();
+      expect((await fresh(upload)).active_release_id).toBe(json.release.id);
+    }
+    expect(builder.staticStarted).toHaveLength(started);
+  });
+
+  test("/deploy without an opt-in is served as it is; `build: true` or `build = true` builds and answers 202", async () => {
+    const upload = (await store.apps.createOrGet(alice, "opt-in-upload")).app;
+    const started = before();
+    const plain = await api(`/v1/apps/${upload.id}/deploy`, { method: "POST", body: filesBody() });
+    expect(plain.status).toBe(200);
+    expect(((await plain.json()) as { build?: unknown }).build).toBeUndefined();
+    const optedOut = await api(`/v1/apps/${upload.id}/deploy`, { method: "POST", body: filesBody(manifest(false)) });
+    expect(optedOut.status).toBe(200);
+    expect(builder.staticStarted).toHaveLength(started);
+    const live = (await fresh(upload)).active_release_id;
+
+    const asked = await api(`/v1/apps/${upload.id}/deploy`, { method: "POST", body: filesBody({}, { build: true }) });
+    expect(asked.status).toBe(202);
+    expect(((await asked.json()) as { build: { status: string } }).build.status).toBe("building");
+    const viaManifest = await api(`/v1/apps/${upload.id}/deploy`, { method: "POST", body: filesBody(manifest(true)) });
+    expect(viaManifest.status).toBe(202);
+    expect(builder.staticStarted).toHaveLength(started + 2);
+    // Not live until built: the previous release keeps serving.
+    expect((await fresh(upload)).active_release_id).toBe(live);
+
+    const bad = await api(`/v1/apps/${upload.id}/deploy`, { method: "POST", body: filesBody({}, { build: "yes" }) });
+    expect(bad.status).toBe(400);
+  });
+
+  test("a linked repository whose easier.toml says `build = false` is published as it is", async () => {
+    const other = (await store.apps.createOrGet(alice, "no-build-repo")).app;
+    const started = before();
+    const res = await api(`/v1/apps/${other.id}/github`, { method: "PUT", body: JSON.stringify({ repository_id: 3003 }) });
+    expect(res.status).toBe(202);
+    await until(async () => (await fresh(other)).active_release_id !== "", "the repository's files to go live");
+    expect(builder.staticStarted).toHaveLength(started);
+    expect(await store.builds.get((await fresh(other)).active_release_id)).toBeNull();
   });
 });

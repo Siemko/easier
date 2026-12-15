@@ -228,6 +228,13 @@ Parameters:
       "enabled" builds static sites that have a build script in the data plane's static builder (its StaticBuilds
       parameter must be enabled first: a build can't start without it) instead of refusing them (EASIER_STATIC_BUILD_PROJECT;
       docs/operations/lambda.md). Needs DynamicRuntime=lambda, whose reconcile loop drives the builds.
+  StaticBuildsAllowlist:
+    Type: String
+    Default: ""
+    Description: >-
+      With StaticBuilds=enabled: comma-separated app-owner emails whose static sites with a build script are built
+      (EASIER_STATIC_BUILD_ALLOWLIST), or "*" for everyone. Empty (the default) allows nobody: turn builds on one owner
+      at a time while they roll out. Other owners' sites are refused (git) or published as uploaded.
   ContainerRuntime:
     Type: String
     Default: disabled
@@ -388,6 +395,9 @@ Conditions:
   EnableStaticBuilds: !And
     - !Condition EnableLambdaRuntime
     - !Equals [!Ref StaticBuilds, "enabled"]
+  EnableStaticBuildsAllowlist: !And
+    - !Condition EnableStaticBuilds
+    - !Not [!Equals [!Ref StaticBuildsAllowlist, ""]]
   WakeFastPathDisabled: !Equals [!Ref WakeFastPath, "disabled"]
   CloudMapOnlyInstanceDisabled: !Equals [!Ref CloudMapOnlyInstance, "disabled"]
   HasRuntimeShimVersion: !Not [!Equals [!Ref RuntimeShimVersion, ""]]
@@ -1117,6 +1127,11 @@ Resources:
               - EnableStaticBuilds
               - Name: EASIER_STATIC_BUILD_PROJECT
                 Value: !Sub "easier-${EnvId}-static-builder"
+              - !Ref AWS::NoValue
+            - !If
+              - EnableStaticBuildsAllowlist
+              - Name: EASIER_STATIC_BUILD_ALLOWLIST
+                Value: !Ref StaticBuildsAllowlist
               - !Ref AWS::NoValue
             - !If
               - EnableLambdaRuntime

@@ -141,7 +141,15 @@ export class Releases {
        * `replaceFiles`): the release's build is created with it, reserving the owner's build minutes like a server
        * release does. `outputKey` is where the build writes its output archive.
        */
-      readonly staticBuild?: { readonly outputKey: string };
+      readonly staticBuild?: {
+        readonly outputKey: string;
+        /**
+         * Refused (429 `too_many_builds`) when the owner already has this many builds of their other apps running
+         * (this app's own in-flight builds are superseded by this one, so they don't count). Checked with the owner's
+         * lock held, so concurrent deploys can't both pass.
+         */
+        readonly maxInFlightOfOwner?: number;
+      };
     },
   ): Promise<ReleaseRecord> {
     const runtimeTier: AppRecord["runtime_tier"] = isDynamicRelease(files)
@@ -228,7 +236,12 @@ export class Releases {
           base.id,
         );
         if (options.contentFlag) await this.stageContentFlag(tx, app.id, base.id, options.contentFlag);
-        if (options.staticBuild) await createStaticBuild(tx, app.id, base.id, options.staticBuild.outputKey);
+        if (options.staticBuild) {
+          await createStaticBuild(tx, app.id, base.id, options.staticBuild.outputKey, {
+            ownerId: app.owner_user_id,
+            ...(options.staticBuild.maxInFlightOfOwner !== undefined ? { maxInFlight: options.staticBuild.maxInFlightOfOwner } : {}),
+          });
+        }
       });
     } catch (err) {
       rmSync(releaseDir, { recursive: true, force: true });
@@ -240,9 +253,16 @@ export class Releases {
   /**
    * A built static site's output takes the place of the source the release was created with: its size, file count and
    * hash, and the files on disk. The owner's storage is checked again with the new size (402 `storage_bytes`; nothing
-   * changes then). Only for a release not published or pruned yet.
+   * changes then). Only for a release not published or pruned yet. With `guard`, only while it holds inside the
+   * transaction (else nothing changes and the answer is null): the build the output came from was superseded meanwhile.
    */
-  async replaceFiles(app: AppRecord, release: ReleaseRecord, files: DeployFiles, actor: UserRecord): Promise<ReleaseRecord> {
+  async replaceFiles(
+    app: AppRecord,
+    release: ReleaseRecord,
+    files: DeployFiles,
+    actor: UserRecord,
+    guard?: (tx: DbQueries) => Promise<boolean>,
+  ): Promise<ReleaseRecord | null> {
     const hash = createHash("sha256");
     const entries = Object.entries(files).sort(([a], [b]) => a.localeCompare(b));
     for (const [relPath, bytes] of entries) {
@@ -251,8 +271,9 @@ export class Releases {
       hash.update(bytes);
     }
     const bytes = entries.reduce((sum, [, content]) => sum + content.byteLength, 0);
-    await this.db.transaction(async (tx) => {
+    const replaced = await this.db.transaction(async (tx) => {
       await this.quotas?.lock(tx, app.owner_user_id);
+      if (guard && !(await guard(tx))) return false;
       const { changes } = await tx.run(
         `UPDATE releases SET bytes = ?, file_count = ?, source_hash = ?
          WHERE id = ? AND pruned_at = 0 AND activated_at IS NULL`,
@@ -263,7 +284,9 @@ export class Releases {
       );
       if (changes !== 1) throw releasePruned(release);
       await this.quotas?.assertStorageWithin(tx, app.owner_user_id, bytes, { self: actor.id === app.owner_user_id });
+      return true;
     });
+    if (!replaced) return null;
     const releaseDir = this.dir(app.id, release);
     rmSync(releaseDir, { recursive: true, force: true });
     for (const [relPath, content] of entries) {
@@ -275,24 +298,30 @@ export class Releases {
   }
 
   /**
-   * The release's files are about to go to the bucket (it didn't start as an upload): until `markUploadSettled`, its
-   * cleanup waits, as for any release recorded as uploading from its creation.
+   * The release's files are about to go to the bucket (it didn't start as an upload, or an earlier attempt of the
+   * upload failed): until `markUploadSettled`, its cleanup waits, as for any release recorded as uploading from its
+   * creation.
    */
   async markUploading(releaseId: string): Promise<void> {
-    await this.db.run("UPDATE releases SET upload = 'uploading' WHERE id = ? AND upload = ''", releaseId);
+    await this.db.run("UPDATE releases SET upload = 'uploading' WHERE id = ? AND upload IN ('', 'failed')", releaseId);
   }
 
   /**
    * The scan's findings on a release already created (a built site's output): kept on it and applied to the app under
    * the owner's lock, as when the release is created with them. Throws `content_flagged` for an app that is public-like.
+   * With `guard`, only while it holds inside the transaction; false when it didn't (nothing changed).
    */
   async setContentFlag(
     release: ReleaseRecord,
     flag: { readonly summary: string; readonly fingerprint: string },
-  ): Promise<void> {
-    await this.db.transaction(async (tx) => {
+    guard?: (tx: DbQueries) => Promise<boolean>,
+  ): Promise<boolean> {
+    return this.db.transaction(async (tx) => {
       await tx.run("UPDATE apps SET release_seq = release_seq WHERE id = ?", release.app_id);
+      // Superseded meanwhile (`guard`): the app is left as it is, whatever the output holds.
+      if (guard && !(await guard(tx))) return false;
       await this.stageContentFlag(tx, release.app_id, release.id, flag);
+      return true;
     });
   }
 

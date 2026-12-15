@@ -45,6 +45,7 @@ export function createRuntimeAws(config: LambdaRuntimeConfig): RuntimeAws {
             readonly releaseId: string;
             readonly sourceS3Key: string;
             readonly outputS3Key: string;
+            readonly outputDir?: string;
           }) =>
             run(
               reconciler.triggerContainerBuild({
@@ -54,12 +55,15 @@ export function createRuntimeAws(config: LambdaRuntimeConfig): RuntimeAws {
                 releaseId: input.releaseId,
                 sourceS3Key: input.sourceS3Key,
                 outputS3Key: input.outputS3Key,
+                ...(input.outputDir ? { outputDir: input.outputDir } : {}),
               }),
             ),
-          readBuildOutput: (key: string, maxBytes: number) =>
-            run(reconciler.readBuildOutput({ env, bucketName: config.dataBucket, key, maxBytes })),
         }
       : {}),
+    // Always available, with or without a static build project: builds in flight when static builds are turned off
+    // (control-plane `StaticBuilds=disabled`) still finish and publish. It needs only the env role's S3 access.
+    readBuildOutput: (key, maxBytes) =>
+      run(reconciler.readBuildOutput({ env, bucketName: config.dataBucket, key, maxBytes })),
     stopBuild: (buildId) => run(reconciler.stopContainerBuild({ env, buildId })),
     getBuilds: (buildIds) => run(reconciler.getContainerBuilds({ env, buildIds })),
     getBuildLogTail: async (build) =>

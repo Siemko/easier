@@ -3,9 +3,10 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DeleteObjectsCommand, ListObjectsV2Command, PutObjectCommand } from "@aws-sdk/client-s3";
-import { buildProjectIfNeeded, createDeployPipeline, BUILDS_REFUSED_MESSAGE } from "./deploy.ts";
+import { buildProjectIfNeeded, createDeployPipeline, gitBuildMode, BUILDS_REFUSED_MESSAGE } from "./deploy.ts";
 import type { DeployFiles } from "./files.ts";
-import { LambdaRuntime } from "./lambda-runtime.ts";
+import { BuildMayStillRun, LambdaRuntime } from "./lambda-runtime.ts";
+import { createRuntimeAws } from "./runtime-aws.ts";
 import { IapSseHub } from "./sse.ts";
 import { ControlPlaneStore, type AppRecord, type UserRecord } from "./store/index.ts";
 import { FakeBuilder } from "./testing/fake-ecs.ts";
@@ -34,14 +35,20 @@ const cleanups: Array<() => void> = [];
 afterEach(() => {
   for (const fn of cleanups.splice(0)) fn();
   delete process.env["EASIER_ALLOW_INPROCESS_BUILD"];
+  delete process.env["EASIER_STATIC_BUILD_ALLOWLIST"];
 });
 
 /** A bucket in memory. */
 function memoryBucket() {
   const objects = new Map<string, Uint8Array>();
+  const state = { failPuts: 0 };
   const client = {
     async send(command: unknown): Promise<unknown> {
       if (command instanceof PutObjectCommand) {
+        if (state.failPuts > 0) {
+          state.failPuts--;
+          throw new Error("SlowDown: reduce your request rate for arn:aws:s3:::test-bucket/apps/x");
+        }
         objects.set(command.input.Key!, command.input.Body as Uint8Array);
         return {};
       }
@@ -58,10 +65,12 @@ function memoryBucket() {
       throw new Error("unexpected S3 command");
     },
   };
-  return { objects, client, keys: (prefix: string) => [...objects.keys()].filter((k) => k.startsWith(prefix)).sort() };
+  return { objects, client, state, keys: (prefix: string) => [...objects.keys()].filter((k) => k.startsWith(prefix)).sort() };
 }
 
-async function harness() {
+async function harness(options: { readonly allowlist?: string } = {}) {
+  // Builds are rolled out by owner allowlist (read when the pipeline is created): everyone unless a test says otherwise.
+  process.env["EASIER_STATIC_BUILD_ALLOWLIST"] = options.allowlist ?? "*";
   const dir = mkdtempSync(join(tmpdir(), "easier-static-build-test-"));
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
   const store = await ControlPlaneStore.open({
@@ -91,8 +100,9 @@ async function harness() {
   const owner = await store.users.upsert("alice@acme.com");
   const { app } = await store.apps.createOrGet(owner, "site");
   const fresh = async (id = app.id) => (await store.apps.getById(id))!;
+  /** An upload that asks for its build script to run (`build: true`), as a dashboard, CLI or API deploy may. */
   const publish = (files: DeployFiles, as: AppRecord = app, user: UserRecord = owner) =>
-    pipeline.publish(as, user, "human", files);
+    pipeline.publish(as, user, "human", files, { build: true });
   /** A reconcile pass, waiting for the work it started. */
   const reconcile = async () => {
     await runtime.tick();
@@ -248,7 +258,7 @@ describe("static sites with a build script build in isolated CodeBuild", () => {
     const { app: pub } = await h.store.apps.createOrGet(other, "pub");
     await h.pipeline.publish(pub, other, "human", { "index.html": text("<h1>clean</h1>") });
     await h.store.apps.updateSharing(pub.id, other, { visibility: "public" });
-    const second = await h.pipeline.publish((await h.fresh(pub.id)), other, "human", source());
+    const second = await h.pipeline.publish(await h.fresh(pub.id), other, "human", source(), { build: true });
     h.builder.finishStatic(second.release.id, "SUCCEEDED", { files: { "index.html": text(kit) } });
     await h.reconcile();
     const refused = (await h.store.builds.get(second.release.id))!;
@@ -416,17 +426,23 @@ describe("where builds aren't available", () => {
     expect(err).toMatchObject({ code: "build_failed", status: 422, message: BUILDS_REFUSED_MESSAGE });
     expect(BUILDS_REFUSED_MESSAGE).toContain("In-process builds are disabled in production");
     expect(BUILDS_REFUSED_MESSAGE).toContain("dist/");
-    // An upload is published as it is, as before static builds existed.
-    const upload = await h.publish(source());
+    // An upload is published as it is, as before static builds existed; one that asks for a build is refused, not skipped.
+    const upload = await h.pipeline.publish(h.app, h.owner, "human", source());
     expect(upload.build).toBeUndefined();
     expect((await h.fresh()).active_release_id).toBe(upload.release.id);
+    const asked = await h.publish(source()).then(
+      () => null,
+      (e: { code?: string; status?: number }) => e,
+    );
+    expect(asked).toMatchObject({ code: "build_unavailable", status: 422 });
   });
 
   test("development keeps building in this process: the pipeline never sends a build to CodeBuild", async () => {
     const h = await harness();
     process.env["EASIER_ALLOW_INPROCESS_BUILD"] = "true";
     expect(h.pipeline.buildsStatically(h.app)).toBe(false);
-    expect(h.pipeline.needsBuild(h.app, source())).toBe(false);
+    expect(h.pipeline.needsBuild(h.app, source(), { source: "git" })).toBe(false);
+    expect(h.pipeline.needsBuild(h.app, source(), { build: true })).toBe(false);
     const upload = await h.publish(source());
     expect(upload.build).toBeUndefined();
     expect(h.builder.staticStarted).toHaveLength(0);
@@ -439,16 +455,350 @@ describe("where builds aren't available", () => {
     await Bun.write(join(repo, "package.json"), JSON.stringify({ scripts: { build: "vite build" } }));
     expect(await buildProjectIfNeeded(repo, { codeBuild: true })).toBe(repo);
 
-    expect(h.pipeline.needsBuild(h.app, source())).toBe(true);
-    expect(h.pipeline.needsBuild(h.app, { ...source(), "server.ts": text("Bun.serve({})") })).toBe(false);
-    expect(h.pipeline.needsBuild(h.app, { "index.html": text("x") })).toBe(false);
-    expect(h.pipeline.needsBuild({ env_id: "another-env" }, source())).toBe(false);
+    const git = { source: "git" } as const;
+    expect(h.pipeline.needsBuild(h.app, source(), git)).toBe(true);
+    expect(h.pipeline.needsBuild(h.app, { ...source(), "server.ts": text("Bun.serve({})") }, git)).toBe(false);
+    expect(h.pipeline.needsBuild(h.app, { "index.html": text("x") }, git)).toBe(false);
+    expect(h.pipeline.needsBuild({ env_id: "another-env", owner_email: h.app.owner_email }, source(), git)).toBe(false);
   });
 
   test("the dev environment's variable is read when asked: not at import", async () => {
     const h = await harness();
-    expect(h.pipeline.needsBuild(h.app, source())).toBe(true);
+    expect(h.pipeline.needsBuild(h.app, source(), { source: "git" })).toBe(true);
     process.env["EASIER_ALLOW_INPROCESS_BUILD"] = "true";
-    expect(h.pipeline.needsBuild(h.app, source())).toBe(false);
+    expect(h.pipeline.needsBuild(h.app, source(), { source: "git" })).toBe(false);
+  });
+});
+
+const rejected = <T>(p: Promise<T>) =>
+  p.then(
+    () => null,
+    (e: { code?: string; status?: number; message?: string }) => e,
+  );
+
+describe("which deploys build", () => {
+  test("an upload is published as it is unless it asks for a build: the build script alone changes nothing", async () => {
+    const h = await harness();
+    const upload = await h.pipeline.publish(h.app, h.owner, "human", source());
+    expect(upload.build).toBeUndefined();
+    expect(h.builder.staticStarted).toHaveLength(0);
+    // The source itself is what is served, exactly as before static builds existed.
+    expect((await h.fresh()).active_release_id).toBe(upload.release.id);
+    const prefix = `apps/${h.app.id}/static/${upload.release.id}/`;
+    expect(h.bucket.keys(prefix)).toEqual(["index.html", "package.json", "src/main.ts"].map((f) => prefix + f));
+    // An explicit `build: false` is the same.
+    expect((await h.pipeline.publish(h.app, h.owner, "human", source(), { build: false })).build).toBeUndefined();
+  });
+
+  test("`build = true` in easier.toml opts an upload in, and the request's `build: false` overrides it", async () => {
+    const h = await harness();
+    const files = source({ "easier.toml": 'name = "site"\nbuild = true\n' });
+    expect(h.pipeline.needsBuild(h.app, files)).toBe(true);
+    expect(h.pipeline.needsBuild(h.app, files, { build: false })).toBe(false);
+    const built = await h.pipeline.publish(h.app, h.owner, "human", files);
+    expect(built.build).toMatchObject({ status: "building" });
+    expect((await h.pipeline.publish(h.app, h.owner, "human", files, { build: false })).build).toBeUndefined();
+  });
+
+  test("a git source is built by default, and `build = false` opts it out", async () => {
+    const h = await harness();
+    expect(h.pipeline.needsBuild(h.app, source(), { source: "git" })).toBe(true);
+    const optOut = source({ "easier.toml": "build = false\n" });
+    expect(h.pipeline.needsBuild(h.app, optOut, { source: "git" })).toBe(false);
+    expect(gitBuildMode(h.pipeline, h.app, source())).toBe("codebuild");
+    expect(gitBuildMode(h.pipeline, h.app, optOut)).toBe("publish");
+    expect(gitBuildMode(h.pipeline, h.app, { "index.html": text("x") })).toBe("publish");
+    const published = await h.pipeline.publish(h.app, h.owner, "git", optOut, { source: "git" });
+    expect(published.build).toBeUndefined();
+    expect((await h.fresh()).active_release_id).toBe(published.release.id);
+  });
+
+  test("[static] output picks the folder the build publishes, and an unsafe one is refused before anything is created", async () => {
+    const h = await harness();
+    const { release } = await h.publish(source({ "easier.toml": '[static]\noutput = "./build/client/"\n' }));
+    expect(h.builder.staticStarted.find((s) => s.releaseId === release.id)?.outputDir).toBe("build/client");
+    const plain = await h.publish(source());
+    expect(h.builder.staticStarted.find((s) => s.releaseId === plain.release.id)?.outputDir).toBeUndefined();
+    const before = (await h.store.releases.list(h.app.id)).length;
+    for (const output of ["../secrets", "/etc", "a/../../b", "a b", "dist;rm"]) {
+      const err = await rejected(h.publish(source({ "easier.toml": `[static]\noutput = ${JSON.stringify(output)}\n` })));
+      expect(err).toMatchObject({ code: "invalid_manifest", status: 422 });
+    }
+    expect((await h.store.releases.list(h.app.id)).length).toBe(before);
+  });
+
+  test("only owners on the allowlist are built; empty or unset is nobody", async () => {
+    for (const [allowlist, builds] of [
+      ["bob@acme.com", false],
+      ["", false],
+      ["Bob@acme.com, ALICE@acme.com", true],
+      ["*", true],
+    ] as const) {
+      const h = await harness({ allowlist });
+      expect(h.pipeline.buildsStatically(h.app)).toBe(builds);
+      expect(h.pipeline.needsBuild(h.app, source(), { source: "git" })).toBe(builds);
+      const err = await rejected(h.publish(source()));
+      if (builds) expect(err).toBeNull();
+      else expect(err).toMatchObject({ code: "build_unavailable", status: 422 });
+      expect(h.builder.staticStarted).toHaveLength(builds ? 1 : 0);
+    }
+    delete process.env["EASIER_STATIC_BUILD_ALLOWLIST"];
+    const h = await harness({ allowlist: "" });
+    expect(h.pipeline.buildsStatically(h.app)).toBe(false);
+  });
+
+  test("two builds never share an output key, even for the same release's app", async () => {
+    const h = await harness();
+    const [a, b] = [LambdaRuntime.staticBuildKeys(h.app.id), LambdaRuntime.staticBuildKeys(h.app.id)];
+    expect(a.output).not.toBe(b.output);
+    expect(a.source).not.toBe(b.source);
+    const first = await h.publish(source());
+    const second = await h.publish(source());
+    const keys = [first, second].map((p) => h.builder.staticStarted.find((s) => s.releaseId === p.release.id)!.outputS3Key);
+    expect(new Set(keys).size).toBe(2);
+    expect(new Set([...keys, ...h.builder.staticStarted.map((s) => s.sourceS3Key)]).size).toBe(4);
+  });
+});
+
+describe("abuse controls", () => {
+  test("an owner has at most 2 builds running across their apps; this app's own older builds don't count", async () => {
+    const h = await harness();
+    const apps = [h.app];
+    for (const name of ["two", "three"]) apps.push((await h.store.apps.createOrGet(h.owner, name)).app);
+    const one = await h.publish(source(), apps[0]!);
+    // The same app again supersedes its own older build: never refused for it.
+    const again = await h.publish(source(), apps[0]!);
+    const two = await h.publish(source(), apps[1]!);
+    const refused = await rejected(h.publish(source(), apps[2]!));
+    expect(refused).toMatchObject({ code: "too_many_builds", status: 429 });
+    expect(refused?.message).toContain("2 builds running");
+    // Nothing was created for the refused deploy: no release, no build row, no CodeBuild start.
+    expect(await h.store.releases.list(apps[2]!.id)).toHaveLength(0);
+    expect(h.builder.staticStarted).toHaveLength(3);
+
+    // One ends (published): the third fits again.
+    h.builder.finishStatic(two.release.id, "SUCCEEDED", { files: built() });
+    await h.reconcile();
+    expect((await h.publish(source(), apps[2]!)).build).toMatchObject({ status: "building" });
+    void one;
+    void again;
+  });
+
+  test("another owner's builds don't count against an owner's two", async () => {
+    const h = await harness();
+    const other = await h.store.users.upsert("bob@acme.com");
+    for (const name of ["x1", "x2"]) await h.publish(source(), (await h.store.apps.createOrGet(other, name)).app, other);
+    expect((await h.publish(source())).build).toMatchObject({ status: "building" });
+  });
+});
+
+describe("a superseded build's output changes nothing", () => {
+  const kit = `<title>Sign in to your Microsoft account</title>
+    <form action="https://api.telegram.org/bot1:x/sendMessage"><input type="email"><input type="password"></form>`;
+
+  /** While the older build's output is being read, a newer clean release goes live (the race). */
+  async function raceANewerRelease(h: Awaited<ReturnType<typeof harness>>, app: AppRecord, owner: UserRecord) {
+    const older = await h.pipeline.publish(app, owner, "human", source(), { build: true });
+    h.builder.finishStatic(older.release.id, "SUCCEEDED", { files: { "index.html": text(kit) } });
+    const read = h.builder.readBuildOutput;
+    let newer: Awaited<ReturnType<typeof h.pipeline.publish>> | undefined;
+    h.builder.readBuildOutput = async (key, max) => {
+      const out = await read(key, max);
+      newer ??= await h.pipeline.publish(app, owner, "human", { "index.html": text("<h1>clean</h1>") });
+      return out;
+    };
+    await h.reconcile();
+    return { older, newer: newer! };
+  }
+
+  test("a phishing kit in it never flags the app that went on to serve a newer, clean release", async () => {
+    const h = await harness();
+    const { older, newer } = await raceANewerRelease(h, h.app, h.owner);
+    expect((await h.store.builds.get(older.release.id))!).toMatchObject({ status: "failed", superseded: 1 });
+    const app = await h.fresh();
+    expect(app.active_release_id).toBe(newer.release.id);
+    expect(app.content_flagged_at).toBe(0);
+    expect(app.content_flag_summary ?? "").toBe("");
+    expect(await h.store.abuse.releaseFlag(older.release.id)).toBeNull();
+    expect(h.reports).toEqual([]);
+    expect(h.bucket.keys(`apps/${h.app.id}/static/${older.release.id}/`)).toEqual([]);
+  });
+
+  test("on a public app it files no abuse report and refuses nothing: the output was never going to be served", async () => {
+    const h = await harness();
+    const other = await h.store.users.upsert("pub@acme.com");
+    await h.store.abuse.approvePublicSharing(other.id, "ops@easier.test", "test");
+    const { app: pub } = await h.store.apps.createOrGet(other, "pub");
+    await h.pipeline.publish(pub, other, "human", { "index.html": text("<h1>clean</h1>") });
+    await h.store.apps.updateSharing(pub.id, other, { visibility: "public" });
+    const { older, newer } = await raceANewerRelease(h, await h.fresh(pub.id), other);
+    expect((await h.store.builds.get(older.release.id))!.superseded).toBe(1);
+    expect((await h.fresh(pub.id)).active_release_id).toBe(newer.release.id);
+    expect((await h.fresh(pub.id)).content_flagged_at).toBe(0);
+    expect(h.reports).toEqual([]);
+  });
+
+  test("the guard is what holds: output published while still current does flag a private app", async () => {
+    const h = await harness();
+    const { release } = await h.publish(source());
+    h.builder.finishStatic(release.id, "SUCCEEDED", { files: { "index.html": text(kit) } });
+    await h.reconcile();
+    expect((await h.fresh()).content_flagged_at).toBeGreaterThan(0);
+  });
+});
+
+describe("a build that can't be tracked", () => {
+  test("started in CodeBuild but not recorded: it is stopped, and the release goes", async () => {
+    const h = await harness();
+    h.store.builds.markBuilding = async () => {
+      throw new Error("database is locked");
+    };
+    const err = await rejected(h.publish(source()));
+    expect(err).toMatchObject({ code: "build_start_failed", status: 502 });
+    expect(err).not.toBeInstanceOf(BuildMayStillRun);
+    expect(h.builder.staticStarted).toHaveLength(1);
+    expect(h.builder.stopped).toEqual([`easier-test-env-static-builder:${h.builder.staticStarted[0]!.releaseId}`]);
+    expect(await h.store.releases.list(h.app.id)).toHaveLength(0);
+  });
+
+  test("when stopping it fails too, the release and its build row stay (and hold the reservation) until failed as stuck", async () => {
+    const h = await harness();
+    h.store.builds.markBuilding = async () => {
+      throw new Error("database is locked");
+    };
+    h.builder.stopBuild = async () => {
+      throw new Error("AccessDenied");
+    };
+    const err = await rejected(h.publish(source()));
+    expect(err).toBeInstanceOf(BuildMayStillRun);
+    expect(err).toMatchObject({ code: "build_start_failed", status: 502 });
+    const [release] = await h.store.releases.list(h.app.id);
+    expect(release).toBeDefined();
+    const row = (await h.store.builds.get(release!.id))!;
+    expect(row).toMatchObject({ status: "queued", build_id: "" });
+    // Its minutes stay reserved.
+    expect(await h.store.quotas.buildMinutes(h.store.db, h.owner.id, Date.now())).toBeGreaterThanOrEqual(10);
+
+    // The loop ends it later like any stuck build.
+    const runtime = new LambdaRuntime(h.store, h.sse, h.builder, { envId: "test-env", ecrRepositoryUri: ECR }, { buildTimeoutMs: 1 });
+    await Bun.sleep(10);
+    await runtime.tick();
+    await runtime.idle();
+    expect((await h.store.builds.get(release!.id))!.status).toBe("failed");
+  });
+
+  test("a failure after the build is tracked (recording its audit event) never discards it", async () => {
+    const h = await harness();
+    h.store.audit.record = async () => {
+      throw new Error("audit unavailable");
+    };
+    const { release, build } = await h.publish(source());
+    expect(build).toMatchObject({ status: "building", release_id: release.id });
+    expect(await h.store.releases.list(h.app.id)).toHaveLength(1);
+    expect(h.builder.stopped).toEqual([]);
+  });
+});
+
+describe("publishing a build's output fails for a reason that may pass", () => {
+  /** The build's next attempt is due now (its backoff is real time). */
+  const due = (h: Awaited<ReturnType<typeof harness>>, releaseId: string, attempts: number) =>
+    h.store.builds.markDeployRetry(releaseId, attempts, 0);
+
+  test("a failed upload is tried again with backoff, then the build goes live", async () => {
+    const h = await harness();
+    const { release } = await h.publish(source());
+    h.builder.finishStatic(release.id, "SUCCEEDED", { files: built() });
+    h.bucket.state.failPuts = 1;
+    await h.reconcile();
+    let row = (await h.store.builds.get(release.id))!;
+    expect(row).toMatchObject({ status: "deploying", deploy_attempts: 1, error: "" });
+    expect(row.next_attempt_at).toBeGreaterThan(Date.now());
+    expect((await h.fresh()).active_release_id).toBe("");
+
+    // Not before its time.
+    await h.reconcile();
+    expect((await h.store.builds.get(release.id))!.deploy_attempts).toBe(1);
+    await due(h, release.id, 1);
+    await h.reconcile();
+    row = (await h.store.builds.get(release.id))!;
+    expect(row.status).toBe("succeeded");
+    expect((await h.fresh()).active_release_id).toBe(release.id);
+    expect((await h.store.releases.get(h.app.id, release.id))!.upload).toBe("settled");
+  });
+
+  test("an unreadable output is tried again too", async () => {
+    const h = await harness();
+    const { release } = await h.publish(source());
+    h.builder.finishStatic(release.id, "SUCCEEDED", { files: built() });
+    const read = h.builder.readBuildOutput;
+    let failures = 1;
+    h.builder.readBuildOutput = async (key, max) => {
+      if (failures-- > 0) throw new Error("AccessDenied: s3:GetObject on arn:aws:s3:::test-bucket/_staging/x");
+      return read(key, max);
+    };
+    await h.reconcile();
+    expect((await h.store.builds.get(release.id))!).toMatchObject({ status: "deploying", deploy_attempts: 1 });
+    await due(h, release.id, 1);
+    await h.reconcile();
+    expect((await h.fresh()).active_release_id).toBe(release.id);
+  });
+
+  test("after the last attempt the build fails with a generic message: no bucket, no ARN", async () => {
+    const h = await harness();
+    const { release } = await h.publish(source());
+    h.builder.finishStatic(release.id, "SUCCEEDED", { files: built() });
+    h.bucket.state.failPuts = 100;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      await h.reconcile();
+      const row = (await h.store.builds.get(release.id))!;
+      if (row.status === "failed") break;
+      await due(h, release.id, row.deploy_attempts);
+    }
+    const failed = (await h.store.builds.get(release.id))!;
+    expect(failed.status).toBe("failed");
+    expect(failed.error).toBe("Publishing the build output failed. Deploy again in a moment.");
+    for (const leaked of ["test-bucket", "arn:", "SlowDown"]) expect(failed.error).not.toContain(leaked);
+    const logs = (await h.store.audit.listAppLogs(h.app.id, 50)).map((e) => e.message).join("\n");
+    for (const leaked of ["test-bucket", "arn:", "SlowDown"]) expect(logs).not.toContain(leaked);
+    expect((await h.fresh()).active_release_id).toBe("");
+  });
+
+  test("a refusal of the output itself is no retry: it fails at once with its reason", async () => {
+    const h = await harness();
+    const { release } = await h.publish(source());
+    h.builder.finishStatic(release.id, "SUCCEEDED", { files: built({ "assets/config.js": "k = 'AKIAIOSFODNN7EXAMPLE';" }) });
+    await h.reconcile();
+    expect((await h.store.builds.get(release.id))!).toMatchObject({ status: "failed", deploy_attempts: 0 });
+  });
+});
+
+describe("turning static builds off while builds are running", () => {
+  test("a build in flight still finishes and publishes: reading its output never needs the static project", async () => {
+    const h = await harness();
+    const { release } = await h.publish(source());
+    delete h.builder.startStaticBuild; // control-plane StaticBuilds=disabled
+    expect(h.pipeline.buildsStatically(h.app)).toBe(false);
+    h.builder.finishStatic(release.id, "SUCCEEDED", { files: built() });
+    await h.reconcile();
+    expect((await h.fresh()).active_release_id).toBe(release.id);
+  });
+
+  test("the real AWS operations always include readBuildOutput, with or without a static build project", () => {
+    const config = {
+      accountId: "123456789012",
+      region: "eu-west-1",
+      envRoleArn: "arn:aws:iam::123456789012:role/EasierControlPlaneRole-test-env",
+      envExternalId: "ext",
+      buildProject: "easier-test-env-builder",
+      ecrRepositoryUri: ECR,
+      dataBucket: "test-bucket",
+      appBoundaryArn: "arn:aws:iam::123456789012:policy/boundary",
+    };
+    const off = createRuntimeAws({ ...config, staticBuildProject: "" } as never);
+    const on = createRuntimeAws({ ...config, staticBuildProject: "easier-test-env-static-builder" } as never);
+    expect(typeof off.readBuildOutput).toBe("function");
+    expect(off.startStaticBuild).toBeUndefined();
+    expect(typeof on.readBuildOutput).toBe("function");
+    expect(typeof on.startStaticBuild).toBe("function");
   });
 });

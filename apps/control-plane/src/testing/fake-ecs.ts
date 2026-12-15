@@ -669,6 +669,7 @@ export class FakeBuilder implements RuntimeAws {
     readonly releaseId: string;
     readonly sourceS3Key: string;
     readonly outputS3Key: string;
+    readonly outputDir?: string;
   }> = [];
   /** What the static builds wrote, by output key (a zip archive). */
   readonly outputs = new Map<string, Uint8Array>();
@@ -694,6 +695,7 @@ export class FakeBuilder implements RuntimeAws {
     readonly releaseId: string;
     readonly sourceS3Key: string;
     readonly outputS3Key: string;
+    readonly outputDir?: string;
   }): Promise<{ readonly buildId: string }> => {
     const id = `easier-test-env-static-builder:${input.releaseId}`;
     this.builds.set(id, { id, status: "IN_PROGRESS" });
@@ -701,7 +703,7 @@ export class FakeBuilder implements RuntimeAws {
     return { buildId: id };
   };
 
-  readBuildOutput? = async (key: string, maxBytes: number): Promise<Uint8Array | null> => {
+  readBuildOutput = async (key: string, maxBytes: number): Promise<Uint8Array | null> => {
     const out = this.outputs.get(key);
     if (out && out.byteLength > maxBytes) throw new Error("BuildOutputTooLarge");
     return out ?? null;
