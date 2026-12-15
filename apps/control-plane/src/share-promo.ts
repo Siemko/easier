@@ -1,10 +1,12 @@
 /**
- * The "Shared with Easier" line: everyone who opens a shared app passes through a page of ours (sign-in, check your
- * inbox, confirm, request access, the Starting page of a sleeping app), and that page says, quietly, where it came
- * from. It is only ever on our own pages: app responses are never modified (services/iap/internal/proxy/report.go).
+ * The "Shared with Easier" line: a visitor who has to sign in to a shared app (sign-in, check your inbox, confirm,
+ * request access) or wake a sleeping one (the IAP's Starting page) passes through a page of ours, and that page says,
+ * quietly, where it came from. (A running public app is served directly: its visitors see no page of ours.) It is only
+ * ever on our own pages: app responses are never modified (services/iap/internal/proxy/report.go).
  *
  * Every link goes through `GET /go/easier?from=<placement>` on the control plane, which logs the click and redirects
- * to the web app, so the IAP needs no setting of its own and one switch (`EASIER_SHARE_PROMO=off`) turns it off.
+ * to the web app. The control plane and the IAP each read `EASIER_SHARE_PROMO` (`off` on both turns the line off
+ * everywhere); neither stack template sets it, so it is on unless added to a task definition.
  */
 
 /** Where the line appears: the link's `from` (anything else counts as `unknown`). */
@@ -20,13 +22,16 @@ export function parseSharePromo(value: string | undefined): boolean {
 
 /** Styles for the line, for pages whose CSP allows only inline styles. Muted, so the page's own action leads. */
 export const SHARE_PROMO_CSS = `.promo { margin: 1.5rem 0 0; padding-top: 1rem; border-top: 1px solid #232b3e; text-align: center; font-size: 0.8rem; }
-    .promo a { color: #6b7280; text-decoration: none; }
+    .promo a { color: #8b93a3; text-decoration: none; }
     .promo a:hover, .promo a:focus-visible { color: #d1d5db; }
     .promo strong { color: #9ca3af; font-weight: 600; }`;
 
-/** The line, linking to `${base}/go/easier?from=…` (`base`: "" on the control plane's own pages). */
+/**
+ * The line, linking to `${base}/go/easier?from=…` (`base`: "" on the control plane's own pages).
+ * `noreferrer`: the magic link's confirmation page carries its token in the URL, which must not travel as a Referer.
+ */
 export function sharePromoHtml(from: SharePromoPlacement, base = ""): string {
-  return `<p class="promo"><a href="${base}${SHARE_PROMO_PATH}?from=${from}" target="_blank" rel="noopener">Shared with <strong>Easier</strong> · Deploy and share your own app →</a></p>`;
+  return `<p class="promo"><a href="${base}${SHARE_PROMO_PATH}?from=${from}" target="_blank" rel="noopener noreferrer">Shared with <strong>Easier</strong> · Deploy and share your own app →</a></p>`;
 }
 
 /** Where a click goes: the web app's landing page, tagged with the placement it came from. */

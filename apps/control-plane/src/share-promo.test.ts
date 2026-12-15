@@ -34,7 +34,7 @@ describe("the Shared with Easier line", () => {
       expect(html).toContain(`href="/go/easier?from=${from}"`);
       expect(html).toContain("Deploy and share your own app");
       // A new tab: the visitor keeps their sign-in.
-      expect(html).toContain('target="_blank" rel="noopener"');
+      expect(html).toContain('target="_blank" rel="noopener noreferrer"');
     }
   });
 
@@ -65,6 +65,21 @@ describe("GET /go/easier", () => {
     store = await ControlPlaneStore.open({ dbPath: ":memory:", storageDir: join(dir, "storage"), appDomain: "localhost" });
   });
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  test("the served sign-in page carries the line, and doesn't with the promo off", async () => {
+    const alice = await store.users.upsert("alice@acme.com");
+    const { app } = await store.apps.createOrGet(alice, "kpis");
+    const page = async (sharePromo?: boolean) => {
+      const handle = createControlPlaneHandler(store, new IapSseHub(store.db), {
+        iapPort: 8080,
+        webOrigin: "https://www.easier.sh",
+        ...(sharePromo === undefined ? {} : { sharePromo }),
+      });
+      return (await handle(new Request(`http://localhost:4000/auth/authorize?app=${app.id}&return_to=/`))).text();
+    };
+    expect(await page()).toContain('href="/go/easier?from=signin"');
+    expect(await page(false)).not.toContain("/go/easier");
+  });
 
   test("redirects to the web app by placement, with no Referer and nothing cached; unknown placements stay unknown", async () => {
     const handle = createControlPlaneHandler(store, new IapSseHub(store.db), {

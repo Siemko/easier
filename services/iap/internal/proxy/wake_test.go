@@ -350,3 +350,22 @@ func TestTheStartingPageCarriesTheSharePromoUnlessItIsOff(t *testing.T) {
 		t.Fatalf("promo line shown while off: %s", body)
 	}
 }
+
+func TestSharePromoURL(t *testing.T) {
+	for _, tc := range []struct {
+		cp   string
+		off  bool
+		want string
+	}{
+		{"https://api.easier.sh", false, "https://api.easier.sh/go/easier?from=starting"},
+		{" https://api.easier.sh/ ", false, "https://api.easier.sh/go/easier?from=starting"},
+		{"", false, ""},
+		{"none", false, ""},
+		{"https://api.easier.sh", true, ""},
+	} {
+		s := &Server{cfg: Config{ControlPlaneURL: tc.cp, NoSharePromo: tc.off}}
+		if got := s.sharePromoURL("starting"); got != tc.want {
+			t.Errorf("sharePromoURL(cp=%q, off=%v) = %q, want %q", tc.cp, tc.off, got, tc.want)
+		}
+	}
+}

@@ -199,8 +199,9 @@ period DESC`; the task logs `[funnel] weekly email for the week of …: sent to 
 
 ## The "Shared with Easier" line
 
-Everyone who opens a shared app passes through a page of ours first: the sign-in page, "Check your inbox", the
-magic link's confirmation (on the way to an app), "You need access", and the Starting page of a sleeping app. Each
+A visitor who has to sign in to a shared app, or wake a sleeping one, passes through a page of ours: the sign-in
+page, "Check your inbox", the magic link's confirmation (on the way to an app), "You need access", and the Starting
+page of a sleeping app. (A running public app is served directly, so its visitors see none of these.) Each
 carries a muted line at the bottom, "Shared with Easier · Deploy and share your own app →", opening a new tab so the
 visitor keeps their sign-in. App responses are never modified (see `services/iap/internal/proxy/report.go`).
 
@@ -213,8 +214,9 @@ about the visitor or the app is recorded. Clicks per placement, from the control
 fields from | filter event = "share_promo_click" | stats count() by from
 ```
 
-`EASIER_SHARE_PROMO=off` (or `false`, `0`) turns the line off: on the control plane for its pages, on the IAP for the
-Starting page. Default: on. The code is in `apps/control-plane/src/share-promo.ts` and `routes/share-promo.ts`.
+`EASIER_SHARE_PROMO=off` (or `false`, `0`) turns the line off. The control plane (its pages) and the IAP (the Starting
+page) each read it, so set it on both task definitions; neither stack template sets it, so the default is on.
+`/go/easier` keeps redirecting either way. Link prefetchers and bots can add a few clicks. The code is in `apps/control-plane/src/share-promo.ts` and `routes/share-promo.ts`.
 
 ## Checking the numbers by hand
 
