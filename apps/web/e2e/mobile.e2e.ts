@@ -144,3 +144,32 @@ test("phone: the landing page and its dialogs reflow", async ({ page }) => {
   await expectReflow(page, "the design-partner dialog with an error");
   await expectAccessible(page);
 });
+
+test("phone: the New app dialog's GitHub tab fits the screen with repositories listed", async ({ page }) => {
+  const connected = {
+    enabled: true,
+    install_url: "https://github.com/apps/easier/installations/new",
+    connect_url: "http://localhost:4100/github/connect",
+    connection: { login: "octo", connected_at: "2026-12-01T00:00:00.000Z" },
+    repositories: [
+      { id: 11, full_name: "a-rather-long-organization-name/an-even-longer-repository-name-for-the-site", private: true, default_branch: "main" },
+      { id: 12, full_name: "acme/docs", private: false, default_branch: "trunk" },
+    ],
+  };
+  await page.route("**/v1/github", (route) => route.fulfill({ json: connected }));
+  await page.goto("/apps");
+  await page.getByRole("button", { name: "New app" }).first().click();
+  const dialog = page.getByRole("dialog", { name: "New app" });
+  await dialog.getByRole("tab", { name: "GitHub" }).click();
+  await dialog.locator("label.newapp-repo").first().click();
+  await expect(dialog.getByLabel("Branch")).toBeVisible();
+  await expectReflow(page, "the New app dialog (GitHub, connected)");
+  await expectAccessible(page);
+
+  await page.route("**/v1/github", (route) => route.fulfill({ json: { ...connected, connection: null, repositories: [] } }), { times: 1 });
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "New app" }).first().click();
+  await page.getByRole("dialog", { name: "New app" }).getByRole("tab", { name: "GitHub" }).click();
+  await expect(page.getByRole("dialog", { name: "New app" }).getByRole("button", { name: "Connect GitHub" })).toBeVisible();
+  await expectReflow(page, "the New app dialog (GitHub, not connected)");
+});

@@ -14,7 +14,7 @@ import { createStore, reconcile } from "solid-js/store";
 import { ApiError, apiFetch, apiRequest, describeError } from "../api.ts";
 import { containerBanner, formatAppUrl, type AppSummary, type ContainerRuntimeState } from "../apps.ts";
 import { useUi } from "./Dashboard.tsx";
-import { AppGithubCard } from "./GithubPanel.tsx";
+import { AppGithubCard, GithubDeployNotice } from "./GithubPanel.tsx";
 import {
   accessLabel,
   type AppTab,
@@ -533,6 +533,8 @@ function OverviewTab(props: {
           }
         />
       </div>
+
+      <GithubDeployNotice app={props.app} />
 
       <Show when={missing().length > 0}>
         <Callout

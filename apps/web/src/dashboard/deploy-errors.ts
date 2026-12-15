@@ -13,9 +13,11 @@ export interface DeployProblem {
   /** Specifics worth showing as is: the files with a secret, a build's last lines, the server's own words. */
   readonly details?: readonly string[];
   /** The form field to fix, when the problem is one field's. */
-  readonly field?: "name" | "repo" | "files";
+  readonly field?: "name" | "repo" | "branch" | "files";
   /** A plan limit the account can lift by upgrading (billing on, on Free: `upgrade_plan` "pro"): link to the plan card. */
   readonly upgrade?: { readonly label: string; readonly href: string };
+  /** A page to go and look at (an app's Settings tab) when the dialog can't settle what happened itself. */
+  readonly action?: { readonly label: string; readonly href: string };
 }
 
 const MB = (bytes: number) => `${Math.round(bytes / (1024 * 1024))} MB`;
@@ -37,6 +39,53 @@ export function localProblem(title: string, fix: string): DeployProblem {
  * say so, rather than "nothing was published", so nobody deploys twice blind.
  */
 const OUTCOME_UNKNOWN = "We can't tell whether the deploy went through. Check the app's releases on its page before deploying again.";
+
+/**
+ * Explains why linking an app to a connected GitHub repository (`PUT /v1/apps/:id/github`) failed. The app itself
+ * exists by then; the dialog says so next to this.
+ */
+export function explainLinkError(err: unknown): DeployProblem {
+  if (!(err instanceof ApiError)) {
+    if (err instanceof TypeError || !(err instanceof Error)) {
+      return { title: "Can't reach Easier", fix: "Check your internet connection, then try again." };
+    }
+    return { title: "We couldn't link that repository", fix: err.message || "Try again in a moment." };
+  }
+  const said = serverWords(err);
+  switch (err.code) {
+    case "github_app_not_configured":
+      return { title: "GitHub deploys aren't enabled here", fix: "Deploy a public repository by its address instead, or use the CLI." };
+    case "human_required":
+      return { title: "Only a person can link a repository", fix: "Sign in to the dashboard yourself to do this." };
+    case "github_repository_not_connected":
+      return {
+        title: "Easier can't reach that repository",
+        fix: "Open Settings → GitHub and choose Refresh. If it is still missing, install the Easier app on it with “Install or choose repositories”.",
+        field: "repo",
+      };
+    case "github_access_lost":
+      return {
+        title: "You need write access to that repository",
+        fix: "Linking needs write or admin permission on GitHub. Ask an owner of the repository for it, or pick another repository.",
+        details: said ? [said] : undefined,
+        field: "repo",
+      };
+    case "invalid_branch":
+      return { title: "That isn't a valid branch name", fix: "Check the branch name, or leave it as the default branch.", field: "branch" };
+    case "github_unavailable":
+      return { title: "GitHub didn't answer", fix: "Try again in a minute." };
+    case "github_request_failed":
+      return { title: "GitHub refused the request", fix: "Refresh your GitHub connection in Settings, then try again.", details: said ? [said] : undefined };
+    case "preview_follows_parent":
+      return { title: "That app is a preview", fix: "Link the app it previews instead." };
+    case "forbidden":
+    case "app_slug_taken_or_forbidden":
+      return { title: "You can't link that app", fix: "Only an owner or editor of the app can link it to a repository." };
+  }
+  if (err.status === 429) return { title: "Too many requests in a row", fix: said ?? "Wait a minute, then try again." };
+  if (err.status >= 500) return { title: "Something went wrong on our side", fix: "Try again in a minute. If it keeps happening, tell the Easier team." };
+  return { title: "We couldn't link that repository", fix: said ?? "Try again in a moment." };
+}
 
 /**
  * Explains why a deploy (creating the app, or sending its release) failed. `sent` is what was being deployed (a .zip,

@@ -2,8 +2,8 @@
 
 Deploy on push and [PR previews](pr-previews.md) come from one GitHub App. People connect their GitHub account in
 the dashboard (**Settings → GitHub**), install the App on the accounts or organizations whose repositories they want
-(private ones included), and link an app to a repository and branch (the app's **Settings** tab). After that, a push to
-the branch deploys the pushed commit, and each pull request of the repository gets a preview app with a comment
+(private ones included), and create an app from a repository and branch (below), or link an existing app to one (the
+app's **Settings** tab). After that, a push to the branch deploys the pushed commit, and each pull request of the repository gets a preview app with a comment
 linking to it. The control plane talks to GitHub with [Octokit](https://github.com/octokit)'s maintained libraries:
 `@octokit/auth-app` (the App's RS256 JWT, and installation tokens cached until they expire), `@octokit/oauth-methods`
 (the user authorization) and `@octokit/webhooks-methods` (webhook signatures). GitHub deploys are **off until the App is
@@ -12,8 +12,34 @@ configured**: without it the dashboard shows no GitHub cards and the webhook ans
 **Repositories with a `build` script don't deploy in production.** If the repository's `package.json` has a `build`
 script, the deploy is refused and the app's log says `In-process builds are disabled in production`. The control plane
 won't run untrusted build steps itself ([`buildProjectIfNeeded`](../../apps/control-plane/src/deploy.ts)): builds run
-in-process only in development (`EASIER_ALLOW_INPROCESS_BUILD=true`). In production, link repositories whose committed
-files are what should be served (a built `dist/` committed, or plain static files).
+in-process only in development (`EASIER_ALLOW_INPROCESS_BUILD=true`). Committing a built `dist/` doesn't help while
+`package.json` still has `scripts.build`: the script is what is refused. In production, either deploy the built output
+with **Upload** (or the CLI), or link a branch whose root holds the files to serve (plain static files, or a built
+output committed at the root) and whose `package.json` has no `build` script.
+
+**Creating an app from a repository.** Two entry points run the same flow. In **New app → GitHub**, a connected
+person gets a searchable list of the repositories they can link (private ones marked), a branch field that defaults to
+the repository's default branch, and an app name suggested from the repository's name. In **Settings → GitHub**, each
+listed repository has a **Create app** button that opens that same dialog with the repository chosen. **Create and
+deploy** creates the app (private, like every new app), then links it (`PUT /v1/apps/:id/github`), which deploys the
+branch's head in the background, and opens the app's page, where the Overview says that the first deploy is on its
+way (only while one was queued: later visits without a release say there is nothing deployed yet). The branch is
+checked in the dialog before anything is created, with the control plane's own rules (`isValidBranchName`).
+If the branch doesn't exist on GitHub or has no commits, the link answers `202` with `queued: 0`: the app is linked but
+nothing deploys. The dialog then stays open with the problem on the **Branch** field; correcting the branch and
+choosing **Create and deploy** again re-links the same app (a new `PUT` replaces the link) instead of creating another.
+If linking fails (no write access on GitHub, GitHub not answering, the repository no longer reachable), the dialog
+says why in plain words. The empty app is **kept, never deleted**: creating an app under a name the person already uses
+returns that app (`200`, not `201`), so a delete could destroy a real one. For that reason the dialog refuses a name
+that is already one of the person's apps before linking anything. A retry under
+the same name links the app it just created instead of creating another, after reading the app's current link
+(`GET /v1/apps/:id/github`): a link to a different repository is never replaced from the dialog. If the answer to the
+link request is lost (a network error), the dialog reads the link too: linked to the chosen repository counts as done;
+otherwise it says the outcome is unknown and points to the app's **Settings** tab. **Cancelling the dialog after a
+failure leaves that empty app behind** (or the linked one with no release, after `queued: 0`); link it later from its
+**Settings** tab or delete it from there. A person who isn't connected sees **Connect GitHub** in the dialog (it returns
+to Settings, where the **Create app** buttons are) and, under "Or deploy a public repository once", the public
+address field. Where GitHub deploys are off, the tab only has that field.
 
 **Only people link.** Connecting GitHub, listing its repositories, disconnecting it and linking an app to a repository
 need a person (a browser session or their CLI). An agent's token gets `403 human_required`. Agents can still see an
@@ -94,8 +120,10 @@ and still clones without credentials, but it doesn't set up deploys on push: lin
 4. **Check it on a test repository** (this is the acceptance check for issue #13):
    1. **Settings → GitHub → Connect GitHub**, authorize, then **Install or choose repositories** and pick a test
       repository (a private one exercises the most). You come back to Settings with the repository listed.
-   2. Create an app, and in its **Settings** tab choose the repository and **Link and deploy**. The branch's head
-      deploys. Linking calls `GET /repos/{repo}/collaborators/{login}/permission` with the installation's token, so
+   2. Create an app from the repository: **New app → GitHub**, pick the repository, **Create and deploy** (or **Settings →
+      GitHub → Create app** next to it, which opens the same dialog with it chosen). The app's page opens saying it is
+      deploying, and the branch's head deploys. Linking an existing app (its **Settings** tab → **Link and deploy**)
+      is the same call. Linking calls `GET /repos/{repo}/collaborators/{login}/permission` with the installation's token, so
       this step also checks that the App's **Metadata: Read-only** permission is enough for that endpoint. If linking
       answers `github_request_failed` and GitHub says `Resource not accessible by integration`, the App's permissions
       are wrong: check them on the App's page, and accept the updated permissions on the installation. To check that

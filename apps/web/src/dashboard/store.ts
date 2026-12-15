@@ -16,7 +16,7 @@ import {
   type UserSummary,
   waitForBuild,
 } from "../apps.ts";
-import { type DeployProblem, explainDeployError } from "./deploy-errors.ts";
+import { type DeployProblem, explainDeployError, explainLinkError } from "./deploy-errors.ts";
 import { type UsageReport, withGrantKeys } from "./model.ts";
 import type { DeployFiles } from "../files.ts";
 import { notify, type ToastAction } from "./ui.tsx";
@@ -50,12 +50,42 @@ export type DeploySource =
   | { readonly kind: "zip"; readonly zip: ArrayBuffer }
   | { readonly kind: "github"; readonly repoUrl: string };
 
-/** Where a deploy is: the app is being created, then its files are sent (and, for a server app, built). */
-export type DeployStep = "creating" | "uploading";
+/**
+ * Where a deploy is: the app is being created, then its files are sent (and, for a server app, built), or for a
+ * connected repository, the app is linked to it.
+ */
+export type DeployStep = "creating" | "uploading" | "linking";
 
 export type DeployResult =
   | { readonly ok: true; readonly app: AppSummary }
   | { readonly ok: false; readonly problem: DeployProblem };
+
+/**
+ * `app` on a failure: the app exists, so the caller can retry onto it. `state` says what became of its link:
+ * "unlinked" (nothing linked: created without a repository), "linked" (linked, but not deployed or linked to another
+ * repository: the problem says which) or "unknown" (the answer to the link request was lost and the link can't be read).
+ */
+export type CreateFromGithubResult =
+  | { readonly ok: true; readonly app: AppSummary }
+  | {
+      readonly ok: false;
+      readonly problem: DeployProblem;
+      readonly app?: AppSummary;
+      readonly state?: "unlinked" | "linked" | "unknown";
+    };
+
+/** How long a just-linked app is expected to be deploying its branch's head before its page stops saying so. */
+const GITHUB_DEPLOY_WINDOW_MS = 5 * 60_000;
+
+/** An app's link as `GET /v1/apps/:id/github` reports it. */
+interface CurrentLink {
+  readonly repository_id: number;
+  readonly full_name: string;
+  readonly branch: string;
+}
+
+/** Creating an app answered 200: the name was already one of the person's apps. */
+class ExistingAppError extends Error {}
 
 const ALWAYS_ON_REFUSALS: Readonly<Record<string, string>> = {
   only_owner_can_set_always_on: "Only the app's owner can keep it awake.",
@@ -222,6 +252,156 @@ export function createDashboardStore(initialUser: UserSummary, hooks: { readonly
       return { ok: false, problem: explainDeployError(err, source.kind) };
     }
   };
+
+  /**
+   * Creates a private app and links it to a repository of the person's connected GitHub account
+   * (`PUT /v1/apps/:id/github`), which deploys the branch's head in the background; pushes deploy from then on. The one
+   * flow behind both "Create app" entry points (the New app dialog and Settings → GitHub).
+   *
+   * When linking fails the app stays, empty: it is never deleted here, since the name may have been an app the person
+   * already had. The result then carries it (`app`), so a retry under the same name links it instead of making another.
+   * Pass it back as `existing`. A name that is already one of the person's apps is refused up front, not linked over.
+   */
+  const createFromGithub = async (
+    slug: string,
+    repo: { readonly id: number; readonly full_name: string },
+    branch: string,
+    existing: AppSummary | null,
+    onStep?: (step: DeployStep) => void,
+  ): Promise<CreateFromGithubResult> => {
+    let app = existing;
+    try {
+      app = await mutate(async () => {
+        if (existing) return existing;
+        onStep?.("creating");
+        const res = await apiRequest<{ app: AppSummary; created?: boolean }>("/v1/apps", {
+          method: "POST",
+          body: JSON.stringify({ name: slug }),
+        });
+        if (res.created === false) throw new ExistingAppError();
+        return res.app;
+      });
+    } catch (err) {
+      void refresh();
+      if (err instanceof ExistingAppError) {
+        return {
+          ok: false,
+          problem: {
+            title: "That name is already taken by one of your apps",
+            fix: "One of your apps, or one shared with you, already has that name — maybe the empty app a previous try created. Link it from its Settings tab, or pick another name.",
+            field: "name",
+          },
+        };
+      }
+      return { ok: false, problem: explainDeployError(err) };
+    }
+    const target = app;
+    const settings = { label: "Open the app's Settings tab", href: `/apps/${target.id}?tab=settings` };
+
+    // A retry onto an app that may already be linked (the first answer was lost, or the branch was wrong): a link to
+    // another repository is never replaced from here, and one that can't be read is not guessed at.
+    if (existing) {
+      const current = await readLink(target.id);
+      if (!current.ok) {
+        return { ok: false, app: target, state: "unknown", problem: unknownOutcome(target.slug, settings) };
+      }
+      if (current.link && current.link.repository_id !== repo.id) {
+        return {
+          ok: false,
+          app: target,
+          state: "linked",
+          problem: {
+            title: `${target.slug} is already linked to ${current.link.full_name}`,
+            fix: "Choose that repository again to fix its branch, pick another app name, or change the link from the app's Settings tab. It isn't replaced from here.",
+            action: settings,
+          },
+        };
+      }
+    }
+
+    let queued: unknown;
+    try {
+      queued = await mutate(async () => {
+        onStep?.("linking");
+        const res = await apiRequest<{ queued?: number }>(`/v1/apps/${target.id}/github`, {
+          method: "PUT",
+          body: JSON.stringify({ repository_id: repo.id, branch }),
+        });
+        return res?.queued;
+      });
+    } catch (err) {
+      void refresh();
+      // Whatever the outcome (refused, gateway error, lost answer), the link is read again: nothing is assumed.
+      const problem = explainLinkError(err);
+      const current = await readLink(target.id);
+      if (!current.ok) return { ok: false, app: target, state: "unknown", problem: unknownOutcome(target.slug, settings) };
+      if (current.link?.repository_id === repo.id && current.link.branch === branch) {
+        // Linked as asked, but a queued deploy is not confirmed (the server may have queued nothing): success without
+        // the "Deploying…" expectation.
+        await refresh();
+        return { ok: true, app: target };
+      }
+      if (!current.link) return { ok: false, problem, app: target, state: "unlinked" };
+      // Still linked to what it was linked to: say so next to the error.
+      return {
+        ok: false,
+        app: target,
+        state: "linked",
+        problem: {
+          ...problem,
+          fix: `${problem.fix} The app ${target.slug} is still linked to ${current.link.full_name}@${current.link.branch}.`,
+          action: settings,
+        },
+      };
+    }
+    await refresh();
+    if (queued === 0) {
+      clearGithubDeploy(target.id);
+      // Linked, but the branch has no head to deploy: saying "created" would leave an empty app behind a success.
+      return {
+        ok: false,
+        app: target,
+        state: "linked",
+        problem: {
+          title: "Nothing was deployed",
+          fix: `Branch “${branch}” doesn't exist on GitHub or has no commits. The app is linked to the repository but nothing was deployed. Correct the branch and try again.`,
+          field: "branch",
+        },
+      };
+    }
+    expectGithubDeploy(target.id);
+    return { ok: true, app: target };
+  };
+
+  /** The app's current link: `ok: false` when it can't be read. */
+  const readLink = async (appId: string): Promise<{ ok: true; link: CurrentLink | null } | { ok: false }> => {
+    try {
+      const res = await apiRequest<{ link?: CurrentLink | null }>(`/v1/apps/${appId}/github`);
+      return { ok: true, link: res?.link ?? null };
+    } catch {
+      return { ok: false };
+    }
+  };
+
+  const unknownOutcome = (slug: string, settings: { label: string; href: string }): DeployProblem => ({
+    title: "We can't tell whether the repository was linked",
+    fix: `The answer to the link request didn't reach us. The app ${slug} exists; open its Settings tab to see whether it is linked before trying again.`,
+    action: settings,
+  });
+
+  /** App ids whose branch head was queued for deploy by a link made in this tab, with when that window ends. */
+  const [githubDeploys, setGithubDeploys] = createSignal<Readonly<Record<string, number>>>({});
+  /** Remembers that linking `appId` queued a deploy, so its page says "Deploying…" only while one is expected. */
+  const expectGithubDeploy = (appId: string) =>
+    setGithubDeploys((d) => ({ ...d, [appId]: Date.now() + GITHUB_DEPLOY_WINDOW_MS }));
+  /** Forgets the expectation: the link queued nothing, or was removed. */
+  const clearGithubDeploy = (appId: string) =>
+    setGithubDeploys((d) => {
+      const { [appId]: _gone, ...rest } = d;
+      return rest;
+    });
+  /** When the deploy a link queued for `appId` stops being expected (ms since the epoch), or undefined if none was. */
+  const githubDeployUntil = (appId: string): number | undefined => githubDeploys()[appId];
 
   const updateShares = (app: AppSummary, body: Record<string, unknown>) =>
     apiRequest<{ status?: string }>(`/v1/apps/${app.id}/shares`, { method: "PUT", body: JSON.stringify(body) });
@@ -435,6 +615,10 @@ export function createDashboardStore(initialUser: UserSummary, hooks: { readonly
     refresh,
     run,
     deploy,
+    createFromGithub,
+    expectGithubDeploy,
+    clearGithubDeploy,
+    githubDeployUntil,
     deployTemplate,
     setVisibility,
     grant,
