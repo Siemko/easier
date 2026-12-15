@@ -3,9 +3,25 @@ import { readJson } from "../http/body.ts";
 import type { AppContext, AppRouter, Session } from "../http/context.ts";
 import { jsonResponse } from "../http/respond.ts";
 import type { GithubAppLink } from "../store/github.ts";
-import { githubSourceFiles, linkAccessProblem, runGithubJobs } from "./github-webhook.ts";
+import { deployBranchCommit, githubAccessProblem, runGithubJobs } from "./github-webhook.ts";
 
-const BRANCH_RE = /^[A-Za-z0-9._/-]{1,200}$/;
+/**
+ * Whether `name` is a branch name a link may use: the basics of `git check-ref-format --branch` on a conservative
+ * character set (letters, digits, `.`, `_`, `-`, `/`): no leading `-`, no leading or trailing `/`, no `//`, no `..`,
+ * no component starting with `.` or ending with `.lock`, and no trailing `.`.
+ */
+export function isValidBranchName(name: string): boolean {
+  if (!/^[A-Za-z0-9._/-]{1,200}$/.test(name)) return false;
+  if (name.startsWith("-") || name.startsWith("/") || name.endsWith("/") || name.endsWith(".")) return false;
+  if (name.includes("//") || name.includes("..")) return false;
+  return name.split("/").every((part) => !part.startsWith(".") && !part.endsWith(".lock"));
+}
+
+/** A person (a browser session or their CLI), not an agent or a service token. */
+const isHuman = (session: Session) => session.actorType === "human" && session.tokenKind !== "service";
+
+const humanRequired = (what: string) =>
+  jsonResponse({ error: "human_required", message: `Only a person can ${what}, not an agent.` }, 403);
 
 const notConfigured = () =>
   jsonResponse(
@@ -31,8 +47,11 @@ const notConfigured = () =>
  * victim who authorizes on a link someone sent them can't attach the victim's GitHub account to the sender's Easier
  * account: the flow cookie stays in the sender's browser.
  *
- * **Access lost later** (someone leaves an organization): before each deploy of a private repository, GitHub is asked
- * again whether the person who linked it still has access (`linkAccessProblem`).
+ * **People only.** Connecting GitHub, listing the repositories it reaches, disconnecting it and linking an app to a
+ * repository are a person's acts: agents can see an app's link and unlink it, nothing more.
+ *
+ * **Access lost later** (someone leaves an organization, an editor is removed): before each deploy, the person who
+ * linked it must still be able to edit the app and still have write access on GitHub (routes/github-webhook.ts).
  */
 export function registerGithubRoutes(router: AppRouter, ctx: AppContext): void {
   const { store, config } = ctx;
@@ -132,6 +151,7 @@ export function registerGithubRoutes(router: AppRouter, ctx: AppContext): void {
   // What the dashboard shows: whether GitHub deploys are on, the person's connection and the repositories they may link.
   router.get("/v1/github", "session", async ({ session }) => {
     if (!ctx.github) return jsonResponse({ enabled: false, connection: null, repositories: [] });
+    if (!isHuman(session)) return humanRequired("list the repositories of a GitHub connection");
     const connection = await store.github.connection(session.user.id);
     return jsonResponse({
       enabled: true,
@@ -152,6 +172,7 @@ export function registerGithubRoutes(router: AppRouter, ctx: AppContext): void {
   });
 
   router.delete("/v1/github", "session", async ({ session }) => {
+    if (!isHuman(session)) return humanRequired("disconnect GitHub");
     await store.github.disconnect(session.user.id);
     await store.audit.record("", session.user.email, session.actorType, "github.disconnected", "Disconnected GitHub", {
       user_id: session.user.id,
@@ -180,6 +201,7 @@ export function registerGithubRoutes(router: AppRouter, ctx: AppContext): void {
   router.put("/v1/apps/:id/github", "session", async ({ req, params, session }) => {
     const github = ctx.github;
     if (!github) return notConfigured();
+    if (!isHuman(session)) return humanRequired("link an app to a GitHub repository");
     const app = await ctx.loadApp(params["id"]!, session, "edit");
     if (app instanceof Response) return app;
     if ((await store.apps.previewInfoFor(app.id, session.user)).is_preview) {
@@ -187,8 +209,11 @@ export function registerGithubRoutes(router: AppRouter, ctx: AppContext): void {
     }
     const body = await readJson<{ repository_id: unknown; branch: unknown }>(req);
     const repoId = typeof body?.repository_id === "number" ? body.repository_id : 0;
-    const repo = repoId > 0 ? await store.github.repository(session.user.id, repoId) : null;
-    if (!repo) {
+    const access = repoId > 0 ? await store.github.repository(session.user.id, repoId) : null;
+    // What GitHub says about the repository now, with the installation's token (it may have been renamed, made
+    // private or public, or left the installation since the person connected).
+    const repo = access ? await github.repository({ installationId: access.installationId, repoId: access.id }) : null;
+    if (!access || !repo || repo.id !== access.id) {
       return jsonResponse(
         {
           error: "github_repository_not_connected",
@@ -198,31 +223,28 @@ export function registerGithubRoutes(router: AppRouter, ctx: AppContext): void {
       );
     }
     const branch = typeof body?.branch === "string" && body.branch.trim() ? body.branch.trim() : repo.defaultBranch;
-    if (!BRANCH_RE.test(branch)) return jsonResponse({ error: "invalid_branch" }, 400);
-    const target = { installationId: repo.installationId, repoId: repo.id, fullName: repo.fullName, private: repo.private };
-    const proposed = { appId: app.id, ...target, branch, linkedBy: session.user.id };
-    // The access recorded at the last connect may be stale: GitHub is asked again for a private repository.
-    const problem = await linkAccessProblem(ctx, github, { ...proposed, linkedAt: 0 }, target);
+    if (!isValidBranchName(branch)) return jsonResponse({ error: "invalid_branch" }, 400);
+    const target = { installationId: access.installationId, repoId: repo.id, fullName: repo.fullName };
+    // Private or public: the person must have write access to it on GitHub now.
+    const problem = await githubAccessProblem(ctx, github, session.user.id, target);
     if (problem) return jsonResponse({ error: "github_access_lost", message: `Can't link: ${problem}.` }, 403);
-    const link = await store.github.setLink(proposed, session.user.email, session.actorType);
-
-    // The branch's current head, deployed in the background like a push.
-    const user = session.user;
-    void runGithubJobs(
-      ctx,
-      [
-        {
-          app,
-          run: async () => {
-            const files = await githubSourceFiles(github, target, branch);
-            if (Object.keys(files).length > 0) await ctx.deploys.publish(app, user, "git", files);
-          },
-        },
-      ],
-      `Linking ${repo.fullName}`,
-      repo.fullName,
+    const head = await github.branchHead(target, branch);
+    const link = await store.github.setLink(
+      { appId: app.id, ...target, branch, linkedBy: session.user.id },
+      session.user.email,
+      session.actorType,
     );
-    return jsonResponse({ link: linkView(link), queued: 1 }, 202);
+
+    // The branch's current head, deployed in the background exactly like a push (as the owner, fenced, re-checked).
+    if (head) {
+      void runGithubJobs(
+        ctx,
+        [{ app, run: () => deployBranchCommit(ctx, github, app, link, target, head, `Linking ${repo.fullName}`) }],
+        `Linking ${repo.fullName}`,
+        repo.fullName,
+      );
+    }
+    return jsonResponse({ link: linkView(link), queued: head ? 1 : 0 }, 202);
   });
 
   router.delete("/v1/apps/:id/github", "session", async ({ params, session }) => {

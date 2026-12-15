@@ -9,6 +9,16 @@ linking to it. The control plane talks to GitHub with [Octokit](https://github.c
 (the user authorization) and `@octokit/webhooks-methods` (webhook signatures). GitHub deploys are **off until the App is
 configured**: without it the dashboard shows no GitHub cards and the webhook answers 503.
 
+**Repositories with a `build` script don't deploy in production.** If the repository's `package.json` has a `build`
+script, the deploy is refused and the app's log says `In-process builds are disabled in production`. The control plane
+won't run untrusted build steps itself ([`buildProjectIfNeeded`](../../apps/control-plane/src/deploy.ts)): builds run
+in-process only in development (`EASIER_ALLOW_INPROCESS_BUILD=true`). In production, link repositories whose committed
+files are what should be served (a built `dist/` committed, or plain static files).
+
+**Only people link.** Connecting GitHub, listing its repositories, disconnecting it and linking an app to a repository
+need a person (a browser session or their CLI). An agent's token gets `403 human_required`. Agents can still see an
+app's link (`GET /v1/apps/:id/github`) and remove it (`DELETE /v1/apps/:id/github`).
+
 **The per-repository webhook is retired.** Before this, a webhook added by hand to each repository and signed with
 `EASIER_GITHUB_WEBHOOK_SECRET` deployed every app whose `git_repo_url` matched the repository's URL. It was never
 enabled in production. The control plane no longer reads that variable (it logs a warning if it is still set), and
@@ -85,7 +95,12 @@ and still clones without credentials, but it doesn't set up deploys on push: lin
    1. **Settings → GitHub → Connect GitHub**, authorize, then **Install or choose repositories** and pick a test
       repository (a private one exercises the most). You come back to Settings with the repository listed.
    2. Create an app, and in its **Settings** tab choose the repository and **Link and deploy**. The branch's head
-      deploys.
+      deploys. Linking calls `GET /repos/{repo}/collaborators/{login}/permission` with the installation's token, so
+      this step also checks that the App's **Metadata: Read-only** permission is enough for that endpoint. If linking
+      answers `github_request_failed` and GitHub says `Resource not accessible by integration`, the App's permissions
+      are wrong: check them on the App's page, and accept the updated permissions on the installation. To check that
+      read-only access is refused, have a collaborator with **Read** access to the repository try to link it. They
+      get `github_access_lost`.
    3. Push to the branch. A new release appears (the app's log says `git`), built from the pushed commit.
    4. Open a pull request from a branch of the same repository. A preview `pr-<n>-<app>` appears, and the App comments
       on the pull request with its link. Push again and the same comment updates.
@@ -123,19 +138,32 @@ because the old template doesn't have it.
   connection.
 - **Installing.** **Install or choose repositories** opens the App's installation page on GitHub. GitHub then sends
   the browser to the setup URL, `GET /github/setup`, which starts a new connect flow for the signed-in person.
-- **Linking.** `PUT /v1/apps/:id/github` `{repository_id, branch?}` (an editor of the app) links the app to a
-  repository from the person's own `github_repo_access`. For a private repository it first asks GitHub again
-  whether they still have access (below). The link (`github_app_links`) records the installation, repository id,
-  branch (the repository's default branch unless given) and who linked it, and the branch's head deploys in the
-  background. A preview app can't be linked (its parent can). `DELETE` unlinks.
+- **Linking.** `PUT /v1/apps/:id/github` `{repository_id, branch?}` (a person who is an editor of the app; agents get
+  `403 human_required`) links the app to a repository from the person's own `github_repo_access`. It first asks GitHub
+  about the repository with the installation's token (`GET /repositories/{id}`: it must still exist and be reachable,
+  and its current name is used), then asks for the person's current permission on it, which must be `write` or
+  `admin`, whether the repository is private or public (below). The branch name must be a valid git branch name (no
+  `..`, no leading `-`, no leading or trailing `/`, no `//`, no `.lock` suffix). The link (`github_app_links`) records
+  the installation, repository id, branch (the repository's default branch unless given), who linked it and a new
+  `link_id`. The branch's current head then deploys in the background exactly as a push would (below). A preview app
+  can't be linked (its parent can). `DELETE` unlinks (agents may unlink).
 - **Deploying.** Every delivery must carry the webhook secret's HMAC (`X-Hub-Signature-256`, compared in constant time),
   or it is refused with 401. A push to a linked branch, and a pull request's head, deploy the exact commit. The control
   plane downloads GitHub's zip archive of that commit (`/zipball/<sha>`, at most 50 MB, read as a stream and cut off
   beyond that) with an **installation token scoped to that one repository**. Tokens are minted with the App's JWT,
   cached in memory for 59 of their 60 minutes, and never written anywhere. The archive is extracted within the
   release limits. As with every git deploy, a repository with a `build` script is refused in production (builds run
-  in-process only in development). Submodules and Git LFS objects aren't in GitHub's archives. A deploy that fails
-  (quota, the content scan, a too-large archive, lost access) says why in the app's log.
+  in-process only in development). Submodules and Git LFS objects aren't in GitHub's archives. GitHub answers the
+  archive request with a redirect to a signed URL on `codeload.github.com`; the control plane follows it itself,
+  without the installation token, and the whole download has a time limit. A deploy that fails (quota, the content
+  scan, a too-large archive, lost access, GitHub not answering: `github_unavailable`) says why in the app's log.
+- **Order.** Every deploy from GitHub is published as the app's owner (nothing deploys while the owner is suspended),
+  and one app's GitHub deploys run one at a time, in the order they arrived. A branch deploy (a push, or linking) first
+  checks with GitHub that its commit is still the branch's head (`GET /repos/{repo}/git/ref/heads/{branch}`), then
+  claims the next number of the link (`push_seq`). Right before publishing, the deploy must still hold the link's
+  latest number under the same `link_id`, and its commit must still be the branch's head. Otherwise it is skipped,
+  recorded as `github.deploy_skipped` in the app's log. So a newer push wins over an older one still downloading, an
+  unlink or a new link drops deploys queued before it, and a late or replayed older push never rolls the app back.
 - **PR previews** work as described in [PR previews](pr-previews.md). After each preview deploy, the App creates or
   updates its one comment on the pull request (per parent app). The comment is found by the id stored on the PR's row
   or, if that was never stored, by a hidden marker in comments **written by the App itself**, so a person quoting the
@@ -144,7 +172,7 @@ because the old template doesn't have it.
   installation (`installation_repositories.removed`) unlink the apps linked to them (audited as `github.unlinked`)
   and drop the recorded access. Adding a repository back doesn't resume deploys: someone links it again. A person who
   revokes the App's authorization on GitHub (`github_app_authorization.revoked`) is disconnected. **Disconnect** in
-  Settings does the same. Their links stay, but private repositories stop deploying (below).
+  Settings does the same (people only). Their links stay, but stop deploying (below).
 
 ### Security: who can deploy which repository
 
@@ -168,16 +196,22 @@ considered:
   and sends the victim the GitHub authorization URL. The victim authorizes, and GitHub sends the victim's browser to
   the callback. The flow cookie is in the attacker's browser, not the victim's, so nothing is recorded. The code goes
   only to the registered callback URL.
-- **Access lost later.** Someone links a private repository and then leaves the organization. Their Easier app must
-  not keep receiving its pushes. So before every deploy of a private repository, and when linking one, the control
-  plane asks GitHub (with the repository's installation token) for the current permission of the GitHub account that
-  linked it (`GET /repos/{repo}/collaborators/{login}/permission`). That account must resolve to the same GitHub user
-  id as when it was connected, since a login can be renamed and taken by someone else. A permission of `none`, an
-  unknown account, or a disconnected linker stops the deploy, recorded as `github.access_lost` in the app's log.
-  Public repositories aren't checked, because anyone can read them.
-- **Several Easier users, one repository.** Each link rests on its own linker's access. Having GitHub access to a
-  repository is what lets a person link it. Being an editor of the app is what lets them change where the app
-  deploys from.
+- **Access lost later on GitHub.** Someone links a repository and then leaves the organization, or is made read-only.
+  Their Easier app must not keep receiving its pushes. So when linking, and before every deploy (pushes, PR previews
+  and the deploy at link time), for private and public repositories alike, the control plane asks GitHub (with the
+  repository's installation token) for the current permission of the GitHub account that linked it
+  (`GET /repos/{repo}/collaborators/{login}/permission`). It must be `write` or `admin` (that legacy field reports
+  `maintain` as `write` and `triage` as `read`), and the account must resolve to the same GitHub user id as when it
+  was connected, since a login can be renamed and taken by someone else. Anything else (`read`, `none`, an unknown
+  account, a disconnected linker) stops the deploy, recorded as `github.access_lost` in the app's log. The
+  `private` flag recorded at connect time is never used for this.
+- **Access lost later in Easier.** A link rests on its linker's authority over the app. Before every deploy, the
+  person who linked it must still have an Easier account, not be suspended, and still be the app's owner or editor.
+  Otherwise the app is unlinked (`github.unlinked`) and the app's log records `github.access_lost`: an editor whose
+  grant is revoked can't keep deploying their repository into the app.
+- **Several Easier users, one repository.** Each link rests on its own linker's access. Having write access to a
+  repository on GitHub is what lets a person link it. Being an editor of the app is what lets them change where the
+  app deploys from.
 - **Pull requests from forks** get no preview. Their code (anyone's) would be served under the parent's sharing to its
   audience, at a hostname they trust.
 - **Least privilege.** The App asks for read access to contents and metadata and write access to pull requests (for
@@ -185,6 +219,8 @@ considered:
   discarded, and only the GitHub user id, login and the list of accessible repositories are kept. The private key,
   client secret and webhook secret live only in Secrets Manager, injected into the task as one secret value (never a
   plain environment variable of the task definition).
-- **Replays.** GitHub signatures carry no timestamp, so a captured delivery can be replayed. A replayed push deploys the
-  same commit again. Replayed pull request events are ordered by their `updated_at`, so an old one never undoes a newer
-  one ([PR previews](pr-previews.md)).
+- **Replays and out-of-order deliveries.** GitHub signatures carry no timestamp, so a captured delivery can be
+  replayed. A replayed (or late) push deploys only if its commit is still the branch's head, checked with GitHub
+  before the download and again right before publishing, so an old push never rolls the app back (see **Order**).
+  Replayed pull request events are ordered by their `updated_at`, so an old one never undoes a newer one
+  ([PR previews](pr-previews.md)).

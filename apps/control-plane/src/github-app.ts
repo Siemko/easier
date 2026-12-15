@@ -23,6 +23,8 @@ export interface GithubAppConfig {
   readonly apiBaseUrl?: string;
   readonly webBaseUrl?: string;
   readonly fetch?: typeof fetch;
+  /** How long an archive download may take, redirect and body included (tests shorten it). */
+  readonly downloadTimeoutMs?: number;
 }
 
 const str = (o: Record<string, unknown>, key: string) => (typeof o[key] === "string" ? (o[key] as string).trim() : "");
@@ -83,6 +85,21 @@ export interface GithubUserAccess {
   readonly truncated: boolean;
 }
 
+/** A repository as GitHub describes it now (`GET /repositories/{id}`, with the installation's token). */
+export interface GithubRepositoryInfo {
+  readonly id: number;
+  readonly fullName: string;
+  readonly private: boolean;
+  readonly defaultBranch: string;
+}
+
+/**
+ * Whether a repository permission lets its holder deploy the repository: `admin` or `write`. This is the legacy
+ * `permission` field of `GET /repos/{repo}/collaborators/{user}/permission`, where GitHub reports `maintain` as `write`
+ * and `triage` as `read`.
+ */
+export const canDeployWith = (permission: string) => permission === "admin" || permission === "write";
+
 /** The most repositories one connection records. */
 export const MAX_REPOSITORIES = 1_000;
 const PER_PAGE = 100;
@@ -109,8 +126,15 @@ export interface GithubApp {
    * `installation_id` in a redirect is never trusted (anyone can put any id in a URL).
    */
   userAccess(code: string, redirectUri: string): Promise<GithubUserAccess>;
-  /** The repository's source at `ref` (a commit SHA or branch) as a zip archive, at most `limit` bytes. */
+  /**
+   * The repository's source at `ref` (a commit SHA or branch) as a zip archive, at most `limit` bytes. GitHub answers
+   * with a redirect to a signed download URL on another host; that URL is fetched without the installation token.
+   */
   zipball(repo: InstallationRepo, ref: string, limit: number): Promise<Uint8Array>;
+  /** The repository as GitHub describes it now, found by its id (null: GitHub doesn't know it, or the token can't reach it). */
+  repository(repo: Omit<InstallationRepo, "fullName">): Promise<GithubRepositoryInfo | null>;
+  /** The commit `branch` points at now (null: no such branch). */
+  branchHead(repo: InstallationRepo, branch: string): Promise<string | null>;
   /**
    * The user's current permission on the repository (`none` when GitHub doesn't know them there), with the id GitHub
    * resolved `login` to (a login can be renamed and taken by someone else).
@@ -124,6 +148,43 @@ export interface GithubApp {
 }
 
 const status = (err: unknown) => (err as { status?: number } | null)?.status;
+
+/** The default time limit of one archive download (the redirect, then the body). */
+const DOWNLOAD_TIMEOUT_MS = 120_000;
+/** The time limit of every other API call made with an installation token. */
+const API_TIMEOUT_MS = 20_000;
+
+/**
+ * A failed GitHub request (`what` it was for) as a DomainError, so the caller answers with it and a deploy's log says
+ * why: GitHub down (5xx), rate limited (429, or a 403 with no requests left), a timeout or a network failure is
+ * `github_unavailable` (503, try again later); any other refusal is `github_request_failed` (502).
+ */
+export function githubFailure(err: unknown, what: string): unknown {
+  if (err instanceof DomainError) return err;
+  const code = status(err);
+  const name = (err as { name?: string } | null)?.name ?? "";
+  const headers = (err as { response?: { headers?: Record<string, string | undefined> } } | null)?.response?.headers ?? {};
+  const message = String((err as { message?: string } | null)?.message ?? "");
+  const rateLimited =
+    code === 429 || (code === 403 && (headers["x-ratelimit-remaining"] === "0" || /rate limit/i.test(message)));
+  if (code === undefined || code >= 500 || rateLimited || name === "TimeoutError" || name === "AbortError") {
+    return new DomainError(
+      "github_unavailable",
+      503,
+      `GitHub didn't answer ${what}${rateLimited ? " (rate limited)" : ""}. Try again in a few minutes.`,
+    );
+  }
+  return new DomainError("github_request_failed", 502, `GitHub refused ${what} (HTTP ${code}).`);
+}
+
+/** Runs one GitHub call, its failure turned into a DomainError (`githubFailure`). */
+async function guarded<T>(what: string, call: () => Promise<T>): Promise<T> {
+  try {
+    return await call();
+  } catch (err) {
+    throw githubFailure(err, what);
+  }
+}
 
 export function createGithubApp(config: GithubAppConfig): GithubApp {
   const apiBaseUrl = (config.apiBaseUrl ?? "https://api.github.com").replace(/\/$/, "");
@@ -218,58 +279,85 @@ export function createGithubApp(config: GithubAppConfig): GithubApp {
     },
 
     async zipball(repo, ref, limit) {
-      const req = await asInstallation(repo);
-      // GitHub answers with a redirect to a short-lived, signed codeload.github.com URL, which fetch follows. The body
-      // is read as a stream and cut off past `limit`.
-      const res = await req("GET /repos/{owner}/{repo}/zipball/{ref}", {
-        ...split(repo.fullName),
-        ref,
-        request: { parseSuccessResponseBody: false },
-      });
-      const body = res.data as unknown as ReadableStream<Uint8Array> | null;
-      const declared = Number(res.headers["content-length"] ?? NaN);
-      const tooLarge = () =>
-        new DomainError("payload_too_large", 413, `The repository's archive exceeds the ${formatBytes(limit)} limit`);
-      if (Number.isFinite(declared) && declared > limit) {
-        await body?.cancel().catch(() => {});
-        throw tooLarge();
-      }
-      if (!body) return new Uint8Array(0);
-      const reader = body.getReader();
-      const chunks: Uint8Array[] = [];
-      let total = 0;
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        total += value.byteLength;
-        if (total > limit) {
-          await reader.cancel().catch(() => {});
-          throw tooLarge();
+      // One time limit for the whole download: the API's redirect, then the archive's body.
+      const signal = AbortSignal.timeout(config.downloadTimeoutMs ?? DOWNLOAD_TIMEOUT_MS);
+      return guarded(`downloading ${repo.fullName}@${ref.slice(0, 12)}`, async () => {
+        const req = await asInstallation(repo);
+        // GitHub answers with a redirect to a short-lived, signed download URL on another host (codeload.github.com).
+        // It is followed here, not by fetch, so the installation token is never sent anywhere but the API.
+        const res = await req("GET /repos/{owner}/{repo}/zipball/{ref}", {
+          ...split(repo.fullName),
+          ref,
+          request: { parseSuccessResponseBody: false, redirect: "manual", signal },
+        });
+        let body = res.data as unknown as ReadableStream<Uint8Array> | null;
+        let declared = Number(res.headers["content-length"] ?? NaN);
+        if (res.status >= 300 && res.status < 400) {
+          await body?.cancel().catch(() => {});
+          const location = new URL(String(res.headers.location ?? ""), apiBaseUrl);
+          if (location.protocol !== "https:") throw new Error(`unexpected archive location ${location.origin}`);
+          const download = await (config.fetch ?? fetch)(location, { redirect: "follow", signal });
+          if (!download.ok) {
+            await download.body?.cancel().catch(() => {});
+            throw Object.assign(new Error(`archive download answered ${download.status}`), { status: download.status });
+          }
+          body = download.body;
+          declared = Number(download.headers.get("content-length") ?? NaN);
         }
-        chunks.push(value);
-      }
-      const out = new Uint8Array(total);
-      let offset = 0;
-      for (const chunk of chunks) {
-        out.set(chunk, offset);
-        offset += chunk.byteLength;
-      }
-      return out;
+        return readCapped(body, declared, limit);
+      });
+    },
+
+    async repository(repo) {
+      return guarded(`looking up repository ${repo.repoId}`, async () => {
+        const req = await asInstallation({ ...repo, fullName: "" });
+        try {
+          const { data } = await req("GET /repositories/{repository_id}", {
+            repository_id: repo.repoId,
+            request: { signal: AbortSignal.timeout(API_TIMEOUT_MS) },
+          });
+          const d = data as { id: number; full_name: string; private: boolean; default_branch?: string };
+          return { id: Number(d.id), fullName: d.full_name, private: Boolean(d.private), defaultBranch: d.default_branch ?? "main" };
+        } catch (err) {
+          if (status(err) === 404) return null;
+          throw err;
+        }
+      });
+    },
+
+    async branchHead(repo, branch) {
+      return guarded(`reading ${repo.fullName}'s branch ${branch}`, async () => {
+        const req = await asInstallation(repo);
+        try {
+          const { data } = await req("GET /repos/{owner}/{repo}/git/ref/{ref}", {
+            ...split(repo.fullName),
+            ref: `heads/${branch}`,
+            request: { signal: AbortSignal.timeout(API_TIMEOUT_MS) },
+          });
+          return data.object.sha;
+        } catch (err) {
+          if (status(err) === 404) return null;
+          throw err;
+        }
+      });
     },
 
     async userPermission(repo, login) {
-      const req = await asInstallation(repo);
-      try {
-        const { data } = await req("GET /repos/{owner}/{repo}/collaborators/{username}/permission", {
-          ...split(repo.fullName),
-          username: login,
-        });
-        return { permission: data.permission, userId: Number(data.user?.id ?? 0) };
-      } catch (err) {
-        // GitHub doesn't know the user (renamed or deleted) or they have no relation to the repository.
-        if (status(err) === 404) return { permission: "none", userId: 0 };
-        throw err;
-      }
+      return guarded(`checking @${login}'s permission on ${repo.fullName}`, async () => {
+        const req = await asInstallation(repo);
+        try {
+          const { data } = await req("GET /repos/{owner}/{repo}/collaborators/{username}/permission", {
+            ...split(repo.fullName),
+            username: login,
+            request: { signal: AbortSignal.timeout(API_TIMEOUT_MS) },
+          });
+          return { permission: data.permission, userId: Number(data.user?.id ?? 0) };
+        } catch (err) {
+          // GitHub doesn't know the user (renamed or deleted) or they have no relation to the repository.
+          if (status(err) === 404) return { permission: "none", userId: 0 };
+          throw err;
+        }
+      });
     },
 
     async upsertComment(repo, number, marker, body, commentId) {
@@ -308,4 +396,35 @@ export function createGithubApp(config: GithubAppConfig): GithubApp {
       return Number(data.id);
     },
   };
+}
+
+/** Reads an archive's body, refusing it (and stopping the download) once it is larger than `limit`. */
+async function readCapped(body: ReadableStream<Uint8Array> | null, declared: number, limit: number): Promise<Uint8Array> {
+  const tooLarge = () =>
+    new DomainError("payload_too_large", 413, `The repository's archive exceeds the ${formatBytes(limit)} limit`);
+  if (Number.isFinite(declared) && declared > limit) {
+    await body?.cancel().catch(() => {});
+    throw tooLarge();
+  }
+  if (!body) return new Uint8Array(0);
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > limit) {
+      await reader.cancel().catch(() => {});
+      throw tooLarge();
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
 }

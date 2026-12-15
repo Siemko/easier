@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { DbAdapter } from "../db/adapter.ts";
 import type { GithubRepository, GithubUserAccess } from "../github-app.ts";
 import type { AuditLog } from "./audit.ts";
@@ -24,6 +25,8 @@ export interface GithubAppLink {
   /** The Easier user who linked it: their GitHub access is what the link rests on. */
   readonly linkedBy: string;
   readonly linkedAt: number;
+  /** New on every link: work queued under an earlier link (or before an unlink) is stale. */
+  readonly linkId: string;
 }
 
 const num = (v: unknown) => Number(v ?? 0);
@@ -37,6 +40,7 @@ function mapLink(row: Record<string, unknown>): GithubAppLink {
     branch: String(row["branch"]),
     linkedBy: String(row["linked_by"]),
     linkedAt: num(row["linked_at"]),
+    linkId: String(row["link_id"] ?? ""),
   };
 }
 
@@ -125,7 +129,7 @@ export class GithubStore {
     return row ? mapRepo(row) : null;
   }
 
-  /** Forgets the user's connection and repository access (their links stay, and stop deploying private sources). */
+  /** Forgets the user's connection and repository access (their links stay, and stop deploying). */
   async disconnect(userId: string): Promise<void> {
     await this.db.transaction(async (tx) => {
       await tx.run("DELETE FROM github_repo_access WHERE user_id = ?", userId);
@@ -149,18 +153,19 @@ export class GithubStore {
   }
 
   async setLink(
-    link: Omit<GithubAppLink, "linkedAt">,
+    link: Omit<GithubAppLink, "linkedAt" | "linkId">,
     actorEmail: string,
     actorType = "human",
     now = Date.now(),
   ): Promise<GithubAppLink> {
+    const linkId = randomUUID();
     await this.db.transaction(async (tx) => {
       await tx.run(
-        `INSERT INTO github_app_links (app_id, installation_id, repo_id, full_name, branch, linked_by, linked_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO github_app_links (app_id, installation_id, repo_id, full_name, branch, linked_by, linked_at, link_id, push_seq)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
          ON CONFLICT (app_id) DO UPDATE SET installation_id = excluded.installation_id, repo_id = excluded.repo_id,
            full_name = excluded.full_name, branch = excluded.branch, linked_by = excluded.linked_by,
-           linked_at = excluded.linked_at`,
+           linked_at = excluded.linked_at, link_id = excluded.link_id, push_seq = 0`,
         link.appId,
         link.installationId,
         link.repoId,
@@ -168,6 +173,7 @@ export class GithubStore {
         link.branch,
         link.linkedBy,
         now,
+        linkId,
       );
       await tx.run("UPDATE apps SET git_repo_url = ? WHERE id = ?", `https://github.com/${link.fullName}`, link.appId);
       await this.audit.record(
@@ -180,23 +186,63 @@ export class GithubStore {
         tx,
       );
     });
-    return { ...link, linkedAt: now };
+    return { ...link, linkedAt: now, linkId };
   }
 
-  async unlink(appId: string, actorEmail: string, actorType: string, reason: string): Promise<boolean> {
+  /** Unlinks the app (only if it is still linked as `linkId`, when given: a newer link stays). */
+  async unlink(appId: string, actorEmail: string, actorType: string, reason: string, linkId?: string): Promise<boolean> {
     return this.db.transaction(async (tx) => {
-      const row = await tx.get<Record<string, unknown>>("DELETE FROM github_app_links WHERE app_id = ? RETURNING *", appId);
+      const row = await tx.get<Record<string, unknown>>(
+        `DELETE FROM github_app_links WHERE app_id = ?${linkId === undefined ? "" : " AND link_id = ?"} RETURNING *`,
+        appId,
+        ...(linkId === undefined ? [] : [linkId]),
+      );
       if (!row) return false;
       await this.audit.record(appId, actorEmail, actorType, "github.unlinked", reason, { repository_id: num(row["repo_id"]) }, tx);
       return true;
     });
   }
 
+  /** Whether the app is still linked as `linkId` (not unlinked or linked again since). */
+  async isLinked(appId: string, linkId: string): Promise<boolean> {
+    return Boolean(
+      await this.db.get("SELECT 1 AS ok FROM github_app_links WHERE app_id = ? AND link_id = ?", appId, linkId),
+    );
+  }
+
+  /**
+   * Claims the next branch deploy of the app's link `linkId`: any deploy claimed before it is stale from now on.
+   * Returns its number, or null when the app is no longer linked as `linkId`.
+   */
+  async claimBranchDeploy(appId: string, linkId: string): Promise<number | null> {
+    const row = await this.db.transaction((tx) =>
+      tx.get<{ push_seq: unknown }>(
+        "UPDATE github_app_links SET push_seq = push_seq + 1 WHERE app_id = ? AND link_id = ? RETURNING push_seq",
+        appId,
+        linkId,
+      ),
+    );
+    return row ? num(row.push_seq) : null;
+  }
+
+  /** Whether the branch deploy claimed as `seq` under link `linkId` is still the app's latest one. */
+  async isLatestBranchDeploy(appId: string, linkId: string, seq: number): Promise<boolean> {
+    return Boolean(
+      await this.db.get(
+        "SELECT 1 AS ok FROM github_app_links WHERE app_id = ? AND link_id = ? AND push_seq = ?",
+        appId,
+        linkId,
+        seq,
+      ),
+    );
+  }
+
   /** The live apps linked to the repository through this installation. */
   async linkedApps(installationId: number, repoId: number): Promise<ReadonlyArray<{ app: AppRecord; link: GithubAppLink }>> {
     const rows = await this.db.all<Record<string, unknown>>(
       `SELECT a.*, l.app_id AS l_app_id, l.installation_id AS l_installation_id, l.repo_id AS l_repo_id,
-         l.full_name AS l_full_name, l.branch AS l_branch, l.linked_by AS l_linked_by, l.linked_at AS l_linked_at
+         l.full_name AS l_full_name, l.branch AS l_branch, l.linked_by AS l_linked_by, l.linked_at AS l_linked_at,
+         l.link_id AS l_link_id
        FROM github_app_links l JOIN apps a ON a.id = l.app_id
        WHERE l.repo_id = ? AND l.installation_id = ? AND a.state != 'deleted'
        ORDER BY l.linked_at`,

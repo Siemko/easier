@@ -5,7 +5,7 @@ import { publishRouteDeleteInTx } from "../app-events.ts";
 import { buildProjectIfNeeded } from "../deploy.ts";
 import { DomainError } from "../errors.ts";
 import { collectDirFiles, fileText } from "../files.ts";
-import type { GithubApp, InstallationRepo } from "../github-app.ts";
+import { canDeployWith, type GithubApp, type InstallationRepo } from "../github-app.ts";
 import { readText } from "../http/body.ts";
 import type { AppContext, AppRouter } from "../http/context.ts";
 import { jsonResponse } from "../http/respond.ts";
@@ -168,25 +168,116 @@ export async function githubSourceFiles(github: GithubApp, repo: InstallationRep
 }
 
 /**
- * Why the link may not deploy the private repository now ('' when it may): the person who linked it must still be
- * connected to GitHub as the same account, and GitHub must still give that account access to the repository. Their
- * access was checked when they linked it; this catches access lost since (they left the organization, were removed
- * from the repository). Public repositories aren't checked: anyone can read them.
+ * Why the person who linked the app may no longer deploy into it ('' when they may): they must still have an Easier
+ * account, not be suspended, and still be an editor (or the owner) of the app. A link rests on its linker's authority:
+ * once that is gone the link is removed (`admitLinkedDeploy`), so a revoked editor's repository stops deploying.
  */
-export async function linkAccessProblem(
+async function linkerProblem(ctx: Pick<AppContext, "store">, app: AppRecord, link: GithubAppLink): Promise<string> {
+  const linker = await ctx.store.users.getById(link.linkedBy);
+  if (!linker) return "the person who linked it no longer has an Easier account";
+  if (await ctx.store.abuse.isSuspended(linker.id)) return `${linker.email}, who linked it, is suspended`;
+  if (!(await ctx.store.apps.canEdit(app, linker))) return `${linker.email}, who linked it, can no longer edit the app`;
+  return "";
+}
+
+/**
+ * Why `linkedBy` may not deploy the repository now ('' when they may), whether it is private or public: they must still
+ * be connected to GitHub as the same account, and GitHub must give that account `write` or `admin` permission on it
+ * (`GET /repos/{repo}/collaborators/{login}/permission`, asked again each time: someone may have left the organization
+ * or been made read-only). Checked when linking and before every deploy.
+ */
+export async function githubAccessProblem(
   ctx: Pick<AppContext, "store">,
   github: GithubApp,
-  link: GithubAppLink,
-  repo: InstallationRepo & { readonly private: boolean },
+  linkedBy: string,
+  repo: InstallationRepo,
 ): Promise<string> {
-  if (!repo.private) return "";
-  const connection = await ctx.store.github.connection(link.linkedBy);
+  const connection = await ctx.store.github.connection(linkedBy);
   if (!connection) return `the person who linked ${repo.fullName} disconnected their GitHub account`;
   const { permission, userId } = await github.userPermission(repo, connection.login);
   if (userId !== connection.githubUserId || permission === "none") {
     return `@${connection.login}, who linked ${repo.fullName}, no longer has access to it on GitHub`;
   }
+  if (!canDeployWith(permission)) {
+    return `@${connection.login}, who linked ${repo.fullName}, has ${permission} permission on it on GitHub (write or admin is needed)`;
+  }
   return "";
+}
+
+/**
+ * Whether a job queued for the app's link may deploy now, with the app as it is now and its owner (null when it may
+ * not; the app's log says why, except for a deleted app). The link must still be the one
+ * the job was queued under; its linker must still have authority over the app (otherwise the app is unlinked) and
+ * write access to the repository on GitHub.
+ */
+async function admitLinkedDeploy(
+  ctx: AppContext,
+  github: GithubApp,
+  app: AppRecord,
+  link: GithubAppLink,
+  repo: InstallationRepo,
+  what: string,
+): Promise<{ readonly app: AppRecord; readonly owner: UserRecord } | null> {
+  const current = await ctx.store.apps.getById(app.id);
+  if (!current || current.state === "deleted") return null;
+  if (!(await ctx.store.github.isLinked(app.id, link.linkId))) {
+    await recordRefusal(ctx, current, "github.deploy_skipped", `${what} wasn't deployed: the app was unlinked or linked again since`);
+    return null;
+  }
+  const lost = await linkerProblem(ctx, current, link);
+  if (lost) {
+    await ctx.store.github.unlink(app.id, "github", "git", `Stopped deploying from GitHub: ${lost}`, link.linkId);
+    await recordRefusal(ctx, current, "github.access_lost", `${what} wasn't deployed, and the app was unlinked: ${lost}`);
+    return null;
+  }
+  const problem = await githubAccessProblem(ctx, github, link.linkedBy, repo);
+  if (problem) {
+    await recordRefusal(ctx, current, "github.access_lost", `${what} wasn't deployed: ${problem}`);
+    return null;
+  }
+  // Published as the app's owner, like every deploy from GitHub; nothing for a suspended owner.
+  const owner = await ctx.store.users.getById(current.owner_user_id);
+  if (!owner) return null;
+  if (await ctx.store.abuse.isSuspended(owner.id)) {
+    await recordRefusal(ctx, current, "github.deploy_skipped", `${what} wasn't deployed: the app's owner is suspended`);
+    return null;
+  }
+  return { app: current, owner };
+}
+
+/**
+ * Deploys commit `sha` of the link's branch into the app (a push, or the branch's head when it is linked), published as
+ * the app's owner. Deploys of one link are fenced: each claims the next number under the link (`claimBranchDeploy`)
+ * once GitHub confirms `sha` is the branch's head, and right before publishing it must still hold the latest number
+ * under the same link, and `sha` must still be the head. So a newer push wins over an older one still in flight, an
+ * unlink or a new link drops what was queued, and a replayed or late delivery of an older push never rolls the app
+ * back. Skips are recorded in the app's log.
+ */
+export async function deployBranchCommit(
+  ctx: AppContext,
+  github: GithubApp,
+  app: AppRecord,
+  link: GithubAppLink,
+  repo: InstallationRepo,
+  sha: string,
+  what: string,
+): Promise<void> {
+  const label = `${what} (${repo.fullName}@${sha.slice(0, 7)})`;
+  const admitted = await admitLinkedDeploy(ctx, github, app, link, repo, label);
+  if (!admitted) return;
+  const skip = (why: string) =>
+    recordRefusal(ctx, admitted.app, "github.deploy_skipped", `${label} wasn't deployed: ${why}`, { sha });
+  const moved = `${link.branch} points at a newer commit now`;
+  if ((await github.branchHead(repo, link.branch)) !== sha) return skip(moved);
+  const seq = await ctx.store.github.claimBranchDeploy(app.id, link.linkId);
+  if (seq === null) return skip("the app was unlinked or linked again since");
+  const files = await githubSourceFiles(github, repo, sha);
+  if (Object.keys(files).length === 0) return;
+  if (!(await ctx.store.github.isLatestBranchDeploy(app.id, link.linkId, seq))) {
+    return skip("a newer push, an unlink or a new link replaced it");
+  }
+  if ((await github.branchHead(repo, link.branch)) !== sha) return skip(moved);
+  await ctx.deploys.publish(admitted.app, admitted.owner, "git", files);
 }
 
 /** The marker that finds the App's preview comment for `parent` on a pull request (one per parent app). */
@@ -272,12 +363,7 @@ export function registerGithubWebhookRoutes(router: AppRouter, ctx: AppContext):
     if (!isId(installationId) || !isId(repository?.id) || !repository.full_name) {
       return jsonResponse({ ok: true, event, ignored: "event" });
     }
-    const repo = {
-      installationId,
-      repoId: repository.id,
-      fullName: repository.full_name,
-      private: repository.private !== false,
-    };
+    const repo: InstallationRepo = { installationId, repoId: repository.id, fullName: repository.full_name };
 
     const branch = event === "push" && payload?.ref?.startsWith("refs/heads/") ? payload.ref.slice("refs/heads/".length) : "";
     const pushSha = branch && !payload?.deleted && isSha(payload?.after) ? payload.after : "";
@@ -327,23 +413,16 @@ export function registerGithubWebhookRoutes(router: AppRouter, ctx: AppContext):
       if (previewJobs.length === 0) return jsonResponse({ ok: true, event, queued: 0, ...ignoredStale });
     }
 
-    /** The link's files at `sha`, or null (recorded in the app's log) when its linker no longer has access. */
-    const filesFor = async (app: AppRecord, link: GithubAppLink, sha: string): Promise<DeployFiles | null> => {
-      const problem = await linkAccessProblem(ctx, github, link, repo);
-      if (problem) {
-        await recordRefusal(ctx, app, "github.access_lost", `${repository.full_name}@${sha.slice(0, 7)} wasn't deployed: ${problem}`);
-        return null;
-      }
-      return githubSourceFiles(github, repo, sha);
-    };
-
-    const jobs: Array<{ readonly app: AppRecord; readonly run: () => Promise<unknown> }> = prAction
+    const jobs: GithubJob[] = prAction
       ? previewJobs.map(({ parent, link, generation }) => ({
           app: parent,
           run: async () => {
+            const label = `Pull request #${prNumber}'s preview (${repository.full_name}@${prSha.slice(0, 7)})`;
+            const admitted = await admitLinkedDeploy(ctx, github, parent, link, repo, label);
+            if (!admitted) return;
             // Fetched first: the preview is only created (or restored) once its deploy is admitted.
-            const files = await filesFor(parent, link, prSha);
-            if (!files || Object.keys(files).length === 0) return;
+            const files = await githubSourceFiles(github, repo, prSha);
+            if (Object.keys(files).length === 0) return;
             const release = {
               bytes: Object.values(files).reduce((sum, content) => sum + content.byteLength, 0),
               needsBuild: isDynamicRelease(files),
@@ -351,11 +430,15 @@ export function registerGithubWebhookRoutes(router: AppRouter, ctx: AppContext):
             let preview: AppRecord | null = null;
             const result = await deployPrPreview(
               ctx,
-              parent,
+              admitted.app,
               keyFor(parent),
               generation,
               async (app, owner, isCurrent) => {
                 if (!(await isCurrent())) return;
+                if (!(await store.github.isLinked(parent.id, link.linkId))) {
+                  await recordRefusal(ctx, parent, "github.deploy_skipped", `${label} wasn't deployed: the app was unlinked or linked again since`);
+                  return;
+                }
                 preview = app;
                 await deploys.publish(app, owner, "git", files);
               },
@@ -376,12 +459,7 @@ export function registerGithubWebhookRoutes(router: AppRouter, ctx: AppContext):
         }))
       : linked.map(({ app: parent, link }) => ({
           app: parent,
-          run: async () => {
-            const owner = await store.users.getById(parent.owner_user_id);
-            if (!owner || (await store.abuse.isSuspended(owner.id))) return;
-            const files = await filesFor(parent, link, pushSha);
-            if (files && Object.keys(files).length > 0) await deploys.publish(parent, owner, "git", files);
-          },
+          run: () => deployBranchCommit(ctx, github, parent, link, repo, pushSha, "The push"),
         }));
 
     // GitHub times out webhooks after ~10s: acknowledge now, fetch/build/deploy in the background.
@@ -390,15 +468,39 @@ export function registerGithubWebhookRoutes(router: AppRouter, ctx: AppContext):
   });
 }
 
-/** Runs deploy jobs one after another (one failing app doesn't stop the rest), logging why one didn't deploy. */
+/** A deploy queued for an app. */
+export interface GithubJob {
+  readonly app: AppRecord;
+  readonly run: () => Promise<unknown>;
+}
+
+/** Each app's queue of GitHub deploys: one runs at a time per app, in the order they were queued. */
+const appQueues = new Map<string, Promise<void>>();
+
+function runSerialized(appId: string, run: () => Promise<unknown>): Promise<void> {
+  const next = (appQueues.get(appId) ?? Promise.resolve()).then(async () => {
+    await run();
+  });
+  const tail = next.catch(() => {});
+  appQueues.set(appId, tail);
+  void tail.then(() => {
+    if (appQueues.get(appId) === tail) appQueues.delete(appId);
+  });
+  return next;
+}
+
+/**
+ * Runs deploy jobs one after another (one failing app doesn't stop the rest), each after the app's earlier GitHub
+ * deploys, and records why one didn't deploy in the app's log (GitHub's failures included: `github_unavailable`).
+ */
 export async function runGithubJobs(
   ctx: AppContext,
-  jobs: ReadonlyArray<{ readonly app: AppRecord; readonly run: () => Promise<unknown> }>,
+  jobs: ReadonlyArray<GithubJob>,
   what: string,
   fullName: string,
 ): Promise<void> {
   for (const job of jobs) {
-    await job.run().catch(async (err) => {
+    await runSerialized(job.app.id, job.run).catch(async (err) => {
       if (isQuotaExceeded(err) || (err instanceof DomainError && err.code === "content_flagged")) {
         await recordRefusal(
           ctx,
@@ -408,8 +510,11 @@ export async function runGithubJobs(
           err.details,
         );
       } else if (err instanceof DomainError) {
-        // A repository that can't become a release (too large, not a valid archive, a build refused): the owner sees why.
-        await recordRefusal(ctx, job.app, "github.deploy_failed", `${what} wasn't deployed: ${err.message}`);
+        // A repository that can't become a release (too large, not a valid archive, a build refused), or GitHub not
+        // answering: the owner sees why.
+        await recordRefusal(ctx, job.app, "github.deploy_failed", `${what} wasn't deployed: ${err.message}`, {
+          code: err.code,
+        });
       }
       console.error(`[github-webhook] deploy of ${job.app.slug} from ${fullName} failed:`, err);
     });

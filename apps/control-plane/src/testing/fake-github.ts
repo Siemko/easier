@@ -7,6 +7,10 @@ import { createZip } from "../zip.ts";
 export const FAKE_GITHUB_WEB = "https://github.test";
 /** GitHub Enterprise's layout (`<web>/api/v3`): @octokit/oauth-methods derives the OAuth endpoints' origin from it. */
 export const FAKE_GITHUB_API = `${FAKE_GITHUB_WEB}/api/v3`;
+/** Where the API's archive redirects point (GitHub's codeload.github.com): another origin than the API. */
+export const FAKE_CODELOAD = "https://codeload.github.test";
+/** The size of the chunks the fake codeload streams an archive in. */
+const CHUNK_BYTES = 256;
 const APP_ID = 4711;
 const CLIENT_ID = "Iv23liFakeClientId";
 const CLIENT_SECRET = "fake-client-secret-0123456789abcdef";
@@ -20,6 +24,8 @@ export interface FakeRepo {
   readonly defaultBranch: string;
   /** The files at each ref (a branch name or a commit SHA). */
   readonly refs: Map<string, DeployFiles>;
+  /** Each branch's head commit. */
+  readonly heads: Map<string, string>;
 }
 
 interface FakeUser {
@@ -51,6 +57,17 @@ export class FakeGithub {
   readonly comments = new Map<number, FakeComment>();
   readonly tokenMints: Array<{ readonly installationId: number; readonly repositoryIds: readonly number[] }> = [];
   readonly zipRequests: Array<{ readonly repo: string; readonly ref: string }> = [];
+  /** The Authorization header (null: none) of each request to codeload, the archive host the API redirects to. */
+  readonly codeloadAuthorizations: Array<string | null> = [];
+  /** Archive chunks codeload sent (pulled by the reader). */
+  chunksServed = 0;
+  /** Refs whose archive download waits until the returned release is called (`hold`). */
+  private readonly held = new Map<string, Promise<void>>();
+  /** When set, every API request answers this status (an outage: 502/503, or 429). */
+  outage: number | null = null;
+  /** When set, codeload sends nothing for an archive's body (a stalled download). */
+  stallDownloads = false;
+  private readonly downloads = new Map<string, { repo: FakeRepo; ref: string }>();
   /** Every request, as `METHOD path`. */
   readonly calls: string[] = [];
   private readonly tokens = new Map<string, { installationId: number; repositoryIds: readonly number[] }>();
@@ -90,10 +107,39 @@ export class FakeGithub {
     return user;
   }
 
-  addRepo(repo: Omit<FakeRepo, "refs">, files: DeployFiles = { "index.html": new TextEncoder().encode("<h1>hi</h1>") }): FakeRepo {
-    const full = { ...repo, refs: new Map<string, DeployFiles>([[repo.defaultBranch, files]]) };
+  addRepo(
+    repo: Omit<FakeRepo, "refs" | "heads">,
+    files: DeployFiles = { "index.html": new TextEncoder().encode("<h1>hi</h1>") },
+  ): FakeRepo {
+    const head = repo.id.toString(16).padStart(40, "0");
+    const full = {
+      ...repo,
+      refs: new Map<string, DeployFiles>([
+        [repo.defaultBranch, files],
+        [head, files],
+      ]),
+      heads: new Map([[repo.defaultBranch, head]]),
+    };
     this.repos.set(repo.id, full);
     return full;
+  }
+
+  /** Pushes commit `sha` with `files` to the branch (it becomes the branch's head). */
+  commit(repoId: number, branch: string, sha: string, files: DeployFiles): void {
+    const repo = this.repos.get(repoId)!;
+    repo.refs.set(sha, files);
+    repo.refs.set(branch, files);
+    repo.heads.set(branch, sha);
+  }
+
+  /** Holds the archive download of `ref` until the returned function is called. */
+  hold(ref: string): () => void {
+    let release!: () => void;
+    this.held.set(ref, new Promise<void>((resolve) => (release = resolve)));
+    return () => {
+      this.held.delete(ref);
+      release();
+    };
   }
 
   /** Gives the user access to the repository through its installation (and, by default, `write` permission). */
@@ -151,7 +197,9 @@ export class FakeGithub {
       this.userTokens.set(token, grant.login);
       return json({ access_token: token, token_type: "bearer", scope: "" });
     }
+    if (url.origin === FAKE_CODELOAD) return this.codeload(url, headers, init?.signal ?? null);
     if (!url.href.startsWith(`${FAKE_GITHUB_API}/`)) return notFound();
+    if (this.outage !== null) return json({ message: "Unavailable" }, this.outage);
 
     if (method === "POST" && (m = path.match(/^\/app\/installations\/(\d+)\/access_tokens$/))) {
       if (!(await this.validJwt(auth.replace(/^bearer /i, "")))) return json({ message: "Bad credentials" }, 401);
@@ -194,24 +242,36 @@ export class FakeGithub {
     }
 
     // Installation-token endpoints: the token must reach the addressed repository.
+    const installationToken = this.tokens.get(auth.replace(/^token /i, ""));
+    if (method === "GET" && (m = path.match(/^\/repositories\/(\d+)$/))) {
+      const r = this.repos.get(Number(m[1]));
+      const t = installationToken;
+      if (!r || !t || t.installationId !== r.installationId || !t.repositoryIds.includes(r.id)) return notFound();
+      return json({ id: r.id, full_name: r.fullName, private: r.private, default_branch: r.defaultBranch });
+    }
     const m2 = path.match(/^\/repos\/([^/]+)\/([^/]+)\/(.*)$/);
     if (!m2) return notFound();
     const fullName = `${m2[1]}/${m2[2]}`;
     const repo = [...this.repos.values()].find((r) => r.fullName === fullName);
-    const token = this.tokens.get(auth.replace(/^token /i, ""));
+    const token = installationToken;
     if (!repo || !token || token.installationId !== repo.installationId || !token.repositoryIds.includes(repo.id)) {
       return notFound();
     }
     const rest = m2[3]!;
     if (method === "GET" && (m = rest.match(/^zipball\/(.+)$/))) {
       const ref = decodeURIComponent(m[1]!);
-      this.zipRequests.push({ repo: fullName, ref });
-      const files = repo.refs.get(ref);
-      if (!files) return notFound();
-      // GitHub's archives put everything in one `<owner>-<repo>-<sha>/` folder.
-      const root = `${fullName.replace("/", "-")}-${ref.slice(0, 7)}`;
-      const zip = createZip(Object.fromEntries(Object.entries(files).map(([p, b]) => [`${root}/${p}`, b])));
-      return new Response(zip, { headers: { "content-type": "application/zip", "content-length": String(zip.byteLength) } });
+      if (!repo.refs.has(ref)) return notFound();
+      // As GitHub does: a redirect to a short-lived signed URL on codeload, another origin.
+      const signed = randomBytes(8).toString("hex");
+      this.downloads.set(signed, { repo, ref });
+      const location = `${FAKE_CODELOAD}/${fullName}/legacy.zip/${encodeURIComponent(ref)}?token=${signed}`;
+      return new Response(null, { status: 302, headers: { location } });
+    }
+    if (method === "GET" && (m = rest.match(/^git\/ref\/(.+)$/))) {
+      const ref = decodeURIComponent(m[1]!);
+      const head = ref.startsWith("heads/") ? repo.heads.get(ref.slice("heads/".length)) : undefined;
+      if (!head) return notFound();
+      return json({ ref: `refs/${ref}`, object: { sha: head, type: "commit" } });
     }
     if (method === "GET" && (m = rest.match(/^collaborators\/([^/]+)\/permission$/))) {
       const user = this.users.get(decodeURIComponent(m[1]!));
@@ -238,6 +298,37 @@ export class FakeGithub {
     }
     return notFound();
   }) as typeof fetch;
+
+  /**
+   * codeload: the archive at a signed URL the API handed out, streamed in chunks (`Transfer-Encoding: chunked`, no
+   * Content-Length) as GitHub's archives are generated on the fly.
+   */
+  private async codeload(url: URL, headers: Headers, signal: AbortSignal | null): Promise<Response> {
+    this.codeloadAuthorizations.push(headers.get("authorization"));
+    const download = this.downloads.get(url.searchParams.get("token") ?? "");
+    if (!download) return new Response("Not Found", { status: 404 });
+    const { repo, ref } = download;
+    this.zipRequests.push({ repo: repo.fullName, ref });
+    await this.held.get(ref);
+    const files = repo.refs.get(ref)!;
+    // GitHub's archives put everything in one `<owner>-<repo>-<sha>/` folder.
+    const root = `${repo.fullName.replace("/", "-")}-${ref.slice(0, 7)}`;
+    const zip = createZip(Object.fromEntries(Object.entries(files).map(([p, b]) => [`${root}/${p}`, b])));
+    let offset = 0;
+    const stall = this.stallDownloads;
+    const body = new ReadableStream<Uint8Array>({
+      // As fetch does: the request's signal aborting errors the body being read.
+      start: (controller) => signal?.addEventListener("abort", () => controller.error(signal.reason), { once: true }),
+      pull: async (controller) => {
+        if (stall) return new Promise<void>(() => {});
+        if (offset >= zip.byteLength) return controller.close();
+        controller.enqueue(zip.slice(offset, offset + CHUNK_BYTES));
+        offset += CHUNK_BYTES;
+        this.chunksServed++;
+      },
+    });
+    return new Response(body, { headers: { "content-type": "application/zip" } });
+  }
 
   /** Whether `jwt` is an App JWT: RS256, signed with the App's private key, issued for the App and unexpired. */
   private async validJwt(jwt: string): Promise<boolean> {

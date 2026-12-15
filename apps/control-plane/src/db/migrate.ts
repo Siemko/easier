@@ -793,7 +793,7 @@ async function migrateSchema(db: DbAdapter, options: { readonly defaultEnvId: st
   // authorized the App as (user-to-server OAuth). `github_repo_access`: the repositories GitHub said that account could
   // reach through the App's installations when the user last connected (the only source of which repositories a user
   // may link; an installation id in a redirect is never trusted). `github_app_links`: the repository and branch an app
-  // deploys from, and who linked it (their access is checked again before each deploy of a private repository).
+  // deploys from, and who linked it (their authority over the app and write access are checked again before each deploy).
   // `oauth_flows.user_id`: the Easier user a connect flow belongs to (its callback must come from their session).
   // `pr_previews.comment_id`: the App's comment on the pull request with the preview's link (0: none yet).
   await db.exec(`
@@ -830,6 +830,11 @@ async function migrateSchema(db: DbAdapter, options: { readonly defaultEnvId: st
   `);
   await ensureColumn(db, "oauth_flows", "user_id", "TEXT NOT NULL DEFAULT ''");
   await ensureColumn(db, "pr_previews", "comment_id", "BIGINT NOT NULL DEFAULT 0");
+  // A link's fence (routes/github-webhook.ts): `link_id` is new on every link, so unlinking or linking again makes the
+  // jobs queued under the old link stale; `push_seq` counts the branch deploys claimed under it, so a newer one makes an
+  // older one in flight stale.
+  await ensureColumn(db, "github_app_links", "link_id", "TEXT NOT NULL DEFAULT ''");
+  await ensureColumn(db, "github_app_links", "push_seq", "BIGINT NOT NULL DEFAULT 0");
 
   // Rows created before env scoping defaulted to 'local'; adopt them into this deployment's environment.
   if (options.defaultEnvId !== "local") {
