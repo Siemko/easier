@@ -52,6 +52,9 @@ or `public` or someone other than the owner has a grant: `app.share.updated` eve
   release was created; after a rollback (`app.rolled_back`), the release rolled back to). Sharing before deploying gives the deploy's own duration; sharing later gives the time until
   the share.
 
+The templates and the dashboard's first-run checklist aim at under 60 s from sign-up to a shared URL; how to read that
+for template users from this report: [Templates](templates.md#reading-the-60-second-goal).
+
 **Step conversions** (cohort view): *deploy → share*, of the cohort's users who deployed, how many shared; *share →
 view*, of those who shared, how many got a viewer visit.
 

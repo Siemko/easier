@@ -1,0 +1,24 @@
+{
+  "name": "@easier/templates",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "scripts": {
+    "generate": "bun scripts/generate.ts",
+    "build": "tsc --noEmit",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test",
+    "clean": "rm -rf dist"
+  },
+  "devDependencies": {
+    "@easier/varlock-bridge": "workspace:*",
+    "@types/bun": "^1.2.0",
+    "typescript": "^5.8.2"
+  }
+}

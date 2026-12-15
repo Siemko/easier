@@ -22,6 +22,7 @@
     "@aws-sdk/client-sesv2": "^3.780.0",
     "@easier/aws-reconciler": "workspace:*",
     "@easier/schema": "workspace:*",
+    "@easier/templates": "workspace:*",
     "@easier/varlock-bridge": "workspace:*",
     "@polar-sh/sdk": "1.3.3",
     "effect": "^3.14.0",

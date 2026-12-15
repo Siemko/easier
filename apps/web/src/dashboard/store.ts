@@ -305,6 +305,27 @@ export function createDashboardStore(initialUser: UserSummary, hooks: { readonly
     return ok;
   };
 
+  /**
+   * Deploys a starter template into a new private app (one request: `POST /v1/templates/:id/deploy`; the control plane
+   * names it). Returns the app, or null after telling the user why not.
+   */
+  const deployTemplate = async (templateId: string, name: string): Promise<AppSummary | null> => {
+    try {
+      const res = await mutate(() =>
+        apiRequest<DeployResponse & { app: AppSummary }>(`/v1/templates/${encodeURIComponent(templateId)}/deploy`, {
+          method: "POST",
+          body: JSON.stringify({}),
+        }),
+      );
+      await refresh();
+      void followBuild(res.app, res);
+      return res.app;
+    } catch (err) {
+      notify.err(`Could not deploy ${name}`, describeError(err));
+      return null;
+    }
+  };
+
   const createToken = async (kind: "cli" | "agent", days: number): Promise<IssuedToken | null> => {
     try {
       const data = await apiRequest<{ token: string; expires_at: string | null }>(
@@ -414,6 +435,7 @@ export function createDashboardStore(initialUser: UserSummary, hooks: { readonly
     refresh,
     run,
     deploy,
+    deployTemplate,
     setVisibility,
     grant,
     revokeGrant,

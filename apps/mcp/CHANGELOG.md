@@ -5,6 +5,11 @@
 - **`get_usage`** reports the subscription when billing is on (`billing`: active, past due with its grace period,
   ended; the period's end and whether it cancels) and the new `always_on_apps` limit. Refusals on the Free plan carry
   `upgrade_plan: "pro"` with `upgrade_url` pointing at the dashboard's upgrade.
+- **`list_templates`**: the starter templates (a prototype page, a dashboard from a CSV, a form saving to SQLite, a
+  webhook logger), whether the account can deploy each here, and with `template` one template's files (to customize
+  and deploy with `deploy_app`).
+- **`deploy_template`**: creates a new private app from a template and deploys it in one call (never over an existing
+  app); returns the app, `next_steps` for the user and, for server templates, the build to wait for.
 
 ## 0.1.3
 

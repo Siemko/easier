@@ -25,6 +25,7 @@ import type { LambdaRuntime } from "./lambda-runtime.ts";
 import { registerOpsRoutes } from "./routes/ops.ts";
 import { registerSharePromoRoutes } from "./routes/share-promo.ts";
 import { registerSharingRoutes } from "./routes/sharing.ts";
+import { registerTemplateRoutes } from "./routes/templates.ts";
 import { registerUsageRoutes } from "./routes/usage.ts";
 import { withRequestChannel } from "./request-channel.ts";
 import type { IapSseHub } from "./sse.ts";
@@ -42,6 +43,7 @@ const ROUTE_MODULES: ReadonlyArray<(router: AppRouter, ctx: AppContext) => void>
   registerIntegrationRoutes,
   registerAppRoutes,
   registerDeployRoutes,
+  registerTemplateRoutes,
   registerAppDataRoutes,
   registerSharingRoutes,
   registerUsageRoutes,

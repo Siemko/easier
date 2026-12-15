@@ -1,4 +1,5 @@
 import type { DbAdapter } from "../db/adapter.ts";
+import { parseSharing, widens } from "../funnel.ts";
 import type { AuditLog } from "./audit.ts";
 import type { UserRecord } from "./records.ts";
 import type { Users } from "./users.ts";
@@ -152,6 +153,45 @@ export class Activation {
       );
     }
     return bounded;
+  }
+
+  /**
+   * The dashboard's first-run checklist (deploy → share → open as a viewer): when the user signed up and when they
+   * first reached each milestone, as the activation funnel defines them (docs/operations/funnel.md, funnel.ts), over
+   * every app they own, deleted ones included: a step once done stays done when its app is unshared or deleted.
+   * First deploy: a release of theirs went live. First share: a sharing change that widened access. First viewer
+   * visit: someone else opened one of their apps.
+   */
+  async firstRun(userId: string): Promise<{
+    readonly signedUpAt: string | null;
+    readonly firstDeployAt: string | null;
+    readonly firstShareAt: string | null;
+    readonly firstViewerVisit: { readonly appId: string; readonly at: number } | null;
+  }> {
+    const user = await this.db.get<{ created_at: string }>("SELECT created_at FROM users WHERE id = ?", userId);
+    const deploy = await this.db.get<{ activated_at: string }>(
+      `SELECT r.activated_at FROM releases r JOIN apps a ON a.id = r.app_id
+       WHERE a.owner_user_id = ? AND r.activated_at IS NOT NULL ORDER BY r.activated_at LIMIT 1`,
+      userId,
+    );
+    // Sharing changes are few per app; the first one that widened access counts.
+    const shares = await this.db.all<{ metadata_json: string; created_at: string; owner_email: string }>(
+      `SELECT e.metadata_json, e.created_at, a.owner_email FROM audit_events e JOIN apps a ON a.id = e.app_id
+       WHERE a.owner_user_id = ? AND e.event_type = 'app.share.updated' ORDER BY e.created_at, e.id`,
+      userId,
+    );
+    const share = shares.find((e) => widens(parseSharing(e.metadata_json), e.owner_email));
+    const visit = await this.db.get<{ app_id: string; at: number | string }>(
+      `SELECT v.app_id, v.at FROM app_first_visits v JOIN apps a ON a.id = v.app_id
+       WHERE a.owner_user_id = ? ORDER BY v.at, v.app_id LIMIT 1`,
+      userId,
+    );
+    return {
+      signedUpAt: user?.created_at ?? null,
+      firstDeployAt: deploy?.activated_at ?? null,
+      firstShareAt: share?.created_at ?? null,
+      firstViewerVisit: visit ? { appId: visit.app_id, at: Number(visit.at) } : null,
+    };
   }
 
   /** A user signed in to an app at its IAP (the auth-code exchange): their own day-7 activity. */

@@ -34,7 +34,9 @@ export const EASIER_MCP_INSTRUCTIONS =
   "an existing app keeps its sharing, so tell the user the visibility deploy_app returns (app.visibility). Sharing " +
   "asked for by an agent needs the user's confirmation: share_app returns an approval_url, which the user opens; " +
   "then send the app's URL to the people it's shared with (they sign in with that email; the app needs no login " +
-  "code). Revoke access (remove_email) in a share_app call of its own. Never put secrets " +
+  "code). Revoke access (remove_email) in a share_app call of its own. To start from scratch, list_templates and " +
+  "deploy_template create a new private app from a starter (a page, a CSV dashboard, a SQLite form, a webhook " +
+  "logger). Never put secrets " +
   "in deployed files: declare them in .env.schema and ask the user to set the values in the dashboard " +
   "(www.easier.sh) or with `easier env set`.";
 
@@ -133,6 +135,27 @@ export const EASIER_MCP_TOOLS: readonly McpToolSpec[] = [
       "upgrade_plan 'pro', the dashboard page where the user (not the agent) can upgrade; otherwise where they can ask " +
       "for a higher limit. Don't retry until something was freed (or, for deploys_per_day, until retry_after_s passed).",
     readOnly: true,
+  },
+  {
+    name: "list_templates",
+    title: "List starter templates",
+    description:
+      "List starter templates (a prototype page, a dashboard from a CSV, a form saving to SQLite, a webhook logger): " +
+      "id, name, summary, runtime (static: live in seconds; server/sqlite: built first, a few minutes), files, and " +
+      "whether this account can deploy it here (available, unavailable_reason). Pass `template` to get its files' " +
+      "contents, to customize them and deploy with deploy_app.",
+    readOnly: true,
+  },
+  {
+    name: "deploy_template",
+    title: "Deploy a starter template",
+    description:
+      "Create a new private app from a starter template and deploy it in one step (it never redeploys an existing " +
+      "app). Returns the app (url), the release, next_steps for the user, and `build` for server templates: then the " +
+      "app is NOT live yet; poll get_app_status until build.status is 'succeeded' or 'failed'. To show it to someone " +
+      "else, share it with share_app.",
+    // It only creates a new private app; it never touches an existing one.
+    destructive: false,
   },
 ] as const;
 
@@ -404,6 +427,45 @@ export function createEasierMcpServer(client: EasierMcpClient): McpServer {
     async () => {
       const res = await client.request("GET", "/v1/me/usage");
       return jsonResult(res.data, !res.ok);
+    },
+  );
+
+  server.registerTool(
+    "list_templates",
+    {
+      ...toolMeta("list_templates"),
+      inputSchema: {
+        template: z.string().optional().describe("A template id: returns its files' contents"),
+      },
+    },
+    async ({ template }) => {
+      const res = template
+        ? await client.request("GET", `/v1/templates/${encodeURIComponent(template)}`)
+        : await client.request("GET", "/v1/templates");
+      return jsonResult(res.data, !res.ok);
+    },
+  );
+
+  server.registerTool(
+    "deploy_template",
+    {
+      ...toolMeta("deploy_template"),
+      inputSchema: {
+        template: z.string().min(1).describe("Template id from list_templates (e.g. 'prototype')"),
+        name: z
+          .string()
+          .optional()
+          .describe("App name (slug); omit for a fresh '<template>-xxxx' name. A taken name is refused (409)."),
+      },
+    },
+    async ({ template, name }) => {
+      const res = await client.request<Record<string, unknown> & { template?: { next_steps?: readonly string[] } }>(
+        "POST",
+        `/v1/templates/${encodeURIComponent(template)}/deploy`,
+        name ? { name } : {},
+      );
+      if (!res.ok) return jsonResult(res.data, true);
+      return jsonResult({ ...res.data, next_steps: res.data.template?.next_steps ?? [] });
     },
   );
 

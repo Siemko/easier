@@ -17,6 +17,7 @@ import { createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-j
 import { formatAppUrl, type AppSummary } from "../apps.ts";
 import { dragHasFiles, droppedFiles } from "../files.ts";
 import { useUi } from "./Dashboard.tsx";
+import { FirstRunChecklist } from "./FirstRunChecklist.tsx";
 import { accessLabel, appStatus, canManage, filterApps, runtimeLabel, type StatusFilter } from "./model.ts";
 import { describeApproval, useStore } from "./store.ts";
 import { Avatar, Badge, Button, Callout, CodeLine, copyToClipboard, EmptyState, PageHeader, Spinner, StatusDot } from "./ui.tsx";
@@ -73,6 +74,10 @@ export function AppsPage(props: { readonly scope: "mine" | "shared" }) {
           {describeApproval(store.approvals()[0]!)}
           {store.approvals().length > 1 ? ` and ${store.approvals().length - 1} more` : ""}.
         </Callout>
+      </Show>
+
+      <Show when={props.scope === "mine"}>
+        <FirstRunChecklist />
       </Show>
 
       <Show when={store.loaded()} fallback={<Spinner label="Loading apps" />}>

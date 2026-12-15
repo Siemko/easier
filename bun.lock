@@ -17,6 +17,7 @@
       },
       "devDependencies": {
         "@easier/schema": "workspace:*",
+        "@easier/templates": "workspace:*",
         "@easier/varlock-bridge": "workspace:*",
         "@types/bun": "^1.2.0",
         "effect": "^3.14.0",
@@ -31,6 +32,7 @@
         "@aws-sdk/client-sesv2": "^3.780.0",
         "@easier/aws-reconciler": "workspace:*",
         "@easier/schema": "workspace:*",
+        "@easier/templates": "workspace:*",
         "@easier/varlock-bridge": "workspace:*",
         "@polar-sh/sdk": "1.3.3",
         "effect": "^3.14.0",
@@ -121,6 +123,15 @@
         "effect": "^3.14.0",
       },
       "devDependencies": {
+        "@types/bun": "^1.2.0",
+        "typescript": "^5.8.2",
+      },
+    },
+    "packages/templates": {
+      "name": "@easier/templates",
+      "version": "0.0.1",
+      "devDependencies": {
+        "@easier/varlock-bridge": "workspace:*",
         "@types/bun": "^1.2.0",
         "typescript": "^5.8.2",
       },
@@ -281,6 +292,8 @@
     "@easier/runtime-shim": ["@easier/runtime-shim@workspace:services/runtime-shim"],
 
     "@easier/schema": ["@easier/schema@workspace:packages/schema"],
+
+    "@easier/templates": ["@easier/templates@workspace:packages/templates"],
 
     "@easier/varlock-bridge": ["@easier/varlock-bridge@workspace:packages/varlock-bridge"],
 
