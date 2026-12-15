@@ -147,14 +147,14 @@ describe("control-plane template: Aurora to RDS (docs/operations/database.md)", 
     );
     expect(task.slice(0, task.indexOf("          Secrets:"))).not.toContain("Name: PGPASSWORD");
     expect(template).toContain(
-      "  HasContainerSecrets: !Or [!Condition HasSmokeToken, !Condition EnableLambdaRuntime, !Condition UseRds, !Condition HasGoogleOAuth]\n",
+      "  HasContainerSecrets: !Or [!Condition HasSmokeToken, !Condition HasEvalToken, !Condition EnableLambdaRuntime, !Condition UseRds, !Condition HasGoogleOAuth]\n",
     );
     expect(task).toContain("          Secrets: !If\n            - HasContainerSecrets\n");
   });
 
   test("the execution role may read exactly that secret, from the instance's creation on", () => {
     expect(template).toContain(
-      "  HasTaskSecrets: !Or [!Condition HasSmokeToken, !Condition EnableLambdaRuntime, !Condition HasRds, !Condition HasGoogleOAuth]\n",
+      "  HasTaskSecrets: !Or [!Condition HasSmokeToken, !Condition HasEvalToken, !Condition EnableLambdaRuntime, !Condition HasRds, !Condition HasGoogleOAuth]\n",
     );
     const role = resource(template, "CpExecutionRole");
     const statement = role.slice(role.indexOf("Action: secretsmanager:GetSecretValue"));
