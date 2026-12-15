@@ -157,6 +157,16 @@ func (s *EnvState) clone() *EnvState {
 	return c
 }
 
+// dropHostOf removes the hostname index entry of a route being replaced or deleted, but only while the entry still
+// belongs to that app. A hostname is reused (a rename, or a deleted app's name going to a new app), so if events arrive
+// out of order the entry may already be another app's, and removing it would take that app offline.
+func (s *EnvState) dropHostOf(route RouteRecord) {
+	host := strings.ToLower(route.Hostname)
+	if cur, ok := s.RoutesByHost[host]; ok && cur.AppID == route.AppID {
+		delete(s.RoutesByHost, host)
+	}
+}
+
 // SecretsInvalidator drops cached control documents when sync events say they
 // may have changed. Implemented by docs.Cache; defined here to avoid an import.
 type SecretsInvalidator interface {
@@ -308,7 +318,7 @@ func decodeEvent(eventType string, raw json.RawMessage) (decodedEvent, error) {
 			}
 			delete(next.Tombstones, payload.Route.AppID)
 			if ok {
-				delete(next.RoutesByHost, strings.ToLower(prev.Hostname))
+				next.dropHostOf(prev)
 			}
 			r := withRunningSince(payload.Route, prev, ok, true)
 			next.RoutesByHost[strings.ToLower(r.Hostname)] = r
@@ -331,7 +341,7 @@ func decodeEvent(eventType string, raw json.RawMessage) (decodedEvent, error) {
 					return
 				}
 				version = max(version, prev.RouteVersion)
-				delete(next.RoutesByHost, strings.ToLower(prev.Hostname))
+				next.dropHostOf(prev)
 				delete(next.RoutesByID, payload.AppID)
 				delete(next.ACLsByApp, payload.AppID)
 			}
@@ -372,7 +382,10 @@ func decodeEvent(eventType string, raw json.RawMessage) (decodedEvent, error) {
 			if r, ok := next.RoutesByID[payload.AppID]; ok {
 				r.State = payload.State
 				next.RoutesByID[payload.AppID] = r
-				next.RoutesByHost[strings.ToLower(r.Hostname)] = r
+				// Only while the hostname is still this app's: it may have moved to another app since.
+				if cur, held := next.RoutesByHost[strings.ToLower(r.Hostname)]; !held || cur.AppID == r.AppID {
+					next.RoutesByHost[strings.ToLower(r.Hostname)] = r
+				}
 			}
 		}}, nil
 

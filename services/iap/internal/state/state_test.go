@@ -462,3 +462,88 @@ func TestACLBeforeRouteOnRestore(t *testing.T) {
 		t.Fatalf("the restored route served with the ACL from before its delete: role %q", got)
 	}
 }
+
+// A hostname is reused (a rename, or a deleted app's name going to a new app). If events arrive out of order, an
+// app's delete, rename or state change must never take the hostname index entry of the app that holds it now.
+func TestHostnameIndexEntryOfAnotherAppIsKept(t *testing.T) {
+	const host = "board.easierapps.online"
+	seed := func(t *testing.T) *Store {
+		t.Helper()
+		s := NewStore()
+		mustApply(t, s, "snapshot", `{"env_id":"hosted-dev","routes":[
+			{"app_id":"app_a","slug":"board","hostname":"`+host+`","route_version":1,"state":"active"}
+		],"acls":[],"revoked_users":{}}`)
+		// B takes A's hostname before A's own event (a delete or a rename) is applied.
+		mustApply(t, s, "route.upsert", `{"type":"route.upsert","route":{"app_id":"app_b","slug":"board","hostname":"`+host+`","route_version":1,"state":"active"}}`)
+		if r, ok := s.RouteForHost(host); !ok || r.AppID != "app_b" {
+			t.Fatalf("setup: expected app_b on %s, got %+v ok=%v", host, r, ok)
+		}
+		return s
+	}
+	assertB := func(t *testing.T, s *Store) {
+		t.Helper()
+		if r, ok := s.RouteForHost(host); !ok || r.AppID != "app_b" {
+			t.Fatalf("app_b's route was removed or replaced, got %+v ok=%v", r, ok)
+		}
+	}
+
+	t.Run("delete of A leaves B's route", func(t *testing.T) {
+		s := seed(t)
+		mustApply(t, s, "route.delete", `{"type":"route.delete","app_id":"app_a","route_version":2}`)
+		assertB(t, s)
+		if _, ok := s.Load().RoutesByID["app_a"]; ok {
+			t.Fatal("app_a must still be deleted")
+		}
+		if s.Load().Tombstones["app_a"] != 2 {
+			t.Fatalf("expected app_a's tombstone, got %v", s.Load().Tombstones)
+		}
+	})
+
+	t.Run("rename of A leaves B's route", func(t *testing.T) {
+		s := seed(t)
+		mustApply(t, s, "route.upsert", `{"type":"route.upsert","route":{"app_id":"app_a","slug":"board-2","hostname":"board-2.easierapps.online","route_version":2,"state":"active"}}`)
+		assertB(t, s)
+		if r, ok := s.RouteForHost("board-2.easierapps.online"); !ok || r.AppID != "app_a" {
+			t.Fatalf("expected A on its new hostname, got %+v ok=%v", r, ok)
+		}
+	})
+
+	t.Run("state change of A leaves B's route", func(t *testing.T) {
+		s := seed(t)
+		mustApply(t, s, "app.state", `{"type":"app.state","app_id":"app_a","state":"stopped"}`)
+		assertB(t, s)
+		if r := s.Load().RoutesByID["app_a"]; r.State != "stopped" {
+			t.Fatalf("expected A's own state updated, got %+v", r)
+		}
+	})
+}
+
+// In order, nothing changes: a delete removes the route, a rename moves it, a state change shows on its hostname.
+func TestInOrderDeleteRenameAndStateKeepWorking(t *testing.T) {
+	const host = "board.easierapps.online"
+	s := NewStore()
+	mustApply(t, s, "snapshot", `{"env_id":"hosted-dev","routes":[
+		{"app_id":"app_a","slug":"board","hostname":"`+host+`","route_version":1,"state":"active"}
+	],"acls":[],"revoked_users":{}}`)
+
+	mustApply(t, s, "app.state", `{"type":"app.state","app_id":"app_a","state":"stopped"}`)
+	if r, ok := s.RouteForHost(host); !ok || r.State != "stopped" {
+		t.Fatalf("expected the state on the hostname's route, got %+v ok=%v", r, ok)
+	}
+
+	mustApply(t, s, "route.upsert", `{"type":"route.upsert","route":{"app_id":"app_a","slug":"board-2","hostname":"board-2.easierapps.online","route_version":2,"state":"active"}}`)
+	if _, ok := s.RouteForHost(host); ok {
+		t.Fatal("a rename must drop the old hostname")
+	}
+	if _, ok := s.RouteForHost("board-2.easierapps.online"); !ok {
+		t.Fatal("a rename must add the new hostname")
+	}
+
+	mustApply(t, s, "route.delete", `{"type":"route.delete","app_id":"app_a","route_version":3}`)
+	if _, ok := s.RouteForHost("board-2.easierapps.online"); ok {
+		t.Fatal("a delete must remove the route")
+	}
+	if len(s.Load().RoutesByHost) != 0 || len(s.Load().RoutesByID) != 0 {
+		t.Fatalf("expected empty indexes, got %+v", s.Load())
+	}
+}
