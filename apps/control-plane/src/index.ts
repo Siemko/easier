@@ -9,7 +9,6 @@ import { createCronSchedulerAws } from "./cron-aws.ts";
 import { cronSecretFromEnv } from "./cron-runner.ts";
 import { CronScheduler, loadCronSchedulerConfig } from "./cron-scheduler.ts";
 import { appOrigin, cronRunnerDeps } from "./http/context.ts";
-import { parseSharePromo } from "./share-promo.ts";
 import { WeeklyFunnelEmail } from "./funnel-email.ts";
 import { createContainerAws, createCostTagAws, createRuntimeAws } from "./runtime-aws.ts";
 import { parseGoogleOAuthConfig } from "./google-oidc.ts";
@@ -123,7 +122,6 @@ if (import.meta.main) {
     {
       iapPort,
       webOrigin,
-      sharePromo: parseSharePromo(process.env["EASIER_SHARE_PROMO"]),
       ...(google ? { google } : {}),
       ...(cronScheduler ? { cronScheduler } : {}),
     },
