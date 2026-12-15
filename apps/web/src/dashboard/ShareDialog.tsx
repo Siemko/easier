@@ -85,12 +85,13 @@ export function ShareDialog(props: {
    * they change (access saved again, a person removed, the app paused or resumed, a change made elsewhere) and is set
    * again only by a change that widens it. It never outlives what it claims.
    */
-  const savedSharing = createMemo(
-    () =>
-      `${props.app.state}|${props.app.visibility}|${props.app.grants.map((g) => `${g.principal_type}:${g.principal_id}:${g.role}`).join(",")}`,
-  );
   /** Paused (by its owner, the Easier team or its budget): the IAP turns everyone away, whatever the sharing says. */
   const paused = () => props.app.state === "quarantined" || props.app.state === "budget_paused";
+  // Keyed on paused or not, not the full state: an app waking up or going to sleep doesn't change who can open it.
+  const savedSharing = createMemo(
+    () =>
+      `${paused()}|${props.app.visibility}|${props.app.grants.map((g) => `${g.principal_type}:${g.principal_id}:${g.role}`).join(",")}`,
+  );
   /**
    * The success message for access just granted to `who` ("Anyone with the link", "bob@acme.com"). A paused app opens
    * for nobody, so then it says the access is saved and starts once the app is resumed, not "can open it now".
