@@ -166,13 +166,26 @@ app to its name is refused with `409 name_held_for_review` ("…that Easier is s
 told, anyone else gets the usual taken-name error). The name stays held until an operator releases it:
 
 - **Open report:** close it. `resolve <report-id>` (with `--dismiss` for an invalid one; step 4 above) frees the name
-  at once, so close the reports of apps their owner deleted before an operator acted.
+  at once, so close the reports of apps their owner deleted before an operator acted. Act on a report by its **app
+  id**, not the slug it shows: once the name is released, that slug belongs to a new app, and `quarantine <slug>` would
+  hit the new one.
 - **Content flag:** `bun scripts/ops/abuse.ts clear-flag <app-id> --operator you@example.com --reason "…"` (the deleted
-  app's id, from the report or the audit log) frees it.
+  app's id, from the report or the audit log), **then** `resolve` the app's open scanner report (`reports --status open`):
+  a scan that flags an app also files a `scanner` report, and `clear-flag` doesn't close it, so the name stays held until
+  both are done.
 - **Operator quarantine:** nothing in `scripts/ops/abuse.ts` lifts it, because `resume` (like `quarantine`) refuses
   deleted apps. The hold is the flag `apps.operator_quarantined` on the deleted row, so releasing a name that was
-  held by mistake takes a manual `UPDATE apps SET operator_quarantined = 0 WHERE id = '<app-id>'` from a one-off
-  task (there is no audit event for it, so note it in the incident record). Otherwise the name stays with the deleted app, which is what a confirmed phishing URL should do.
+  held by mistake takes a manual update from a one-off task, guarded so it can only touch a deleted, held app:
+
+  ```sql
+  UPDATE apps SET operator_quarantined = 0
+   WHERE id = '<app-id>' AND state = 'deleted' AND operator_quarantined = 1;
+  ```
+
+  Check that exactly one row changed (a live quarantined app must be resumed with `resume`, never this). There is no
+  audit event for it, so note it in the incident record.
+
+  Otherwise the name stays with the deleted app, which is what a confirmed phishing URL should do.
 
 ### Running `scripts/ops/abuse.ts` in production
 Run as a one-off task of the control plane's task definition (same `ops` helper as
