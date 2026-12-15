@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ContainerBuildStatus } from "@easier/aws-reconciler";
+import { createDeployPipeline } from "./deploy.ts";
 import { DomainError } from "./errors.ts";
 import { lambdaEnvironment, redact } from "./lambda-env.ts";
 import {
@@ -828,6 +829,72 @@ describe("LambdaRuntime", () => {
     // The ACL first: a route is never served with an ACL older than it.
     expect(events.map((e) => e["type"])).toEqual(["acl.upsert", "route.upsert", "app.secrets"]);
     expect(events[1]!["route"]).toMatchObject({ active_release_id: v1, lambda_arn: v1Arn });
+  });
+
+  test("a build from GitHub goes live only while its fence holds: an unlink while it builds keeps it out", async () => {
+    const h = await harness();
+    const alice = await h.alice();
+    const link = await h.store.github.setLink(
+      { appId: h.appId, installationId: 1, repoId: 2, fullName: "acme/x", branch: "main", linkedBy: alice.id },
+      alice.email,
+    );
+    const fence = {
+      kind: "github_branch" as const,
+      appId: h.appId,
+      linkId: link.linkId,
+      seq: (await h.store.github.claimBranchDeploy(h.appId, link.linkId))!,
+    };
+    process.env["EASIER_DYNAMIC_RUNTIME_ALLOWLIST"] = "*";
+    const deploys = createDeployPipeline(h.store, h.sse, h.runtime);
+    delete process.env["EASIER_DYNAMIC_RUNTIME_ALLOWLIST"];
+    const files = { "server.ts": new TextEncoder().encode(SERVER_TS) };
+
+    const first = await deploys.publish(await h.app(), alice, "git", files, { fence });
+    h.aws.finish(first.release.id, "SUCCEEDED");
+    await h.reconcile();
+    expect((await h.app()).active_release_id).toBe(first.release.id);
+
+    const second = await deploys.publish(await h.app(), alice, "git", files, { fence });
+    await h.store.github.unlink(h.appId, alice.email, "human", "test");
+    h.aws.finish(second.release.id, "SUCCEEDED");
+    await h.reconcile();
+    expect((await h.app()).active_release_id).toBe(first.release.id);
+    expect((await h.store.builds.get(second.release.id))!.status).toBe("failed");
+    const failed = (await h.store.audit.listAppLogs(h.appId, 200)).find((e) => e.event_type === "app.build.failed")!;
+    expect(failed.message).toContain("Not activated");
+    // Nothing was rolled out for it.
+    expect(h.aws.deploys).toHaveLength(1);
+  });
+
+  test("a build from GitHub replaced by a newer claim during its rollout doesn't activate", async () => {
+    const h = await harness();
+    const alice = await h.alice();
+    const link = await h.store.github.setLink(
+      { appId: h.appId, installationId: 1, repoId: 2, fullName: "acme/x", branch: "main", linkedBy: alice.id },
+      alice.email,
+    );
+    const seq = (await h.store.github.claimBranchDeploy(h.appId, link.linkId))!;
+    process.env["EASIER_DYNAMIC_RUNTIME_ALLOWLIST"] = "*";
+    const deploys = createDeployPipeline(h.store, h.sse, h.runtime);
+    delete process.env["EASIER_DYNAMIC_RUNTIME_ALLOWLIST"];
+    const { release } = await deploys.publish(
+      await h.app(),
+      alice,
+      "git",
+      { "server.ts": new TextEncoder().encode(SERVER_TS) },
+      { fence: { kind: "github_branch", appId: h.appId, linkId: link.linkId, seq } },
+    );
+    // Another control plane's job claims while this version is being published.
+    const deployFunction = h.aws.deployFunction.bind(h.aws);
+    h.aws.deployFunction = async (spec, fence) => {
+      await h.store.github.claimBranchDeploy(h.appId, link.linkId);
+      return deployFunction(spec, fence);
+    };
+    h.aws.finish(release.id, "SUCCEEDED");
+    await h.reconcile();
+    expect((await h.app()).active_release_id).toBe("");
+    expect((await h.app()).lambda_arn ?? "").toBe("");
+    expect((await h.store.builds.get(release.id))!.status).toBe("failed");
   });
 
   test("a static release stops routing to the function", async () => {

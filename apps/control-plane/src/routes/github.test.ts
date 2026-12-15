@@ -3,8 +3,13 @@ import { createHmac, generateKeyPairSync } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PutObjectCommand } from "@aws-sdk/client-s3";
+import { createDeployPipeline } from "../deploy.ts";
 import { DomainError } from "../errors.ts";
 import { createGithubApp, githubFailure, parseGithubAppConfig, type GithubAppConfig } from "../github-app.ts";
+import type { AppContext } from "../http/context.ts";
+import type { GithubAppLink } from "../store/github.ts";
+import { deployBranchCommit } from "./github-webhook.ts";
 import { createControlPlaneHandler } from "../server.ts";
 import { IapSseHub } from "../sse.ts";
 import { ControlPlaneStore, type AppRecord, type UserRecord } from "../store/index.ts";
@@ -129,13 +134,17 @@ const pushPayload = (ref: string, after: string, repo = { id: 1001, full_name: "
 });
 
 let clock = Date.parse("2026-12-01T00:00:00Z");
-const prPayload = (action: string, number: number, head: string, headRepoId = 1001) => ({
-  action,
-  number,
-  installation: { id: INSTALLATION },
-  repository: { id: 1001, full_name: "acme/site", private: true },
-  pull_request: { updated_at: new Date((clock += 1000)).toISOString(), head: { sha: head, repo: { id: headRepoId } } },
-});
+/** A PR event's payload; GitHub's PR state follows it (closed, or open at `head`), as it does before it delivers. */
+const prPayload = (action: string, number: number, head: string, headRepoId = 1001, at = (clock += 1000)) => {
+  gh.setPull(1001, number, head, action !== "closed");
+  return {
+    action,
+    number,
+    installation: { id: INSTALLATION },
+    repository: { id: 1001, full_name: "acme/site", private: true },
+    pull_request: { updated_at: new Date(at).toISOString(), head: { sha: head, repo: { id: headRepoId } } },
+  };
+};
 
 /** Waits for background work (the webhook answers before it deploys). */
 async function until(check: () => Promise<boolean>, what: string): Promise<void> {
@@ -218,6 +227,26 @@ describe("installation tokens", () => {
     expect(code(new DOMException("timed out", "TimeoutError"))).toBe("github_unavailable");
     expect(code({ status: 404 })).toBe("github_request_failed");
     expect(code({ status: 403, message: "Resource not accessible by integration" })).toBe("github_request_failed");
+    // Without a status: the network's failures (fetch couldn't connect or read) vs. our own (an unexpected answer).
+    expect(code(new TypeError("fetch failed"))).toBe("github_unavailable");
+    expect(code(Object.assign(new Error("socket hang up"), { code: "ECONNRESET" }))).toBe("github_unavailable");
+    expect(code(new Error("unexpected archive location http://x"))).toBe("github_request_failed");
+    expect((githubFailure(new Error("boom"), "downloading x") as DomainError).message).not.toContain("didn't answer");
+  });
+
+  test("an installation token request that hangs times out as github_unavailable", async () => {
+    // A fresh client: no token cached yet.
+    const app = createGithubApp({ ...config, apiTimeoutMs: 100 });
+    gh.stallTokens = true;
+    try {
+      const started = Date.now();
+      const err = await app.branchHead({ installationId: INSTALLATION, repoId: 1001, fullName: "acme/site" }, "main").catch((e) => e);
+      expect(err).toBeInstanceOf(DomainError);
+      expect((err as DomainError).code).toBe("github_unavailable");
+      expect(Date.now() - started).toBeLessThan(5_000);
+    } finally {
+      gh.stallTokens = false;
+    }
   });
 
   test("an App JWT signed with another key is refused by GitHub", async () => {
@@ -629,16 +658,55 @@ describe("pushes deploy in order; stale and replayed jobs never publish", () => 
     expect(await releaseCount(app)).toBe(1);
   });
 
-  test("a deploy superseded by a newer claim (another control plane's) doesn't publish", async () => {
+  test("claimed over by another deploy (another control plane's) while its commit is still the head, it claims again and deploys", async () => {
     gh.commit(1005, "main", sha("d"), html("D"));
     const releaseD = gh.hold(sha("d"));
     await push(sha("d"));
     await until(async () => zipped(sha("d")) === 1, "D's download");
+    // Another task's deploy of the same head claimed, then failed (it never publishes): D must not give up too.
     const link = (await store.github.link(app.id))!;
     expect(await store.github.claimBranchDeploy(app.id, link.linkId)).not.toBeNull();
     releaseD();
-    await until(async () => (await skips()).some((m) => m.includes("replaced it")), "the skip");
+    await until(async () => (await releaseCount(app)) === 1, "D's deploy");
+    expect(await skips()).toEqual([]);
+  });
+
+  test("claiming again is bounded: claimed over every time, it gives up", async () => {
+    gh.commit(1005, "main", sha("a"), html("A"));
+    const releaseA = gh.hold(sha("a"));
+    await push(sha("a"));
+    await until(async () => zipped(sha("a")) === 1, "A's download");
+    const original = store.github.isLatestBranchDeploy.bind(store.github);
+    let claims = 0;
+    // Another task claims right before every check.
+    store.github.isLatestBranchDeploy = async (appId, linkId, seq) => {
+      claims++;
+      await store.github.claimBranchDeploy(appId, linkId);
+      return original(appId, linkId, seq);
+    };
+    try {
+      releaseA();
+      await until(async () => (await skips()).some((m) => m.includes("replaced it")), "the skip");
+    } finally {
+      store.github.isLatestBranchDeploy = original;
+    }
+    expect(claims).toBe(3);
     expect(await releaseCount(app)).toBe(0);
+  });
+
+  test("the linker's write access is checked again after the download, right before publishing", async () => {
+    gh.commit(1005, "main", sha("c"), html("C"));
+    const releaseC = gh.hold(sha("c"));
+    await push(sha("c"));
+    await until(async () => zipped(sha("c")) === 1, "C's download");
+    gh.permissions.set("1005:alice-gh", "read");
+    try {
+      releaseC();
+      await until(async () => (await auditTypes(app)).includes("github.access_lost"), "the refusal");
+      expect(await releaseCount(app)).toBe(0);
+    } finally {
+      gh.permissions.set("1005:alice-gh", "write");
+    }
   });
 
   test("a replayed delivery of an older push never rolls the app back", async () => {
@@ -675,5 +743,196 @@ describe("pushes deploy in order; stale and replayed jobs never publish", () => 
     release();
     await until(async () => (await skips()).length === 2, "the second skip");
     expect(await releaseCount(app)).toBe(0);
+  });
+});
+
+describe("activation is fenced, whichever control plane activates", () => {
+  const REPO = { installationId: INSTALLATION, repoId: 1005, fullName: "acme/order" };
+  let app: AppRecord;
+  let link: GithubAppLink;
+  let n = 0;
+
+  /** Another control plane: its own deploy pipeline, whose uploads to the bucket wait while held. */
+  function controlPlane() {
+    let gate: Promise<void> | null = null;
+    const uploads: string[] = [];
+    const deploys = createDeployPipeline(store, new IapSseHub(store.db), undefined, undefined, {
+      name: "test-bucket",
+      client: {
+        send: (async (command: unknown) => {
+          if (command instanceof PutObjectCommand) {
+            uploads.push(String(command.input.Key));
+            await gate;
+          }
+          return {};
+        }) as never,
+      },
+    });
+    return {
+      ctx: { store, deploys } as unknown as AppContext,
+      uploads,
+      hold: () => {
+        let open!: () => void;
+        gate = new Promise<void>((resolve) => (open = resolve));
+        return () => {
+          gate = null;
+          open();
+        };
+      },
+    };
+  }
+  const skips = async () =>
+    (await store.audit.listAppLogs(app.id)).filter((e) => e.event_type === "github.deploy_skipped").map((e) => e.message);
+  const live = async () => (await store.apps.getById(app.id))!.active_release_id;
+
+  beforeEach(async () => {
+    await connectAs(aliceCookie, "alice-gh");
+    app = (await store.apps.createOrGet(alice, `fenced-${++n}`)).app;
+    link = await store.github.setLink(
+      { appId: app.id, installationId: INSTALLATION, repoId: 1005, fullName: "acme/order", branch: "main", linkedBy: alice.id },
+      alice.email,
+    );
+  });
+  afterEach(async () => {
+    await store.github.unlink(app.id, alice.email, "human", "test");
+  });
+
+  test("an older push paused in its upload never goes live after a newer one published by another control plane", async () => {
+    const github = createGithubApp(config);
+    const [taskA, taskB] = [controlPlane(), controlPlane()];
+    gh.commit(1005, "main", sha("a"), html("A"));
+    const releaseA = taskA.hold();
+    const jobA = deployBranchCommit(taskA.ctx, github, app, link, REPO, sha("a"), "The push");
+    await until(async () => taskA.uploads.length > 0, "A's upload");
+
+    gh.commit(1005, "main", sha("b"), html("B"));
+    await deployBranchCommit(taskB.ctx, github, app, link, REPO, sha("b"), "The push");
+    const published = await live();
+    expect(published).not.toBe("");
+
+    releaseA();
+    await jobA;
+    expect(await live()).toBe(published);
+    // A's release never went live: it isn't a rollback target either.
+    const kept = await store.releases.list(app.id);
+    expect(kept.map((r) => r.id)).toEqual([published]);
+    expect((await skips()).some((m) => m.includes(sha("a").slice(0, 7)))).toBe(true);
+  });
+
+  test("an unlink while a push uploads keeps it from going live", async () => {
+    const github = createGithubApp(config);
+    const task = controlPlane();
+    gh.commit(1005, "main", sha("c"), html("C"));
+    const release = task.hold();
+    const job = deployBranchCommit(task.ctx, github, app, link, REPO, sha("c"), "The push");
+    await until(async () => task.uploads.length > 0, "the upload");
+    await store.github.unlink(app.id, alice.email, "human", "test");
+    release();
+    await job;
+    expect(await live()).toBe("");
+    expect(await store.releases.list(app.id)).toEqual([]);
+    expect((await skips()).some((m) => m.includes("unlinked"))).toBe(true);
+  });
+
+  test("a newer claim between the checks and the release's creation creates nothing", async () => {
+    const github = createGithubApp(config);
+    const task = controlPlane();
+    gh.commit(1005, "main", sha("d"), html("D"));
+    // Another task claims as this one publishes (after its checks), every time.
+    const deploys = task.ctx.deploys;
+    let raced = 0;
+    const racing = {
+      ...deploys,
+      publish: async (...args: Parameters<typeof deploys.publish>) => {
+        raced++;
+        await store.github.claimBranchDeploy(app.id, link.linkId);
+        return deploys.publish(...args);
+      },
+    };
+    await deployBranchCommit({ ...task.ctx, deploys: racing } as AppContext, github, app, link, REPO, sha("d"), "The push");
+    expect(raced).toBe(3);
+    expect(task.uploads).toEqual([]);
+    expect(await store.db.get("SELECT 1 AS ok FROM releases WHERE app_id = ?", app.id)).toBeNull();
+    expect((await skips()).some((m) => m.includes("replaced it"))).toBe(true);
+  });
+});
+
+describe("pull request previews follow the PR as GitHub has it", () => {
+  let app: AppRecord;
+  const comments = (pr: number) => [...gh.comments.values()].filter((c) => c.repo === "acme/site" && c.issue === pr);
+  const previewSkips = async () =>
+    (await store.audit.listAppLogs(app.id)).filter((e) => e.event_type === "github.deploy_skipped").map((e) => e.message);
+
+  beforeAll(async () => {
+    await connectAs(aliceCookie, "alice-gh");
+    app = (await store.apps.createOrGet(alice, "site")).app;
+    if (!(await store.github.link(app.id))) {
+      await store.github.setLink(
+        { appId: app.id, installationId: INSTALLATION, repoId: 1001, fullName: "acme/site", branch: "main", linkedBy: alice.id },
+        alice.email,
+      );
+    }
+  });
+
+  test("two updates in the same second delivered out of order: the older one is ignored, the newer one deploys", async () => {
+    gh.repos.get(1001)!.refs.set(sha("8"), html("pr 20 older"));
+    gh.repos.get(1001)!.refs.set(sha("9"), html("pr 20 newer"));
+    const at = (clock += 1000);
+    const older = prPayload("synchronize", 20, sha("8"), 1001, at);
+    const newer = prPayload("synchronize", 20, sha("9"), 1001, at);
+    // GitHub has the newer commit as the head; its delivery arrives first.
+    // (Every app still linked to acme/site by earlier cases gets the update too.)
+    const first = (await (await handle(webhook("pull_request", newer))).json()) as { queued: number };
+    expect(first.queued).toBeGreaterThanOrEqual(1);
+    expect(await (await handle(webhook("pull_request", older))).json()).toEqual({
+      ok: true,
+      event: "pull_request",
+      queued: 0,
+      ignored_stale: first.queued,
+    });
+    const ours = () => comments(20).filter((c) => c.body.includes(`<!-- easier-preview:${app.id} -->`));
+    await until(async () => ours().length === 1, "the preview comment");
+    expect(ours()[0]!.body).toContain(sha("9").slice(0, 7));
+    expect(gh.zipRequests.some((z) => z.repo === "acme/site" && z.ref === sha("8"))).toBe(false);
+  });
+
+  test("a preview whose commit is no longer the PR's head, or whose PR closed, isn't published", async () => {
+    gh.repos.get(1001)!.refs.set(sha("6"), html("pr 21"));
+    let release = gh.hold(sha("6"));
+    await handle(webhook("pull_request", prPayload("opened", 21, sha("6"))));
+    await until(async () => gh.zipRequests.some((z) => z.ref === sha("6")), "the download");
+    // A newer push GitHub already has; its webhook hasn't arrived.
+    gh.setPull(1001, 21, sha("7"));
+    release();
+    await until(async () => (await previewSkips()).some((m) => m.includes("newer commit")), "the skip");
+    expect(comments(21)).toHaveLength(0);
+    const preview = await store.apps.getBySlug("pr-21-site");
+    expect(preview?.active_release_id ?? "").toBe("");
+
+    gh.repos.get(1001)!.refs.set(sha("5"), html("pr 22"));
+    release = gh.hold(sha("5"));
+    await handle(webhook("pull_request", prPayload("opened", 22, sha("5"))));
+    await until(async () => gh.zipRequests.some((z) => z.ref === sha("5")), "the download");
+    gh.setPull(1001, 22, sha("5"), false);
+    release();
+    await until(async () => (await previewSkips()).some((m) => m.includes("is closed")), "the skip");
+    expect(comments(22)).toHaveLength(0);
+  });
+
+  test("the linker losing write access during the download stops the preview", async () => {
+    gh.repos.get(1001)!.refs.set(sha("4"), html("pr 23"));
+    const release = gh.hold(sha("4"));
+    await handle(webhook("pull_request", prPayload("opened", 23, sha("4"))));
+    await until(async () => gh.zipRequests.some((z) => z.ref === sha("4")), "the download");
+    gh.permissions.set("1001:alice-gh", "read");
+    try {
+      const before = (await auditTypes(app)).filter((t) => t === "github.access_lost").length;
+      release();
+      await until(async () => (await auditTypes(app)).filter((t) => t === "github.access_lost").length > before, "the refusal");
+      expect(comments(23)).toHaveLength(0);
+      expect((await store.apps.getBySlug("pr-23-site"))?.active_release_id ?? "").toBe("");
+    } finally {
+      gh.permissions.set("1001:alice-gh", "write");
+    }
   });
 });

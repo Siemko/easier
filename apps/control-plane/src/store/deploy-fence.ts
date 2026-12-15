@@ -1,0 +1,84 @@
+import type { DbQueries } from "../db/adapter.ts";
+import { DomainError } from "../errors.ts";
+
+/**
+ * What a deploy from GitHub claimed before it started (routes/github-webhook.ts), carried by its release
+ * (`releases.deploy_fence`) and checked again in the transaction that creates the release and in the one that makes it
+ * the app's live release, whichever task does it and however late (a static upload, a Lambda or ECS build finishing):
+ *
+ * - `github_branch`: a push to the linked branch (or the link's first deploy) claimed `seq` under link `linkId`. It holds
+ *   while the app is still linked as `linkId` and no newer branch deploy was claimed under it.
+ * - `github_preview`: a pull request's update recorded as `generation` for the parent app linked as `linkId`. It holds
+ *   while the PR is open, `generation` is its latest event and the parent is still linked as `linkId`.
+ *
+ * A release whose fence no longer holds never goes live: a newer push (or PR update) replaced it, or the app was
+ * unlinked or linked again.
+ */
+export type DeployFence =
+  | { readonly kind: "github_branch"; readonly appId: string; readonly linkId: string; readonly seq: number }
+  | {
+      readonly kind: "github_preview";
+      readonly parentAppId: string;
+      readonly repo: string;
+      readonly prNumber: number;
+      readonly generation: number;
+      readonly linkId: string;
+    };
+
+/** A release's fence as stored (`''`: none). */
+export const serializeFence = (fence: DeployFence | undefined): string => (fence ? JSON.stringify(fence) : "");
+
+function parseFence(raw: string | null | undefined): DeployFence | null {
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as DeployFence;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether the stored fence `raw` still holds, read through `q` (inside the caller's transaction, so the answer commits
+ * with what it guards). A release without a fence always passes; an unreadable one never does.
+ */
+export async function fenceHolds(q: DbQueries, raw: string | null | undefined): Promise<boolean> {
+  if (!raw) return true;
+  const fence = parseFence(raw);
+  if (!fence) return false;
+  if (fence.kind === "github_branch") {
+    return Boolean(
+      await q.get(
+        "SELECT 1 AS ok FROM github_app_links WHERE app_id = ? AND link_id = ? AND push_seq = ?",
+        fence.appId,
+        fence.linkId,
+        fence.seq,
+      ),
+    );
+  }
+  if (fence.kind === "github_preview") {
+    return Boolean(
+      await q.get(
+        `SELECT 1 AS ok FROM pr_previews p JOIN github_app_links l ON l.app_id = p.parent_app_id
+         WHERE p.parent_app_id = ? AND p.repo = ? AND p.pr_number = ? AND p.closed_at = 0 AND p.generation = ?
+           AND l.link_id = ?`,
+        fence.parentAppId,
+        fence.repo,
+        fence.prNumber,
+        fence.generation,
+        fence.linkId,
+      ),
+    );
+  }
+  return false;
+}
+
+/** Why a fenced release was not created or activated, for the app's log. */
+export const STALE_FENCE_MESSAGE = "a newer push or pull request update, an unlink or a new link replaced it";
+
+/** Thrown when a fenced deploy's release is about to be created or activated and its fence no longer holds. */
+export function deploySuperseded(): DomainError {
+  return new DomainError("deploy_superseded", 409, `This deploy wasn't published: ${STALE_FENCE_MESSAGE}.`);
+}
+
+export const isDeploySuperseded = (err: unknown): boolean =>
+  err instanceof DomainError && err.code === "deploy_superseded";

@@ -8,6 +8,7 @@ import { DomainError } from "../errors.ts";
 import { contentFlaggedError, isPublicLikeVisibility } from "../guardrails.ts";
 import { fileText, type DeployFiles } from "../files.ts";
 import { currentRequestChannel } from "../request-channel.ts";
+import { deploySuperseded, fenceHolds, serializeFence, type DeployFence } from "./deploy-fence.ts";
 import type { AppConfig } from "./app-config.ts";
 import type { Apps } from "./apps.ts";
 import type { AuditLog } from "./audit.ts";
@@ -123,6 +124,12 @@ export class Releases {
        * (`syncContentFlag`), and a release for an app public-like by now is refused (`content_flagged`).
        */
       readonly contentFlag?: { readonly summary: string; readonly fingerprint: string };
+      /**
+       * A deploy from GitHub's fence (store/deploy-fence.ts): checked in the creating transaction (a stale one creates
+       * nothing: `deploy_superseded`), so fenced releases are numbered in the order their deploys were claimed, and
+       * kept on the release, whose activation checks it again (`fenceHolds`).
+       */
+      readonly fence?: DeployFence;
     },
   ): Promise<ReleaseRecord> {
     const runtimeTier: AppRecord["runtime_tier"] = isDynamicRelease(files)
@@ -175,6 +182,7 @@ export class Releases {
           app.id,
         );
         if (!seq) throw new DomainError("app_not_found", 404);
+        if (!(await fenceHolds(tx, serializeFence(options.fence)))) throw deploySuperseded();
         await tx.run(
           `INSERT INTO releases (id, app_id, seq_num, created_by, actor_type, source_hash, file_count, runtime_tier, db_engine, manifest_json, env_schema_json, created_at, channel)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -194,9 +202,10 @@ export class Releases {
           currentRequestChannel(),
         );
         await tx.run(
-          "UPDATE releases SET bytes = ?, upload = ? WHERE id = ?",
+          "UPDATE releases SET bytes = ?, upload = ?, deploy_fence = ? WHERE id = ?",
           bytes,
           options.uploading ? "uploading" : "",
+          serializeFence(options.fence),
           base.id,
         );
         if (options.contentFlag) await this.stageContentFlag(tx, app.id, base.id, options.contentFlag);
@@ -348,6 +357,15 @@ export class Releases {
     });
     await this.appConfig.writeRuntimeConfig(updated);
     return updated;
+  }
+
+  /**
+   * Whether `release` may still go live as a deploy, read through `q` (the activation's transaction): its deploy's
+   * fence (store/deploy-fence.ts) still holds, or it has none. Rollbacks don't ask: a person chose that release.
+   */
+  async fenceHolds(q: DbQueries, release: ReleaseRecord): Promise<boolean> {
+    const row = await q.get<{ deploy_fence: string | null }>("SELECT deploy_fence FROM releases WHERE id = ?", release.id);
+    return fenceHolds(q, row?.deploy_fence ?? "");
   }
 
   /** The database half of `activate`, for callers committing it atomically with their own changes. */

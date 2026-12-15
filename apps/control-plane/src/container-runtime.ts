@@ -11,6 +11,7 @@ import {
 } from "./container-sleep.ts";
 import type { DbQueries } from "./db/adapter.ts";
 import { DomainError } from "./errors.ts";
+import { STALE_FENCE_MESSAGE } from "./store/deploy-fence.ts";
 import { containerEnvironment, redact, redactedLogTail } from "./lambda-env.ts";
 import type { LambdaRuntimeConfig } from "./lambda-runtime.ts";
 import type { IapSseHub } from "./sse.ts";
@@ -442,6 +443,9 @@ class Overtaken extends Error {}
 
 /** A deploy's build stopped being `deploying` before its completion committed. */
 class BuildGone extends Error {}
+
+/** A deploy from GitHub whose fence (store/deploy-fence.ts) no longer holds at its completion: it doesn't go live. */
+class FenceStale extends Error {}
 
 interface Lease {
   readonly appId: string;
@@ -1233,6 +1237,10 @@ export class ContainerRuntime {
     if (!isDeploy && build?.status !== "succeeded") return fail("The release has no container image; redeploy it.");
     const refused = this.refusal(build);
     if (refused) return fail(refused);
+    // A deploy from GitHub replaced by a newer push or PR update, or unlinked, while it built: never rolled out.
+    if (isDeploy && !(await this.store.releases.fenceHolds(this.store.db, release))) {
+      return fail(`Not activated: ${STALE_FENCE_MESSAGE}`);
+    }
     if (!row.capacity_reserved) {
       const res = await this.store.containerServices.reserveCapacity(
         app.id,
@@ -2582,7 +2590,48 @@ export class ContainerRuntime {
       ? `${row.restore_reason}. Restored release #${release.seq_num}; the app was unavailable from ` +
         `${new Date(row.op_started_at || now).toISOString()} to ${new Date(now).toISOString()}`
       : "";
-    const updated = await this.store.db.transaction(async (tx) => {
+    let updated: AppRecord | null;
+    try {
+      updated = await this.completeInTx(lease, row, app, td, completion, release, actor, now, restored);
+    } catch (err) {
+      if (!(err instanceof FenceStale)) throw err;
+      // Replaced or unlinked during the rollout: the build fails, and the next step restores the active release
+      // (`deployAbandoned`), as for a deploy a newer one superseded.
+      await this.failDeployBuild(lease, release.id, app.id, `Not activated: ${STALE_FENCE_MESSAGE}`);
+      throw new BuildGone();
+    }
+    if (row.wake_trigger) {
+      this.wakeMetric(app.id, {
+        kind: "woke",
+        durationMs: now - (row.op_started_at || now),
+        trigger: row.wake_trigger,
+        opKind: row.op_kind,
+      });
+    }
+    this.info(
+      app.id,
+      `${row.op_kind} op ${row.phase} → steady [${row.state} → running]: serving :${td.arn?.split(":").pop()} ` +
+        `(${td.release_id}${updated ? ", now the active release" : ""}; ` +
+        `path ${row.start_fast ? "fast" : "forced"}, gate ${Math.round(row.start_gate_ms / 1000)} s, ` +
+        `stray wait ${Math.round(row.start_stray_ms / 1000)} s)`,
+    );
+    if (updated) await this.store.appConfig.writeRuntimeConfig(updated);
+  }
+
+  /** `complete`'s transaction; returns the app when a deploy or rollback activated its release. */
+  private async completeInTx(
+    lease: Lease,
+    row: ContainerServiceRecord,
+    app: AppRecord,
+    td: ContainerTaskDefRecord,
+    completion: { readonly via: CompletionVia; readonly afterEcsHealthyMs: number },
+    release: ReleaseRecord,
+    actor: UserRecord,
+    now: number,
+    restored: string,
+  ): Promise<AppRecord | null> {
+    return this.store.db.transaction(async (tx) => {
+      if (row.op_kind === "deploy" && !(await this.store.releases.fenceHolds(tx, release))) throw new FenceStale();
       const written = await this.store.containerServices.patch(
         tx,
         app.id,
@@ -2654,21 +2703,5 @@ export class ContainerRuntime {
       await publishAppChangeInTx(this.store, this.sse, tx, app.id, { acl: activated !== null });
       return activated;
     });
-    if (row.wake_trigger) {
-      this.wakeMetric(app.id, {
-        kind: "woke",
-        durationMs: now - (row.op_started_at || now),
-        trigger: row.wake_trigger,
-        opKind: row.op_kind,
-      });
-    }
-    this.info(
-      app.id,
-      `${row.op_kind} op ${row.phase} → steady [${row.state} → running]: serving :${td.arn?.split(":").pop()} ` +
-        `(${td.release_id}${updated ? ", now the active release" : ""}; ` +
-        `path ${row.start_fast ? "fast" : "forced"}, gate ${Math.round(row.start_gate_ms / 1000)} s, ` +
-        `stray wait ${Math.round(row.start_stray_ms / 1000)} s)`,
-    );
-    if (updated) await this.store.appConfig.writeRuntimeConfig(updated);
   }
 }

@@ -835,6 +835,9 @@ async function migrateSchema(db: DbAdapter, options: { readonly defaultEnvId: st
   // older one in flight stale.
   await ensureColumn(db, "github_app_links", "link_id", "TEXT NOT NULL DEFAULT ''");
   await ensureColumn(db, "github_app_links", "push_seq", "BIGINT NOT NULL DEFAULT 0");
+  // The fence a deploy from GitHub claimed (store/deploy-fence.ts), checked again when its release is created and when it
+  // goes live: '' for every other release.
+  await ensureColumn(db, "releases", "deploy_fence", "TEXT NOT NULL DEFAULT ''");
 
   // Rows created before env scoping defaulted to 'local'; adopt them into this deployment's environment.
   if (options.defaultEnvId !== "local") {

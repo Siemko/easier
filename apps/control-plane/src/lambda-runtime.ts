@@ -15,6 +15,10 @@ import {
   type UserRecord,
 } from "./store/index.ts";
 import { createZip } from "./zip.ts";
+import { STALE_FENCE_MESSAGE } from "./store/deploy-fence.ts";
+
+/** The activation found the deploy's fence stale (store/deploy-fence.ts). */
+const STALE_FENCE = Symbol("stale-fence");
 
 /** Production wiring for stateless server apps on AWS Lambda (`EASIER_DYNAMIC_RUNTIME=lambda`). */
 export interface LambdaRuntimeConfig {
@@ -641,6 +645,10 @@ export class LambdaRuntime {
       const current = await this.store.builds.get(releaseId);
       const release = await this.store.releases.get(app.id, releaseId);
       if (current?.status !== "deploying" || !release) return;
+      if (!(await this.store.releases.fenceHolds(this.store.db, release))) {
+        await this.failBuild(current, ["deploying"], `Not activated: ${STALE_FENCE_MESSAGE}`, lease.owner);
+        return;
+      }
       const actor = (await this.store.users.getById(release.created_by)) ?? SYSTEM_ACTOR;
 
       let published: { readonly versionArn: string; readonly envGen: number };
@@ -672,6 +680,8 @@ export class LambdaRuntime {
       }
 
       const updated = await this.store.db.transaction(async (tx) => {
+        // A deploy from GitHub replaced by a newer push or PR update, or unlinked, while it built: never goes live.
+        if (!(await this.store.releases.fenceHolds(tx, release))) return STALE_FENCE;
         if (!(await this.store.builds.markSucceeded(tx, release.id, published.versionArn, published.envGen))) {
           return null; // superseded while rolling out
         }
@@ -684,6 +694,11 @@ export class LambdaRuntime {
         await publishAppChangeInTx(this.store, this.sse, tx, app.id, { acl: true });
         return next;
       });
+      if (updated === STALE_FENCE) {
+        // The version just published is never served: the app keeps its current one (`lambda_arn`).
+        await this.failBuild(current, ["deploying"], `Not activated: ${STALE_FENCE_MESSAGE}`, lease.owner);
+        return;
+      }
       if (updated) await this.store.appConfig.writeRuntimeConfig(updated);
     });
   }

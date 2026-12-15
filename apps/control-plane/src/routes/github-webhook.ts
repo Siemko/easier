@@ -13,6 +13,7 @@ import { LIMITS } from "../limits.ts";
 import type { AppRecord, UserRecord } from "../store/index.ts";
 import type { GithubAppLink } from "../store/github.ts";
 import { isQuotaExceeded } from "../store/quotas.ts";
+import { isDeploySuperseded, STALE_FENCE_MESSAGE } from "../store/deploy-fence.ts";
 import type { DbQueries } from "../db/adapter.ts";
 import { isDynamicRelease } from "../store/releases.ts";
 import type { DeployFiles } from "../files.ts";
@@ -245,13 +246,20 @@ async function admitLinkedDeploy(
   return { app: current, owner };
 }
 
+/** How many times a branch deploy claims again when another one claimed while its commit is still the head. */
+const MAX_RECLAIMS = 2;
+
 /**
  * Deploys commit `sha` of the link's branch into the app (a push, or the branch's head when it is linked), published as
- * the app's owner. Deploys of one link are fenced: each claims the next number under the link (`claimBranchDeploy`)
- * once GitHub confirms `sha` is the branch's head, and right before publishing it must still hold the latest number
- * under the same link, and `sha` must still be the head. So a newer push wins over an older one still in flight, an
- * unlink or a new link drops what was queued, and a replayed or late delivery of an older push never rolls the app
- * back. Skips are recorded in the app's log.
+ * the app's owner. Deploys of one link are fenced (store/deploy-fence.ts): each claims the next number under the link
+ * (`claimBranchDeploy`) once GitHub confirms `sha` is the branch's head. After the download (and build), right before
+ * publishing, the linker's authority is checked again (`admitLinkedDeploy`), `sha` must still be the head and the claim
+ * the latest under the same link; the release then carries the claim, which its creation and its activation (here, or
+ * when its build is deployed, on whichever control plane) check again in their transactions. So a newer push wins over
+ * an older one still in flight, an unlink or a new link drops what was queued, and a replayed or late delivery of an
+ * older push never rolls the app back. A deploy whose claim was taken by another while `sha` is still the head (two
+ * near-simultaneous deliveries of the same head) claims again, at most `MAX_RECLAIMS` times, so they can't all give up.
+ * Skips are recorded in the app's log.
  */
 export async function deployBranchCommit(
   ctx: AppContext,
@@ -268,16 +276,35 @@ export async function deployBranchCommit(
   const skip = (why: string) =>
     recordRefusal(ctx, admitted.app, "github.deploy_skipped", `${label} wasn't deployed: ${why}`, { sha });
   const moved = `${link.branch} points at a newer commit now`;
+  const unlinked = "the app was unlinked or linked again since";
   if ((await github.branchHead(repo, link.branch)) !== sha) return skip(moved);
-  const seq = await ctx.store.github.claimBranchDeploy(app.id, link.linkId);
-  if (seq === null) return skip("the app was unlinked or linked again since");
+  let seq = await ctx.store.github.claimBranchDeploy(app.id, link.linkId);
+  if (seq === null) return skip(unlinked);
   const files = await githubSourceFiles(github, repo, sha);
   if (Object.keys(files).length === 0) return;
-  if (!(await ctx.store.github.isLatestBranchDeploy(app.id, link.linkId, seq))) {
-    return skip("a newer push, an unlink or a new link replaced it");
+  for (let reclaims = 0; ; reclaims++) {
+    // The download and build took a while: whoever linked it may have lost their authority meanwhile.
+    const current = await admitLinkedDeploy(ctx, github, app, link, repo, label);
+    if (!current) return;
+    if ((await github.branchHead(repo, link.branch)) !== sha) return skip(moved);
+    if (await ctx.store.github.isLatestBranchDeploy(app.id, link.linkId, seq)) {
+      try {
+        await ctx.deploys.publish(current.app, current.owner, "git", files, {
+          fence: { kind: "github_branch", appId: app.id, linkId: link.linkId, seq },
+        });
+        return;
+      } catch (err) {
+        // Another deploy claimed while this one was published: as below.
+        if (!isDeploySuperseded(err)) throw err;
+      }
+    }
+    // Another deploy of the link claimed since, while `sha` is still the head (checked above): claim again, a bounded
+    // number of times, so near-simultaneous deploys of the head can't all give up. A newer head never gets here.
+    if (reclaims >= MAX_RECLAIMS) return skip(STALE_FENCE_MESSAGE);
+    const again = await ctx.store.github.claimBranchDeploy(app.id, link.linkId);
+    if (again === null) return skip(unlinked);
+    seq = again;
   }
-  if ((await github.branchHead(repo, link.branch)) !== sha) return skip(moved);
-  await ctx.deploys.publish(admitted.app, admitted.owner, "git", files);
 }
 
 /** The marker that finds the App's preview comment for `parent` on a pull request (one per parent app). */
@@ -393,7 +420,27 @@ export function registerGithubWebhookRoutes(router: AppRouter, ctx: AppContext):
       const prEvent: PrEvent = { action: prAction, at: Number.isFinite(updatedAt) ? updatedAt : Date.now() };
       const deleted: AppRecord[] = [];
       let stale = 0;
+      // `updated_at` has a resolution of one second: two pushes in the same second give two updates with the same time,
+      // possibly delivered out of order. An update whose time ties the recorded one is applied only if its commit is
+      // the PR's head on GitHub now (asked once per delivery), so the older one can't replace the newer one's work.
+      let isHead: boolean | undefined;
+      const headNow = async () => {
+        if (isHead === undefined) {
+          try {
+            const pr = await github.pullRequest(repo, prNumber!);
+            isHead = Boolean(pr?.open && pr.headSha === prSha);
+          } catch (err) {
+            console.warn(`[github-webhook] ${repository.full_name}#${prNumber}: reading the PR failed:`, (err as Error)?.message);
+            isHead = false;
+          }
+        }
+        return isHead;
+      };
       for (const { app: parent, link } of linked) {
+        if (prAction !== "closed" && (await store.prPreviews.eventAt(keyFor(parent))) === prEvent.at && !(await headNow())) {
+          stale++;
+          continue;
+        }
         const recorded = await recordPrEvent(ctx, parent, keyFor(parent), prEvent);
         if (!recorded) continue;
         if (!recorded.applied) stale++;
@@ -435,12 +482,32 @@ export function registerGithubWebhookRoutes(router: AppRouter, ctx: AppContext):
               generation,
               async (app, owner, isCurrent) => {
                 if (!(await isCurrent())) return;
-                if (!(await store.github.isLinked(parent.id, link.linkId))) {
-                  await recordRefusal(ctx, parent, "github.deploy_skipped", `${label} wasn't deployed: the app was unlinked or linked again since`);
-                  return;
+                // Right before publishing (the download and build took a while): the link and its linker's authority
+                // again, and the PR as GitHub has it now (still open, `prSha` still its head).
+                if (!(await admitLinkedDeploy(ctx, github, parent, link, repo, label))) return;
+                const skip = (why: string) =>
+                  recordRefusal(ctx, parent, "github.deploy_skipped", `${label} wasn't deployed: ${why}`, { sha: prSha });
+                const pr = await github.pullRequest(repo, prNumber!);
+                if (!pr?.open) return skip("the pull request is closed");
+                if (pr.headSha !== prSha) return skip("the pull request has a newer commit now");
+                try {
+                  // Fenced: the release goes live only while this update is the PR's latest, the PR is open and the
+                  // parent is still linked as `link` (store/deploy-fence.ts), whenever its activation happens.
+                  await deploys.publish(app, owner, "git", files, {
+                    fence: {
+                      kind: "github_preview",
+                      parentAppId: parent.id,
+                      repo: prRepo,
+                      prNumber: prNumber!,
+                      generation,
+                      linkId: link.linkId,
+                    },
+                  });
+                  preview = app;
+                } catch (err) {
+                  if (!isDeploySuperseded(err)) throw err;
+                  await skip(STALE_FENCE_MESSAGE);
                 }
-                preview = app;
-                await deploys.publish(app, owner, "git", files);
               },
               release,
             );
@@ -501,6 +568,10 @@ export async function runGithubJobs(
 ): Promise<void> {
   for (const job of jobs) {
     await runSerialized(job.app.id, job.run).catch(async (err) => {
+      if (isDeploySuperseded(err)) {
+        await recordRefusal(ctx, job.app, "github.deploy_skipped", `${what} wasn't deployed: ${STALE_FENCE_MESSAGE}`);
+        return;
+      }
       if (isQuotaExceeded(err) || (err instanceof DomainError && err.code === "content_flagged")) {
         await recordRefusal(
           ctx,

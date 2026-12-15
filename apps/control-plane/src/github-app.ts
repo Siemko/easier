@@ -25,6 +25,8 @@ export interface GithubAppConfig {
   readonly fetch?: typeof fetch;
   /** How long an archive download may take, redirect and body included (tests shorten it). */
   readonly downloadTimeoutMs?: number;
+  /** How long any other API call made for an installation may take, its token's request included (tests shorten it). */
+  readonly apiTimeoutMs?: number;
 }
 
 const str = (o: Record<string, unknown>, key: string) => (typeof o[key] === "string" ? (o[key] as string).trim() : "");
@@ -135,6 +137,11 @@ export interface GithubApp {
   repository(repo: Omit<InstallationRepo, "fullName">): Promise<GithubRepositoryInfo | null>;
   /** The commit `branch` points at now (null: no such branch). */
   branchHead(repo: InstallationRepo, branch: string): Promise<string | null>;
+  /** Pull request `number` as GitHub has it now: its head commit and whether it is open (null: no such PR). */
+  pullRequest(
+    repo: InstallationRepo,
+    number: number,
+  ): Promise<{ readonly headSha: string; readonly open: boolean } | null>;
   /**
    * The user's current permission on the repository (`none` when GitHub doesn't know them there), with the id GitHub
    * resolved `login` to (a login can be renamed and taken by someone else).
@@ -155,24 +162,42 @@ const DOWNLOAD_TIMEOUT_MS = 120_000;
 const API_TIMEOUT_MS = 20_000;
 
 /**
+ * Whether a failure with no HTTP status is the network's: a timeout or abort, or fetch failing to connect or to read a
+ * body (a TypeError from fetch, or a system error code such as ECONNRESET). Octokit reports its own network failures
+ * with status 500; anything else without a status is our code's (an unexpected answer), not GitHub being unreachable.
+ */
+function isNetworkFailure(err: unknown): boolean {
+  const e = err as { name?: unknown; message?: unknown; code?: unknown; cause?: { code?: unknown } } | null;
+  const name = String(e?.name ?? "");
+  if (name === "TimeoutError" || name === "AbortError") return true;
+  const code = e?.code ?? e?.cause?.code;
+  if (typeof code === "string" && /^(E[A-Z]+|UND_ERR_\w+|Connection\w+|FailedToOpenSocket)$/.test(code)) return true;
+  return name === "TypeError" && /fetch|network|socket|connect|terminated/i.test(String(e?.message ?? ""));
+}
+
+/**
  * A failed GitHub request (`what` it was for) as a DomainError, so the caller answers with it and a deploy's log says
  * why: GitHub down (5xx), rate limited (429, or a 403 with no requests left), a timeout or a network failure is
- * `github_unavailable` (503, try again later); any other refusal is `github_request_failed` (502).
+ * `github_unavailable` (503, try again later); any other refusal, and any other failure without a status (an answer we
+ * didn't expect, say), is `github_request_failed` (502).
  */
 export function githubFailure(err: unknown, what: string): unknown {
   if (err instanceof DomainError) return err;
   const code = status(err);
-  const name = (err as { name?: string } | null)?.name ?? "";
   const headers = (err as { response?: { headers?: Record<string, string | undefined> } } | null)?.response?.headers ?? {};
   const message = String((err as { message?: string } | null)?.message ?? "");
   const rateLimited =
     code === 429 || (code === 403 && (headers["x-ratelimit-remaining"] === "0" || /rate limit/i.test(message)));
-  if (code === undefined || code >= 500 || rateLimited || name === "TimeoutError" || name === "AbortError") {
+  if ((code !== undefined && code >= 500) || rateLimited || (code === undefined && isNetworkFailure(err))) {
     return new DomainError(
       "github_unavailable",
       503,
       `GitHub didn't answer ${what}${rateLimited ? " (rate limited)" : ""}. Try again in a few minutes.`,
     );
+  }
+  if (code === undefined) {
+    console.error(`[github] ${what} failed:`, err);
+    return new DomainError("github_request_failed", 502, `Something went wrong ${what}.`);
   }
   return new DomainError("github_request_failed", 502, `GitHub refused ${what} (HTTP ${code}).`);
 }
@@ -194,14 +219,24 @@ export function createGithubApp(config: GithubAppConfig): GithubApp {
     headers: { "user-agent": "easier-control-plane", "x-github-api-version": "2022-11-28" },
     ...(config.fetch ? { request: { fetch: config.fetch } } : {}),
   });
+  const apiTimeoutMs = config.apiTimeoutMs ?? API_TIMEOUT_MS;
+  const baseFetch = config.fetch ?? fetch;
   // App JWT (RS256) → installation access tokens, cached by the library for 59 of their 60 minutes. Tokens are asked
   // for one repository at a time (`repositoryIds`): a token never reaches more of an installation than its job needs.
+  // The token request has the same time limit as the API calls it serves (the library takes no signal of its own).
   const appAuth = createAppAuth({
     appId: config.appId,
     privateKey: config.privateKey,
     clientId: config.clientId,
     clientSecret: config.clientSecret,
-    request,
+    request: request.defaults({
+      request: {
+        fetch: ((input: string | URL | Request, init?: RequestInit) => {
+          const timeout = AbortSignal.timeout(apiTimeoutMs);
+          return baseFetch(input, { ...init, signal: init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout });
+        }) as typeof fetch,
+      },
+    }),
   });
   const installationToken = async (repo: InstallationRepo) =>
     (await appAuth({ type: "installation", installationId: repo.installationId, repositoryIds: [repo.repoId] })).token;
@@ -295,7 +330,13 @@ export function createGithubApp(config: GithubAppConfig): GithubApp {
         if (res.status >= 300 && res.status < 400) {
           await body?.cancel().catch(() => {});
           const location = new URL(String(res.headers.location ?? ""), apiBaseUrl);
-          if (location.protocol !== "https:") throw new Error(`unexpected archive location ${location.origin}`);
+          if (location.protocol !== "https:") {
+            throw new DomainError(
+              "github_request_failed",
+              502,
+              `GitHub sent an unexpected archive location (${location.protocol}//…) for ${repo.fullName}.`,
+            );
+          }
           const download = await (config.fetch ?? fetch)(location, { redirect: "follow", signal });
           if (!download.ok) {
             await download.body?.cancel().catch(() => {});
@@ -314,7 +355,7 @@ export function createGithubApp(config: GithubAppConfig): GithubApp {
         try {
           const { data } = await req("GET /repositories/{repository_id}", {
             repository_id: repo.repoId,
-            request: { signal: AbortSignal.timeout(API_TIMEOUT_MS) },
+            request: { signal: AbortSignal.timeout(apiTimeoutMs) },
           });
           const d = data as { id: number; full_name: string; private: boolean; default_branch?: string };
           return { id: Number(d.id), fullName: d.full_name, private: Boolean(d.private), defaultBranch: d.default_branch ?? "main" };
@@ -332,9 +373,26 @@ export function createGithubApp(config: GithubAppConfig): GithubApp {
           const { data } = await req("GET /repos/{owner}/{repo}/git/ref/{ref}", {
             ...split(repo.fullName),
             ref: `heads/${branch}`,
-            request: { signal: AbortSignal.timeout(API_TIMEOUT_MS) },
+            request: { signal: AbortSignal.timeout(apiTimeoutMs) },
           });
           return data.object.sha;
+        } catch (err) {
+          if (status(err) === 404) return null;
+          throw err;
+        }
+      });
+    },
+
+    async pullRequest(repo, number) {
+      return guarded(`reading ${repo.fullName}'s pull request #${number}`, async () => {
+        const req = await asInstallation(repo);
+        try {
+          const { data } = await req("GET /repos/{owner}/{repo}/pulls/{pull_number}", {
+            ...split(repo.fullName),
+            pull_number: number,
+            request: { signal: AbortSignal.timeout(apiTimeoutMs) },
+          });
+          return { headSha: String(data.head?.sha ?? ""), open: data.state === "open" };
         } catch (err) {
           if (status(err) === 404) return null;
           throw err;
@@ -349,7 +407,7 @@ export function createGithubApp(config: GithubAppConfig): GithubApp {
           const { data } = await req("GET /repos/{owner}/{repo}/collaborators/{username}/permission", {
             ...split(repo.fullName),
             username: login,
-            request: { signal: AbortSignal.timeout(API_TIMEOUT_MS) },
+            request: { signal: AbortSignal.timeout(apiTimeoutMs) },
           });
           return { permission: data.permission, userId: Number(data.user?.id ?? 0) };
         } catch (err) {

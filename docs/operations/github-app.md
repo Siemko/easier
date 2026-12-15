@@ -157,13 +157,25 @@ because the old template doesn't have it.
   archive request with a redirect to a signed URL on `codeload.github.com`; the control plane follows it itself,
   without the installation token, and the whole download has a time limit. A deploy that fails (quota, the content
   scan, a too-large archive, lost access, GitHub not answering: `github_unavailable`) says why in the app's log.
-- **Order.** Every deploy from GitHub is published as the app's owner (nothing deploys while the owner is suspended),
-  and one app's GitHub deploys run one at a time, in the order they arrived. A branch deploy (a push, or linking) first
-  checks with GitHub that its commit is still the branch's head (`GET /repos/{repo}/git/ref/heads/{branch}`), then
-  claims the next number of the link (`push_seq`). Right before publishing, the deploy must still hold the link's
-  latest number under the same `link_id`, and its commit must still be the branch's head. Otherwise it is skipped,
-  recorded as `github.deploy_skipped` in the app's log. So a newer push wins over an older one still downloading, an
-  unlink or a new link drops deploys queued before it, and a late or replayed older push never rolls the app back.
+- **Order.** Every deploy from GitHub is published as the app's owner (nothing deploys while the owner is suspended).
+  Within one control-plane task, one app's GitHub deploys run one at a time, in the order they arrived. That queue is
+  per task: with several tasks (or a deploy and a rolling restart), deliveries for the same app can run at the same
+  time on different tasks, and the database fence below is what keeps them in order.
+  - A branch deploy (a push, or linking) first checks with GitHub that its commit is the branch's head
+    (`GET /repos/{repo}/git/ref/heads/{branch}`), then claims the next number of the link (`push_seq`).
+  - After the download (and build), right before publishing, the linker's authority is checked again (an Easier
+    account, not suspended, still an editor of the app, `write` or `admin` on GitHub), the commit must still be the
+    branch's head, and the claim must still be the link's latest under the same `link_id`. If another deploy claimed
+    meanwhile but the commit is still the head (two deliveries of the same head on two tasks), the deploy claims again,
+    at most twice, so they can't all give up.
+  - The release carries its claim (`releases.deploy_fence`). The transaction that creates the release and the one
+    that makes it live check it again, wherever and whenever that happens: after the upload, or when a Lambda or ECS
+    build finishes on any task. A release whose claim is no longer the latest, or whose app was unlinked or linked
+    again, never goes live (a build is failed with "Not activated", an ECS rollout restores the live release).
+
+  Skips are recorded as `github.deploy_skipped` in the app's log. So a newer push wins over an older one still
+  downloading or uploading, an unlink or a new link drops deploys in flight, and a late or replayed older push never
+  rolls the app back.
 - **PR previews** work as described in [PR previews](pr-previews.md). After each preview deploy, the App creates or
   updates its one comment on the pull request (per parent app). The comment is found by the id stored on the PR's row
   or, if that was never stored, by a hidden marker in comments **written by the App itself**, so a person quoting the
@@ -223,4 +235,8 @@ considered:
   replayed. A replayed (or late) push deploys only if its commit is still the branch's head, checked with GitHub
   before the download and again right before publishing, so an old push never rolls the app back (see **Order**).
   Replayed pull request events are ordered by their `updated_at`, so an old one never undoes a newer one
-  ([PR previews](pr-previews.md)).
+  ([PR previews](pr-previews.md)). `updated_at` counts whole seconds, so an update whose time ties the recorded one
+  is applied only if its commit is the PR's head on GitHub now (`GET /repos/{repo}/pulls/{number}`). Right before a
+  preview is published, GitHub is asked again: the PR must be open with that commit as its head, and the linker's
+  authority is checked as for a push. The preview's release carries the PR update it was made for, and goes live only
+  while that update is still the PR's latest, the PR is open and the parent is still linked the same way.

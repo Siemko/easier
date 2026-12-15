@@ -67,6 +67,10 @@ export class FakeGithub {
   outage: number | null = null;
   /** When set, codeload sends nothing for an archive's body (a stalled download). */
   stallDownloads = false;
+  /** When set, installation token requests never answer (until the request is aborted). */
+  stallTokens = false;
+  /** Pull requests, `<repo id>#<number>` → their head commit and whether they're open (absent: 404). */
+  readonly pulls = new Map<string, { head: string; open: boolean }>();
   private readonly downloads = new Map<string, { repo: FakeRepo; ref: string }>();
   /** Every request, as `METHOD path`. */
   readonly calls: string[] = [];
@@ -130,6 +134,11 @@ export class FakeGithub {
     repo.refs.set(sha, files);
     repo.refs.set(branch, files);
     repo.heads.set(branch, sha);
+  }
+
+  /** Pull request `number` of the repository now has `head` and is open (or closed). */
+  setPull(repoId: number, number: number, head: string, open = true): void {
+    this.pulls.set(`${repoId}#${number}`, { head, open });
   }
 
   /** Holds the archive download of `ref` until the returned function is called. */
@@ -202,6 +211,10 @@ export class FakeGithub {
     if (this.outage !== null) return json({ message: "Unavailable" }, this.outage);
 
     if (method === "POST" && (m = path.match(/^\/app\/installations\/(\d+)\/access_tokens$/))) {
+      if (this.stallTokens) {
+        const signal = init?.signal;
+        return new Promise<Response>((_, reject) => signal?.addEventListener("abort", () => reject(signal.reason), { once: true }));
+      }
       if (!(await this.validJwt(auth.replace(/^bearer /i, "")))) return json({ message: "Bad credentials" }, 401);
       const installationId = Number(m[1]);
       const repositoryIds = (body["repository_ids"] as number[] | undefined) ?? [];
@@ -272,6 +285,11 @@ export class FakeGithub {
       const head = ref.startsWith("heads/") ? repo.heads.get(ref.slice("heads/".length)) : undefined;
       if (!head) return notFound();
       return json({ ref: `refs/${ref}`, object: { sha: head, type: "commit" } });
+    }
+    if (method === "GET" && (m = rest.match(/^pulls\/(\d+)$/))) {
+      const pull = this.pulls.get(`${repo.id}#${m[1]}`);
+      if (!pull) return notFound();
+      return json({ number: Number(m[1]), state: pull.open ? "open" : "closed", head: { sha: pull.head } });
     }
     if (method === "GET" && (m = rest.match(/^collaborators\/([^/]+)\/permission$/))) {
       const user = this.users.get(decodeURIComponent(m[1]!));

@@ -227,6 +227,12 @@ export class PrPreviews {
     });
   }
 
+  /** The `updated_at` of the PR's latest recorded event (0: none yet). */
+  async eventAt(key: PrKey): Promise<number> {
+    const row = await this.db.get<Record<string, unknown>>(`SELECT event_at FROM pr_previews ${this.where}`, ...this.keyArgs(key));
+    return Number(row?.["event_at"] ?? 0);
+  }
+
   /** True while the PR is open and `generation` is its latest event (checked again right before a publish). */
   async isCurrent(key: PrKey, generation: number): Promise<boolean> {
     const row = await this.db.get<Record<string, unknown>>(
