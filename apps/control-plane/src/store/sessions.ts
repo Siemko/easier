@@ -24,12 +24,18 @@ export interface MagicLinkTarget {
   readonly email: string;
   readonly app_id: string;
   readonly return_to: string;
+  /** The app IAP's sign-in state, echoed to its callback ('' if none). */
+  readonly iap_state: string;
+  /** The hash of the requesting browser's sign-in cookie ('' if unrecorded). */
+  readonly requester_hash: string;
 }
 
 interface MagicLinkRow {
   email: string;
   app_id: string;
   return_to: string;
+  iap_state: string;
+  requester_hash: string;
   expires_at: number | string;
   used_at: number | string | null;
 }
@@ -457,7 +463,13 @@ export class Sessions {
 
   async createMagicLink(
     emailRaw: string,
-    options?: { readonly appId?: string; readonly returnTo?: string },
+    options?: {
+      readonly appId?: string;
+      readonly returnTo?: string;
+      readonly iapState?: string;
+      /** The requesting browser's requester handle (its hash is stored). */
+      readonly requester?: string;
+    },
   ): Promise<{ readonly rawToken: string; readonly expiresAt: number } | { readonly rateLimited: true }> {
     const email = emailRaw.trim().toLowerCase();
     const now = Date.now();
@@ -476,12 +488,14 @@ export class Sessions {
     const expiresAt = now + MAGIC_LINK_TTL_MS;
 
     await this.db.run(
-      `INSERT INTO magic_links (token_hash, email, app_id, return_to, expires_at, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO magic_links (token_hash, email, app_id, return_to, iap_state, requester_hash, expires_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       tokenHash,
       email,
       options?.appId ?? "",
       options?.returnTo ?? "/",
+      options?.iapState ?? "",
+      options?.requester ? hashSecret(options.requester) : "",
       expiresAt,
       now,
     );
@@ -494,7 +508,13 @@ export class Sessions {
     if (!row || row.used_at !== null || Number(row.expires_at) < Date.now()) {
       return null;
     }
-    return { email: row.email, app_id: row.app_id, return_to: row.return_to };
+    return {
+      email: row.email,
+      app_id: row.app_id,
+      return_to: row.return_to,
+      iap_state: row.iap_state ?? "",
+      requester_hash: row.requester_hash ?? "",
+    };
   }
 
   async consumeMagicLink(rawToken: string): Promise<MagicLinkTarget | null> {
@@ -510,12 +530,18 @@ export class Sessions {
       tokenHash,
     );
     if (res.changes < 1) return null;
-    return { email: row.email, app_id: row.app_id, return_to: row.return_to };
+    return {
+      email: row.email,
+      app_id: row.app_id,
+      return_to: row.return_to,
+      iap_state: row.iap_state ?? "",
+      requester_hash: row.requester_hash ?? "",
+    };
   }
 
   private getMagicLinkRow(tokenHash: string): Promise<MagicLinkRow | null> {
     return this.db.get<MagicLinkRow>(
-      "SELECT email, app_id, return_to, expires_at, used_at FROM magic_links WHERE token_hash = ?",
+      "SELECT email, app_id, return_to, iap_state, requester_hash, expires_at, used_at FROM magic_links WHERE token_hash = ?",
       tokenHash,
     );
   }

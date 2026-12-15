@@ -127,6 +127,16 @@ Parameters:
       Optional Secrets Manager secret ARN (full ARN) holding {"token":"eas_..."}; provisions the smoke@smoke.invalid
       agent service account used by the production smoke test. Unset it to revoke the account's tokens. A secret
       encrypted with a customer-managed KMS key would also need kms:Decrypt on the execution role.
+  GoogleOAuthSecretArn:
+    Type: String
+    Default: ""
+    AllowedPattern: '^$|^arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+-[A-Za-z0-9]{6}$'
+    ConstraintDescription: must be empty or a FULL secret ARN (including the 6-character random suffix)
+    Description: >-
+      Optional Secrets Manager secret ARN (full ARN) holding Google sign-in's OAuth client,
+      {"client_id":"....apps.googleusercontent.com","client_secret":"..."}, injected whole as EASIER_GOOGLE_OAUTH
+      (docs/operations/google-sign-in.md). Empty: Google sign-in is off. Setting or clearing it changes the execution
+      role's policy: an admin deploy.
   DynamicRuntime:
     Type: String
     Default: disabled
@@ -295,6 +305,7 @@ Conditions:
   HasHttpsCert: !Not [!Equals [!Ref CertificateArn, ""]]
   CircuitBreakerRollbackEnabled: !Equals [!Ref CircuitBreakerRollback, "true"]
   HasSmokeToken: !Not [!Equals [!Ref SmokeTokenSecretArn, ""]]
+  HasGoogleOAuth: !Not [!Equals [!Ref GoogleOAuthSecretArn, ""]]
   EnableLambdaRuntime: !Equals [!Ref DynamicRuntime, "lambda"]
   EnableContainerRuntime: !Equals [!Ref ContainerRuntime, "ecs"]
   WakeFastPathDisabled: !Equals [!Ref WakeFastPath, "disabled"]
@@ -302,8 +313,8 @@ Conditions:
   HasRuntimeShimVersion: !Not [!Equals [!Ref RuntimeShimVersion, ""]]
   # The execution role reads the RDS password from the instance's creation on (the copy task needs it before the
   # switch); the control-plane container gets it once DATABASE_URL points at RDS.
-  HasTaskSecrets: !Or [!Condition HasSmokeToken, !Condition EnableLambdaRuntime, !Condition HasRds]
-  HasContainerSecrets: !Or [!Condition HasSmokeToken, !Condition EnableLambdaRuntime, !Condition UseRds]
+  HasTaskSecrets: !Or [!Condition HasSmokeToken, !Condition EnableLambdaRuntime, !Condition HasRds, !Condition HasGoogleOAuth]
+  HasContainerSecrets: !Or [!Condition HasSmokeToken, !Condition EnableLambdaRuntime, !Condition UseRds, !Condition HasGoogleOAuth]
   HasLegacyDataPlaneToken: !Not [!Equals [!Ref DataPlaneToken, ""]]
   HasOperatorEmails: !Not [!Equals [!Ref OperatorEmails, ""]]
   CreateDedicatedAlb: !Equals [!Ref DedicatedAlb, "enabled"]
@@ -702,6 +713,7 @@ Resources:
                   Action: secretsmanager:GetSecretValue
                   Resource:
                     - !If [HasSmokeToken, !Ref SmokeTokenSecretArn, !Ref AWS::NoValue]
+                    - !If [HasGoogleOAuth, !Ref GoogleOAuthSecretArn, !Ref AWS::NoValue]
                     - !If [EnableLambdaRuntime, !Ref EnvExternalIdSecretArn, !Ref AWS::NoValue]
                     - !If [HasRds, !Ref CpDbMasterSecret, !Ref AWS::NoValue]
         - !Ref AWS::NoValue
@@ -933,6 +945,12 @@ Resources:
                 # The whole JSON secret as ONE value: token and generation always come from the same secret version.
                 - Name: EASIER_SMOKE_CREDENTIAL
                   ValueFrom: !Ref SmokeTokenSecretArn
+                - !Ref AWS::NoValue
+              # Google sign-in's OAuth client, the whole JSON secret as ONE value (client id and secret together).
+              - !If
+                - HasGoogleOAuth
+                - Name: EASIER_GOOGLE_OAUTH
+                  ValueFrom: !Ref GoogleOAuthSecretArn
                 - !Ref AWS::NoValue
               - !If
                 - EnableLambdaRuntime

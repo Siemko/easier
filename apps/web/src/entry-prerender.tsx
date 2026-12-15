@@ -15,6 +15,7 @@ export function renderLanding(): { readonly html: string; readonly structuredDat
       statusMsg=""
       errorMsg=""
       magicLinkPreview=""
+      googleSignInUrl=""
     />
   ));
   return { html, structuredData: [faqStructuredData()] };

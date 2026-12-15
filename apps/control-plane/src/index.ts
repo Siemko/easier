@@ -7,6 +7,7 @@ import { S3Client } from "@aws-sdk/client-s3";
 import { CostTagger } from "./cost-tagger.ts";
 import { WeeklyFunnelEmail } from "./funnel-email.ts";
 import { createContainerAws, createCostTagAws, createRuntimeAws } from "./runtime-aws.ts";
+import { parseGoogleOAuthConfig } from "./google-oidc.ts";
 import { createControlPlaneHandler } from "./server.ts";
 import { parseSmokeCredential, SMOKE_EMAIL, syncSmokeAccount } from "./smoke-account.ts";
 import { IapSseHub } from "./sse.ts";
@@ -27,6 +28,14 @@ if (import.meta.main) {
   const devDir = resolve(process.env["EASIER_DEV_DIR"] ?? join(process.cwd(), "../../.easier-dev"));
   const appDomain = process.env["EASIER_APP_DOMAIN"] ?? "localhost";
   const s3Bucket = process.env["EASIER_S3_BUCKET"] || undefined;
+  let google: ReturnType<typeof parseGoogleOAuthConfig>;
+  try {
+    google = parseGoogleOAuthConfig(process.env["EASIER_GOOGLE_OAUTH"]);
+  } catch (err) {
+    console.error(`refusing to start: EASIER_GOOGLE_OAUTH: ${(err as Error).message}`);
+    process.exit(1);
+  }
+  console.log(google ? "Google sign-in is on" : "Google sign-in is off (EASIER_GOOGLE_OAUTH unset)");
   let lambdaConfig: ReturnType<typeof loadLambdaRuntimeConfig>;
   let containerConfig: ReturnType<typeof loadContainerRuntimeConfig>;
   try {
@@ -90,11 +99,23 @@ if (import.meta.main) {
   // The weekly activation-funnel email to the operators, sent by one task (docs/operations/funnel.md).
   const funnelEmail = new WeeklyFunnelEmail(store.db);
   funnelEmail.start();
-  const handler = createControlPlaneHandler(store, sse, { iapPort, webOrigin }, lambdaRuntime, containerRuntime);
+  const handler = createControlPlaneHandler(
+    store,
+    sse,
+    { iapPort, webOrigin, ...(google ? { google } : {}) },
+    lambdaRuntime,
+    containerRuntime,
+  );
 
-  // Expired tokens, magic links and auth codes are deleted hourly (every task runs it; the deletes are idempotent).
+  // Expired tokens, magic links, auth codes and sign-ins at Google are deleted hourly (every task runs it; the deletes
+  // are idempotent).
   const cleanupAuth = () =>
-    store.sessions.cleanupExpired().catch((err) => console.error("[auth] cleanup of expired tokens failed:", err));
+    Promise.all([
+      store.sessions.cleanupExpired().catch((err) => console.error("[auth] cleanup of expired tokens failed:", err)),
+      store.identities
+        .cleanupExpired()
+        .catch((err) => console.error("[auth] cleanup of expired sign-ins failed:", err)),
+    ]);
   void cleanupAuth();
   const authCleanupTimer = setInterval(() => void cleanupAuth(), 60 * 60 * 1000);
   authCleanupTimer.unref();

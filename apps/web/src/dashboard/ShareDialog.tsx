@@ -52,6 +52,11 @@ export function ShareDialog(props: {
   const [reviewNote, setReviewNote] = createSignal("");
   const [requestingReview, setRequestingReview] = createSignal(false);
   const accessChanged = () => access() !== props.app.visibility;
+  /** The app's org is the Google Workspace domain Google vouched for at the owner's sign-in (shown as verified). */
+  const orgIsVerifiedWorkspace = () =>
+    props.app.owner_email === store.user().email &&
+    store.googleWorkspaceDomain() !== "" &&
+    store.googleWorkspaceDomain() === props.app.org_domain;
   const needsReviewForChoice = () => {
     const ps = store.publicSharing();
     if (!ps || ps.allowed || props.app.owner_email !== store.user().email) return false;
@@ -256,7 +261,15 @@ export function ShareDialog(props: {
                     <o.Icon size={16} />
                   </span>
                   <span class="ui-radio-text">
-                    <RadioGroup.ItemLabel class="ui-radio-label">{o.label(props.app.org_domain)}</RadioGroup.ItemLabel>
+                    <RadioGroup.ItemLabel class="ui-radio-label">
+                      {o.label(props.app.org_domain)}
+                      <Show when={o.value === "org" && orgIsVerifiedWorkspace()}>
+                        {" "}
+                        <Badge tone="ok" title="Google confirmed this is your organization's Google Workspace domain">
+                          Google Workspace
+                        </Badge>
+                      </Show>
+                    </RadioGroup.ItemLabel>
                     <RadioGroup.ItemDescription class="ui-radio-desc">{o.hint}</RadioGroup.ItemDescription>
                   </span>
                 </RadioGroup.Item>

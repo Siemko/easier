@@ -752,6 +752,43 @@ async function migrateSchema(db: DbAdapter, options: { readonly defaultEnvId: st
     CREATE INDEX IF NOT EXISTS abuse_reports_ip_idx ON abuse_reports (reporter_ip_hash, created_at);
   `);
 
+  // Google sign-in (issue #10; docs/operations/google-sign-in.md). `user_identities`: the Google account (its immutable
+  // `sub`) linked to a user, with the email and Workspace domain (`hd`) it last signed in with. `oauth_flows`: a sign-in
+  // in progress, found by the hash of the handle in the browser's short-lived flow cookie; single use, 10 minutes.
+  // `iap_state` (also on magic links): the IAP's per-sign-in state, echoed to the app's callback (binds the callback
+  // to the browser that started the sign-in).
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS user_identities (
+      provider TEXT NOT NULL,
+      subject TEXT NOT NULL,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      email TEXT NOT NULL,
+      hosted_domain TEXT NOT NULL DEFAULT '',
+      created_at BIGINT NOT NULL,
+      last_login_at BIGINT NOT NULL,
+      PRIMARY KEY (provider, subject)
+    );
+    CREATE INDEX IF NOT EXISTS user_identities_user_idx ON user_identities (user_id);
+
+    CREATE TABLE IF NOT EXISTS oauth_flows (
+      handle_hash TEXT PRIMARY KEY,
+      provider TEXT NOT NULL,
+      state TEXT NOT NULL,
+      nonce TEXT NOT NULL,
+      code_verifier TEXT NOT NULL,
+      app_id TEXT NOT NULL DEFAULT '',
+      return_to TEXT NOT NULL DEFAULT '/',
+      iap_state TEXT NOT NULL DEFAULT '',
+      expires_at BIGINT NOT NULL,
+      created_at BIGINT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS oauth_flows_expires_idx ON oauth_flows (expires_at);
+  `);
+  await ensureColumn(db, "magic_links", "iap_state", "TEXT NOT NULL DEFAULT ''");
+  // The hash of the requesting browser's sign-in cookie ('' before it was recorded): a link opened in another browser
+  // says so before signing anyone in (a forwarded link would sign them in as its requester).
+  await ensureColumn(db, "magic_links", "requester_hash", "TEXT NOT NULL DEFAULT ''");
+
   // Rows created before env scoping defaulted to 'local'; adopt them into this deployment's environment.
   if (options.defaultEnvId !== "local") {
     await db.run("UPDATE apps SET env_id = ? WHERE env_id = 'local'", options.defaultEnvId);

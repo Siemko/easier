@@ -6,8 +6,21 @@ import type { LambdaRuntime } from "../lambda-runtime.ts";
 import type { IapSseHub } from "../sse.ts";
 import type { AppRecord, ControlPlaneStore, PreviewOf, UserRecord } from "../store/index.ts";
 import type { AuthResult } from "../store/sessions.ts";
-import { secretsEqual, type TokenKind } from "../store/tokens.ts";
-import { clearSessionCookie, jsonResponse, readSessionCookie, sessionCookie } from "./respond.ts";
+import { MAGIC_LINK_TTL_MS, secretsEqual, type TokenKind } from "../store/tokens.ts";
+import { createGoogleOidc, type GoogleOidc, type GoogleSignInConfig } from "../google-oidc.ts";
+import { randomBytes } from "node:crypto";
+import { OAUTH_FLOW_TTL_MS } from "../store/identities.ts";
+import {
+  clearOAuthFlowCookie,
+  clearSessionCookie,
+  jsonResponse,
+  oauthFlowCookie,
+  readOAuthFlowCookie,
+  readSessionCookie,
+  readSignInRequesterCookie,
+  sessionCookie,
+  signInRequesterCookie,
+} from "./respond.ts";
 import type { DataPlaneCaller, Router } from "./router.ts";
 
 const EXPIRED_MESSAGES: Record<TokenKind, string> = {
@@ -57,6 +70,16 @@ export interface ControlPlaneConfig {
   readonly stalledReaderUnhealthyMs?: number;
   /** Overrides outbound operator notification email delivery (tests). */
   readonly emailSender?: EmailSender;
+  /** Google sign-in's OAuth client (`EASIER_GOOGLE_OAUTH`); absent: Google sign-in is off. */
+  readonly google?: GoogleSignInConfig;
+}
+
+/** Where a sign-in continues once the user is known: an app (through its IAP's callback) or the dashboard. */
+export interface SignInTarget {
+  readonly appId: string;
+  readonly returnTo: string;
+  /** The app IAP's sign-in state, echoed to its callback ('' when it sent none). */
+  readonly iapState: string;
 }
 
 export type Session = {
@@ -113,8 +136,29 @@ export interface AppContext {
   clearSessionCookie(): string;
   /** The session cookie's token, if the request carries exactly one (production: only the `__Host-` name counts). */
   readSessionCookie(req: Request): string | undefined;
-  /** 302 to the app's IAP callback with a one-time auth code, optionally also setting the control-plane cookie. */
-  issueCallbackRedirect(appHostname: string, code: string, returnTo: string, cpToken?: string): Response;
+  /**
+   * 302 to the app's IAP callback with a one-time auth code and the IAP's sign-in `state` (when it sent one),
+   * optionally also setting the control-plane session cookie and other cookies (`cookies`: whole `Set-Cookie` values).
+   */
+  issueCallbackRedirect(
+    appHostname: string,
+    code: string,
+    returnTo: string,
+    options?: { readonly cpToken?: string; readonly iapState?: string; readonly cookies?: readonly string[] },
+  ): Response;
+  /** Google sign-in, when configured. */
+  readonly google?: GoogleOidc;
+  /** The flow cookie of the sign-in at Google with `state`: setting it (for the flow's lifetime), clearing, reading. */
+  oauthFlowCookie(state: string, handle: string): string;
+  clearOAuthFlowCookie(state: string): string;
+  readOAuthFlowCookie(req: Request, state: string): string;
+  /**
+   * The browser's magic-link requester handle: the request's (if valid) or a new one, with the `Set-Cookie` that keeps
+   * it for a link's lifetime. Only its hash is stored with the links it requests.
+   */
+  signInRequester(req: Request): { readonly handle: string; readonly cookie: string };
+  /** The request's requester handle ('' if none). */
+  readSignInRequester(req: Request): string;
   /** Resolves an app by id or slug and checks the session's access; returns an error Response otherwise. */
   loadApp(appKey: string, session: Session, need: "view" | "edit"): Promise<AppRecord | Response>;
   /**
@@ -238,14 +282,27 @@ export function createAppContext(
     clearSessionCookie: () => clearSessionCookie(isProduction),
     readSessionCookie: (req) => readSessionCookie(req, isProduction),
 
-    issueCallbackRedirect(appHostname, code, returnTo, cpToken) {
+    issueCallbackRedirect(appHostname, code, returnTo, options = {}) {
       const callbackUrl = new URL(`/__easier/callback`, appUrl(appHostname));
       callbackUrl.searchParams.set("code", code);
       callbackUrl.searchParams.set("return_to", returnTo || "/");
-      const headers: Record<string, string> = { Location: callbackUrl.toString() };
-      if (cpToken) headers["Set-Cookie"] = sessionCookie(cpToken, isProduction);
+      if (options.iapState) callbackUrl.searchParams.set("state", options.iapState);
+      const headers = new Headers({ Location: callbackUrl.toString() });
+      if (options.cpToken) headers.append("Set-Cookie", sessionCookie(options.cpToken, isProduction));
+      for (const cookie of options.cookies ?? []) headers.append("Set-Cookie", cookie);
       return new Response(null, { status: 302, headers });
     },
+
+    ...(config.google ? { google: createGoogleOidc(config.google) } : {}),
+    oauthFlowCookie: (state, handle) =>
+      oauthFlowCookie(state, handle, Math.floor(OAUTH_FLOW_TTL_MS / 1000), isProduction),
+    clearOAuthFlowCookie: (state) => clearOAuthFlowCookie(state, isProduction),
+    readOAuthFlowCookie: (req, state) => readOAuthFlowCookie(req, state, isProduction),
+    signInRequester(req) {
+      const handle = readSignInRequesterCookie(req, isProduction) || randomBytes(32).toString("base64url");
+      return { handle, cookie: signInRequesterCookie(handle, Math.floor(MAGIC_LINK_TTL_MS / 1000), isProduction) };
+    },
+    readSignInRequester: (req) => readSignInRequesterCookie(req, isProduction),
 
     async loadApp(appKey, session, need) {
       const app = await store.apps.getByKey(appKey);

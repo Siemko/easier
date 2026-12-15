@@ -67,11 +67,17 @@ func TestAppDomainMoveRoutesNewHostsWithHostOnlyCookies(t *testing.T) {
 	if rec.Code != http.StatusFound {
 		t.Fatalf("new hostname, signed out: expected a redirect to sign in, got %d", rec.Code)
 	}
-	if loc := rec.Header().Get("Location"); loc != cp.URL+"/auth/authorize?app=app_1&return_to=%2Fx%3Fy%3D1" {
+	signInState, stateCookie := signInStateOf(t, rec)
+	if loc := rec.Header().Get("Location"); loc != cp.URL+"/auth/authorize?app=app_1&return_to=%2Fx%3Fy%3D1&state="+signInState {
 		t.Fatalf("unexpected sign-in redirect %q", loc)
 	}
+	if !strings.HasPrefix(stateCookie.Raw, "__Host-easier_state=") {
+		t.Fatalf("expected a __Host- sign-in state cookie, got %q", stateCookie.Raw)
+	}
 
-	cb := serve(httptest.NewRequest(http.MethodGet, "https://board.easierapps.online/__easier/callback?code=c&return_to=/x", nil))
+	cbReq := httptest.NewRequest(http.MethodGet, "https://board.easierapps.online/__easier/callback?code=c&return_to=/x&state="+signInState, nil)
+	cbReq.AddCookie(stateCookie)
+	cb := serve(cbReq)
 	if cb.Code != http.StatusFound || cb.Header().Get("Location") != "/x" {
 		t.Fatalf("callback: expected 302 to /x, got %d %q", cb.Code, cb.Header().Get("Location"))
 	}

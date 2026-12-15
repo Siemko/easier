@@ -23,11 +23,13 @@
     "@easier/aws-reconciler": "workspace:*",
     "@easier/schema": "workspace:*",
     "@easier/varlock-bridge": "workspace:*",
-    "effect": "^3.14.0"
+    "effect": "^3.14.0",
+    "openid-client": "6.9.1"
   },
   "devDependencies": {
     "@anomaly/tear": "^0.3.1",
     "@types/bun": "^1.2.0",
+    "jose": "6.3.1",
     "typescript": "^5.8.2"
   }
 }

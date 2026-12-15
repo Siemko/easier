@@ -23,6 +23,7 @@ import { LambdaFunctions } from "./lambda-functions.ts";
 import { PrPreviews } from "./pr-previews.ts";
 import { Quotas } from "./quotas.ts";
 import { Releases } from "./releases.ts";
+import { Identities } from "./identities.ts";
 import { Sessions } from "./sessions.ts";
 import { Users } from "./users.ts";
 
@@ -100,6 +101,7 @@ export interface ControlPlaneStoreOptions {
 export class ControlPlaneStore {
   readonly users: Users;
   readonly sessions: Sessions;
+  readonly identities: Identities;
   readonly audit: AuditLog;
   readonly apps: Apps;
   readonly appConfig: AppConfig;
@@ -156,6 +158,7 @@ export class ControlPlaneStore {
     this.documents = documents;
     this.users = new Users(db);
     this.sessions = new Sessions(db, this.users);
+    this.identities = new Identities(db, this.users);
     this.audit = new AuditLog(db, storageDir);
     this.quotas = new Quotas(db, this.audit);
     this.abuse = new AbuseStore(db, this.audit, this.quotas);

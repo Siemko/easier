@@ -1,4 +1,5 @@
 import {
+  renderAuthNoticePage,
   renderCheckInboxPage,
   renderLoginPage,
   renderLogoutPage,
@@ -6,13 +7,14 @@ import {
   renderRequestAccessPage,
 } from "../auth-pages.ts";
 import { optionalString, readForm, readJson } from "../http/body.ts";
-import type { AppContext, AppRouter } from "../http/context.ts";
+import { GOOGLE_ISSUER } from "../google-oidc.ts";
+import type { AppContext, AppRouter, SignInTarget } from "../http/context.ts";
 import { htmlCsp, htmlResponse, jsonResponse } from "../http/respond.ts";
 import { sendMagicLinkEmail } from "../mailer.ts";
 import { canReadOps } from "../operators.ts";
 import type { AppRecord, UserRecord } from "../store/index.ts";
 import type { IssuedToken } from "../store/sessions.ts";
-import { AGENT_TOKEN_MAX_DAYS, agentTokenDays, hashSecret } from "../store/tokens.ts";
+import { AGENT_TOKEN_MAX_DAYS, agentTokenDays, hashSecret, secretsEqual } from "../store/tokens.ts";
 
 const LINK_EXPIRED_HTML = "<h1>Link expired or already used</h1><p>Please request a new magic sign-in link.</p>";
 const FOREIGN_FORM_HTML = "<h1>Request refused</h1><p>This form must be submitted from an Easier sign-in page.</p>";
@@ -21,6 +23,35 @@ const ACCOUNT_SUSPENDED_HTML =
 const SOURCE_REVOKED = {
   error: "unauthorized",
   message: "Your credentials were revoked (signed out everywhere). Sign in again.",
+} as const;
+
+/**
+ * The IAP's per-sign-in state (`/auth/authorize?state=`), echoed to the app's callback, where the IAP checks it against
+ * the cookie it set in the browser that started the sign-in. Opaque to us: anything else is dropped (the IAP then
+ * starts the sign-in over once).
+ */
+const IAP_STATE_RE = /^[A-Za-z0-9_-]{16,128}$/;
+export const cleanIapState = (raw: unknown): string =>
+  typeof raw === "string" && IAP_STATE_RE.test(raw) ? raw : "";
+
+/** A path in the app (the IAP accepts nothing else either). */
+const cleanReturnTo = (raw: unknown): string =>
+  typeof raw === "string" && raw.startsWith("/") && !raw.startsWith("//") && !raw.startsWith("/\\") ? raw : "/";
+
+/** `res` with more `Set-Cookie` headers. */
+function withCookies(res: Response, cookies: readonly string[]): Response {
+  if (cookies.length === 0) return res;
+  const headers = new Headers(res.headers);
+  for (const cookie of cookies) headers.append("Set-Cookie", cookie);
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+}
+
+/** Why a Google account can't sign in, for people. */
+const GOOGLE_REFUSALS = {
+  no_email: "Your Google account didn't share an email address with Easier.",
+  email_not_verified: "Google hasn't verified this account's email address.",
+  email_not_authoritative:
+    "This Google account uses an email address Google doesn't manage, so it can't vouch for it. Sign in with an emailed link to that address instead.",
 } as const;
 
 /** A minted token as the API returns it (the only time the raw token is ever shown). */
@@ -45,25 +76,75 @@ export function registerAuthRoutes(router: AppRouter, ctx: AppContext): void {
       extraHeaders,
     );
 
-  // The login form's POST redirects to the app's IAP callback when dev auth is on.
-  const loginPage = (app: AppRecord, returnTo: string, error?: string, status = 200) =>
-    htmlResponse(renderLoginPage({ appSlug: app.slug, appId: app.id, returnTo, error }), status, {
-      "Content-Security-Policy": htmlCsp([ctx.appUrl(app.hostname)]),
-    });
+  const googleOrigin = new URL(config.google?.issuer ?? GOOGLE_ISSUER).origin;
+  // The login form's POST redirects to the app's IAP callback when dev auth is on; the Google form's to Google.
+  const loginPage = (app: AppRecord, returnTo: string, iapState: string, error?: string, status = 200) =>
+    htmlResponse(
+      renderLoginPage({
+        appSlug: app.slug,
+        appId: app.id,
+        returnTo,
+        iapState,
+        error,
+        google: Boolean(ctx.google),
+        devAuth: ctx.isDevAuthEnabled(),
+      }),
+      status,
+      { "Content-Security-Policy": htmlCsp([ctx.appUrl(app.hostname), ...(ctx.google ? [googleOrigin] : [])]) },
+    );
+
+  const notice = (status: number, title: string, message: string, retryUrl?: string, retryLabel?: string) =>
+    htmlResponse(renderAuthNoticePage({ title, message, retryUrl, retryLabel }), status);
+
+  /**
+   * Signs the user in (a browser session) and continues where the sign-in was headed: the app's IAP callback with a
+   * one-time code (or its "request access" page) or the dashboard. `cookies` are added to the response.
+   */
+  const completeSignIn = async (user: UserRecord, target: SignInTarget, cookies: readonly string[] = []) => {
+    const issued = await store.sessions.createToken(user.id, "session");
+    if (target.appId) {
+      const app = await store.apps.getById(target.appId);
+      if (!app) return withCookies(htmlResponse("<h1>App not found</h1>", 404), cookies);
+      const role = await store.apps.roleOf(app, user);
+      if (!role) {
+        return withCookies(requestAccessPage(app, user, { "Set-Cookie": ctx.sessionCookie(issued.token) }), cookies);
+      }
+      const code = await store.sessions.createAuthCode(app.id, user.id, issued.session_ver);
+      return ctx.issueCallbackRedirect(app.hostname, code, target.returnTo, {
+        cpToken: issued.token,
+        iapState: target.iapState,
+        cookies,
+      });
+    }
+    // The session travels only in the HttpOnly cookie on this (API) origin, which the dashboard (same site) sends
+    // with its credentialed requests: never in a URL.
+    const headers = new Headers({ Location: `${config.webOrigin}/` });
+    headers.append("Set-Cookie", ctx.sessionCookie(issued.token));
+    for (const cookie of cookies) headers.append("Set-Cookie", cookie);
+    return new Response(null, { status: 302, headers });
+  };
+
+  /** Where to start a failed sign-in over: the app's sign-in page, or the dashboard. */
+  const retryUrlFor = (target: SignInTarget) =>
+    target.appId
+      ? `/auth/authorize?app=${encodeURIComponent(target.appId)}&return_to=${encodeURIComponent(target.returnTo)}` +
+        (target.iapState ? `&state=${encodeURIComponent(target.iapState)}` : "")
+      : `${config.webOrigin}/`;
 
   // Browser flows (auth broker for the IAPs)
   router.get("/auth/authorize", "public", async ({ req, url }) => {
     const appId = url.searchParams.get("app") ?? "";
     const returnTo = url.searchParams.get("return_to") ?? "/";
+    const iapState = cleanIapState(url.searchParams.get("state"));
     const app = await store.apps.getById(appId);
     if (!app) return htmlResponse("<h1>App not found</h1>", 404);
     const session = await ctx.resolveSession(req);
-    if (!session) return loginPage(app, returnTo);
+    if (!session) return loginPage(app, returnTo, iapState);
     const role = await store.apps.roleOf(app, session.user);
     if (!role) return requestAccessPage(app, session.user);
     // Bound to the version this session was validated at: void once the user signs out everywhere.
     const code = await store.sessions.createAuthCode(app.id, session.user.id, session.user.session_ver);
-    return ctx.issueCallbackRedirect(app.hostname, code, returnTo);
+    return ctx.issueCallbackRedirect(app.hostname, code, returnTo, { iapState });
   });
 
   router.post("/auth/authorize", "public", async ({ req }) => {
@@ -76,28 +157,30 @@ export function registerAuthRoutes(router: AppRouter, ctx: AppContext): void {
       .toLowerCase();
     const appId = String(form.get("app") ?? "");
     const returnTo = String(form.get("return_to") ?? "/");
+    const iapState = cleanIapState(form.get("iap_state"));
     const app = await store.apps.getById(appId);
     if (!app) return htmlResponse("<h1>App not found</h1>", 404);
-    if (!email || !email.includes("@")) return loginPage(app, returnTo, "Enter a valid email address.", 400);
+    if (!email || !email.includes("@")) return loginPage(app, returnTo, iapState, "Enter a valid email address.", 400);
     if (await store.abuse.isEmailSuspended(email)) return htmlResponse(ACCOUNT_SUSPENDED_HTML, 403);
 
     // Security (C1): In production, POST /auth/authorize ALWAYS sends a verified Magic Link!
     if (!ctx.isDevAuthEnabled()) {
-      const created = await store.sessions.createMagicLink(email, { appId: app.id, returnTo });
+      const requester = ctx.signInRequester(req);
+      const created = await store.sessions.createMagicLink(email, {
+        appId: app.id,
+        returnTo,
+        iapState,
+        requester: requester.handle,
+      });
       if ("rateLimited" in created) {
         return htmlResponse("<h1>Too many requests</h1><p>Try again in a few minutes.</p>", 429);
       }
       const magicUrl = `${ctx.publicCpOrigin()}/auth/magic?token=${encodeURIComponent(created.rawToken)}`;
       await sendMagicLinkEmail({ to: email, magicUrl, appSlug: app.slug });
-      return htmlResponse(renderCheckInboxPage({ email, appSlug: app.slug }));
+      return htmlResponse(renderCheckInboxPage({ email, appSlug: app.slug }), 200, { "Set-Cookie": requester.cookie });
     }
 
-    const user = await store.users.upsert(email);
-    const issued = await store.sessions.createToken(user.id, "session");
-    const role = await store.apps.roleOf(app, user);
-    if (!role) return requestAccessPage(app, user, { "Set-Cookie": ctx.sessionCookie(issued.token) });
-    const code = await store.sessions.createAuthCode(app.id, user.id, issued.session_ver);
-    return ctx.issueCallbackRedirect(app.hostname, code, returnTo, issued.token);
+    return completeSignIn(await store.users.upsert(email), { appId: app.id, returnTo, iapState });
   });
 
   router.post("/auth/request-access", "public", async ({ req }) => {
@@ -144,6 +227,12 @@ export function registerAuthRoutes(router: AppRouter, ctx: AppContext): void {
 
   // Hardened Email Magic Link Auth (SHA-256 hashed, 10m TTL, rate-limited, Safe-Links-proof!)
   router.post("/v1/auth/magic-link/request", "public", async ({ req }) => {
+    // Browsers on other sites may not use it (a top-level form post could plant this browser's requester cookie for a
+    // link of the attacker's, hiding the forwarded-link warning). Callers without an Origin (the CLI, scripts) may,
+    // but get no requester cookie: their links always warn when opened.
+    const origin = req.headers.get("origin");
+    if (origin !== null && !ctx.isTrustedFormOrigin(req)) return jsonResponse({ error: "forbidden_origin" }, 403);
+    const requester = origin !== null ? ctx.signInRequester(req) : null;
     const body = await readJson<{ email: string; app_id: string; return_to: string }>(req);
     const email = typeof body?.email === "string" ? body.email.trim().toLowerCase() : "";
     if (!email || !email.includes("@")) return jsonResponse({ error: "valid_email_required" }, 400);
@@ -152,7 +241,11 @@ export function registerAuthRoutes(router: AppRouter, ctx: AppContext): void {
     }
 
     const appId = optionalString(body?.app_id);
-    const created = await store.sessions.createMagicLink(email, { appId, returnTo: optionalString(body?.return_to) });
+    const created = await store.sessions.createMagicLink(email, {
+      appId,
+      returnTo: optionalString(body?.return_to),
+      ...(requester ? { requester: requester.handle } : {}),
+    });
     if ("rateLimited" in created) {
       return jsonResponse(
         { error: "rate_limited", message: "Too many sign-in links requested. Try again in a few minutes." },
@@ -164,23 +257,37 @@ export function registerAuthRoutes(router: AppRouter, ctx: AppContext): void {
     const app = appId ? await store.apps.getById(appId) : null;
     const sent = await sendMagicLinkEmail({ to: email, magicUrl, appSlug: app?.slug });
 
-    return jsonResponse({
-      ok: true,
-      provider: sent.provider,
-      message: `Magic sign-in link sent to ${email} (expires in 10 minutes).`,
-      dev_preview_url: sent.devPreviewUrl,
-    });
+    return jsonResponse(
+      {
+        ok: true,
+        provider: sent.provider,
+        message: `Magic sign-in link sent to ${email} (expires in 10 minutes).`,
+        dev_preview_url: sent.devPreviewUrl,
+      },
+      200,
+      requester ? { "Set-Cookie": requester.cookie } : undefined,
+    );
   });
 
   // Safe-Links-proof: GET only peeks; the token is consumed by the confirmation form's POST.
-  router.get("/auth/magic", "public", async ({ url }) => {
+  router.get("/auth/magic", "public", async ({ req, url }) => {
     const rawToken = url.searchParams.get("token") ?? "";
     const peeked = rawToken ? await store.sessions.peekMagicLink(rawToken) : null;
     if (!peeked) return htmlResponse(LINK_EXPIRED_HTML, 401);
     const app = peeked.app_id ? await store.apps.getById(peeked.app_id) : null;
     // The confirmation POST redirects to the app's IAP callback or to the web app.
     const destination = app ? ctx.appUrl(app.hostname) : config.webOrigin;
-    return htmlResponse(renderMagicConfirmPage({ email: peeked.email, token: rawToken, appSlug: app?.slug }), 200, {
+    // Requested from this browser? A forwarded link (or one opened on another device) says so before signing in.
+    const requester = ctx.readSignInRequester(req);
+    const sameBrowser =
+      peeked.requester_hash !== "" && requester !== "" && secretsEqual(hashSecret(requester), peeked.requester_hash);
+    const page = renderMagicConfirmPage({
+      email: peeked.email,
+      token: rawToken,
+      appSlug: app?.slug,
+      otherBrowser: !sameBrowser,
+    });
+    return htmlResponse(page, 200, {
       "Content-Security-Policy": htmlCsp([destination]),
     });
   });
@@ -193,25 +300,118 @@ export function registerAuthRoutes(router: AppRouter, ctx: AppContext): void {
     const consumed = rawToken ? await store.sessions.consumeMagicLink(rawToken) : null;
     if (!consumed) return htmlResponse(LINK_EXPIRED_HTML, 401);
     if (await store.abuse.isEmailSuspended(consumed.email)) return htmlResponse(ACCOUNT_SUSPENDED_HTML, 403);
-    const user = await store.users.upsert(consumed.email);
-    const issued = await store.sessions.createToken(user.id, "session");
-    const cpToken = issued.token;
-
-    if (consumed.app_id) {
-      const app = await store.apps.getById(consumed.app_id);
-      if (!app) return htmlResponse("<h1>App not found</h1>", 404);
-      const role = await store.apps.roleOf(app, user);
-      if (!role) return requestAccessPage(app, user, { "Set-Cookie": ctx.sessionCookie(cpToken) });
-      const code = await store.sessions.createAuthCode(app.id, user.id, issued.session_ver);
-      return ctx.issueCallbackRedirect(app.hostname, code, consumed.return_to, cpToken);
-    }
-
-    // The session travels only in the HttpOnly cookie on this (API) origin, which the dashboard (same site) sends
-    // with its credentialed requests: never in a URL.
-    return new Response(null, {
-      status: 302,
-      headers: { Location: `${config.webOrigin}/`, "Set-Cookie": ctx.sessionCookie(cpToken) },
+    return completeSignIn(await store.users.upsert(consumed.email), {
+      appId: consumed.app_id,
+      returnTo: consumed.return_to,
+      iapState: consumed.iap_state,
     });
+  });
+
+  // Google sign-in (docs/operations/google-sign-in.md): OpenID Connect authorization code flow with PKCE, state and
+  // nonce (openid-client). Which sign-ins the browser may start (the dashboard asks).
+  router.get("/v1/auth/providers", "public", () => jsonResponse({ google: Boolean(ctx.google), email: true }));
+
+  // Starts a sign-in at Google from our pages (the app sign-in page, the dashboard): a POST with an allowed Origin, like
+  // every auth form. The flow (state, nonce, PKCE verifier, where to continue) stays server-side; the browser gets only
+  // a short-lived cookie with its handle, which the callback must present (login CSRF).
+  router.post("/auth/google/start", "public", async ({ req }) => {
+    const refused = foreignForm(req);
+    if (refused) return refused;
+    if (!ctx.google) {
+      return notice(404, "Google sign-in is off", "Sign in with an emailed link instead.", `${config.webOrigin}/`);
+    }
+    const form = await readForm(req);
+    if (!form) return htmlResponse("<h1>Invalid form submission</h1>", 400);
+    const appId = String(form.get("app") ?? "");
+    const app = appId ? await store.apps.getById(appId) : null;
+    if (appId && !app) return htmlResponse("<h1>App not found</h1>", 404);
+    const target: SignInTarget = {
+      appId: app?.id ?? "",
+      returnTo: cleanReturnTo(form.get("return_to")),
+      iapState: cleanIapState(form.get("iap_state")),
+    };
+    let started;
+    try {
+      started = await ctx.google.start(`${ctx.publicCpOrigin()}/auth/google/callback`);
+    } catch (err) {
+      console.error("[auth] Google sign-in unavailable (discovery failed):", (err as Error)?.message);
+      return notice(
+        503,
+        "Google sign-in is unavailable",
+        "We couldn't reach Google. Try again in a minute, or sign in with an emailed link.",
+        retryUrlFor(target),
+        "Back to sign-in",
+      );
+    }
+    const handle = await store.identities.createFlow({
+      provider: "google",
+      state: started.state,
+      nonce: started.nonce,
+      codeVerifier: started.codeVerifier,
+      ...target,
+    });
+    return new Response(null, {
+      status: 303,
+      headers: {
+        Location: started.url.toString(),
+        "Set-Cookie": ctx.oauthFlowCookie(started.state, handle),
+        "Cache-Control": "no-store",
+        "Referrer-Policy": "same-origin",
+      },
+    });
+  });
+
+  // Google's redirect back. The flow is taken (single use) only with this browser's flow cookie and the matching
+  // state; openid-client then redeems the code (PKCE) and validates the ID token (issuer, audience, expiry, nonce).
+  router.get("/auth/google/callback", "public", async ({ req, url }) => {
+    const state = url.searchParams.get("state") ?? "";
+    if (!ctx.google) return notice(404, "Google sign-in is off", "Sign in with an emailed link instead.");
+    const flow = await store.identities.consumeFlow(ctx.readOAuthFlowCookie(req, state), state);
+    if (!flow) {
+      // Nothing was taken: leave every flow cookie alone (one with this name may belong to a sign-in in progress).
+      return notice(
+        400,
+        "Sign-in expired",
+        "This sign-in took too long or was already used. Start it again.",
+        `${config.webOrigin}/`,
+        "Go to Easier",
+      );
+    }
+    // The flow is spent: its cookie goes with every answer from here on.
+    const clear = ctx.clearOAuthFlowCookie(state);
+    const fail = (res: Response) => withCookies(res, [clear]);
+    const target: SignInTarget = { appId: flow.appId, returnTo: flow.returnTo, iapState: flow.iapState };
+    if (url.searchParams.has("error")) {
+      return fail(notice(401, "Sign-in cancelled", "Google sign-in didn't complete.", retryUrlFor(target)));
+    }
+    let claims;
+    try {
+      // Our public origin, never the request's Host: it is also the redirect_uri Google checks.
+      claims = await ctx.google.finish(new URL(`${url.pathname}${url.search}`, ctx.publicCpOrigin()), flow);
+    } catch (err) {
+      console.warn("[auth] Google sign-in refused:", (err as Error)?.message);
+      return fail(notice(401, "Sign-in failed", "We couldn't verify the sign-in with Google.", retryUrlFor(target)));
+    }
+    // Refused before anything is linked or created for it (the user's own email is checked again below).
+    if (typeof claims.email === "string" && (await store.abuse.isEmailSuspended(claims.email))) {
+      return fail(htmlResponse(ACCOUNT_SUSPENDED_HTML, 403));
+    }
+    const result = await store.identities.signInWithGoogle(claims);
+    if (!result.ok) {
+      return fail(notice(403, "Can't sign in with this Google account", GOOGLE_REFUSALS[result.reason], retryUrlFor(target)));
+    }
+    if (await store.abuse.isEmailSuspended(result.user.email)) return fail(htmlResponse(ACCOUNT_SUSPENDED_HTML, 403));
+    if (result.linked) {
+      await store.audit.record(
+        "",
+        result.user.email,
+        "human",
+        "user.identity_linked",
+        "Linked a Google account",
+        { user_id: result.user.id, provider: "google" },
+      );
+    }
+    return completeSignIn(result.user, target, [clear]);
   });
 
   // Dev-only login API (strictly disabled in production — C1!)
@@ -249,6 +449,8 @@ export function registerAuthRoutes(router: AppRouter, ctx: AppContext): void {
       token_kind: session.tokenKind,
       is_operator: canReadOps(session),
       public_sharing: await store.abuse.publicSharingEligibility(session.user.id),
+      // The Google Workspace domain Google vouched for at the user's last Google sign-in ('' if none): a verified org.
+      google_workspace_domain: await store.identities.workspaceDomain(session.user.id),
     }),
   );
 

@@ -130,6 +130,6 @@ test("phone: the landing page and its sign-in dialog reflow", async ({ page }) =
   await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
   await expectReflow(page, "the landing page");
   await page.getByRole("banner").getByRole("button", { name: "Start free" }).click();
-  await expect(page.getByRole("dialog", { name: "Sign in with Magic Link" })).toBeVisible();
+  await expect(page.getByRole("dialog", { name: "Sign in to Easier" })).toBeVisible();
   await expectReflow(page, "the sign-in dialog");
 });

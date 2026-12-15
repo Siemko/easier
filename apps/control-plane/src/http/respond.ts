@@ -116,6 +116,55 @@ export function clearSessionCookie(secure: boolean): string {
 }
 
 /**
+ * A sign-in at Google in progress: the handle of its `oauth_flows` row, which binds Google's callback to the browser
+ * that started the sign-in (login CSRF). One cookie per sign-in, named after the start of its `state` (so sign-ins
+ * started in two tabs don't overwrite each other, and the callback finds its own by the `state` Google echoes).
+ * `__Host-` in production like the session; `SameSite=Lax` because the callback is a top-level navigation from
+ * accounts.google.com; it lives as long as the flow and the callback deletes it. Null: `state` can't name a cookie.
+ */
+export function oauthFlowCookieName(state: string, secure: boolean): string | null {
+  if (!/^[A-Za-z0-9_-]{16,}$/.test(state)) return null;
+  return `${secure ? "__Host-" : ""}easier_oauth_${state.slice(0, 16)}`;
+}
+
+export function oauthFlowCookie(state: string, handle: string, maxAgeSeconds: number, secure: boolean): string {
+  const name = oauthFlowCookieName(state, secure);
+  if (!name) throw new Error("sign-in state can't name a cookie");
+  return `${name}=${encodeURIComponent(handle)}; Path=/; Max-Age=${maxAgeSeconds}; HttpOnly; SameSite=Lax${secure ? "; Secure" : ""}`;
+}
+
+/** Deletes the flow cookie of `state` (none: '' when `state` can't name one). */
+export function clearOAuthFlowCookie(state: string, secure: boolean): string {
+  const name = oauthFlowCookieName(state, secure);
+  return name ? `${name}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax${secure ? "; Secure" : ""}` : "";
+}
+
+/** The handle of the flow of `state`, if the request carries exactly one value for its cookie. */
+export function readOAuthFlowCookie(req: Request, state: string, secure: boolean): string {
+  const name = oauthFlowCookieName(state, secure);
+  if (!name) return "";
+  const values = new Set(cookieValues(req, name));
+  return values.size === 1 ? ([...values][0] ?? "") : "";
+}
+
+/**
+ * The browser's magic-link requester cookie: a random handle whose hash is stored with each link it requests, so a
+ * link opened in another browser (forwarded, or on another device) can say so before signing anyone in. Reused while
+ * it lives (several links from one browser), 10 minutes like a link; `__Host-` in production.
+ */
+export const signInRequesterCookieName = (secure: boolean) => (secure ? "__Host-easier_signin" : "easier_signin");
+
+export function signInRequesterCookie(handle: string, maxAgeSeconds: number, secure: boolean): string {
+  return `${signInRequesterCookieName(secure)}=${encodeURIComponent(handle)}; Path=/; Max-Age=${maxAgeSeconds}; HttpOnly; SameSite=Lax${secure ? "; Secure" : ""}`;
+}
+
+export function readSignInRequesterCookie(req: Request, secure: boolean): string {
+  const values = new Set(cookieValues(req, signInRequesterCookieName(secure)));
+  const value = values.size === 1 ? ([...values][0] ?? "") : "";
+  return /^[A-Za-z0-9_-]{43}$/.test(value) ? value : "";
+}
+
+/**
  * In production, a `Set-Cookie` deleting the legacy `easier_cp_sess` from the API host when the request carried one
  * (a copy tossed for `easier.sh` by an app is out of reach, but is never read either).
  */

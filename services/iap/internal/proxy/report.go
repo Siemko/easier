@@ -74,6 +74,14 @@ func enforceReportAbuseHeader(h http.Header, reportURL string) {
 	}
 }
 
+// enforceAppResponseHeaders applies the IAP's policy to the headers of a response the app produced: the abuse report
+// header, no Set-Cookie for the IAP's own cookies and no Clear-Site-Data that would clear cookies (iap_cookies.go).
+func enforceAppResponseHeaders(h http.Header, reportURL string) {
+	enforceReportAbuseHeader(h, reportURL)
+	dropIAPSetCookies(h)
+	limitClearSiteData(h)
+}
+
 // enforceUpstreamReportHeader applies the enclosing reportHeaderWriter's policy
 // directly to an upstream *http.Response. ReverseProxy calls ModifyResponse even
 // on 101 Switching Protocols upgrades (which hijack before WriteHeader), so
@@ -84,13 +92,14 @@ func enforceUpstreamReportHeader(w http.ResponseWriter, res *http.Response) {
 	if rw, ok := w.(*reportHeaderWriter); ok {
 		reportURL = rw.reportURL
 	}
-	enforceReportAbuseHeader(res.Header, reportURL)
+	enforceAppResponseHeaders(res.Header, reportURL)
 }
 
 // reportHeaderWriter wraps an http.ResponseWriter so X-Easier-Report-Abuse is
 // always set to reportURL (for public apps when configured) or stripped (for
 // non-public apps or when unconfigured) right before headers are committed.
-// Upstream apps cannot forge, duplicate, or remove the header.
+// Upstream apps cannot forge, duplicate, or remove the header, nor set the
+// IAP's own cookies (enforceAppResponseHeaders).
 type reportHeaderWriter struct {
 	http.ResponseWriter
 	reportURL   string
@@ -112,7 +121,7 @@ func newReportHeaderWriter(w http.ResponseWriter, reportURL string) *reportHeade
 }
 
 func (w *reportHeaderWriter) enforce() {
-	enforceReportAbuseHeader(w.Header(), w.reportURL)
+	enforceAppResponseHeaders(w.Header(), w.reportURL)
 }
 
 // finalize ensures X-Easier-Report-Abuse is still enforced if a handler returns
