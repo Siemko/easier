@@ -1082,6 +1082,19 @@ code {
   color: var(--lp-dim);
 }
 
+.lp-tier-note {
+  margin: 0.9rem 0 0;
+  font-size: 0.78rem;
+  line-height: 1.45;
+  color: var(--lp-dim);
+}
+
+a.lp-btn-block {
+  display: block;
+  text-align: center;
+  text-decoration: none;
+}
+
 .lp-ul {
   list-style: none;
   padding: 0;
