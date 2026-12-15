@@ -9,7 +9,7 @@ import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import type { PromptResult } from "./harness.ts";
 import { PROMPTS } from "./prompts.ts";
-import { codeSpan, fenced, knownSecrets, redact } from "./redact.ts";
+import { codeSpan, DETAIL_MAX, fenced, knownSecrets, redact } from "./redact.ts";
 import { RESULTS_VERSION, type EvalResults } from "./report.ts";
 
 /** Runs `gh` with `args`, returning stdout (throws on a non-zero exit). Injected in the tests. */
@@ -27,6 +27,9 @@ export const ghExec: GhExec = (args) =>
   });
 
 export const issueTitle = (id: string) => `Agent eval: ${id} fails`;
+
+/** A failure detail for the issue body, at most DETAIL_MAX characters (results.json may predate the cap). */
+const capped = (detail: string) => (detail.length > DETAIL_MAX ? `${detail.slice(0, DETAIL_MAX - 1)}…` : detail);
 
 /**
  * The issue body. Every field the agent could have influenced (its last message, failure details quoting build errors
@@ -47,7 +50,7 @@ export function issueBody(result: PromptResult, prompt: string, run: EvalResults
     `- **Run:** ${codeSpan(run.run_url || "local")} (the \`agent-eval-results\` artifact has the transcript, ` +
       `${codeSpan(`transcripts/${result.id}.jsonl`)})`,
   ];
-  if (result.failure?.detail) lines.push("", "**Detail:**", "", fenced(result.failure.detail));
+  if (result.failure?.detail) lines.push("", "**Detail:**", "", fenced(capped(result.failure.detail)));
   lines.push("", "<details><summary>Prompt</summary>", "", fenced(prompt), "", "</details>");
   if (result.final_text) {
     lines.push("", "<details><summary>The agent's last message</summary>", "", fenced(result.final_text), "", "</details>");

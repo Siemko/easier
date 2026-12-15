@@ -18,6 +18,9 @@ export const SECRET_PATTERNS: readonly RegExp[] = [
 
 export const REDACTED = "[REDACTED]";
 
+/** The longest failure detail kept (a build error quoted in full could make `gh issue create` fail). */
+export const DETAIL_MAX = 4000;
+
 /** Any run of this many characters copied from a known secret is redacted (a secret cut by a truncation). */
 export const FRAGMENT_MIN = 16;
 

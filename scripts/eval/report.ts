@@ -108,11 +108,12 @@ const secs = (s: number | null) => (s === null ? "–" : s >= 90 ? `${Math.floor
 const usd = (n: number | null) => (n === null ? "–" : `$${n.toFixed(2)}`);
 /**
  * Agent-influenced text (failure details quoting build errors and app bodies, app slugs, cleanup errors) as an inline
- * code span it can't close, on one line, with mentions and references broken (redact.ts); for a table cell, `|`
- * escaped too (GFM splits cells on it even inside a code span).
+ * code span it can't close, on one line, with mentions and references broken (redact.ts). For a table cell, `\` and `|`
+ * become look-alikes (`∖`, `¦`) first: GFM splits cells on `|` even inside a code span, and escaping it afterwards
+ * fails on a `\` already before it (`\\|` ends the cell).
  */
 const code = (s: string) => codeSpan(s);
-const cell = (s: string) => codeSpan(s).replace(/\|/g, "\\|");
+const cell = (s: string) => codeSpan(s.replace(/\\/g, "∖").replace(/\|/g, "¦"));
 const KNOWN_IDS = new Set(PROMPTS.map((p) => p.id));
 
 /** ISO 8601 week of a date, e.g. `2026-W51` (weeks start on Monday). */

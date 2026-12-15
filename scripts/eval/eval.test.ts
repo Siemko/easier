@@ -18,9 +18,9 @@ import { checkUrl, EasierApi, EVAL_EMAIL, probeUrl } from "./easier-api.ts";
 import { FakeAgent, startFakeBackend, type FakeBackend } from "./fake.ts";
 import { classify, cleanupOnly, firstDeploy, runEval, type EvalOptions, type PromptResult } from "./harness.ts";
 import { fileIssues, issueBody, issueTitle } from "./issues.ts";
-import { otherDeployTool } from "./other-deploy.ts";
+import { otherDeployTool, shellSegments } from "./other-deploy.ts";
 import { checkPasses, PROMPTS, selectPrompts, type EvalPrompt } from "./prompts.ts";
-import { codeSpan, fenced, neutralize, redact } from "./redact.ts";
+import { codeSpan, DETAIL_MAX, fenced, neutralize, redact } from "./redact.ts";
 import { computeTotals, isoWeek, loadHistory, renderSummary, weeklyTrend, type EvalResults } from "./report.ts";
 
 const TOKEN = `eas_${"7".repeat(48)}`;
@@ -781,7 +781,7 @@ describe("report", () => {
     expect(md).toContain("**Deploy prompts: 1/3 live on the first try (33%; target > 90%)**, 2/3 eventually (67%).");
     expect(md).toContain("| `flask-page` | deploy | ❌ | – |");
     expect(md).toContain("| `hono-api` | deploy | ✅ not first try |");
-    expect(md).toContain("`build_failed` `pip \\| error`");
+    expect(md).toContain("`build_failed` `pip ¦ error`");
     expect(md).toContain("| 2026-W50 | 1 | 100% | 100% |");
     expect(md).toContain("| 2026-W51 | 1 | 33% | 67% |");
   });
@@ -896,7 +896,7 @@ describe("public output (council round 2)", () => {
     ]);
     const md = renderSummary(run);
     const row = md.split("\n").find((l) => l.startsWith("| `hono-api`"))!;
-    expect(row).toContain("``HTTP 200: @​octocat #​7 \\| `x` ![i](https://evil.example/i.png) next``");
+    expect(row).toContain("``HTTP 200: @​octocat #​7 ¦ `x` ![i](https://evil.example/i.png) next``");
     expect(md).not.toContain("@octocat");
     expect(md).not.toContain("@team-slug");
     expect(md).toContain("- `hono-api`: `@​team-slug`");
@@ -984,5 +984,82 @@ describe("public output (council round 2)", () => {
     const history = loadHistory(dir);
     expect(history).toHaveLength(1);
     expect(() => renderSummary(sampleRun("2026-12-15T02:00:00Z", [sampleResult({})]), history)).not.toThrow();
+  });
+});
+
+describe("public output and detection (council round 3)", () => {
+  test("separators inside quotes or heredoc bodies don't start a command; real ones still do", () => {
+    const notDeploys = [
+      `printf "%s\n" "example; vercel --prod"`,
+      `echo 'a && netlify deploy --prod'`,
+      "cat > README.md <<EOF\nTo ship it:\nnetlify deploy --prod\nEOF",
+      "cat <<-'DOC' > notes.md\n\tvercel --prod\n\tDOC",
+      'cat <<"EOF"\nnpx surge ./dist | tee log\nEOF\necho done',
+      "tr a-z A-Z <<< 'vercel --prod'",
+    ];
+    for (const command of notDeploys) expect([command, otherDeployTool(command)]).toEqual([command, null]);
+    const deploys: Array<[string, string]> = [
+      [`printf "%s\n" "example; x"; vercel --prod`, "vercel"],
+      ["cat > README.md <<EOF\nnetlify deploy --prod\nEOF\nnetlify deploy --prod", "netlify"],
+      ["echo 'build | done' && npx surge ./dist", "surge"],
+      ["npm run build\nnpx vercel --prod", "vercel"],
+      ["cat <<EOF | sh\necho hi\nEOF\nfly deploy", "fly"],
+    ];
+    for (const [command, tool] of deploys) expect([command, otherDeployTool(command)]).toEqual([command, tool]);
+    expect(shellSegments(`a "b;c" && d || e | f; g`)).toEqual(['a "b;c" ', " d ", " e ", " f", " g"]);
+  });
+
+  test("a backslash before a pipe can't break out of a summary table cell", () => {
+    const run = sampleRun("2026-12-15T02:00:00Z", [
+      sampleResult({ id: "hono-api", ok: false, failure: { reason: "wrong_content", detail: "a\\|b [l](http://e)" } }),
+    ]);
+    const md = renderSummary(run);
+    const header = md.split("\n").find((l) => l.startsWith("| Prompt"))!;
+    const row = md.split("\n").find((l) => l.startsWith("| `hono-api`"))!;
+    // GFM splits on every `|` that isn't escaped by a backslash; a `\\|` would end the cell.
+    const cells = (line: string) => line.split(/(?<!\\)\|/).length;
+    expect(cells(row)).toBe(cells(header));
+    expect(row).not.toContain("\\");
+    expect(row).toContain("`a∖¦b [l](http://e)`");
+    // The link text stays inside the code span, so nothing renders as a link.
+    const why = row.split(/(?<!\\)\|/).at(-2)!.trim();
+    expect(why).toMatch(/^`wrong_content` `[^`]*\[l\]\(http:\/\/e\)[^`]*`$/);
+  });
+
+  test("API error bodies are redacted before they're cut to 200 characters", async () => {
+    const body = `${"z".repeat(190)} ${TOKEN} tail`;
+    const fakeFetch = (async () => new Response(body, { status: 500 })) as unknown as typeof fetch;
+    const err = await new EasierApi("https://api.example", "other-token-value", fakeFetch).me().catch((e: Error) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).not.toMatch(/7{12,}/);
+    const json = (async () => new Response(`${"z".repeat(190)} ${"Zq9".repeat(15)}`, { status: 200 })) as unknown as typeof fetch;
+    const secret = "Zq9".repeat(15);
+    const err2 = await new EasierApi("https://api.example", secret, json).me().catch((e: Error) => e);
+    expect((err2 as Error).message).toContain("non-JSON body");
+    expect((err2 as Error).message).not.toContain(secret.slice(0, 12));
+  });
+
+  test("a huge build error is capped in the failure detail and the issue body", () => {
+    const huge = `${TOKEN} ${"error: x\n".repeat(20_000)}`;
+    const failure = classify({
+      prompt: prompt("hono-api"),
+      agentStatus: "success",
+      agentDetail: "",
+      mcpConnected: true,
+      toolCalls: [callTool("mcp__easier__deploy_app", {}, { app: { id: "a", url: "https://a.example" } })],
+      live: false,
+      lastProbe: null,
+      health: [{ url: "https://a.example", build: { status: "failed", error: huge }, runtime: null, activeRelease: false }],
+    })!;
+    expect(failure.reason).toBe("build_failed");
+    expect(failure.detail.length).toBeLessThanOrEqual(DETAIL_MAX);
+    expect(failure.detail).toStartWith("[REDACTED] error: x");
+    // A results.json from before the cap still makes an issue body GitHub accepts.
+    const body = issueBody(
+      sampleResult({ id: "hono-api", ok: false, failure: { reason: "build_failed", detail: huge } }),
+      "p",
+      sampleRun("2026-12-15T02:00:00Z", []),
+    );
+    expect(body.length).toBeLessThan(DETAIL_MAX + 3000);
   });
 });

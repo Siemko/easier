@@ -7,7 +7,7 @@ import { easierToolName, type AgentRunner, type AgentStatus, type McpServerConfi
 import { checkUrl, type AppHealth, type EasierApi, type ProbeResult } from "./easier-api.ts";
 import { otherDeployTool } from "./other-deploy.ts";
 import { checkPasses, describeCheck, plannedDeploys, type EvalPrompt, type PromptCategory, type PromptKind } from "./prompts.ts";
-import { redact } from "./redact.ts";
+import { DETAIL_MAX, redact } from "./redact.ts";
 
 export type FailureReason =
   | "total_budget_reached" // skipped: the night's budget was spent
@@ -198,7 +198,10 @@ export function classify(input: ClassifyInput): { readonly reason: FailureReason
     return { reason: "deploy_error", detail: `${[...new Set(deployErrors(toolCalls, secrets))].join(", ")}${agentNote}` };
   }
   const failedBuild = input.health.find((h) => h.build?.status === "failed");
-  if (failedBuild) return { reason: "build_failed", detail: failedBuild.build!.error || "build failed" };
+  if (failedBuild) {
+    // Build logs can be huge: capped so the issue body stays under GitHub's limit.
+    return { reason: "build_failed", detail: clip(redact(failedBuild.build!.error || "build failed", secrets), DETAIL_MAX) };
+  }
   const failedRuntime = input.health.find((h) => h.runtime?.state === "failed");
   if (failedRuntime) return { reason: "runtime_failed", detail: failedRuntime.runtime!.last_error || "task failed" };
   const probe = input.lastProbe;

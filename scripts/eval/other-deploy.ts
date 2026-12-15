@@ -2,7 +2,6 @@
 // (`vercel --prod`, `npx netlify-cli deploy`, `git push heroku main`, …). Only invocations count, not mentions: `which
 // vercel`, `cat vercel.json`, `rg netlify`, `npm i -D vercel` or `vercel --version` are an agent looking around.
 
-const SEPARATORS = /&&|\|\||[;|\n]/;
 /** Package runners whose next word is the tool (`npx vercel`, `pnpm dlx netlify-cli`, `npm exec -- surge`). */
 const RUNNERS: ReadonlyArray<readonly string[]> = [["npx"], ["bunx"], ["pnpx"], ["pnpm", "dlx"], ["yarn", "dlx"], ["npm", "exec"], ["bun", "x"]];
 const WRAPPERS = new Set(["sudo", "env", "exec", "time", "nohup", "command"]);
@@ -104,9 +103,75 @@ function segmentDeploy(segment: string): string | null {
   return deploys(tool, args) ? tool : null;
 }
 
+/**
+ * A command split into the commands the shell would run: on `;`, `&&`, `||`, `|` and newlines, but not inside single
+ * or double quotes (`printf "a; vercel --prod"`) and not inside heredoc bodies (`cat <<EOF … EOF`, `<<-EOF`, quoted
+ * delimiters), which are data. Quotes are kept in the segments.
+ */
+export function shellSegments(command: string): string[] {
+  const segments: string[] = [];
+  let current = "";
+  /** Heredocs opened on the current line, whose bodies start after its newline: delimiter, and whether `<<-`. */
+  let heredocs: Array<{ readonly delimiter: string; readonly stripTabs: boolean }> = [];
+  const flush = () => {
+    segments.push(current);
+    current = "";
+  };
+  let i = 0;
+  while (i < command.length) {
+    const ch = command[i]!;
+    if (ch === "\\") {
+      current += command.slice(i, i + 2);
+      i += 2;
+    } else if (ch === "'" || ch === '"') {
+      // To the closing quote (a double-quoted string can escape it).
+      let j = i + 1;
+      while (j < command.length && command[j] !== ch) j += ch === '"' && command[j] === "\\" ? 2 : 1;
+      current += command.slice(i, j + 1);
+      i = j + 1;
+    } else if (command.startsWith("<<<", i)) {
+      // A here-string, not a heredoc.
+      current += "<<<";
+      i += 3;
+    } else if (command.startsWith("<<", i)) {
+      // A heredoc: `<<` or `<<-`, then a delimiter word, maybe quoted (`'EOF'`, `"EOF"`, `\EOF`).
+      const m = /^<<(-?)[ \t]*(?:'([^']*)'|"([^"]*)"|\\?([^\s;&|<>()]+))/.exec(command.slice(i));
+      if (!m) {
+        current += "<<";
+        i += 2;
+        continue;
+      }
+      heredocs.push({ delimiter: m[2] ?? m[3] ?? m[4] ?? "", stripTabs: m[1] === "-" });
+      current += m[0];
+      i += m[0].length;
+    } else if (ch === "\n") {
+      flush();
+      i += 1;
+      // Skip each pending heredoc's body, through its delimiter line.
+      for (const { delimiter, stripTabs } of heredocs) {
+        while (i < command.length) {
+          const end = command.indexOf("\n", i);
+          const line = command.slice(i, end < 0 ? command.length : end);
+          i = end < 0 ? command.length : end + 1;
+          if ((stripTabs ? line.replace(/^\t+/, "") : line) === delimiter) break;
+        }
+      }
+      heredocs = [];
+    } else if (ch === ";" || ch === "|" || (ch === "&" && command[i + 1] === "&")) {
+      flush();
+      i += (ch === "|" && command[i + 1] === "|") || ch === "&" ? 2 : 1;
+    } else {
+      current += ch;
+      i += 1;
+    }
+  }
+  flush();
+  return segments;
+}
+
 /** The host a Bash command deploys to (`vercel`, `netlify`, …), or null for anything that isn't a deploy. */
 export function otherDeployTool(command: string): string | null {
-  for (const segment of command.split(SEPARATORS)) {
+  for (const segment of shellSegments(command)) {
     const tool = segmentDeploy(segment);
     if (tool) return tool;
   }

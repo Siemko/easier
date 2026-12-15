@@ -1,6 +1,8 @@
 // The eval harness's own view of Easier: the eval account's apps (to check, then delete them) and an HTTP probe that
 // fetches an app's URL the way a browser would, signed in as the eval account.
 
+import { knownSecrets, redact } from "./redact.ts";
+
 export const EVAL_EMAIL = "eval@eval.invalid";
 const REQUEST_TIMEOUT_MS = 20_000;
 
@@ -42,6 +44,11 @@ export class EasierApi {
     this.apiUrl = apiUrl.replace(/\/+$/, "");
   }
 
+  /** A response body for an error message: redacted, then cut to 200 characters (a cut token wouldn't match). */
+  private quote(text: string): string {
+    return redact(text, [this.token, ...knownSecrets()]).slice(0, 200);
+  }
+
   private async request<T>(method: string, path: string): Promise<T> {
     let res: Response;
     try {
@@ -54,11 +61,11 @@ export class EasierApi {
       throw new EasierApiError(`${method} ${path}: ${err instanceof Error ? err.message : String(err)}`, 0);
     }
     const text = await res.text();
-    if (!res.ok) throw new EasierApiError(`${method} ${path}: HTTP ${res.status} ${text.slice(0, 200)}`, res.status);
+    if (!res.ok) throw new EasierApiError(`${method} ${path}: HTTP ${res.status} ${this.quote(text)}`, res.status);
     try {
       return JSON.parse(text) as T;
     } catch {
-      throw new EasierApiError(`${method} ${path}: non-JSON body ${text.slice(0, 200)}`, res.status);
+      throw new EasierApiError(`${method} ${path}: non-JSON body ${this.quote(text)}`, res.status);
     }
   }
 
