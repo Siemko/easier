@@ -291,7 +291,13 @@ export function createConfirm() {
 
 type ToastTone = "ok" | "err" | "info";
 
-function toastView(tone: ToastTone, title: string, description?: string) {
+/** A link a toast offers (e.g. "Upgrade to Pro" on a plan-limit refusal). */
+export interface ToastAction {
+  readonly label: string;
+  readonly href: string;
+}
+
+function toastView(tone: ToastTone, title: string, description?: string, action?: ToastAction) {
   return (props: { toastId: number }) => (
     <Toast
       as="div"
@@ -306,6 +312,13 @@ function toastView(tone: ToastTone, title: string, description?: string) {
         <Show when={description}>
           <Toast.Description class="ui-toast-desc">{description}</Toast.Description>
         </Show>
+        <Show when={action}>
+          {(a) => (
+            <a class={buttonClass("primary", "sm", "ui-toast-action")} href={a().href}>
+              {a().label}
+            </a>
+          )}
+        </Show>
       </div>
       <Toast.CloseButton class="ui-icon-btn ui-btn-ghost" aria-label="Dismiss notification">
         <X size={16} aria-hidden="true" />
@@ -316,7 +329,8 @@ function toastView(tone: ToastTone, title: string, description?: string) {
 
 export const notify = {
   ok: (title: string, description?: string) => toaster.show(toastView("ok", title, description)),
-  err: (title: string, description?: string) => toaster.show(toastView("err", title, description)),
+  err: (title: string, description?: string, action?: ToastAction) =>
+    toaster.show(toastView("err", title, description, action)),
   info: (title: string, description?: string) => toaster.show(toastView("info", title, description)),
   update: (id: number, tone: ToastTone, title: string, description?: string) =>
     toaster.update(id, toastView(tone, title, description)),
@@ -534,9 +548,15 @@ export function PageHeader(props: {
   );
 }
 
-export function Card(props: { readonly children: JSX.Element; readonly class?: string; readonly title?: JSX.Element; readonly actions?: JSX.Element }) {
+export function Card(props: {
+  readonly children: JSX.Element;
+  readonly class?: string;
+  readonly title?: JSX.Element;
+  readonly actions?: JSX.Element;
+  readonly id?: string;
+}) {
   return (
-    <section class={`ui-card ${props.class ?? ""}`}>
+    <section id={props.id} class={`ui-card ${props.class ?? ""}`}>
       <Show when={props.title || props.actions}>
         <div class="ui-card-head">
           <h2 class="ui-card-title">{props.title}</h2>

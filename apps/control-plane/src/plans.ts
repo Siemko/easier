@@ -1,7 +1,8 @@
 /**
  * Plans and their per-account limits: the one place that defines them (docs/operations/quotas.md). An account's plan
- * is stored on its user row (`users.plan`, default `free`); billing (issue #7) will set it. An operator can override
- * single limits of one account (`users.quota_overrides_json`, set with scripts/ops/quota.ts).
+ * is stored on its user row (`users.plan`, default `free`); billing (billing.ts, docs/operations/billing.md) moves it
+ * between `free` and `pro`, operators set any plan (scripts/ops/quota.ts). An operator can override single limits of
+ * one account (`users.quota_overrides_json`, set with scripts/ops/quota.ts).
  *
  * Limits are counted per account, i.e. per app owner: deploys by an editor or a GitHub push count against the app's
  * owner. A pull request's preview app belongs to its parent's owner and has its own allowance (`previews`), apart from
@@ -18,6 +19,7 @@ export const QUOTA_LIMITS = [
   "public_apps",
   "awake_containers",
   "previews",
+  "always_on_apps",
 ] as const;
 
 export type QuotaLimit = (typeof QUOTA_LIMITS)[number];
@@ -46,6 +48,8 @@ export interface PlanDefinition {
  *   ARM, EFS); apps sleep after 60 idle minutes, so the typical cost is far lower, but 3 always-on apps on the
  *   largest size is ~$3/day: the free plan's biggest exposure.
  * - previews 5: open pull request previews (not counted as active apps); each is deleted when its PR closes.
+ * - always_on_apps 0: an always-on database app holds a container all day (~$0.36-1.07/day); Free apps sleep when idle.
+ *   Apps kept always on before this limit existed keep it (grandfathered, `apps.always_on_grandfathered`).
  */
 export const PLANS = {
   free: {
@@ -58,6 +62,24 @@ export const PLANS = {
       public_apps: 3,
       awake_containers: 3,
       previews: 5,
+      always_on_apps: 0,
+    },
+  },
+  /**
+   * Pro, $12/month per account (the owner's decision; Polar is the merchant of record, billing.ts). Ten times Free's
+   * build minutes and apps, one always-on app (~$11-32/month at most of container time, within the price).
+   */
+  pro: {
+    name: "Pro",
+    limits: {
+      active_apps: 100,
+      deploys_per_day: 200,
+      build_minutes_per_month: 3_000,
+      storage_bytes: 20 * GiB,
+      public_apps: 100,
+      awake_containers: 10,
+      previews: 20,
+      always_on_apps: 1,
     },
   },
   /** Service accounts (the production smoke test deploys every 30 minutes) and the operators' own accounts. */
@@ -71,6 +93,7 @@ export const PLANS = {
       public_apps: 100,
       awake_containers: 10,
       previews: 50,
+      always_on_apps: 10,
     },
   },
 } as const satisfies Record<string, PlanDefinition>;
@@ -78,6 +101,13 @@ export const PLANS = {
 export type PlanId = keyof typeof PLANS;
 
 export const DEFAULT_PLAN: PlanId = "free";
+
+/** The plans billing sets (self-serve); any other stored plan (`internal`) is an operator's and billing leaves it. */
+export const BILLED_PLANS = ["free", "pro"] as const satisfies readonly PlanId[];
+
+export function isBilledPlan(plan: string): plan is (typeof BILLED_PLANS)[number] {
+  return (BILLED_PLANS as readonly string[]).includes(plan);
+}
 
 export function isPlanId(value: string): value is PlanId {
   return Object.hasOwn(PLANS, value);
@@ -104,6 +134,7 @@ export const LIMIT_INFO: {
   public_apps: { label: "Public apps", unit: "count", window: null, status: 402 },
   awake_containers: { label: "Database apps awake at once", unit: "count", window: null, status: 402 },
   previews: { label: "Open pull request previews", unit: "count", window: null, status: 402 },
+  always_on_apps: { label: "Always-on apps", unit: "count", window: null, status: 402 },
 };
 
 /** Validates operator overrides: known limits only, each a whole number ≥ 0. Returns an error message otherwise. */

@@ -1,0 +1,354 @@
+import type { DbAdapter, DbQueries } from "../db/adapter.ts";
+import { isBilledPlan, type PlanId } from "../plans.ts";
+import type { AuditLog } from "./audit.ts";
+import type { Quotas } from "./quotas.ts";
+
+/**
+ * Billing's records (docs/operations/billing.md): the latest state of each Polar subscription, the webhook deliveries
+ * already processed, and what an account's subscriptions add up to (its plan, on the user row).
+ *
+ * Every change to an account runs in one transaction under the account's lock (`Quotas.lock`, the row lock quota
+ * checks take): the subscription's new state, the derived plan and status, the audit, and the always-on apps a
+ * downgrade turns off commit together, so a quota check sees either the old plan or the new one with its effects.
+ */
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** How long Pro limits stay after a failed payment, or after the subscription ended (the owner's decision: 7 days). */
+export const GRACE_MS = 7 * DAY_MS;
+
+/** A Polar subscription as billing keeps it: times in ms (0: none). */
+export interface SubscriptionSnapshot {
+  readonly id: string;
+  /** Our user id: the Polar customer's `external_id` ('' when the customer has none; then found by `customerId`). */
+  readonly userId: string;
+  readonly customerId: string;
+  readonly productId: string;
+  /** Polar's status: incomplete, incomplete_expired, trialing, active, past_due, canceled, unpaid, paused, trial_ended. */
+  readonly status: string;
+  readonly cancelAtPeriodEnd: boolean;
+  readonly currentPeriodEnd: number;
+  /** When it went past due (Polar's `past_due_at`; else when we first saw it past due). */
+  readonly pastDueAt: number;
+  readonly endedAt: number;
+  /** Polar's `modified_at` (else `created_at`): newer states replace older ones, never the other way round. */
+  readonly modifiedAt: number;
+}
+
+/** The products that give Pro (EASIER_POLAR), and which interval each is. */
+export interface ProProducts {
+  readonly month: string;
+  readonly year?: string;
+}
+
+export type BillingStatus = "" | "active" | "past_due" | "ended";
+
+/** What an account's subscriptions add up to. */
+export interface DerivedBilling {
+  readonly plan: "free" | "pro";
+  readonly status: BillingStatus;
+  readonly periodEnd: number;
+  readonly cancelAtPeriodEnd: boolean;
+  /** Pro limits stay until then though nothing is paid for now (a failed payment, an ended subscription); 0: none. */
+  readonly graceUntil: number;
+  readonly interval: "" | "month" | "year";
+}
+
+const GOOD = new Set(["active", "trialing"]);
+const UNPAID = new Set(["past_due", "unpaid"]);
+const OVER = new Set(["canceled", "paused"]);
+
+/**
+ * The account's plan from its subscriptions at `now`. Pro while a Pro subscription is active; for `GRACE_MS` after one
+ * stopped being paid (from when its payment failed, else from its end), Pro still, with status `past_due` or `ended`;
+ * then Free (`ended`). Subscriptions that were never paid (incomplete) and other products count for nothing.
+ */
+export function deriveBilling(subs: readonly SubscriptionSnapshot[], products: ProProducts, now: number): DerivedBilling {
+  const intervalOf = (productId: string): "month" | "year" | null =>
+    productId === products.month ? "month" : products.year && productId === products.year ? "year" : null;
+  const pro = subs.filter((s) => intervalOf(s.productId) !== null);
+  const active = pro.filter((s) => GOOD.has(s.status));
+  if (active.length > 0) {
+    // Several at once (a second checkout): the one paid furthest ahead; it cancels only if every one does.
+    const latest = active.reduce((a, b) => (b.currentPeriodEnd > a.currentPeriodEnd ? b : a));
+    return {
+      plan: "pro",
+      status: "active",
+      periodEnd: latest.currentPeriodEnd,
+      cancelAtPeriodEnd: active.every((s) => s.cancelAtPeriodEnd),
+      graceUntil: 0,
+      interval: intervalOf(latest.productId)!,
+    };
+  }
+  let best: { sub: SubscriptionSnapshot; until: number; unpaid: boolean } | null = null;
+  for (const s of pro) {
+    const unpaid = UNPAID.has(s.status);
+    if (!unpaid && !OVER.has(s.status)) continue;
+    // A payment that failed before the end starts the grace period: the end doesn't extend it.
+    const from = s.pastDueAt || (unpaid ? s.modifiedAt : s.endedAt || s.modifiedAt);
+    const until = from + GRACE_MS;
+    if (!best || until > best.until) best = { sub: s, until, unpaid };
+  }
+  if (best && best.until > now) {
+    return {
+      plan: "pro",
+      status: best.unpaid ? "past_due" : "ended",
+      periodEnd: best.sub.currentPeriodEnd,
+      cancelAtPeriodEnd: best.sub.cancelAtPeriodEnd,
+      graceUntil: best.until,
+      interval: intervalOf(best.sub.productId)!,
+    };
+  }
+  const hadPro = pro.some((s) => GOOD.has(s.status) || UNPAID.has(s.status) || OVER.has(s.status));
+  return { plan: "free", status: hadPro ? "ended" : "", periodEnd: 0, cancelAtPeriodEnd: false, graceUntil: 0, interval: "" };
+}
+
+/** What `apply` did to the account. */
+export interface AccountChange {
+  readonly userId: string;
+  /** The stored plan before and after (unchanged for an operator's plan, e.g. `internal`). */
+  readonly from: PlanId | string;
+  readonly to: PlanId | string;
+  readonly billing: DerivedBilling;
+  /** Always-on apps turned back to sleeping when idle (over the new plan's `always_on_apps`). */
+  readonly alwaysOnOff: readonly string[];
+}
+
+function snapshotFrom(row: Record<string, unknown>): SubscriptionSnapshot {
+  return {
+    id: String(row["id"]),
+    userId: String(row["user_id"]),
+    customerId: String(row["customer_id"] ?? ""),
+    productId: String(row["product_id"]),
+    status: String(row["status"]),
+    cancelAtPeriodEnd: Number(row["cancel_at_period_end"]) === 1,
+    currentPeriodEnd: Number(row["current_period_end"] ?? 0),
+    pastDueAt: Number(row["past_due_at"] ?? 0),
+    endedAt: Number(row["ended_at"] ?? 0),
+    modifiedAt: Number(row["modified_at"] ?? 0),
+  };
+}
+
+export class BillingStore {
+  constructor(
+    private readonly db: DbAdapter,
+    private readonly audit: AuditLog,
+    private readonly quotas: Quotas,
+  ) {}
+
+  /** The user a Polar customer is: by its external id (our user id), else the customer id recorded earlier. */
+  async resolveUser(q: DbQueries, sub: Pick<SubscriptionSnapshot, "userId" | "customerId">): Promise<string | null> {
+    if (sub.userId) {
+      const row = await q.get<{ id: string }>("SELECT id FROM users WHERE id = ?", sub.userId);
+      if (row) return row.id;
+    }
+    if (sub.customerId) {
+      const row = await q.get<{ id: string }>("SELECT id FROM users WHERE billing_customer_id = ?", sub.customerId);
+      if (row) return row.id;
+    }
+    return null;
+  }
+
+  /**
+   * Inside the transaction processing a webhook delivery: records its id (Polar's `webhook-id`, the same on every
+   * retry and redelivery). False when it was processed already (then nothing else happens). On Postgres a concurrent
+   * delivery of the same id waits for this one's commit, then sees it.
+   */
+  async claimEvent(tx: DbQueries, id: string, type: string, now: number): Promise<boolean> {
+    const { changes } = await tx.run(
+      "INSERT INTO billing_events (id, type, received_at) VALUES (?, ?, ?) ON CONFLICT (id) DO NOTHING",
+      id,
+      type,
+      now,
+    );
+    return changes === 1;
+  }
+
+  async setEventOutcome(tx: DbQueries, id: string, outcome: string): Promise<void> {
+    await tx.run("UPDATE billing_events SET outcome = ? WHERE id = ?", outcome.slice(0, 200), id);
+  }
+
+  async eventOutcome(id: string): Promise<string | null> {
+    const row = await this.db.get<{ outcome: string }>("SELECT outcome FROM billing_events WHERE id = ?", id);
+    return row ? row.outcome : null;
+  }
+
+  /** Processed deliveries older than `before` (ms) are forgotten: Polar retries a delivery for about a day at most. */
+  async pruneEvents(before: number): Promise<number> {
+    return (await this.db.run("DELETE FROM billing_events WHERE received_at < ?", before)).changes;
+  }
+
+  async subscriptions(userId: string, q: DbQueries = this.db): Promise<SubscriptionSnapshot[]> {
+    const rows = await q.all<Record<string, unknown>>(
+      "SELECT * FROM billing_subscriptions WHERE user_id = ? ORDER BY id",
+      userId,
+    );
+    return rows.map(snapshotFrom);
+  }
+
+  async subscription(id: string, q: DbQueries = this.db): Promise<SubscriptionSnapshot | null> {
+    const row = await q.get<Record<string, unknown>>("SELECT * FROM billing_subscriptions WHERE id = ?", id);
+    return row ? snapshotFrom(row) : null;
+  }
+
+  /** Subscriptions recorded as not over yet (the reconcile asks Polar about each one it didn't list as active). */
+  async openSubscriptionIds(): Promise<string[]> {
+    const rows = await this.db.all<{ id: string }>(
+      "SELECT id FROM billing_subscriptions WHERE status NOT IN ('canceled', 'incomplete_expired') ORDER BY id",
+    );
+    return rows.map((r) => r.id);
+  }
+
+  /**
+   * Records `sub` for `userId` (inside the caller's transaction, after `Quotas.lock` of that user) unless the recorded
+   * state is newer (`modified_at`): Polar's deliveries can arrive out of order, and a retry can bring an old state
+   * back. A past-due time once seen is kept while it stays unpaid. Returns whether it was recorded.
+   */
+  async record(tx: DbQueries, userId: string, sub: SubscriptionSnapshot, now: number): Promise<boolean> {
+    const existing = await this.subscription(sub.id, tx);
+    if (existing && existing.modifiedAt > sub.modifiedAt) return false;
+    // When it stopped being paid, while that matters: unpaid, Polar's `past_due_at` (else the time first seen unpaid);
+    // ending, the one recorded while it was unpaid (its grace started then; a past `past_due_at` Polar keeps after a
+    // recovered payment doesn't count); a paid state clears it.
+    const pastDueAt = UNPAID.has(sub.status)
+      ? sub.pastDueAt || existing?.pastDueAt || sub.modifiedAt
+      : OVER.has(sub.status)
+        ? (existing?.pastDueAt ?? 0)
+        : 0;
+    await tx.run(
+      `INSERT INTO billing_subscriptions (id, user_id, customer_id, product_id, status, cancel_at_period_end,
+         current_period_end, past_due_at, ended_at, modified_at, received_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (id) DO UPDATE SET user_id = excluded.user_id, customer_id = excluded.customer_id,
+         product_id = excluded.product_id, status = excluded.status, cancel_at_period_end = excluded.cancel_at_period_end,
+         current_period_end = excluded.current_period_end, past_due_at = excluded.past_due_at,
+         ended_at = excluded.ended_at, modified_at = excluded.modified_at, received_at = excluded.received_at`,
+      sub.id,
+      userId,
+      sub.customerId,
+      sub.productId,
+      sub.status,
+      sub.cancelAtPeriodEnd ? 1 : 0,
+      sub.currentPeriodEnd,
+      pastDueAt,
+      sub.endedAt,
+      sub.modifiedAt,
+      now,
+    );
+    if (sub.customerId) {
+      await tx.run(
+        "UPDATE users SET billing_customer_id = ? WHERE id = ? AND billing_customer_id != ?",
+        sub.customerId,
+        userId,
+        sub.customerId,
+      );
+    }
+    return true;
+  }
+
+  /**
+   * Derives the account's plan from its recorded subscriptions (inside the caller's transaction, after
+   * `Quotas.lock`) and stores it: the billing columns always; `users.plan` only while it's a billed plan (an operator's
+   * `internal` stays). A plan change is audited (`account.plan.changed`, actor `billing`). Then the always-on apps over
+   * the plan's `always_on_apps` go back to sleeping when idle, the most recently turned on first; grandfathered ones
+   * (from before the limit) are never turned off.
+   */
+  async apply(
+    tx: DbQueries,
+    userId: string,
+    products: ProProducts,
+    reason: string,
+    now: number,
+  ): Promise<AccountChange | null> {
+    const user = await tx.get<{ plan: string; billing_status: string }>(
+      "SELECT plan, billing_status FROM users WHERE id = ?",
+      userId,
+    );
+    if (!user) return null;
+    const billing = deriveBilling(await this.subscriptions(userId, tx), products, now);
+    const from = user.plan;
+    const to = isBilledPlan(from) ? billing.plan : from;
+    await tx.run(
+      `UPDATE users SET plan = ?, billing_status = ?, billing_period_end = ?, billing_grace_until = ?,
+         billing_cancel_at_period_end = ?, billing_interval = ?, billing_updated_at = ? WHERE id = ?`,
+      to,
+      billing.status,
+      billing.periodEnd,
+      billing.graceUntil,
+      billing.cancelAtPeriodEnd ? 1 : 0,
+      billing.interval,
+      now,
+      userId,
+    );
+    if (from !== to) {
+      await this.audit.record(
+        `account:${userId}`,
+        "billing@polar",
+        "billing",
+        "account.plan.changed",
+        `Plan ${from} -> ${to}: ${reason}`,
+        { from, to, reason, status: billing.status, grace_until: billing.graceUntil },
+        tx,
+      );
+    } else if (!isBilledPlan(from) && billing.status !== user.billing_status) {
+      // An operator's plan (internal) with a subscription: recorded, the plan left alone.
+      await this.audit.record(
+        `account:${userId}`,
+        "billing@polar",
+        "billing",
+        "account.billing.changed",
+        `Subscription ${user.billing_status || "none"} -> ${billing.status || "none"} (plan ${from} kept: an operator's plan): ${reason}`,
+        { from: user.billing_status, to: billing.status, plan: from, reason },
+        tx,
+      );
+    }
+    const alwaysOnOff = await this.enforceAlwaysOn(tx, userId);
+    return { userId, from, to, billing, alwaysOnOff };
+  }
+
+  /** Turns off always on beyond the account's `always_on_apps` (not grandfathered ones), newest first; audited. */
+  private async enforceAlwaysOn(tx: DbQueries, userId: string): Promise<string[]> {
+    const { limits } = await this.quotas.account(userId, tx);
+    const rows = await tx.all<{ id: string; always_on_grandfathered: number | string }>(
+      `SELECT id, always_on_grandfathered FROM apps WHERE owner_user_id = ? AND state != 'deleted' AND always_on = 1
+       ORDER BY always_on_at DESC, id DESC`,
+      userId,
+    );
+    let excess = rows.length - limits.always_on_apps;
+    const off: string[] = [];
+    for (const row of rows) {
+      if (excess <= 0) break;
+      if (Number(row.always_on_grandfathered) === 1) continue;
+      await tx.run("UPDATE apps SET always_on = 0 WHERE id = ?", row.id);
+      await this.audit.record(
+        row.id,
+        "billing@polar",
+        "billing",
+        "app.always_on.off",
+        `Always on cleared: the plan allows ${limits.always_on_apps} always-on app(s); the app sleeps when idle`,
+        { max: limits.always_on_apps },
+        tx,
+      );
+      off.push(row.id);
+      excess--;
+    }
+    return off;
+  }
+
+  /** Accounts whose grace period is over but still have Pro (the minutely sweep moves them to Free). */
+  async graceExpired(now: number): Promise<string[]> {
+    const rows = await this.db.all<{ id: string }>(
+      "SELECT id FROM users WHERE billing_grace_until > 0 AND billing_grace_until <= ? ORDER BY id",
+      now,
+    );
+    return rows.map((r) => r.id);
+  }
+
+  /** Accounts with a recorded subscription (the reconcile re-derives each, which also catches a missed sweep). */
+  async billedUsers(): Promise<string[]> {
+    const rows = await this.db.all<{ user_id: string }>(
+      "SELECT DISTINCT user_id FROM billing_subscriptions ORDER BY user_id",
+    );
+    return rows.map((r) => r.user_id);
+  }
+}

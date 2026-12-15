@@ -1,5 +1,11 @@
 # Changelog: easier-sh-mcp
 
+## Unreleased
+
+- **`get_usage`** reports the subscription when billing is on (`billing`: active, past due with its grace period,
+  ended; the period's end and whether it cancels) and the new `always_on_apps` limit. Refusals on the Free plan carry
+  `upgrade_plan: "pro"` with `upgrade_url` pointing at the dashboard's upgrade.
+
 ## 0.1.2
 
 - **`get_usage`**: the account's plan and, per limit, how much is used and the maximum. A call refused by a plan

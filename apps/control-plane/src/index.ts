@@ -6,6 +6,9 @@ import { ReleasePruner, s3ReleaseArtifacts, startReleaseSweep } from "./release-
 import { S3Client } from "@aws-sdk/client-s3";
 import { CostTagger } from "./cost-tagger.ts";
 import { WeeklyFunnelEmail } from "./funnel-email.ts";
+import { Billing, BillingLoop } from "./billing.ts";
+import { parsePolarConfig } from "./billing-config.ts";
+import { createPolarApi } from "./polar.ts";
 import { createContainerAws, createCostTagAws, createRuntimeAws } from "./runtime-aws.ts";
 import { parseGoogleOAuthConfig } from "./google-oidc.ts";
 import { createControlPlaneHandler } from "./server.ts";
@@ -36,6 +39,18 @@ if (import.meta.main) {
     process.exit(1);
   }
   console.log(google ? "Google sign-in is on" : "Google sign-in is off (EASIER_GOOGLE_OAUTH unset)");
+  let polar: ReturnType<typeof parsePolarConfig>;
+  try {
+    polar = parsePolarConfig(process.env["EASIER_POLAR"]);
+  } catch (err) {
+    console.error(`refusing to start: EASIER_POLAR: ${(err as Error).message}`);
+    process.exit(1);
+  }
+  console.log(
+    polar
+      ? `billing is on (Polar ${polar.server}${polar.products.year ? ", monthly and yearly" : ", monthly"})`
+      : "billing is off (EASIER_POLAR unset)",
+  );
   let lambdaConfig: ReturnType<typeof loadLambdaRuntimeConfig>;
   let containerConfig: ReturnType<typeof loadContainerRuntimeConfig>;
   try {
@@ -99,10 +114,14 @@ if (import.meta.main) {
   // The weekly activation-funnel email to the operators, sent by one task (docs/operations/funnel.md).
   const funnelEmail = new WeeklyFunnelEmail(store.db);
   funnelEmail.start();
+  // Billing with Polar (docs/operations/billing.md): the grace-period sweep each minute, the hourly reconcile by one task.
+  const billing = polar ? new Billing(store, polar, createPolarApi(polar), { webOrigin }) : undefined;
+  const billingLoop = billing ? new BillingLoop(billing) : undefined;
+  billingLoop?.start();
   const handler = createControlPlaneHandler(
     store,
     sse,
-    { iapPort, webOrigin, ...(google ? { google } : {}) },
+    { iapPort, webOrigin, ...(google ? { google } : {}), ...(billing ? { billing } : {}) },
     lambdaRuntime,
     containerRuntime,
   );
@@ -159,6 +178,7 @@ if (import.meta.main) {
         containerRuntime?.stop(3_000),
         costTagger?.stop(3_000),
         funnelEmail.stop(3_000),
+        billingLoop?.stop(3_000),
       ]);
       // 2. Let in-flight requests finish.
       const drained = await Promise.race([server.stop().then(() => true), Bun.sleep(10_000).then(() => false)]);

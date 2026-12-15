@@ -13,6 +13,8 @@ import {
   signedOutReturnPath,
   slugFromRepoUrl,
   slugify,
+  billingStatusText,
+  type BillingSummary,
   type UsageLimit,
   usageAdvice,
   usageAmount,
@@ -253,5 +255,43 @@ describe("plan usage", () => {
     expect(usageAdvice(deploys, "en-GB")).toContain("You can deploy again at 11 Dec 2026");
     const minutes = limit({ name: "build_minutes_per_month", used: 120, max: 120, resets_at: "2027-01-01T00:00:00.000Z" });
     expect(usageAdvice(minutes, "en-GB")).toContain("static deploys still work");
+  });
+
+  test("a limit the plan doesn't include (always on, on Free) isn't shown as reached until something uses it", () => {
+    const alwaysOn = limit({ name: "always_on_apps", used: 0, max: 0 });
+    expect([usageTone(alwaysOn), usageAdvice(alwaysOn)]).toEqual(["ok", null]);
+    // A grandfathered always-on app on Free: reached.
+    const grandfathered = limit({ name: "always_on_apps", used: 1, max: 0 });
+    expect(usageTone(grandfathered)).toBe("err");
+    expect(usageAdvice(grandfathered)).toContain("Turn always on off");
+  });
+
+  test("the subscription in plain words", () => {
+    const billing = (over: Partial<BillingSummary>): BillingSummary => ({
+      enabled: true,
+      status: "active",
+      period_end: "2027-01-14T12:00:00.000Z",
+      cancel_at_period_end: false,
+      grace_until: null,
+      interval: "month",
+      intervals: ["month"],
+      ...over,
+    });
+    const pro = { id: "pro", name: "Pro" };
+    expect(billingStatusText({ plan: pro, billing: billing({}) }, "en-GB")).toBe("Billed monthly; renews on 14 January 2027.");
+    expect(billingStatusText({ plan: pro, billing: billing({ cancel_at_period_end: true }) }, "en-GB")).toBe(
+      "Canceled: Pro ends on 14 January 2027.",
+    );
+    expect(
+      billingStatusText({ plan: pro, billing: billing({ status: "past_due", grace_until: "2027-01-21T12:00:00.000Z" }) }, "en-GB"),
+    ).toBe("A payment failed. Pro limits stay until 21 January 2027; update your payment method to keep Pro.");
+    expect(
+      billingStatusText({ plan: pro, billing: billing({ status: "ended", grace_until: "2027-01-21T12:00:00.000Z" }) }, "en-GB"),
+    ).toBe("Your subscription ended. Pro limits stay until 21 January 2027.");
+    expect(billingStatusText({ plan: { id: "free", name: "Free" }, billing: billing({ status: "ended" }) })).toBe(
+      "Your Pro subscription ended.",
+    );
+    expect(billingStatusText({ plan: { id: "free", name: "Free" }, billing: billing({ status: "" }) })).toBeNull();
+    expect(billingStatusText({ plan: { id: "free", name: "Free" } })).toBeNull();
   });
 });

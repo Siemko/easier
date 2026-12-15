@@ -1,5 +1,11 @@
 # Changelog: easier-sh (CLI)
 
+## Unreleased
+
+- **`easier usage` / `easier whoami`** show the subscription next to the plan (Pro renewing or canceled on a date, a
+  failed payment with the date Pro limits last until, an ended subscription) and, on Free with billing on, where to
+  upgrade (`Upgrade to Pro: …`). The new `always_on_apps` limit is listed with the others.
+
 ## 0.1.2
 
 - **`easier usage`**: your plan's limits and how much of each you use. **`easier whoami`**: who you're signed in as,

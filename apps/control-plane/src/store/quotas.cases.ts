@@ -646,6 +646,7 @@ export function quotaCases(label: string, backend: () => QuotaBackend): void {
       "public_apps",
       "awake_containers",
       "previews",
+      "always_on_apps",
     ]);
     expect(by["active_apps"]).toMatchObject({ used: 1, max: 10, overridden: false });
     expect(by["deploys_per_day"]).toMatchObject({ used: 1, max: 7, overridden: true, window: "rolling_24h" });
@@ -655,6 +656,10 @@ export function quotaCases(label: string, backend: () => QuotaBackend): void {
     expect(by["build_minutes_per_month"]).toMatchObject({ used: 0, max: 300, window: "calendar_month" });
     expect(by["awake_containers"]).toMatchObject({ used: 0, max: 3, label: "Database apps awake at once" });
     expect(by["previews"]).toMatchObject({ used: 0, max: 5 });
+    expect(by["always_on_apps"]).toMatchObject({ used: 0, max: 0, label: "Always-on apps" });
     expect(usage.upgrade_url).toBe("https://github.com/Siemko/easier/issues/new?template=limit-increase.yml");
+    // Billing off and never subscribed: no billing block, no upgrade to Pro.
+    expect(usage.billing).toBeUndefined();
+    expect(usage.upgrade_plan).toBeUndefined();
   });
 }

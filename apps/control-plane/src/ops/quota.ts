@@ -75,6 +75,17 @@ function describePlans(): string {
 async function describeAccount(store: ControlPlaneStore, userId: string, email: string): Promise<string> {
   const usage = await store.quotas.usage(userId);
   const lines = [`${email} (${userId}): plan ${usage.plan.id}`];
+  const b = usage.billing;
+  if (b?.status) {
+    // Billing (docs/operations/billing.md): what Polar's subscriptions last added up to.
+    const parts = [
+      `subscription ${b.status}`,
+      b.interval ? `${b.interval}ly` : "",
+      b.period_end ? `${b.cancel_at_period_end ? "ends" : "period ends"} ${b.period_end}` : "",
+      b.grace_until ? `Pro limits until ${b.grace_until} (grace)` : "",
+    ].filter(Boolean);
+    lines.push(`  ${parts.join(", ")}`);
+  }
   for (const l of usage.limits) {
     const flag = l.overridden ? "  (override)" : "";
     const resets = l.resets_at ? `  resets ${l.resets_at}` : "";

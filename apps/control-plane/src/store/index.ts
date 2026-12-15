@@ -10,6 +10,7 @@ import { AppConfig } from "./app-config.ts";
 import { Apps } from "./apps.ts";
 import { Approvals } from "./approvals.ts";
 import { AuditLog } from "./audit.ts";
+import { BillingStore } from "./billing.ts";
 import { Builds } from "./builds.ts";
 import { Connectors } from "./connectors.ts";
 import { ContainerServices } from "./container-services.ts";
@@ -118,6 +119,7 @@ export class ControlPlaneStore {
   readonly iapActivity: IapActivity;
   readonly prPreviews: PrPreviews;
   readonly quotas: Quotas;
+  readonly billing: BillingStore;
   readonly abuse: AbuseStore;
   readonly activation: Activation;
   readonly documents: ControlDocuments;
@@ -161,6 +163,7 @@ export class ControlPlaneStore {
     this.identities = new Identities(db, this.users);
     this.audit = new AuditLog(db, storageDir);
     this.quotas = new Quotas(db, this.audit);
+    this.billing = new BillingStore(db, this.audit, this.quotas);
     this.abuse = new AbuseStore(db, this.audit, this.quotas);
     this.apps = new Apps(db, this.audit, { fallbackAppDomain, defaultEnvId }, this.quotas, this.abuse);
     this.lambdaFunctions = new LambdaFunctions(db);

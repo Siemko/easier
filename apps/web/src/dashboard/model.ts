@@ -207,10 +207,61 @@ export interface UsageLimit {
   readonly note?: string;
 }
 
+/** The account's subscription (`GET /v1/me/usage` `billing`): present while billing is on, or once it had one. */
+export interface BillingSummary {
+  /** Checkout and the billing portal are available. */
+  readonly enabled: boolean;
+  readonly status: "" | "active" | "past_due" | "ended";
+  readonly period_end: string | null;
+  readonly cancel_at_period_end: boolean;
+  /** Until when Pro limits stay after a failed payment or the subscription's end. */
+  readonly grace_until: string | null;
+  readonly interval: "" | "month" | "year";
+  /** What checkout offers ("year" only when a yearly price is set up). */
+  readonly intervals: readonly ("month" | "year")[];
+}
+
 export interface UsageReport {
   readonly plan: { readonly id: string; readonly name: string };
   readonly limits: readonly UsageLimit[];
   readonly upgrade_url?: string;
+  /** "pro": the account can upgrade itself (billing on, on Free). */
+  readonly upgrade_plan?: "pro";
+  readonly billing?: BillingSummary;
+}
+
+/** Pro's monthly price (the owner's decision; Polar is the merchant of record and adds VAT where due). */
+export const PRO_MONTHLY_PRICE = "$12";
+
+const longDate = (iso: string, locale?: string) => new Date(iso).toLocaleDateString(locale, { dateStyle: "long" });
+
+/**
+ * The subscription in plain words, after "You're on the Pro plan" (null: nothing to add): when it renews or ends, a
+ * failed payment's grace period, or an ended subscription.
+ */
+export function billingStatusText(report: Pick<UsageReport, "plan" | "billing">, locale?: string): string | null {
+  const b = report.billing;
+  if (!b || !b.status) return null;
+  const per = b.interval === "year" ? "Billed yearly" : b.interval === "month" ? "Billed monthly" : "";
+  switch (b.status) {
+    case "active":
+      if (!b.period_end) return per ? `${per}.` : null;
+      return b.cancel_at_period_end
+        ? `Canceled: Pro ends on ${longDate(b.period_end, locale)}.`
+        : `${per ? `${per}; renews` : "Renews"} on ${longDate(b.period_end, locale)}.`;
+    case "past_due":
+      return b.grace_until
+        ? `A payment failed. Pro limits stay until ${longDate(b.grace_until, locale)}; update your payment method to keep Pro.`
+        : "A payment failed; update your payment method to keep Pro.";
+    case "ended":
+      if (b.grace_until) return `Your subscription ended. Pro limits stay until ${longDate(b.grace_until, locale)}.`;
+      return report.plan.id === "free" ? "Your Pro subscription ended." : null;
+  }
+}
+
+/** A limit the plan doesn't include and that nothing uses (always-on apps on Free): neither reached nor advised. */
+function notIncluded(limit: Pick<UsageLimit, "used" | "max"> & { readonly name?: string }): boolean {
+  return limit.name === "always_on_apps" && limit.max === 0 && limit.used === 0;
 }
 
 function amount(unit: UsageLimit["unit"], value: number): string {
@@ -227,14 +278,15 @@ export function usageAmount(limit: Pick<UsageLimit, "unit" | "used" | "max">): s
 }
 
 /** Ok below 80%, warn from 80%, err once the limit is reached. */
-export function usageTone(limit: Pick<UsageLimit, "used" | "max">): "ok" | "warn" | "err" {
+export function usageTone(limit: Pick<UsageLimit, "used" | "max"> & { readonly name?: string }): "ok" | "warn" | "err" {
+  if (notIncluded(limit)) return "ok";
   if (limit.used >= limit.max) return "err";
   return limit.used >= limit.max * 0.8 ? "warn" : "ok";
 }
 
 /** What to do once a limit is reached, in plain words (null while it isn't). */
 export function usageAdvice(limit: UsageLimit, locale?: string): string | null {
-  if (limit.used < limit.max) return null;
+  if (limit.used < limit.max || notIncluded(limit)) return null;
   const at = limit.resets_at ? new Date(limit.resets_at) : null;
   switch (limit.name) {
     case "active_apps":
@@ -253,6 +305,8 @@ export function usageAdvice(limit: UsageLimit, locale?: string): string | null {
       return "Let an app sleep, or pause one, before waking another.";
     case "previews":
       return "Close or merge a pull request (its preview goes with it) to get a new preview.";
+    case "always_on_apps":
+      return "Turn always on off for an app before keeping another awake.";
     default:
       return "Limit reached.";
   }

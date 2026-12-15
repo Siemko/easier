@@ -1,5 +1,6 @@
 import type { AclGrant } from "@easier/schema";
 import { notifyOperatorsOfAbuseReport, type EmailSender } from "../abuse-email.ts";
+import type { Billing } from "../billing.ts";
 import type { ContainerRuntime } from "../container-runtime.ts";
 import { createDeployPipeline, type DeployPipeline } from "../deploy.ts";
 import type { LambdaRuntime } from "../lambda-runtime.ts";
@@ -72,6 +73,8 @@ export interface ControlPlaneConfig {
   readonly emailSender?: EmailSender;
   /** Google sign-in's OAuth client (`EASIER_GOOGLE_OAUTH`); absent: Google sign-in is off. */
   readonly google?: GoogleSignInConfig;
+  /** Billing with Polar (`EASIER_POLAR`; billing.ts); absent: billing is off. */
+  readonly billing?: Billing;
 }
 
 /** Where a sign-in continues once the user is known: an app (through its IAP's callback) or the dashboard. */

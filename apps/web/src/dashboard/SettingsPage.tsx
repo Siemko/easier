@@ -1,8 +1,8 @@
 import Bot from "lucide-solid/icons/bot";
 import Terminal from "lucide-solid/icons/terminal";
-import { createSignal, For, onMount, Show } from "solid-js";
+import { createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import { useUi } from "./Dashboard.tsx";
-import { type UsageReport, usageAdvice, usageAmount, usageTone } from "./model.ts";
+import { billingStatusText, PRO_MONTHLY_PRICE, type UsageReport, usageAdvice, usageAmount, usageTone } from "./model.ts";
 import { type IssuedToken, type TokenSummary, useStore } from "./store.ts";
 import {
   Badge,
@@ -28,12 +28,31 @@ export function SettingsPage() {
   const [issued, setIssued] = createSignal<IssuedToken | null>(null);
 
   const [usage, setUsage] = createSignal<UsageReport | null>(null);
+  const [billingBusy, setBillingBusy] = createSignal(false);
   const load = async () => setTokens((await store.listTokens()) ?? tokens() ?? []);
   const loadUsage = async () => setUsage((await store.getUsage()) ?? usage());
+  // Back from Polar's checkout: the plan changes once Polar confirms the payment (its webhook, usually seconds), so
+  // the card checks again every few seconds for two minutes.
+  const [fromCheckout] = createSignal(new URLSearchParams(window.location.search).get("checkout") === "success");
+  let checkoutPoll: ReturnType<typeof setInterval> | undefined;
   onMount(() => {
     void load();
     void loadUsage();
+    if (fromCheckout()) {
+      const until = Date.now() + 2 * 60_000;
+      checkoutPoll = setInterval(() => {
+        if (usage()?.plan.id !== "free" || Date.now() > until) clearInterval(checkoutPoll);
+        else void loadUsage();
+      }, 3_000);
+    }
+    if (window.location.hash === "#plan") document.getElementById("plan")?.scrollIntoView();
   });
+  onCleanup(() => clearInterval(checkoutPoll));
+  const billingAction = async (action: () => Promise<boolean>) => {
+    setBillingBusy(true);
+    // On success the page leaves for Polar; the button stays busy until it does.
+    if (!(await action())) setBillingBusy(false);
+  };
 
   const create = async (kind: "cli" | "agent") => {
     const t = await store.createToken(kind, Number(agentDays()));
@@ -48,6 +67,7 @@ export function SettingsPage() {
       <PageHeader title="Settings" description={`Signed in as ${store.user().email}.`} />
 
       <Card
+        id="plan"
         title="Plan and usage"
         actions={
           <Button size="sm" variant="ghost" onClick={() => void loadUsage()}>
@@ -59,9 +79,60 @@ export function SettingsPage() {
           {(report) => (
             <>
               <p class="ui-muted">
-                You're on the <strong>{report().plan.name}</strong> plan. Limits count everything your apps use,
-                whoever deploys them (you, a teammate, an agent or GitHub).
+                You're on the <strong>{report().plan.name}</strong> plan.{" "}
+                <Show when={billingStatusText(report())}>{(text) => <>{text()} </>}</Show>
+                Limits count everything your apps use, whoever deploys them (you, a teammate, an agent or GitHub).
               </p>
+              <Show when={fromCheckout() && report().plan.id === "free"}>
+                <Callout tone="info" role="status" title="Thanks for upgrading">
+                  <p>Your plan changes to Pro here as soon as Polar confirms the payment, usually within a minute.</p>
+                </Callout>
+              </Show>
+              <Show when={report().billing?.status === "past_due"}>
+                <Callout
+                  tone="err"
+                  title="A payment failed"
+                  actions={
+                    <Button size="sm" variant="primary" disabled={billingBusy()} onClick={() => void billingAction(store.openBillingPortal)}>
+                      Update payment method
+                    </Button>
+                  }
+                >
+                  <p>
+                    Update your payment method to keep Pro. If it isn't paid by then, Free limits apply: apps over them
+                    can't be deployed until you remove some, and nothing is deleted.
+                  </p>
+                </Callout>
+              </Show>
+              <Show when={report().billing?.enabled && report().upgrade_plan === "pro"}>
+                <div class="plan-upgrade">
+                  <span class="plan-upgrade-text">
+                    <strong>Pro: {PRO_MONTHLY_PRICE} a month</strong>
+                    <span class="ui-muted">
+                      100 apps, 200 deploys a day, 3,000 build minutes, 20 GB, 100 public apps and one always-on app.
+                      Payments by Polar (VAT included where due); cancel any time.
+                    </span>
+                  </span>
+                  <span class="ui-row">
+                    <Show when={report().billing?.intervals.includes("year")}>
+                      <Button disabled={billingBusy()} onClick={() => void billingAction(() => store.startCheckout("year"))}>
+                        Upgrade yearly
+                      </Button>
+                    </Show>
+                    <Button variant="primary" disabled={billingBusy()} onClick={() => void billingAction(() => store.startCheckout("month"))}>
+                      Upgrade to Pro
+                    </Button>
+                  </span>
+                </div>
+              </Show>
+              <Show when={report().billing?.enabled && report().billing?.status && report().billing?.status !== "past_due"}>
+                <div class="ui-row">
+                  <Button size="sm" disabled={billingBusy()} onClick={() => void billingAction(store.openBillingPortal)}>
+                    Manage billing
+                  </Button>
+                  <span class="ui-muted">Cancel, invoices and payment method, at Polar.</span>
+                </div>
+              </Show>
               <ul class="ui-list usage-list">
                 <For each={report().limits}>
                   {(limit) => (
@@ -80,7 +151,11 @@ export function SettingsPage() {
                           aria-valuenow={Math.min(limit.used, limit.max)}
                           aria-valuetext={usageAmount(limit)}
                         >
-                          <span style={{ width: `${limit.max > 0 ? Math.min(100, (limit.used / limit.max) * 100) : 100}%` }} />
+                          <span
+                            style={{
+                              width: `${limit.max > 0 ? Math.min(100, (limit.used / limit.max) * 100) : limit.used > 0 ? 100 : 0}%`,
+                            }}
+                          />
                         </div>
                         <Show when={usageAdvice(limit)}>
                           {(advice) => (
@@ -116,11 +191,11 @@ export function SettingsPage() {
                   <p>
                     {store.publicSharing()?.requested_at
                       ? "Your request is in the operator queue. You can still share apps with specific people by email."
-                      : "New accounts on the Free plan need a quick operator review before making apps public (or org-wide on consumer email domains)."}
+                      : "New accounts need a quick operator review before making apps public (or org-wide on consumer email domains)."}
                   </p>
                 </Callout>
               </Show>
-              <Show when={report().upgrade_url}>
+              <Show when={report().upgrade_plan !== "pro" && report().upgrade_url}>
                 {(url) => (
                   <p class="ui-muted">
                     Need more? <a href={url()}>Request a higher limit</a> (a public GitHub issue: no email needed).

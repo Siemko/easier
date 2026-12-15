@@ -789,6 +789,63 @@ async function migrateSchema(db: DbAdapter, options: { readonly defaultEnvId: st
   // says so before signing anyone in (a forwarded link would sign them in as its requester).
   await ensureColumn(db, "magic_links", "requester_hash", "TEXT NOT NULL DEFAULT ''");
 
+  // Billing with Polar (issue #7; billing.ts, store/billing.ts, docs/operations/billing.md). On the user row, what the
+  // account's subscriptions add up to (derived; `users.plan` holds the plan it gives): `billing_status` '' (never
+  // subscribed), 'active', 'past_due' or 'ended'; when the paid period ends; until when Pro limits stay after a failed
+  // payment or the end of the subscription (the grace period; 0: none); whether it cancels at the period's end; the
+  // interval ('month' | 'year'); Polar's customer id. `billing_subscriptions`: the latest state of each Polar
+  // subscription as received (webhooks and the reconcile), `modified_at` (ms) ordering out-of-order deliveries.
+  // `billing_events`: the webhook deliveries processed (Polar's `webhook-id`), so a replay changes nothing.
+  await ensureColumn(db, "users", "billing_status", "TEXT NOT NULL DEFAULT ''");
+  await ensureColumn(db, "users", "billing_period_end", "BIGINT NOT NULL DEFAULT 0");
+  await ensureColumn(db, "users", "billing_grace_until", "BIGINT NOT NULL DEFAULT 0");
+  await ensureColumn(db, "users", "billing_cancel_at_period_end", "INTEGER NOT NULL DEFAULT 0");
+  await ensureColumn(db, "users", "billing_interval", "TEXT NOT NULL DEFAULT ''");
+  await ensureColumn(db, "users", "billing_customer_id", "TEXT NOT NULL DEFAULT ''");
+  await ensureColumn(db, "users", "billing_updated_at", "BIGINT NOT NULL DEFAULT 0");
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS billing_subscriptions (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      customer_id TEXT NOT NULL DEFAULT '',
+      product_id TEXT NOT NULL,
+      status TEXT NOT NULL,
+      cancel_at_period_end INTEGER NOT NULL DEFAULT 0,
+      current_period_end BIGINT NOT NULL DEFAULT 0,
+      past_due_at BIGINT NOT NULL DEFAULT 0,
+      ended_at BIGINT NOT NULL DEFAULT 0,
+      modified_at BIGINT NOT NULL,
+      received_at BIGINT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS billing_subscriptions_user_idx ON billing_subscriptions (user_id);
+
+    CREATE TABLE IF NOT EXISTS billing_events (
+      id TEXT PRIMARY KEY,
+      type TEXT NOT NULL,
+      outcome TEXT NOT NULL DEFAULT '',
+      received_at BIGINT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS billing_events_received_idx ON billing_events (received_at);
+  `);
+  // The `always_on_apps` limit (Free 0, Pro 1): apps kept always on before it existed keep it (grandfathered: they
+  // count, but a downgrade never turns them off; turning one off ends it). `always_on_at`: when it was turned on (ms),
+  // so a downgrade turns the most recent ones off first. The marker makes the grandfathering run once, only on the
+  // database that predates the column (a run stopping in between retries it).
+  const grandfatherPending = "always_on_grandfather_pending";
+  if (!(await columnExists(db, "apps", "always_on_grandfathered"))) {
+    await db.run(
+      "INSERT INTO migration_markers (name, done_at) VALUES (?, 0) ON CONFLICT (name) DO NOTHING",
+      grandfatherPending,
+    );
+  }
+  await ensureColumn(db, "apps", "always_on_grandfathered", "INTEGER NOT NULL DEFAULT 0");
+  await ensureColumn(db, "apps", "always_on_at", "BIGINT NOT NULL DEFAULT 0");
+  await db.transaction(async (tx) => {
+    if (!(await tx.get("SELECT 1 AS x FROM migration_markers WHERE name = ?", grandfatherPending))) return;
+    await tx.run("UPDATE apps SET always_on_grandfathered = 1 WHERE always_on = 1");
+    await tx.run("DELETE FROM migration_markers WHERE name = ?", grandfatherPending);
+  });
+
   // Rows created before env scoping defaulted to 'local'; adopt them into this deployment's environment.
   if (options.defaultEnvId !== "local") {
     await db.run("UPDATE apps SET env_id = ? WHERE env_id = 'local'", options.defaultEnvId);

@@ -1,6 +1,6 @@
 import type { Visibility } from "@easier/schema";
 import { DomainError } from "./errors.ts";
-import { DEFAULT_PLAN, isPlanId, type PlanId } from "./plans.ts";
+import { DEFAULT_PLAN, isBilledPlan, isPlanId, type PlanId } from "./plans.ts";
 
 /**
  * Consumer / free email domains where sharing an app with "org" (`Anyone at <domain>`) effectively makes it reachable
@@ -133,8 +133,9 @@ export interface PublicSharingEligibility {
 }
 
 /**
- * Evaluates whether an account may make apps public (or org-wide on a consumer email domain). Non-free plans (paid
- * plans, internal) pass automatically; free-plan accounts need an operator's approval. Suspended accounts never pass.
+ * Evaluates whether an account may make apps public (or org-wide on a consumer email domain). Operators' plans
+ * (internal) pass automatically; on the self-serve plans (Free and Pro alike: paying isn't a review, the owner's
+ * decision) the account needs an operator's approval. Suspended accounts never pass.
  */
 export function evaluatePublicSharingEligibility(row: {
   readonly plan: string;
@@ -152,7 +153,7 @@ export function evaluatePublicSharingEligibility(row: {
   if (row.suspended_at > 0) {
     return { allowed: false, reason: "suspended", plan, approved_at, requested_at, consumer_org_domain };
   }
-  if (plan !== DEFAULT_PLAN) {
+  if (!isBilledPlan(plan)) {
     return { allowed: true, reason: "plan", plan, approved_at, requested_at, consumer_org_domain };
   }
   if (row.public_sharing_approved_at > 0) {
@@ -181,11 +182,11 @@ export function publicSharingRefusedError(input: {
   const message =
     input.blockReason === "consumer_org_domain"
       ? input.self
-        ? `Sharing with everyone at ${input.orgDomain} opens the app to anyone with a ${input.orgDomain} address. New accounts on the Free plan need a quick operator review before sharing this widely. Share with specific people by email in the meantime.${pendingNote}`
-        : `Sharing with everyone at ${input.orgDomain} opens the app to anyone with a ${input.orgDomain} address. This app's owner needs an operator review on the Free plan before sharing this widely.`
+        ? `Sharing with everyone at ${input.orgDomain} opens the app to anyone with a ${input.orgDomain} address. New accounts need a quick operator review before sharing this widely. Share with specific people by email in the meantime.${pendingNote}`
+        : `Sharing with everyone at ${input.orgDomain} opens the app to anyone with a ${input.orgDomain} address. This app's owner needs an operator review before sharing this widely.`
       : input.self
-        ? `New accounts on the Free plan need a quick operator review before making apps public. Share with specific people by email in the meantime.${pendingNote}`
-        : "This app's owner needs an operator review on the Free plan before making apps public.";
+        ? `New accounts need a quick operator review before making apps public. Share with specific people by email in the meantime.${pendingNote}`
+        : "This app's owner needs an operator review before making apps public.";
 
   return new DomainError("public_sharing_requires_review", 403, message, {
     reason: input.blockReason,

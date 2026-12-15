@@ -3,9 +3,9 @@
 Public apps on `*.apps.easier.sh` (and `*.easierapps.online`) are the main phishing and malware-hosting risk of open
 sign-up. Easier layers four controls:
 
-1. **Public-sharing guardrail** — new accounts on the Free plan cannot make apps `public`, or `org`-wide on consumer
-   email domains (`gmail.com`, `outlook.com`, `yahoo.com`, `icloud.com`, `proton.me`, …), until an operator approves
-   them or the account moves to a non-free plan.
+1. **Public-sharing guardrail** — new accounts, on Free and Pro alike, cannot make apps `public`, or `org`-wide on
+   consumer email domains (`gmail.com`, `outlook.com`, `yahoo.com`, `icloud.com`, `proton.me`, …), until an operator
+   approves them (or an operator moves the account to an operator plan, `internal`). Paying for Pro isn't a review.
 2. **Deploy-time static scan** — every deploy is scanned for obvious phishing kits, credential-harvesting forms,
    crypto seed-phrase collectors, payment-card forms, and exfiltration endpoints (`content-scan.ts`).
 3. **Abuse reporting** — every response the IAP serves for a public app carries a tamper-proof `X-Easier-Report-Abuse`
@@ -22,7 +22,8 @@ sign-up. Easier layers four controls:
 ### Who is allowed to share publicly
 An account may make apps `public` (or `org`-wide when its email domain is a consumer provider in
 `CONSUMER_EMAIL_DOMAINS`, [`guardrails.ts`](../../apps/control-plane/src/guardrails.ts)) when:
-- Its plan is not `free` (any paid plan or `internal`), **or**
+- Its plan is an operator's (`internal`; the self-serve plans, Free and Pro, both need the review: the owner's
+  decision with billing, [billing.md](billing.md)), **or**
 - An operator approved the account (`users.public_sharing_approved_at > 0`). Accounts that existed before this
   migration were approved automatically once (`migration:existing`).
 

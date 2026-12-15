@@ -1,3 +1,4 @@
+import { billingConfigured, billingPageUrl, parsePolarConfig, type PolarConfig } from "../billing-config.ts";
 import type { DbAdapter, DbQueries } from "../db/adapter.ts";
 import { DomainError } from "../errors.ts";
 import {
@@ -29,7 +30,7 @@ const BUILD_RESERVATION_MS = BUILD_RESERVATION_MINUTES * MINUTE_MS;
 /** A server release whose build row doesn't exist yet (being started) holds its reservation this long at most. */
 const PENDING_BUILD_MS = 15 * MINUTE_MS;
 
-/** Where people ask for a higher limit: a public GitHub issue form (no email needed) until billing (issue #7). */
+/** Where people ask for a higher limit than their plan's: a public GitHub issue form (no email needed). */
 export const DEFAULT_UPGRADE_URL = "https://github.com/Siemko/easier/issues/new?template=limit-increase.yml";
 
 export interface QuotaAccount {
@@ -55,10 +56,31 @@ export interface LimitUsage {
   readonly note?: string;
 }
 
+/** The account's subscription as billing last derived it (store/billing.ts), for people. */
+export interface BillingSummary {
+  /** Checkout and the customer portal are available (billing is configured). */
+  readonly enabled: boolean;
+  /** '' never subscribed, 'active', 'past_due' (a payment failed; Pro limits until `grace_until`), 'ended'. */
+  readonly status: "" | "active" | "past_due" | "ended";
+  /** The paid period's end (ISO), while subscribed. */
+  readonly period_end: string | null;
+  /** The subscription ends at `period_end` (canceled, not renewing). */
+  readonly cancel_at_period_end: boolean;
+  /** Until when Pro limits stay after a failed payment or the subscription's end (ISO; null: no grace period). */
+  readonly grace_until: string | null;
+  readonly interval: "" | "month" | "year";
+  /** The intervals checkout offers ("year" only when a yearly product is configured). */
+  readonly intervals: readonly ("month" | "year")[];
+}
+
 export interface UsageReport {
   readonly plan: { readonly id: PlanId; readonly name: string };
   readonly limits: readonly LimitUsage[];
   readonly upgrade_url?: string;
+  /** "pro": `upgrade_url` is the dashboard's upgrade (billing on, the account on Free). */
+  readonly upgrade_plan?: "pro";
+  /** Present while billing is configured, or once the account had a subscription. */
+  readonly billing?: BillingSummary;
 }
 
 /**
@@ -71,6 +93,15 @@ export interface Requester {
 
 const SELF: Requester = { self: true };
 
+/** `EASIER_POLAR` parsed (null when unset or malformed: the control plane refuses to start with a malformed one). */
+function polarConfigOrNull(): PolarConfig | null {
+  try {
+    return parsePolarConfig(process.env["EASIER_POLAR"]);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Where people raise their limits: `EASIER_UPGRADE_URL` (the control-plane stack's `UpgradeUrl`), by default the
  * "Request a higher limit" issue form; set to an empty string for none.
@@ -79,6 +110,15 @@ export function upgradeUrl(): string | undefined {
   const configured = process.env["EASIER_UPGRADE_URL"];
   if (configured === undefined) return DEFAULT_UPGRADE_URL;
   return configured.trim() || undefined;
+}
+
+/**
+ * Where an account on `plan` raises its limits: on Free with billing on (`EASIER_POLAR`), the dashboard's upgrade to
+ * Pro (`checkout`); on any other plan, or with billing off, `upgradeUrl()` (asking for a higher limit).
+ */
+export function upgradeFor(plan: PlanId): { readonly url: string | undefined; readonly checkout: boolean } {
+  if (plan === "free" && billingConfigured()) return { url: billingPageUrl(), checkout: true };
+  return { url: upgradeUrl(), checkout: false };
 }
 
 /** "in less than a minute", "in about 40 minutes", "in about 5 hours", "in 3 days". */
@@ -103,14 +143,19 @@ export function quotaExceeded(input: {
   readonly message: string;
   readonly extra?: Record<string, unknown>;
 }): DomainError {
-  const url = upgradeUrl();
-  const how = url ? ` To raise the limit, request a higher one: ${url}` : " To raise the limit, ask the Easier team.";
+  const { url, checkout } = upgradeFor(input.plan);
+  const how = checkout
+    ? ` Pro has higher limits: upgrade in Settings, ${url}`
+    : url
+      ? ` To raise the limit, request a higher one: ${url}`
+      : " To raise the limit, ask the Easier team.";
   return new DomainError("quota_exceeded", LIMIT_INFO[input.limit].status, `${input.message}${how}`, {
     limit: input.limit,
     used: input.used,
     max: input.max,
     plan: input.plan,
     ...(url ? { upgrade_url: url } : {}),
+    ...(checkout ? { upgrade_plan: "pro" } : {}),
     ...input.extra,
   });
 }
@@ -317,6 +362,19 @@ export class Quotas {
     return Number(row?.n ?? 0);
   }
 
+  /**
+   * The owner's apps kept always on (not deleted; paused ones too: they keep the flag), grandfathered ones included
+   * (kept always on before the limit existed: they count, but a downgrade never turns them off).
+   */
+  async alwaysOnApps(q: DbQueries, userId: string, exceptAppId = ""): Promise<number> {
+    const row = await q.get<{ n: number | string }>(
+      "SELECT COUNT(*) AS n FROM apps WHERE owner_user_id = ? AND state != 'deleted' AND always_on = 1 AND id != ?",
+      userId,
+      exceptAppId,
+    );
+    return Number(row?.n ?? 0);
+  }
+
   /** Apps with persistent storage holding a capacity slot, in every environment (awake, starting, or kept awake). */
   async awakeContainers(q: DbQueries, ownerEmail: string): Promise<number> {
     const row = await q.get<{ n: number | string }>(
@@ -340,6 +398,7 @@ export class Quotas {
       public_apps: await this.publicApps(this.db, userId),
       awake_containers: account.email ? await this.awakeContainers(this.db, account.email) : 0,
       previews: await this.openPreviews(this.db, userId),
+      always_on_apps: await this.alwaysOnApps(this.db, userId),
     };
     const resets: Partial<Record<QuotaLimit, string>> = {
       ...(deploys.oldest !== null ? { deploys_per_day: new Date(deploys.oldest + DAY_MS).toISOString() } : {}),
@@ -353,8 +412,11 @@ export class Quotas {
       public_apps: "Apps anyone with the link can open. A pull request preview of a public app doesn't count.",
       awake_containers: "Apps with a database (persistent storage) that are running now; sleeping apps don't count.",
       previews: "Preview apps of open pull requests; a preview is deleted when its pull request closes.",
+      always_on_apps:
+        "Apps with a database you keep awake (they never sleep). Apps kept always on before this limit existed keep it.",
     };
-    const url = upgradeUrl();
+    const { url, checkout } = upgradeFor(account.plan);
+    const billing = await this.billingSummary(userId);
     return {
       plan: { id: account.plan, name: PLANS[account.plan].name },
       limits: QUOTA_LIMITS.map((name) => ({
@@ -369,6 +431,32 @@ export class Quotas {
         ...(notes[name] ? { note: notes[name] } : {}),
       })),
       ...(url ? { upgrade_url: url } : {}),
+      ...(checkout ? { upgrade_plan: "pro" as const } : {}),
+      ...(billing ? { billing } : {}),
+    };
+  }
+
+  /** The account's subscription as last derived (store/billing.ts): while billing is on, or once it had one. */
+  async billingSummary(userId: string, q: DbQueries = this.db): Promise<BillingSummary | null> {
+    const row = await q.get<Record<string, unknown>>(
+      `SELECT billing_status, billing_period_end, billing_grace_until, billing_cancel_at_period_end, billing_interval
+       FROM users WHERE id = ?`,
+      userId,
+    );
+    const enabled = billingConfigured();
+    const status = String(row?.["billing_status"] ?? "");
+    if (!enabled && !status) return null;
+    const at = (v: unknown) => (Number(v) > 0 ? new Date(Number(v)).toISOString() : null);
+    const interval = String(row?.["billing_interval"] ?? "");
+    const yearly = enabled && !!polarConfigOrNull()?.products.year;
+    return {
+      enabled,
+      status: (["active", "past_due", "ended"].includes(status) ? status : "") as BillingSummary["status"],
+      period_end: at(row?.["billing_period_end"]),
+      cancel_at_period_end: Number(row?.["billing_cancel_at_period_end"] ?? 0) === 1,
+      grace_until: at(row?.["billing_grace_until"]),
+      interval: interval === "month" || interval === "year" ? interval : "",
+      intervals: enabled ? (yearly ? ["month", "year"] : ["month"]) : [],
     };
   }
 
@@ -412,10 +500,12 @@ export class Quotas {
     userId: string,
     release: { readonly bytes: number; readonly needsBuild: boolean },
     who: Requester = SELF,
+    app?: { readonly id: string; readonly created_at: string },
   ): Promise<void> {
     const now = this.clock();
     const account = await this.account(userId, q);
     const planName = PLANS[account.plan].name;
+    if (app) await this.assertAppWithinPlan(q, account, app, who);
     const deploys = await this.recentDeploys(q, userId, now);
     const maxDeploys = account.limits.deploys_per_day;
     if (deploys.count >= maxDeploys) {
@@ -470,6 +560,71 @@ export class Quotas {
         });
       }
     }
+  }
+
+  /**
+   * After the account's limit went below its apps (a downgrade, an operator lowering it), its oldest apps up to the
+   * limit stay deployable and the newer ones are refused (nothing is deleted or stopped; they keep serving their live
+   * release): `active_apps`, or `previews` for a PR preview. Ordered by creation (then id), so it's always the same
+   * apps, and deleting any app moves the newest refused one back within the limit.
+   */
+  private async assertAppWithinPlan(
+    q: DbQueries,
+    account: QuotaAccount,
+    app: { readonly id: string; readonly created_at: string },
+    who: Requester,
+  ): Promise<void> {
+    const preview = !!(await q.get("SELECT 1 AS x FROM pr_previews WHERE preview_app_id = ?", app.id));
+    const limit: QuotaLimit = preview ? "previews" : "active_apps";
+    const max = account.limits[limit];
+    const kind = preview ? "id IN (SELECT preview_app_id FROM pr_previews)" : NOT_PREVIEW;
+    const older = await q.get<{ n: number | string }>(
+      `SELECT COUNT(*) AS n FROM apps WHERE owner_user_id = ? AND state != 'deleted' AND ${kind}
+         AND (created_at < ? OR (created_at = ? AND id < ?))`,
+      account.userId,
+      app.created_at,
+      app.created_at,
+      app.id,
+    );
+    if (Number(older?.n ?? 0) < max) return;
+    const used = preview ? await this.openPreviews(q, account.userId) : await this.activeApps(q, account.userId);
+    const planName = PLANS[account.plan].name;
+    const whose = who.self ? "You have" : "This app's owner has";
+    throw quotaExceeded({
+      limit,
+      used,
+      max,
+      plan: account.plan,
+      message: preview
+        ? `${whose} ${used} open pull request previews and the ${planName} plan allows ${max}; only the ${max} oldest can be deployed. Close or merge older pull requests first. Nothing was deleted.`
+        : `${whose} ${used} active apps and the ${planName} plan allows ${max}; only the ${max} oldest can be deployed, and this app is newer. Delete apps you no longer need first. Nothing was deleted: this app keeps serving its current release.`,
+      extra: { scope: "app" },
+    });
+  }
+
+  /**
+   * Before `app` is kept always on: `always_on_apps` (the app itself, already on, doesn't count against itself).
+   */
+  async assertCanKeepAlwaysOn(
+    q: DbQueries,
+    app: { readonly id: string; readonly owner_user_id: string },
+    who: Requester = SELF,
+  ): Promise<void> {
+    const account = await this.account(app.owner_user_id, q);
+    const used = await this.alwaysOnApps(q, app.owner_user_id, app.id);
+    const max = account.limits.always_on_apps;
+    if (used < max) return;
+    const planName = PLANS[account.plan].name;
+    throw quotaExceeded({
+      limit: "always_on_apps",
+      used,
+      max,
+      plan: account.plan,
+      message:
+        max === 0
+          ? `The ${planName} plan doesn't keep apps always on: they sleep when idle and wake on the next visit.`
+          : `${who.self ? "You keep" : "This app's owner keeps"} ${used} of ${plural(max, "always-on app")} on the ${planName} plan; turn always on off for one of them first.`,
+    });
   }
 
   /**

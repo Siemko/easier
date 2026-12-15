@@ -716,7 +716,8 @@ export class ContainerRuntime {
    * like the sleep transaction and report ingestion, then the capacity lock), so a sleep can't commit around it: the
    * app must be active and not held, its capacity slot is reserved (409 when the caps are full), the flag set, and, if
    * it sleeps (read under the lock), a wake queued (the owner's explicit action ends a failed-wake cooldown, as a
-   * deploy does). Any refusal leaves it off. Off restores the normal sleep rule.
+   * deploy does); the plan's `always_on_apps` is checked under the owner's lock (402 `quota_exceeded`). Any refusal
+   * leaves it off. Off restores the normal sleep rule.
    */
   async setAlwaysOn(app: AppRecord, on: boolean, actor: UserRecord): Promise<AppRecord> {
     const audit = (tx: DbQueries) =>
@@ -733,7 +734,8 @@ export class ContainerRuntime {
       );
     if (!on) {
       await this.store.db.transaction(async (tx) => {
-        await tx.run("UPDATE apps SET always_on = 0 WHERE id = ?", app.id);
+        // Turning it off ends a grandfathered always on (from before the `always_on_apps` limit) too.
+        await tx.run("UPDATE apps SET always_on = 0, always_on_grandfathered = 0 WHERE id = ?", app.id);
         await audit(tx);
       });
       return (await this.store.apps.getById(app.id))!;
@@ -763,7 +765,15 @@ export class ContainerRuntime {
         this.now(),
       );
       if (!res.reserved) return capacityRefusal(res, capacity);
-      await tx.run("UPDATE apps SET always_on = 1 WHERE id = ?", app.id);
+      // The plan's `always_on_apps`, under the owner's lock (taken after the capacity lock, as reserving does). A
+      // refusal throws: the slot reserved just above rolls back with it.
+      await this.store.quotas.lock(tx, app.owner_user_id);
+      if (Number(cur.always_on) !== 1) await this.store.quotas.assertCanKeepAlwaysOn(tx, cur);
+      await tx.run(
+        "UPDATE apps SET always_on = 1, always_on_at = CASE WHEN always_on = 1 THEN always_on_at ELSE ? END WHERE id = ?",
+        this.now(),
+        app.id,
+      );
       if (row.state === "asleep") {
         await tx.run(
           "UPDATE container_services SET wake_failures = 0, wake_failed_until = 0, wake_class = '' WHERE app_id = ?",
