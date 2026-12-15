@@ -232,7 +232,14 @@ describe("control-plane template: Aurora to RDS (docs/operations/database.md)", 
 });
 
 describe("control-plane template: scheduled crons (docs/operations/crons.md)", () => {
-  const conditional = ["CronRunsDeadLetterQueue", "CronRunsQueue", "CronRunsQueuePolicy", "CronScheduleGroup", "CronSchedulerRole"];
+  const conditional = [
+    "CronRunsDeadLetterQueue",
+    "CronRunsQueue",
+    "CronRunsQueuePolicy",
+    "CronRunsDeadLetterQueuePolicy",
+    "CronScheduleGroup",
+    "CronSchedulerRole",
+  ];
 
   // A CI change set leaves new parameters out: their defaults must change nothing (no IAM change CI can't make).
   test("off by default: no secret, no scheduler, nothing created", () => {
@@ -262,16 +269,35 @@ describe("control-plane template: scheduled crons (docs/operations/crons.md)", (
   test("only the schedules send runs; the control plane manages its own group's schedules and reads its queues", () => {
     const role = resource(template, "CronSchedulerRole");
     expect(role).toContain("              Service: scheduler.amazonaws.com\n");
-    expect(role).toContain('                aws:SourceArn: !Sub "arn:aws:scheduler:${AWS::Region}:${AWS::AccountId}:schedule/easier-${EnvId}-crons/*"\n');
+    // Scheduler's aws:SourceArn is the schedule group's ARN (a schedule's ARN would never match: no run delivered).
+    expect(role).toContain(
+      "              StringEquals:\n                aws:SourceAccount: !Ref AWS::AccountId\n                aws:SourceArn: !GetAtt CronScheduleGroup.Arn\n",
+    );
+    expect(role).not.toContain("ArnLike");
+    expect(role).not.toContain(":schedule/");
     expect(role.match(/Action:/g)).toHaveLength(2); // sts:AssumeRole and sqs:SendMessage
     const policy = resource(template, "CronRunsQueuePolicy");
     expect(policy).toContain("            Effect: Deny\n            Principal: \"*\"\n            Action: sqs:SendMessage\n");
     expect(policy).toContain("                aws:PrincipalArn: !GetAtt CronSchedulerRole.Arn\n");
+    // The dead-letter queue: the schedules' role (undeliverable firings) or SQS's redrive from the runs queue only.
+    const dead = resource(template, "CronRunsDeadLetterQueuePolicy");
+    expect(dead).toContain("        - !Ref CronRunsDeadLetterQueue\n");
+    expect(dead).toContain("            Effect: Deny\n            Principal: \"*\"\n            Action: sqs:SendMessage\n");
+    expect(dead).toContain(
+      "              ArnNotEquals:\n                aws:PrincipalArn: !GetAtt CronSchedulerRole.Arn\n                aws:SourceArn: !GetAtt CronRunsQueue.Arn\n",
+    );
     const taskRole = resource(template, "CpTaskRole");
     const cron = taskRole.slice(taskRole.indexOf("PolicyName: EasierCpCronScheduler"));
     expect(cron).toContain('Resource: !Sub "arn:aws:scheduler:${AWS::Region}:${AWS::AccountId}:schedule/easier-${EnvId}-crons/*"');
     expect(cron).toContain("                      iam:PassedToService: scheduler.amazonaws.com\n");
     expect(cron).not.toContain("sqs:SendMessage");
+    // Only what cron-aws.ts calls.
+    expect(cron.match(/scheduler:[A-Za-z]+/g)).toEqual([
+      "scheduler:CreateSchedule",
+      "scheduler:UpdateSchedule",
+      "scheduler:DeleteSchedule",
+      "scheduler:ListSchedules",
+    ]);
     // Above a run's 120 s, so a run in progress isn't handed to another task.
     expect(resource(template, "CronRunsQueue")).toContain("      VisibilityTimeout: 300\n");
   });

@@ -96,18 +96,25 @@ async function cronsView(
   const scheduled = Boolean(ctx.config.cronScheduler);
   const records = scheduled ? await ctx.store.crons.schedulesForApp(app.id) : [];
   const isPreview = scheduled && (await ctx.store.crons.isPreview(app.id));
+  // What the owner's plan keeps off the schedule (the pass decides the same way).
+  const overPlan =
+    scheduled && !isPreview && runsCronsOnSchedule(app)
+      ? await ctx.config.cronScheduler!.overPlan(app)
+      : new Map<string, string>();
   return crons.map((cron) => {
     const recent = (runs.get(cron.name) ?? []).map((r) => cronRunView(r, canEdit));
     let scheduling: Record<string, unknown> | null = null;
     if (scheduled) {
       const parsed = parseSchedule(cron.schedule, cron.timezone);
       const pathError = cronPathError(cron.path);
-      const record = records.find((r) => r.schedule_name === scheduleNameFor(app.id, cron.name));
+      const name = scheduleNameFor(app.id, cron.name);
+      const record = records.find((r) => r.schedule_name === name);
       const off = (reason: string) => ({ state: "not_scheduled", reason });
       if (isPreview) scheduling = off("Pull request previews don't run crons on a schedule; use Run now.");
       else if (!runsCronsOnSchedule(app)) scheduling = off(`The app is ${app.state}: its crons don't run until it's resumed.`);
       else if (!parsed.ok) scheduling = off(`The schedule can't be used: ${parsed.error}.`);
       else if (pathError) scheduling = off(`The path ${pathError}.`);
+      else if (overPlan.has(name)) scheduling = { ...off(overPlan.get(name)!), over_plan: true };
       else {
         const current = record && record.expression === parsed.schedule.expression && record.timezone === parsed.schedule.timezone;
         scheduling = {

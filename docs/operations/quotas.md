@@ -129,7 +129,10 @@ Server-side, in the store, so every channel (dashboard, CLI, MCP and the API its
   visibility (each deploy) reads the parent under the same lock.
 - **Every deploy, while crons are scheduled** (`CronScheduler=enabled`): its crons against `cron_min_interval_minutes`
   and, with the owner's other apps' crons, `scheduled_crons`, in the same transaction as the other deploy quotas
-  (`store.releases.create`). PR previews' releases aren't checked (their crons aren't scheduled).
+  (`store.releases.create`). PR previews' releases aren't checked (their crons aren't scheduled). This is early
+  feedback: what is actually scheduled is decided by the scheduler's pass, which applies both limits again to the live
+  apps (a rollback, a downgrade, apps deployed before the limits or two deploys at once can't exceed them; the crons
+  over the plan show "Not scheduled: over plan"). See [Scheduled crons](crons.md#limits).
 - **Waking or starting a database app** (deploy, rollback, resume, always on, a visitor's wake, `container-wake.ts`):
   `awake_containers`, from the owner's plan, across environments. `EASIER_CONTAINER_CAP_PER_OWNER`, when set, is a
   ceiling on every plan's cap (unset: the plan alone). The environment's own cap (`EASIER_CONTAINER_CAP_PER_ENV`, 25)

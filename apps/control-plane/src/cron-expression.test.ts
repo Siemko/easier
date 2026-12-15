@@ -49,6 +49,29 @@ describe("parseSchedule", () => {
     expect(ok("cron(0/10 8-17 ? * MON-FRI *)").minIntervalMinutes).toBe(10);
   });
 
+  test("cron(...) day fields are checked value by value", () => {
+    for (const dom of ["*", "L", "LW", "L-3", "15W", "1", "31", "1-15", "1,15,31", "*/5", "5/10"]) {
+      expect(ok(`cron(0 9 ${dom} * ? *)`).expression).toBe(`cron(0 9 ${dom} * ? *)`);
+    }
+    for (const dow of ["*", "L", "1", "7", "SUN", "SAT", "MON-FRI", "1,3,5", "2-6", "*/2", "6L", "FRIL", "MON#1", "3#5"]) {
+      expect(ok(`cron(0 9 ? * ${dow} *)`).expression).toBe(`cron(0 9 ? * ${dow} *)`);
+    }
+    expect(error("cron(0 9 32 * ? *)")).toContain("outside 1-31");
+    expect(error("cron(0 9 0 * ? *)")).toContain("outside 1-31");
+    expect(error("cron(0 9 L-31 * ? *)")).toContain("L-n");
+    expect(error("cron(0 9 32W * ? *)")).toContain("nW");
+    expect(error("cron(0 9 1-40 * ? *)")).toContain("outside 1-31");
+    expect(error("cron(0 9 FOO * ? *)")).toContain("not a number");
+    expect(error("cron(0 9 ? * 0 *)")).toContain("outside 1-7");
+    expect(error("cron(0 9 ? * 8 *)")).toContain("outside 1-7");
+    expect(error("cron(0 9 ? * FOO *)")).toContain("not a number or a name");
+    expect(error("cron(0 9 ? * 8L *)")).toContain("not a day");
+    expect(error("cron(0 9 ? * FOOL *)")).toContain("not a day");
+    expect(error("cron(0 9 ? * MON#6 *)")).toContain("k in 1-5");
+    expect(error("cron(0 9 ? * 0#1 *)")).toContain("not a day");
+    expect(error("cron(0 9 ? * MON-SUN *)")).toContain("outside 1-7");
+  });
+
   test("rate(...) is normalized to the unit EventBridge wants", () => {
     expect(ok("rate(1 minutes)")).toMatchObject({ expression: "rate(1 minute)", minIntervalMinutes: 1 });
     expect(ok("rate(2 hour)")).toMatchObject({ expression: "rate(2 hours)", minIntervalMinutes: 120 });
@@ -85,6 +108,12 @@ describe("parseSchedule", () => {
     expect(isValidTimezone("America/Argentina/Buenos_Aires")).toBe(true);
     expect(isValidTimezone("UTC")).toBe(true);
     expect(isValidTimezone("Nowhere/Land")).toBe(false);
+    // The database's spelling only: the runtime takes other cases, EventBridge needn't.
+    expect(isValidTimezone("europe/warsaw")).toBe(false);
+    expect(isValidTimezone("utc")).toBe(false);
+    expect(isValidTimezone("EUROPE/WARSAW")).toBe(false);
+    expect(error("0 9 * * *", "europe/warsaw")).toBe("time zone 'europe/warsaw' must be spelled 'Europe/Warsaw'");
+    expect(error("0 9 * * *", "utc")).toContain("must be spelled 'UTC'");
     expect(ok("0 9 * * *", " ").timezone).toBe("UTC");
   });
 });
@@ -93,6 +122,7 @@ describe("cron rules", () => {
   test("paths: one absolute path on the app's origin", () => {
     expect(cronPathError("/__cron/monday-digest")).toBeNull();
     expect(cronPathError("/cron-nightly")).toBeNull();
+    expect(cronPathError("/__cron/digest%20weekly")).toBeNull();
     for (const bad of [
       "cron",
       "//evil.example/x",
@@ -104,6 +134,12 @@ describe("cron rules", () => {
       "/a b",
       "/a\\b",
       "/user@host",
+      "/a/%2e%2e/b",
+      "/a/%2E%2E/b",
+      "/a%2fb",
+      "/a%2Fb",
+      "/a%5cb",
+      "/a%5Cb",
     ]) {
       expect(cronPathError(bad)).not.toBeNull();
     }

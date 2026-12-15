@@ -28,9 +28,15 @@ schedule easier-<env>-crons/<app>.<h> ─► easier-<env>-cron-runs ─► wake 
   sleeping database app and wait for it (up to 120 s), which only the control plane can do. Each firing is one message:
   `{ v, schedule, app_id, cron, token, scheduled_at, execution_id }`.
 - **Who can start a run.** The queue's policy denies `sqs:SendMessage` to everyone but `EasierCronSchedulerRole-<EnvId>`,
-  which only EventBridge Scheduler can assume, for schedules of this account's group. On top of that, every message
-  carries a token (HMAC-SHA256 under the cron secret, of the schedule's name, app and cron) that the control plane
-  checks; a message failing it is logged (`[crons] refused a run of …: its token doesn't match`) and dropped.
+  which only EventBridge Scheduler can assume, for this account's schedule group (the trust policy's `aws:SourceArn` is
+  the group's ARN, which is what Scheduler sends; see AWS's
+  [confused deputy prevention](https://docs.aws.amazon.com/scheduler/latest/UserGuide/cross-service-confused-deputy-prevention.html)).
+  The dead-letter queue's policy admits only that role and SQS's redrive from the runs queue. On top of that, every
+  message carries a token (HMAC-SHA256 under the cron secret, of the schedule's name, app and cron) that the control
+  plane checks, a `scheduled_at` that must be within the last day and at most 2 minutes ahead, and a schedule name the
+  control plane has a record of for that app and cron. A message failing any of it is logged (`[crons] refused a run
+  of …: its token doesn't match`, `… no valid scheduled_at`, `… is out of range`, `… no such schedule here`) and
+  dropped, on the dead-letter queue too.
 - **The run** is exactly a "Run now" (`apps/control-plane/src/cron-runner.ts`): a sleeping container app is woken
   (wake trigger `cron`, counted like any wake against `awake_containers`), the control plane waits until it runs, then
   POSTs to the cron's path on the app's URL with `X-Easier-Cron-Signature` (minted right before the POST; the IAP
@@ -57,10 +63,12 @@ Each run is recorded in `cron_runs` (kept 30 days) and shown in the Jobs tab: th
 | --- | --- |
 | `succeeded` | The app answered below 400. |
 | `failed` | The app answered 400 or above, or the request failed on the way (the app may have seen it). |
-| `missed` | Nothing ran: the app couldn't start (capacity, a failed wake, not running within 120 s), the firing was taken more than 15 minutes after its time (the control plane wasn't taking runs), a later firing of the cron had already started, EventBridge couldn't deliver it (dead-letter queue), or the control-plane task stopped mid-run. |
+| `missed` | Nothing ran: the app couldn't start (capacity, a failed wake, not running within 120 s), the firing was taken more than 15 minutes after its time while the control plane wasn't taking runs (more than an hour when it was, just busy with a burst), a later firing of the cron had started at least a minute before, its delivery failed (dead-letter queue; "Delivery failed (<error code>)"), or the control-plane task stopped mid-run. |
 
 A scheduled time runs at most once (`cron_runs.run_key`), however often SQS delivers it, and a run cut short is never
-run again (it may have done part of its work). The app's log notes when a cron **starts** failing or missing runs
+run again (it may have done part of its work). Each task runs up to 64 runs at once (`EASIER_CRON_MAX_IN_FLIGHT`), so
+a midnight burst of `@daily` crons is worked through rather than missed; firings of a short backlog handled side by
+side (a later one first) all run. The app's log notes when a cron **starts** failing or missing runs
 (`cron.failing`) and when it recovers (`cron.recovered`), not every run.
 
 ## Limits
@@ -68,14 +76,22 @@ run again (it may have done part of its work). The app's log notes when a cron *
 Per plan ([Quotas and plans](quotas.md)): `scheduled_crons` (crons across the owner's apps that aren't deleted, PR
 previews excepted; Free 5) and `cron_min_interval_minutes` (the shortest time between two runs of one cron; Free 15).
 While scheduling is on, every deploy checks its crons: schedules EventBridge can't take, duplicate names, or paths
-that aren't a plain absolute path are refused with 422 `invalid_cron` (every problem listed); a cron running more
-often than the plan allows, or one too many, with 402 `quota_exceeded`. Rollbacks aren't checked (like other quotas).
-A stored manifest's cron that can't be scheduled (deployed before scheduling was on) is skipped and shown as "Not
-scheduled" with the reason.
+that aren't a plain absolute path (percent-encoded `.`, `/` and `\` included) are refused with 422 `invalid_cron`
+(every problem listed); a cron running more often than the plan allows, or one too many, with 402 `quota_exceeded`.
+That's early feedback. What is scheduled is decided by each pass, which applies the owner's plan to the live apps: a
+cron running more often than `cron_min_interval_minutes` isn't scheduled, and of the rest, the first
+`scheduled_crons` are (the oldest apps' crons first, then by cron name). So a rollback to a release with more or
+faster crons (rollbacks aren't refused, like other quotas), an app deployed before the limits, a downgrade, or two
+apps deployed at once never schedule more than the plan allows; the crons left out show "Not scheduled: over plan" in
+the Jobs tab (`scheduling.over_plan` in `get_app_status`), and are scheduled once crons are removed elsewhere or the
+plan allows them. A stored manifest's cron that can't be scheduled (deployed before scheduling was on) is skipped and
+shown as "Not scheduled" with the reason.
 
 Schedules: five-field Unix cron (days of the week 0-7 from Sunday; restricting both the day of the month and the day
 of the week is refused, as EventBridge can't express "either"), `@hourly`, `@daily`, `@weekly`, `@monthly`,
-`@yearly`, EventBridge `cron(…)` (six fields) and `rate(…)`; one-time `at(…)` is refused. The shortest interval is
+`@yearly`, EventBridge `cron(…)` (six fields; day-of-month 1-31, `L`, `LW`, `L-n`, `nW`; day-of-week 1-7 from Sunday or
+`SUN`-`SAT`, `nL`, `n#1`-`n#5`; each checked value by value) and `rate(…)`; one-time `at(…)` is refused. Time zones
+must be IANA names spelled as the database spells them (`Europe/Warsaw`, `UTC`; not `europe/warsaw` or `utc`). The shortest interval is
 computed from a cron's minutes and hours as if it ran every day, so day restrictions never make a cron look more
 frequent than it is.
 
@@ -107,8 +123,9 @@ which CI's service role can't make; [Which service role](deploys-and-alerts.md))
    aws cloudformation wait change-set-create-complete --stack-name easier-hosted-dev-cp --change-set-name admin-cron-scheduler
    aws cloudformation describe-change-set --stack-name easier-hosted-dev-cp --change-set-name admin-cron-scheduler \
      --query 'Changes[].ResourceChange.[Action,LogicalResourceId,Replacement]' --output table
-   # Expect exactly: Add CronRunsDeadLetterQueue, CronRunsQueue, CronRunsQueuePolicy, CronScheduleGroup,
-   # CronSchedulerRole; Modify CpExecutionRole, CpTaskRole, CpTaskDefinition (a new revision), CpService.
+   # Expect exactly: Add CronRunsDeadLetterQueue, CronRunsDeadLetterQueuePolicy, CronRunsQueue, CronRunsQueuePolicy,
+   # CronScheduleGroup, CronSchedulerRole; Modify CpExecutionRole, CpTaskRole, CpTaskDefinition (a new revision),
+   # CpService.
    aws cloudformation execute-change-set --stack-name easier-hosted-dev-cp --change-set-name admin-cron-scheduler
    aws cloudformation wait stack-update-complete --stack-name easier-hosted-dev-cp
    ```
@@ -120,6 +137,13 @@ which CI's service role can't make; [Which service role](deploys-and-alerts.md))
    `<app id>.<hash>`. A `rate(15 minutes)` test cron shows a succeeded run in the Jobs tab within 15 minutes; its
    requests reach the app with `X-Easier-Actor-Type: cron`. Existing apps with crons are scheduled at the first pass:
    check the control-plane log for `[crons] writing schedule … failed` and the Jobs tab for "Not scheduled".
+
+**Staging first.** Part of the rollout is a check in staging (or hosted-dev before production) of what no unit test
+can prove, as EventBridge itself decides it: deploy a test app with a Unix step cron (`*/15 * * * *`, which becomes
+`cron(*/15 * * * ? *)`) and an EventBridge one (`cron(0/15 * ? * MON-FRI *)`), and check that both are **Scheduled**
+(EventBridge accepted the expressions) and get **succeeded** runs (the scheduler role's trust policy lets Scheduler
+assume it: a wrong `aws:SourceArn` shows up as every run missed with "Delivery failed", and the dead-letter log line's
+`ERROR_CODE`).
 
 The control plane refuses to start with `EASIER_CRON_SCHEDULER=enabled` and no cron secret, or without one of the
 `EASIER_CRON_*` variables the stack sets.
@@ -138,6 +162,15 @@ Deleting the stack's `CronScheduleGroup` also deletes its schedules. `cron_sched
 a control plane with scheduling on again finds their schedules missing from the group and writes them again. Run now
 keeps working as long as `CronSecretArn` is set.
 
+## Rotating the cron secret
+
+The cron secret (`easier/<env>/iap-cron-secret`) signs both the IAP requests and each schedule's message token. After
+it rotates and the control-plane tasks restart (ECS reads it at task start), **every schedule is rewritten** at the
+next pass (each schedule's message carries a new token, so every definition changed: one `UpdateSchedule` per cron),
+and **messages already on the queue are dropped** (their tokens no longer match; logged as `token doesn't match`, not
+recorded as runs). Firings in that window, about a minute, don't run. Rotate outside busy times (not around midnight
+UTC, when `@daily` crons fire), and expect the same while old and new tasks overlap during the restart.
+
 ## When something's wrong
 
 - **A cron shows "Not scheduled" with an error.** The write to EventBridge failed (the message is EventBridge's); it's
@@ -146,10 +179,13 @@ keeps working as long as `CronSecretArn` is set.
   cron and redeploy (a changed cron is written at once).
 - **Runs are missed with "The app didn't start"**: the app's wake failed or capacity was full: see
   [SQLite apps on ECS](containers.md) and [Wake alarms](wake-alarms.md).
-- **Runs are missed with "after its time"**: the control plane wasn't taking messages (down, or every task busy with
-  8 runs at once). Check the control plane's health and `ApproximateAgeOfOldestMessage` on `easier-<env>-cron-runs`.
-- **Missed with "couldn't deliver"**: EventBridge couldn't send to the queue for 5 minutes (the scheduler role's
-  policy, the queue policy, SQS). The dead-letter queue's messages carry EventBridge's error in their attributes;
-  read them in the console before the next pass drains them (each minute).
+- **Runs are missed with "after its time"**: the control plane wasn't taking messages (down, its receives failing), or
+  was busy for over an hour (every task at `EASIER_CRON_MAX_IN_FLIGHT` runs, 64 by default). Check the control plane's
+  health and `ApproximateAgeOfOldestMessage` on `easier-<env>-cron-runs`.
+- **Missed with "Delivery failed"**: the firing never reached a run: EventBridge couldn't send to the queue for 5
+  minutes (the scheduler role's trust or policy, the queue policy, SQS), or the control plane failed on it 5 times.
+  Before deleting each dead-letter message, the control plane logs its attributes (`[crons] dead-letter message
+  {"ERROR_CODE":…,"ERROR_MESSAGE":…}`; EventBridge's, when it was EventBridge; none for SQS's redrive); the body, with
+  its token, isn't logged.
 - **Messages pile up on the runs queue** while the control plane runs: look for `[crons] reading the runs queue
   failed` in its log (the task role's SQS permissions).

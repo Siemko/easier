@@ -204,15 +204,25 @@ export class CronStore {
     return rows[1] ? (rows[1].status as CronRunStatus) : null;
   }
 
-  /** Whether a later scheduled time of the cron was taken up already (an older one delivered late is then missed). */
-  async hasLaterScheduledRun(appId: string, cronName: string, scheduledAt: number): Promise<boolean> {
+  /**
+   * Whether a later scheduled time of the cron was taken up before `startedBefore` (an older one delivered after it is
+   * then missed; one started since is a backlog handled side by side).
+   */
+  async hasLaterScheduledRun(
+    appId: string,
+    cronName: string,
+    scheduledAt: number,
+    startedBefore: number,
+  ): Promise<boolean> {
     return Boolean(
       await this.db.get(
         `SELECT 1 AS x FROM cron_runs WHERE app_id = ? AND cron_name = ? AND run_trigger = 'schedule' AND scheduled_at > ?
+           AND started_at < ?
          LIMIT 1`,
         appId,
         cronName,
         scheduledAt,
+        startedBefore,
       ),
     );
   }

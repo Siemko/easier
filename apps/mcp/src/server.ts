@@ -47,7 +47,8 @@ export const EASIER_MCP_TOOLS: readonly McpToolSpec[] = [
       "in the dashboard or with `easier always-on <app> on|off`. `crons` lists the app's [[crons]] with `last_run` and " +
       "`recent_runs` (status succeeded, failed or missed: nothing ran, with `detail` saying why) and, where crons run " +
       "on their schedules (`cron_scheduling` 'enabled'), `scheduling.state` (active, pending, error or not_scheduled " +
-      "with a reason).",
+      "with a reason; `over_plan` true when the owner's plan keeps it off the schedule: it runs too often, or the " +
+      "owner has more crons than the plan schedules).",
   },
   {
     name: "set_app_config",

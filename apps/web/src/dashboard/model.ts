@@ -280,6 +280,8 @@ export interface CronScheduleState {
   readonly timezone?: string;
   readonly error?: string | null;
   readonly reason?: string;
+  /** Not scheduled because the owner's plan doesn't allow it (too frequent, or too many crons). */
+  readonly over_plan?: boolean;
 }
 
 /** How a run went, in a word, and its tone. */
@@ -325,6 +327,10 @@ export function cronScheduleBadge(schedule: CronScheduleState): {
     case "error":
       return { tone: "err", label: "Not scheduled", detail: schedule.error ? `Scheduling failed (retried): ${schedule.error}` : null };
     default:
-      return { tone: "muted", label: "Not scheduled", detail: schedule.reason ?? null };
+      return {
+        tone: schedule.over_plan ? "warn" : "muted",
+        label: schedule.over_plan ? "Not scheduled: over plan" : "Not scheduled",
+        detail: schedule.reason ?? null,
+      };
   }
 }

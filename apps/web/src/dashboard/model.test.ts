@@ -298,5 +298,10 @@ describe("cron runs and schedules", () => {
     expect(cronScheduleBadge({ state: "active" }).label).toBe("Scheduled");
     expect(cronScheduleBadge({ state: "error", error: "AccessDenied" })).toMatchObject({ tone: "err", detail: "Scheduling failed (retried): AccessDenied" });
     expect(cronScheduleBadge({ state: "not_scheduled", reason: "The app is quarantined." }).detail).toBe("The app is quarantined.");
+    expect(cronScheduleBadge({ state: "not_scheduled", reason: "Over plan: it runs every 5 minutes.", over_plan: true })).toEqual({
+      tone: "warn",
+      label: "Not scheduled: over plan",
+      detail: "Over plan: it runs every 5 minutes.",
+    });
   });
 });

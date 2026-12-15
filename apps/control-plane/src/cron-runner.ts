@@ -43,9 +43,18 @@ export type CronCallResult =
   /** The request failed on the way (a network error, the deadline mid-request): the app may have seen it. */
   | { readonly kind: "error"; readonly message: string };
 
-/** The cron secret this process signs with: `EASIER_CRON_SECRET`, or the development default outside production. */
+/** The development cron secret (the local IAP's default); never used while crons run on a schedule. */
+export const DEV_CRON_SECRET = "dev-local-cron-secret";
+
+/**
+ * The cron secret this process signs with: `EASIER_CRON_SECRET`, or the development default outside production. With
+ * `EASIER_CRON_SCHEDULER=enabled` the development default is refused whatever `NODE_ENV` says (set or defaulted): ''
+ * then, and the control plane refuses to start (`loadCronSchedulerConfig`).
+ */
 export function cronSecretFromEnv(env: Record<string, string | undefined> = process.env): string {
-  return env["EASIER_CRON_SECRET"] ?? (env["NODE_ENV"] === "production" ? "" : "dev-local-cron-secret");
+  const secret = env["EASIER_CRON_SECRET"] ?? (env["NODE_ENV"] === "production" ? "" : DEV_CRON_SECRET);
+  if (secret === DEV_CRON_SECRET && (env["EASIER_CRON_SCHEDULER"] ?? "").trim() === "enabled") return "";
+  return secret;
 }
 
 /** Wakes the app if needed and sends the cron's signed POST (see the module comment). Never throws for the app's sake. */

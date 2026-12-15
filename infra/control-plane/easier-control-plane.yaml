@@ -821,7 +821,6 @@ Resources:
                     - scheduler:CreateSchedule
                     - scheduler:UpdateSchedule
                     - scheduler:DeleteSchedule
-                    - scheduler:GetSchedule
                   Resource: !Sub "arn:aws:scheduler:${AWS::Region}:${AWS::AccountId}:schedule/easier-${EnvId}-crons/*"
                 # ListSchedules has no resource-level permissions; the code lists its group only.
                 - Effect: Allow
@@ -891,6 +890,29 @@ Resources:
               ArnNotEquals:
                 aws:PrincipalArn: !GetAtt CronSchedulerRole.Arn
 
+  # The dead-letter queue's messages are recorded as missed runs: only the schedules (their role, for what Scheduler
+  # couldn't deliver) and SQS's redrive from the runs queue put messages on it.
+  CronRunsDeadLetterQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Condition: EnableCronScheduler
+    Properties:
+      Queues:
+        - !Ref CronRunsDeadLetterQueue
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: OnlyCronSchedulesAndRedriveSend
+            Effect: Deny
+            Principal: "*"
+            Action: sqs:SendMessage
+            Resource: !GetAtt CronRunsDeadLetterQueue.Arn
+            # Denied unless the sender is the schedules' role or the source is the runs queue: both keys under one
+            # operator must hold for the deny, and a key the request doesn't carry counts as not equal.
+            Condition:
+              ArnNotEquals:
+                aws:PrincipalArn: !GetAtt CronSchedulerRole.Arn
+                aws:SourceArn: !GetAtt CronRunsQueue.Arn
+
   CronScheduleGroup:
     Type: AWS::Scheduler::ScheduleGroup
     Condition: EnableCronScheduler
@@ -909,12 +931,13 @@ Resources:
             Principal:
               Service: scheduler.amazonaws.com
             Action: sts:AssumeRole
-            # Only for schedules of this account's cron group (no confused deputy).
+            # Only for schedules of this account's cron group (no confused deputy): Scheduler sets aws:SourceArn to
+            # the schedule GROUP's ARN, not the schedule's.
+            # https://docs.aws.amazon.com/scheduler/latest/UserGuide/cross-service-confused-deputy-prevention.html
             Condition:
               StringEquals:
                 aws:SourceAccount: !Ref AWS::AccountId
-              ArnLike:
-                aws:SourceArn: !Sub "arn:aws:scheduler:${AWS::Region}:${AWS::AccountId}:schedule/easier-${EnvId}-crons/*"
+                aws:SourceArn: !GetAtt CronScheduleGroup.Arn
       Policies:
         - PolicyName: SendCronRuns
           PolicyDocument:

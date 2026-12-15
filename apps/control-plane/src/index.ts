@@ -109,6 +109,7 @@ if (import.meta.main) {
         store,
         createCronSchedulerAws(cronConfig),
         cronRunnerDeps(store, containerRuntime, (hostname) => appOrigin(hostname, iapPort)),
+        { maxInFlight: cronConfig.maxInFlight },
       )
     : undefined;
   cronScheduler?.start();

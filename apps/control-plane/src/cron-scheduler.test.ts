@@ -6,7 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { scheduleNameFor } from "./cron-rules.ts";
 import type { PostgresAdapter } from "./db/adapter.ts";
-import { CronScheduler } from "./cron-scheduler.ts";
+import { cronSecretFromEnv } from "./cron-runner.ts";
+import { CronScheduler, loadCronSchedulerConfig, type CronSchedulerOptions } from "./cron-scheduler.ts";
 import { appOrigin, cronRunnerDeps } from "./http/context.ts";
 import { createControlPlaneHandler } from "./server.ts";
 import { IapSseHub } from "./sse.ts";
@@ -46,7 +47,7 @@ let databaseUrl: string | undefined;
 const pools: PostgresAdapter[] = [];
 
 let n = 0;
-async function harness() {
+async function harness(options: CronSchedulerOptions = {}) {
   if (databaseUrl) {
     const admin = new SQL(databaseUrl);
     await admin.unsafe("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
@@ -69,6 +70,7 @@ async function harness() {
     {
       now: () => clock.now,
       log: (line) => logs.push(line),
+      ...options,
     },
   );
   const handle = createControlPlaneHandler(store, new IapSseHub(store.db), {
@@ -310,6 +312,68 @@ for (const engine of ["sqlite", "postgres"] as const)
         });
         expect(await h.store.releases.list(h.appId)).toHaveLength(0);
       });
+
+      test("the plan is applied when scheduling: too frequent or beyond the cap isn't scheduled (oldest apps first)", async () => {
+        const h = await harness();
+        const other = ((await h.api("POST", "/v1/apps", { name: "later" })).body["app"] as { id: string }).id;
+        // Created in the same millisecond, apps are ordered by id: make the order certain.
+        await h.store.db.run("UPDATE apps SET created_at = ? WHERE id = ?", "2026-01-01T00:00:00.000Z", h.appId);
+        await h.store.db.run("UPDATE apps SET created_at = ? WHERE id = ?", "2026-02-01T00:00:00.000Z", other);
+        const owner = (await h.store.apps.getById(h.appId))!.owner_user_id;
+        const setPlan = (plan: string) => h.store.db.run("UPDATE users SET plan = ? WHERE id = ?", plan, owner);
+        // Deployed on a bigger plan (or before the limits, or by two deploys at once), then on Free: 5 crons, 15 min.
+        await setPlan("internal");
+        const hourly = (name: string) => ({ ...CLEANUP, name, path: `/__cron/${name}` });
+        expect((await h.deploy([hourly("a1"), hourly("a2"), hourly("a3"), { ...hourly("fast"), schedule: "rate(5 minutes)" }])).status).toBe(200);
+        expect((await h.deploy([hourly("b3"), hourly("b1"), hourly("b2")], other)).status).toBe(200);
+        await setPlan("free");
+        await h.scheduler.pass();
+        // The first app's (created first) every-hour crons, then the later app's by name: 5.
+        expect([...h.aws.schedules.keys()].sort()).toEqual(
+          [h.name("a1"), h.name("a2"), h.name("a3"), h.name("b1", other), h.name("b2", other)].sort(),
+        );
+        const byName = (crons: Array<Record<string, any>>) => new Map(crons.map((c) => [c.name, c.scheduling]));
+        const first = byName((await h.status()).crons);
+        expect(first.get("fast")).toMatchObject({ state: "not_scheduled", over_plan: true });
+        expect(first.get("fast").reason).toContain("runs every 5 minutes; the Free plan runs crons at most every 15 minutes");
+        expect(first.get("a1")).toMatchObject({ state: "active" });
+        const later = byName((await h.status(other)).crons);
+        expect(later.get("b3")).toMatchObject({ state: "not_scheduled", over_plan: true });
+        expect(later.get("b3").reason).toContain("schedules 5 crons");
+        expect(later.get("b1")).toMatchObject({ state: "active" });
+
+        // A cron of the first app goes: the later app's third is scheduled.
+        await setPlan("internal");
+        await h.deploy([hourly("a1"), hourly("a2")]);
+        await setPlan("free");
+        await h.scheduler.pass();
+        expect(h.aws.schedules.has(h.name("b3", other))).toBe(true);
+        expect(h.aws.schedules.has(h.name("a3"))).toBe(false);
+        expect(h.aws.schedules.size).toBe(5);
+      });
+
+      test("the hourly check leaves alone what another task recorded or wants since it read the records", async () => {
+        const h = await harness();
+        await h.deploy([DIGEST, CLEANUP]);
+        await h.scheduler.pass();
+        // As if the records were read before another task's pass recorded both schedules (stale read).
+        const real = h.store.crons.schedules.bind(h.store.crons);
+        let stale = true;
+        h.store.crons.schedules = (async (...args: Parameters<typeof real>) => {
+          if (stale) {
+            stale = false;
+            return [];
+          }
+          return real(...args);
+        }) as typeof real;
+        // And one is wanted, but not recorded yet.
+        await h.store.db.run("DELETE FROM cron_schedules WHERE schedule_name = ?", h.name("cleanup"));
+        h.clock.now += 61 * MINUTE;
+        await h.scheduler.pass();
+        expect(h.aws.calls.filter((c) => c.startsWith("delete"))).toEqual([]);
+        expect([...h.aws.schedules.keys()].sort()).toEqual([h.name("cleanup"), h.name("digest")].sort());
+        expect(h.logs.filter((l) => l.includes("no record of it"))).toEqual([]);
+      });
     });
 
     describe("runs", () => {
@@ -351,14 +415,14 @@ for (const engine of ["sqlite", "postgres"] as const)
         await h.scheduler.pass();
         h.setAnswer(500);
         for (let i = 0; i < 3; i++) {
-          h.aws.fire(h.name("cleanup"), new Date(h.clock.now + i * MINUTE));
+          h.aws.fire(h.name("cleanup"), new Date(h.clock.now - (4 - i) * MINUTE));
           await h.drain();
         }
         h.setAnswer(new Error("connection refused"));
-        h.aws.fire(h.name("cleanup"), new Date(h.clock.now + 3 * MINUTE));
+        h.aws.fire(h.name("cleanup"), new Date(h.clock.now - MINUTE));
         await h.drain();
         h.setAnswer(204);
-        h.aws.fire(h.name("cleanup"), new Date(h.clock.now + 4 * MINUTE));
+        h.aws.fire(h.name("cleanup"), new Date(h.clock.now));
         await h.drain();
         const runs = (await h.status()).crons[0].recent_runs as Array<Record<string, any>>;
         expect(runs.map((r) => [r.status, r.http_status])).toEqual([
@@ -387,13 +451,17 @@ for (const engine of ["sqlite", "postgres"] as const)
         // Taken off the queue 20 minutes after its time (the control plane was down).
         h.aws.fire(h.name("cleanup"), new Date(h.clock.now - 20 * MINUTE));
         await h.drain();
-        // A later firing ran before an earlier one was delivered.
+        // A later firing ran (2 minutes ago) before an earlier one was delivered.
         h.aws.fire(h.name("cleanup"), new Date(h.clock.now));
         await h.drain();
-        h.aws.fire(h.name("cleanup"), new Date(h.clock.now - MINUTE));
+        h.clock.now += 2 * MINUTE;
+        h.aws.fire(h.name("cleanup"), new Date(h.clock.now - 3 * MINUTE));
         await h.drain();
-        // EventBridge couldn't deliver one: it's on the dead-letter queue, read by the pass.
-        h.aws.fire(h.name("cleanup"), new Date(h.clock.now + MINUTE), { undeliverable: true });
+        // Its delivery failed: it's on the dead-letter queue, read by the pass, its attributes logged.
+        h.aws.fire(h.name("cleanup"), new Date(h.clock.now + MINUTE), {
+          undeliverable: true,
+          attributes: { ERROR_CODE: "AWS.SQS.AccessDenied", ERROR_MESSAGE: "not allowed", SCHEDULE_ARN: "arn:x" },
+        });
         await h.scheduler.pass();
         expect(h.posts).toHaveLength(1);
         const runs = (await h.status()).crons[0].recent_runs as Array<Record<string, any>>;
@@ -401,8 +469,12 @@ for (const engine of ["sqlite", "postgres"] as const)
         const details = runs.filter((r) => r.status === "missed").map((r) => r.detail as string);
         expect(details.some((d) => d.includes("20 minutes after its time"))).toBe(true);
         expect(details.some((d) => d.includes("after a later run"))).toBe(true);
-        expect(details.some((d) => d.includes("couldn't deliver"))).toBe(true);
+        expect(details).toContain("Delivery failed (AWS.SQS.AccessDenied); it didn't run.");
         expect(h.aws.depth("dead")).toEqual({ visible: 0, inFlight: 0 });
+        const logged = h.logs.find((l) => l.startsWith("[crons] dead-letter message"))!;
+        expect(logged).toContain('"ERROR_CODE":"AWS.SQS.AccessDenied"');
+        // The body (its token) isn't logged.
+        expect(logged).not.toContain("token");
       });
 
       test("forged messages, and firings of schedules no longer wanted, never run", async () => {
@@ -422,6 +494,99 @@ for (const engine of ["sqlite", "postgres"] as const)
         await h.drain();
         expect(h.posts).toHaveLength(0);
         expect((await h.status()).crons[0].recent_runs).toEqual([]);
+      });
+
+      test("messages without a valid scheduled_at, out of range, or of no recorded schedule are refused", async () => {
+        const h = await harness();
+        await h.deploy([CLEANUP]);
+        await h.scheduler.pass();
+        const input = JSON.parse(h.aws.schedules.get(h.name("cleanup"))!.input) as Record<string, unknown>;
+        const iso = (ms: number) => new Date(ms).toISOString();
+        const bodies = [
+          { ...input, scheduled_at: undefined },
+          { ...input, scheduled_at: "<aws.scheduler.scheduled-time>" },
+          { ...input, scheduled_at: "tomorrow" },
+          { ...input, scheduled_at: 1_700_000_000_000 },
+          { ...input, scheduled_at: iso(h.clock.now + 3 * MINUTE) },
+          { ...input, scheduled_at: iso(h.clock.now - 25 * 60 * MINUTE) },
+        ];
+        for (const body of bodies) {
+          h.aws.send("runs", JSON.stringify(body));
+          h.aws.send("dead", JSON.stringify(body));
+        }
+        await h.drain();
+        await h.scheduler.pass();
+        expect(h.posts).toHaveLength(0);
+        expect(await h.store.db.all("SELECT * FROM cron_runs")).toEqual([]);
+        expect(h.logs.filter((l) => l.includes("no valid scheduled_at"))).toHaveLength(8);
+        expect(h.logs.filter((l) => l.includes("out of range"))).toHaveLength(4);
+        expect(h.aws.depth("runs")).toEqual({ visible: 0, inFlight: 0 });
+        expect(h.aws.depth("dead")).toEqual({ visible: 0, inFlight: 0 });
+
+        // Within the window but late: not run, recorded as missed (as before). Up to 2 minutes ahead: run.
+        h.aws.send("runs", JSON.stringify({ ...input, scheduled_at: iso(h.clock.now - 23 * 60 * MINUTE) }));
+        h.aws.send("runs", JSON.stringify({ ...input, scheduled_at: iso(h.clock.now + MINUTE) }));
+        await h.drain();
+        expect(h.posts).toHaveLength(1);
+        expect(((await h.status()).crons[0].recent_runs as Array<{ status: string }>).map((r) => r.status)).toEqual([
+          "succeeded",
+          "missed",
+        ]);
+
+        // A schedule with no record here (its record was removed): its messages are refused.
+        await h.store.db.run("DELETE FROM cron_schedules");
+        h.aws.fire(h.name("cleanup"), new Date(h.clock.now - 2 * MINUTE));
+        await h.drain();
+        expect(h.posts).toHaveLength(1);
+        expect(h.logs.some((l) => l.includes("no such schedule here"))).toBe(true);
+      });
+
+      test("firings of a short backlog handled side by side, later ones first, all run", async () => {
+        const h = await harness();
+        await h.deploy([CLEANUP]);
+        await h.scheduler.pass();
+        h.aws.fire(h.name("cleanup"), new Date(h.clock.now - MINUTE));
+        await h.drain();
+        // The earlier firing, handled right after (its later one started just now): run too, not superseded.
+        h.aws.fire(h.name("cleanup"), new Date(h.clock.now - 2 * MINUTE));
+        await h.drain();
+        expect(h.posts).toHaveLength(2);
+        const runs = (await h.status()).crons[0].recent_runs as Array<{ status: string }>;
+        expect(runs.map((r) => r.status)).toEqual(["succeeded", "succeeded"]);
+      });
+
+      test("a firing delayed by the task's own backlog (it was taking runs, just busy) still runs", async () => {
+        const h = await harness({ maxInFlight: 1 });
+        const second = { ...CLEANUP, name: "second", path: "/__cron/second" };
+        await h.deploy([CLEANUP, second]);
+        await h.scheduler.pass();
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => (release = resolve));
+        const urls: string[] = [];
+        globalThis.fetch = (async (input: string | URL | Request) => {
+          urls.push(String(input));
+          if (urls.length === 1) await gate;
+          return new Response("done", { status: 200 });
+        }) as typeof fetch;
+        h.scheduler.start();
+        try {
+          // Taking runs (an empty receive) before the firings.
+          await Bun.sleep(60);
+          const at = new Date(h.clock.now + 1_000);
+          h.aws.fire(h.name("cleanup"), at);
+          h.aws.fire(h.name("second"), at);
+          for (let i = 0; i < 100 && urls.length === 0; i++) await Bun.sleep(10);
+          expect(urls).toHaveLength(1);
+          // The one run in flight takes 20 minutes (as a burst of slow runs would): the second waits in the queue.
+          h.clock.now += 20 * MINUTE;
+          release();
+          for (let i = 0; i < 100 && urls.length < 2; i++) await Bun.sleep(10);
+          expect(urls).toHaveLength(2);
+        } finally {
+          await h.scheduler.stop();
+        }
+        const crons = (await h.status()).crons as Array<Record<string, any>>;
+        expect(crons.map((c) => c.last_run?.status)).toEqual(["succeeded", "succeeded"]);
       });
 
       test("a run cut short (the task stopped) is recorded as missed and not run again", async () => {
@@ -470,3 +635,31 @@ for (const engine of ["sqlite", "postgres"] as const)
       });
     });
   });
+
+describe("configuration", () => {
+  test("the development cron secret is refused once crons run on a schedule, whatever NODE_ENV says", () => {
+    expect(cronSecretFromEnv({})).toBe("dev-local-cron-secret");
+    expect(cronSecretFromEnv({ NODE_ENV: "production" })).toBe("");
+    expect(cronSecretFromEnv({ EASIER_CRON_SCHEDULER: "enabled" })).toBe("");
+    expect(cronSecretFromEnv({ EASIER_CRON_SCHEDULER: "enabled", NODE_ENV: "development" })).toBe("");
+    expect(cronSecretFromEnv({ EASIER_CRON_SCHEDULER: "enabled", EASIER_CRON_SECRET: "dev-local-cron-secret" })).toBe("");
+    expect(cronSecretFromEnv({ EASIER_CRON_SCHEDULER: "enabled", EASIER_CRON_SECRET: "s3cret" })).toBe("s3cret");
+    const env = {
+      EASIER_CRON_SCHEDULER: "enabled",
+      AWS_REGION: "eu-west-1",
+      EASIER_CRON_SCHEDULE_GROUP: "easier-x-crons",
+      EASIER_CRON_QUEUE_URL: "https://sqs/q",
+      EASIER_CRON_QUEUE_ARN: "arn:q",
+      EASIER_CRON_DLQ_URL: "https://sqs/d",
+      EASIER_CRON_DLQ_ARN: "arn:d",
+      EASIER_CRON_SCHEDULER_ROLE_ARN: "arn:r",
+    };
+    expect(() => loadCronSchedulerConfig(env, cronSecretFromEnv(env))).toThrow("not the development default");
+    expect(loadCronSchedulerConfig(env, "s3cret")?.maxInFlight).toBe(64);
+    expect(loadCronSchedulerConfig({ ...env, EASIER_CRON_MAX_IN_FLIGHT: "128" }, "s3cret")?.maxInFlight).toBe(128);
+    expect(() => loadCronSchedulerConfig({ ...env, EASIER_CRON_MAX_IN_FLIGHT: "0" }, "s3cret")).toThrow(
+      "EASIER_CRON_MAX_IN_FLIGHT",
+    );
+    expect(loadCronSchedulerConfig({}, "")).toBeNull();
+  });
+});

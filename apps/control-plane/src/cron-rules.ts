@@ -30,6 +30,8 @@ export function cronPathError(path: string): string | null {
     return "must not contain a backslash, @, ?, #, whitespace or control characters";
   }
   if (path.split("/").some((seg) => seg === "." || seg === "..")) return "must not contain . or .. segments";
+  // Encoded dots, slashes and backslashes: a server that decodes them would read another path than the IAP checked.
+  if (/%(2e|2f|5c)/i.test(path)) return "must not contain percent-encoded ., / or \\ (%2e, %2f, %5c)";
   return null;
 }
 

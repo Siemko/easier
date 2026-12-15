@@ -7,14 +7,20 @@ import type { CronQueue, CronSchedulerAws, QueueMessage, ScheduleDefinition } fr
  * Received messages stay in flight (invisible) until deleted, or `redeliver()` makes them visible again (a visibility
  * timeout passing).
  */
+interface Queued {
+  readonly id: number;
+  readonly body: string;
+  readonly attributes?: Readonly<Record<string, string>>;
+}
+
 export class FakeScheduler implements CronSchedulerAws {
   readonly schedules = new Map<string, ScheduleDefinition>();
   /** Every mutation, in order (e.g. "put app_1.abc cron(0 9 * * ? *) Europe/Warsaw", "delete app_1.abc"). */
   readonly calls: string[] = [];
   /** Fails the next N calls of an operation ("put", "delete", "list", "receive"). */
   readonly failNext = new Map<string, number>();
-  private readonly queues: Record<CronQueue, Array<{ id: number; body: string }>> = { runs: [], dead: [] };
-  private readonly inFlight: Record<CronQueue, Map<string, { id: number; body: string }>> = {
+  private readonly queues: Record<CronQueue, Array<Queued>> = { runs: [], dead: [] };
+  private readonly inFlight: Record<CronQueue, Map<string, Queued>> = {
     runs: new Map(),
     dead: new Map(),
   };
@@ -50,19 +56,23 @@ export class FakeScheduler implements CronSchedulerAws {
   }
 
   /** A firing of the schedule at `at` (as Scheduler would send it); throws for a schedule that doesn't exist. */
-  fire(name: string, at: Date, options: { readonly undeliverable?: boolean } = {}): void {
+  fire(
+    name: string,
+    at: Date,
+    options: { readonly undeliverable?: boolean; readonly attributes?: Readonly<Record<string, string>> } = {},
+  ): void {
     const schedule = this.schedules.get(name);
     if (!schedule) throw new Error(`no schedule ${name}`);
     const body = schedule.input
       .replaceAll("<aws.scheduler.scheduled-time>", at.toISOString().replace(/\.\d{3}Z$/, "Z"))
       .replaceAll("<aws.scheduler.execution-id>", `exec-${++this.seq}`)
       .replaceAll("<aws.scheduler.attempt-number>", "1");
-    this.send(options.undeliverable ? "dead" : "runs", body);
+    this.send(options.undeliverable ? "dead" : "runs", body, options.attributes);
   }
 
   /** Puts a raw message on a queue (a forged one, or SQS delivering the same firing twice). */
-  send(queue: CronQueue, body: string): void {
-    this.queues[queue].push({ id: ++this.seq, body });
+  send(queue: CronQueue, body: string, attributes?: Readonly<Record<string, string>>): void {
+    this.queues[queue].push({ id: ++this.seq, body, ...(attributes ? { attributes } : {}) });
   }
 
   /** Messages visible on the queue, and received but not deleted. */
@@ -93,7 +103,7 @@ export class FakeScheduler implements CronSchedulerAws {
     return taken.map((m) => {
       const receiptHandle = `rh-${m.id}-${++this.seq}`;
       this.inFlight[queue].set(receiptHandle, m);
-      return { body: m.body, receiptHandle };
+      return { body: m.body, receiptHandle, ...(m.attributes ? { attributes: m.attributes } : {}) };
     });
   }
 

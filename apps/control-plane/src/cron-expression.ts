@@ -104,9 +104,56 @@ function shortestGap(minutes: readonly number[], hours: readonly number[]): numb
   return gap;
 }
 
-/** Day-of-month and day-of-week are handed to EventBridge as written (L, W and # included); only their syntax is checked. */
-function checkDayField(field: string, what: string, allowed: RegExp): void {
-  if (!allowed.test(field)) throw new ScheduleError(`${what} '${field}' is not valid`);
+/**
+ * EventBridge's day-of-month, handed to it as written once checked: `?`, `*`, `L` (the last day), `LW` (the last
+ * weekday), `L-n` (n days before the last, 1-30), `nW` (the weekday nearest day n, 1-31), or days 1-31 with ranges,
+ * lists and steps.
+ */
+function checkAwsDayOfMonth(field: string): void {
+  if (field === "?" || field === "*" || field === "L" || field === "LW") return;
+  const before = /^L-(\d{1,2})$/.exec(field);
+  if (before) {
+    const n = Number(before[1]);
+    if (n < 1 || n > 30) throw new ScheduleError(`day-of-month '${field}': L-n needs n in 1-30`);
+    return;
+  }
+  const weekday = /^(\d{1,2})W$/.exec(field);
+  if (weekday) {
+    const n = Number(weekday[1]);
+    if (n < 1 || n > 31) throw new ScheduleError(`day-of-month '${field}': nW needs n in 1-31`);
+    return;
+  }
+  expand(field, "day-of-month", 1, 31);
+}
+
+/** EventBridge's days of the week: 1-7 from Sunday, or SUN-SAT. */
+const awsDayName = (name: string): number | null => {
+  const i = DAYS.indexOf(name);
+  return i < 0 ? null : i + 1;
+};
+
+/**
+ * EventBridge's day-of-week, handed to it as written once checked: `?`, `*`, `L` (the last day of the week), `nL`
+ * (the last such day of the month), `n#k` (the k-th, 1-5), or days 1-7 / SUN-SAT with ranges, lists and steps.
+ */
+function checkAwsDayOfWeek(field: string): void {
+  if (field === "?" || field === "*" || field === "L") return;
+  const day = (raw: string): void => {
+    const n = /^\d+$/.test(raw) ? Number(raw) : awsDayName(raw);
+    if (n === null || n < 1 || n > 7) {
+      throw new ScheduleError(`day-of-week '${field}': '${raw}' is not a day (1-7 from Sunday, or SUN-SAT)`);
+    }
+  };
+  const last = /^([0-9A-Z]{1,3})L$/.exec(field);
+  if (last) return day(last[1]!);
+  const nth = /^([0-9A-Z]{1,3})#(\d+)$/.exec(field);
+  if (nth) {
+    day(nth[1]!);
+    const k = Number(nth[2]);
+    if (k < 1 || k > 5) throw new ScheduleError(`day-of-week '${field}': n#k needs k in 1-5`);
+    return;
+  }
+  expand(field, "day-of-week", 1, 7, awsDayName);
 }
 
 function awsCron(fields: readonly string[]): CronSchedule["expression"] {
@@ -133,8 +180,8 @@ function fromAwsCron(body: string): { readonly expression: string; readonly minI
   const hrs = expand(hours, "hours", 0, 23);
   expand(month, "month", 1, 12, monthName);
   expand(year, "year", 1970, 2199);
-  checkDayField(dom, "day-of-month", /^(\?|\*|L|LW|L-\d{1,2}|\d{1,2}W|[\d,\-/*]+)$/);
-  checkDayField(dow, "day-of-week", /^(\?|\*|L|[1-7A-Z]{1,3}L|[1-7A-Z]{1,3}#[1-5]|[\dA-Z,\-/*]+)$/);
+  checkAwsDayOfMonth(dom);
+  checkAwsDayOfWeek(dow);
   if ((dom === "?") === (dow === "?")) {
     throw new ScheduleError("cron(...) needs '?' in exactly one of day-of-month and day-of-week");
   }
@@ -197,14 +244,27 @@ function fromRate(body: string): { readonly expression: string; readonly minInte
   return { expression: `rate(${n} ${unit}${n === 1 ? "" : "s"})`, minIntervalMinutes: minutes };
 }
 
-/** Whether `tz` is an IANA time zone this runtime (and so EventBridge, which uses the same database) knows. */
+/**
+ * Whether `tz` is an IANA time zone this runtime (and so EventBridge, which uses the same database) knows, spelled as
+ * the database spells it: `europe/warsaw` and `utc` are refused (the runtime would accept them, EventBridge needn't).
+ */
 export function isValidTimezone(tz: string): boolean {
   if (!tz || tz.length > 64 || !/^[A-Za-z0-9_+\-/]+$/.test(tz)) return false;
   try {
-    new Intl.DateTimeFormat("en-US", { timeZone: tz });
-    return true;
+    return new Intl.DateTimeFormat("en-US", { timeZone: tz }).resolvedOptions().timeZone === tz;
   } catch {
     return false;
+  }
+}
+
+/** The database's spelling of a time zone written in another case (`europe/warsaw`), or null. */
+function canonicalTimezone(tz: string): string | null {
+  if (!/^[A-Za-z0-9_+\-/]{1,64}$/.test(tz)) return null;
+  try {
+    const resolved = new Intl.DateTimeFormat("en-US", { timeZone: tz }).resolvedOptions().timeZone;
+    return resolved !== tz && resolved.toLowerCase() === tz.toLowerCase() ? resolved : null;
+  } catch {
+    return null;
   }
 }
 
@@ -215,8 +275,14 @@ export function parseSchedule(schedule: string, timezone?: string): ParsedSchedu
     if (!raw) throw new ScheduleError("the schedule is empty");
     if (raw.length > 256) throw new ScheduleError("the schedule is too long");
     const tz = timezone?.trim() || "UTC";
-    if (!isValidTimezone(tz))
-      throw new ScheduleError(`'${timezone}' is not a known time zone (e.g. Europe/Warsaw, UTC)`);
+    if (!isValidTimezone(tz)) {
+      const spelled = canonicalTimezone(tz);
+      throw new ScheduleError(
+        spelled
+          ? `time zone '${timezone}' must be spelled '${spelled}'`
+          : `'${timezone}' is not a known time zone (e.g. Europe/Warsaw, UTC)`,
+      );
+    }
     const call = /^(cron|rate|at)\((.*)\)$/i.exec(raw);
     let parsed: { readonly expression: string; readonly minIntervalMinutes: number };
     if (call) {

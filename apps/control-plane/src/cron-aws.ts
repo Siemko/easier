@@ -90,12 +90,20 @@ export function createCronSchedulerAws(config: CronSchedulerConfig): CronSchedul
           QueueUrl: queueUrl(queue),
           MaxNumberOfMessages: Math.max(1, Math.min(10, max)),
           WaitTimeSeconds: waitSeconds,
+          // On the dead-letter queue, EventBridge Scheduler's attributes say why a firing wasn't delivered.
+          ...(queue === "dead" ? { MessageAttributeNames: ["All"] } : {}),
         }),
         { abortSignal: signal as never },
       );
       return (out.Messages ?? [])
         .filter((m) => m.ReceiptHandle)
-        .map((m) => ({ body: m.Body ?? "", receiptHandle: m.ReceiptHandle! }));
+        .map((m) => {
+          const attributes: Record<string, string> = {};
+          for (const [key, value] of Object.entries(m.MessageAttributes ?? {})) {
+            if (value.StringValue !== undefined) attributes[key] = value.StringValue;
+          }
+          return { body: m.Body ?? "", receiptHandle: m.ReceiptHandle!, attributes };
+        });
     },
     async deleteMessage(queue, receiptHandle) {
       await sqs.send(new DeleteMessageCommand({ QueueUrl: queueUrl(queue), ReceiptHandle: receiptHandle }));
