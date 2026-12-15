@@ -105,6 +105,8 @@ const cp = host<World, Act, Reply, Snap>({
   async open() {
     const cleanups: Array<() => void> = [];
     const h = await containerHarness({ allowlist: "*", sleep: "enabled", perOwner: PER_OWNER, cleanups });
+    // Always on is part of the model: an operator's plan keeps up to 10 apps always on (Free keeps none).
+    await h.store.quotas.setPlan((await h.alice()).id, "internal", "ops@easier.test", "capacity model");
     h.ecs.iapTasks.set(IAP, "RUNNING");
     await (await h.handle(new Request(`${DATAPLANE}/stream?oneshot=1`, { headers: { "X-Easier-Iap-Task": IAP } }))).text();
     const ids = { a: h.appId, b: await h.createApp(h.api, "app-b"), c: await h.createApp(h.api, "app-c") };

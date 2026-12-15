@@ -7,20 +7,23 @@ Plan and usage**), with `easier usage` / `easier whoami`, and agents with the MC
 ## The limits
 
 One place defines the plans and their limits: [`apps/control-plane/src/plans.ts`](../../apps/control-plane/src/plans.ts).
-An account's plan is stored on its user row (`users.plan`, default `free`); billing (issue #7) will set it. An
-operator can override single limits of one account (`users.quota_overrides_json`), see below.
+An account's plan is stored on its user row (`users.plan`, default `free`). Billing ([Billing with Polar](billing.md))
+moves accounts between `free` and `pro` ($12/month) as their Polar subscriptions change; operators set any plan
+(`internal`), which billing leaves alone. An operator can override single limits of one account
+(`users.quota_overrides_json`), see below.
 
-| Limit | What counts | Free | Internal | Refusal |
-| --- | --- | ---: | ---: | --- |
-| `active_apps` | The owner's apps that aren't deleted (paused ones too), PR previews excepted | 10 | 100 | 402 |
-| `previews` | The owner's open pull request previews (a PR's close deletes its preview) | 5 | 50 | 402 |
-| `deploys_per_day` | Releases created for the owner's apps in the last 24 hours (rolling), by anyone and any channel: dashboard, CLI, MCP, API, GitHub push, PR previews | 50 | 1,000 | 429 + `Retry-After` |
-| `build_minutes_per_month` | Builds of server releases (Lambda and ECS) of the owner's apps in the calendar month (UTC), see below | 300 | 3,000 | 402 |
-| `storage_bytes` | Bytes of the owner's releases whose files are kept (each app keeps its last 10 releases), see below | 1 GiB | 50 GiB | 402 |
-| `public_apps` | The owner's apps with `visibility = public` (not deleted); a PR preview mirroring a public parent doesn't count; one made public on its own (only possible before [#24](https://github.com/Siemko/easier/issues/24) refused sharing changes on previews) does. Previews mirror their parent: narrowing or deleting the parent narrows them with it. Organization-wide and per-person sharing don't count (wording for org sharing on consumer domains comes with issue #4). | 3 | 100 | 402 |
-| `awake_containers` | "Database apps awake at once": the owner's apps with persistent storage holding a capacity slot (running, starting, or always on; sleeping apps don't count), across every environment | 3 | 10 | 402 |
-| `scheduled_crons` | `[[crons]]` in the live releases of the owner's apps that aren't deleted (paused ones too), PR previews excepted (their crons aren't scheduled); only checked while crons are scheduled ([Scheduled crons](crons.md)) | 5 | 100 | 402 |
-| `cron_min_interval_minutes` | A floor, not counted: the shortest time allowed between two runs of one cron; the refusal's `used` is the cron's interval, `max` the floor | 15 | 1 | 402 |
+| Limit | What counts | Free | Pro | Internal | Refusal |
+| --- | --- | ---: | ---: | ---: | --- |
+| `active_apps` | The owner's apps that aren't deleted (paused ones too), PR previews excepted | 10 | 100 | 100 | 402 |
+| `previews` | The owner's open pull request previews (a PR's close deletes its preview) | 5 | 20 | 50 | 402 |
+| `deploys_per_day` | Releases created for the owner's apps in the last 24 hours (rolling), by anyone and any channel: dashboard, CLI, MCP, API, GitHub push, PR previews | 50 | 200 | 1,000 | 429 + `Retry-After` |
+| `build_minutes_per_month` | Builds of server releases (Lambda and ECS) of the owner's apps in the calendar month (UTC), see below | 300 | 3,000 | 3,000 | 402 |
+| `storage_bytes` | Bytes of the owner's releases whose files are kept (each app keeps its last 10 releases), see below | 1 GiB | 20 GiB | 50 GiB | 402 |
+| `public_apps` | The owner's apps with `visibility = public` (not deleted); a PR preview mirroring a public parent doesn't count; one made public on its own (only possible before [#24](https://github.com/Siemko/easier/issues/24) refused sharing changes on previews) does. Previews mirror their parent: narrowing or deleting the parent narrows them with it. Organization-wide and per-person sharing don't count (wording for org sharing on consumer domains comes with issue #4). | 3 | 100 | 100 | 402 |
+| `awake_containers` | "Database apps awake at once": the owner's apps with persistent storage holding a capacity slot (running, starting, or always on; sleeping apps don't count), across every environment | 3 | 10 | 10 | 402 |
+| `always_on_apps` | The owner's apps kept always on (not deleted), grandfathered ones included, see below | 0 | 1 | 10 | 402 |
+| `scheduled_crons` | `[[crons]]` in the live releases of the owner's apps that aren't deleted (paused ones too), PR previews excepted (their crons aren't scheduled); only checked while crons are scheduled ([Scheduled crons](crons.md)) | 5 | 50 | 100 | 402 |
+| `cron_min_interval_minutes` | A floor, not counted: the shortest time allowed between two runs of one cron; the refusal's `used` is the cron's interval, `max` the floor | 15 | 5 | 1 | 402 |
 
 **Free-plan rationale** (costs on the hosted account; reviewed by the owner):
 
@@ -36,12 +39,33 @@ operator can override single limits of one account (`users.quota_overrides_json`
   typical ones.
 - `public_apps` 3: public apps are reachable by anyone (egress ~$0.09/GB, phishing and spam hosting risk).
 - `awake_containers` 3 (the cap that existed before plans): an awake container costs ~$0.36–1.07/day. Apps sleep after
-  60 idle minutes, so the typical cost is far lower, but 3 always-on apps on the largest size is ~$3/day, the free
-  plan's biggest exposure.
+  60 idle minutes, so the typical cost is far lower.
+- `always_on_apps` 0: an always-on app holds a container all day (~$11–32/month), the free plan's biggest exposure
+  before this limit. Free apps sleep when idle and wake on the next visit.
 - `scheduled_crons` 5, `cron_min_interval_minutes` 15 (proposed, to be reviewed by the owner): a run is an EventBridge
   Scheduler invocation and an SQS message (~$1.40 per million together), so 5 crons every 15 minutes (~14,400
   runs/month) cost ~$0.02. The real exposure is on the app's side: a run wakes a sleeping database app (bounded by
   `awake_containers`), and the floor keeps one cron from becoming a load test on the app and the IAP.
+
+**Pro** (the owner's decision, $12/month): ten times Free's apps and build minutes, 4× the previews and daily deploys,
+20 GiB, 100 public apps, 10 database apps awake at once, **one** always-on app (at most ~$32/month of container time
+on the largest size; typically far less), 50 scheduled crons running at most every 5 minutes (proposed with the
+merge of scheduled crons, #41: to be reviewed by the owner).
+
+### Always-on apps
+
+`always_on_apps` is checked when the owner turns always on on (`PUT /v1/apps/:id/always-on`, the dashboard switch,
+`easier always-on <app> on`), under the owner's lock after the capacity slot is reserved (a refusal rolls the
+reservation back): 402 `quota_exceeded`. Turning it on again for an app that has it doesn't count against itself.
+
+**Grandfathering.** The limit came with billing. Apps that were always on when it was deployed were marked
+`apps.always_on_grandfathered = 1` by the migration (once, on the database that predates the column) and keep it:
+they count (so a Free account with one can't turn on another), but no downgrade turns them off. Turning one off ends
+it: turning it on again is checked against the limit like any other.
+
+**Downgrades.** When billing moves an account to a plan with fewer always-on apps, the ones over the limit that
+aren't grandfathered go back to sleeping when idle, the most recently turned on first (`apps.always_on_at`; audited
+per app as `app.always_on.off` by `billing`).
 
 `internal` is for service accounts (the production smoke test deploys every 30 minutes and is moved to it at control
 plane start, `smoke-account.ts`) and the operators' own accounts: put yours on it once
@@ -109,8 +133,9 @@ answers GitHub at once (202), so a preview or push refused for a quota is record
 Server-side, in the store, so every channel (dashboard, CLI, MCP and the API itself go through the same code):
 
 - **Creating an app** (`POST /v1/apps`): `active_apps`. Reusing an existing slug you can edit isn't a new app.
-- **Every deploy** (files, zip, GitHub, GitHub push, PR previews): `deploys_per_day`, `storage_bytes`, and for server
-  releases `build_minutes_per_month`, when the release row is created. That comes first: a container app's capacity
+- **Every deploy** (files, zip, GitHub, GitHub push, PR previews): the app must be within the plan's apps (below),
+  then `deploys_per_day`, `storage_bytes`, and for server releases `build_minutes_per_month`, when the release row is
+  created. That comes first: a container app's capacity
   slot is only reserved for an admitted deploy, and a deploy then refused for capacity discards its release.
   Rollbacks and cron "Run now" create no release and count nothing.
 - **PR previews**: the push is cloned first; the preview is created (or a reopened PR's preview restored) only within
@@ -127,6 +152,7 @@ Server-side, in the store, so every channel (dashboard, CLI, MCP and the API its
   narrowed parent narrows its live previews in the same transaction (audited on each preview, `app.share.updated`,
   their ACL events committed with it), as does deleting the parent (to private); a preview copying its parent's
   visibility (each deploy) reads the parent under the same lock.
+- **Turning always on on**: `always_on_apps` (above).
 - **Every deploy, while crons are scheduled** (`CronScheduler=enabled`): its crons against `cron_min_interval_minutes`
   and, with the owner's other apps' crons, `scheduled_crons`, in the same transaction as the other deploy quotas
   (`store.releases.create`). PR previews' releases aren't checked (their crons aren't scheduled). This is early
@@ -165,8 +191,13 @@ until the test lets it go). Narrowing never refuses.
   message says it in words).
 - **402 Payment Required** for the plan caps: they only go away by freeing something or a higher limit. Not 403: the
   caller is allowed to do this, just not this much.
-- `upgrade_url` is `EASIER_UPGRADE_URL`, set from the control-plane stack's `UpgradeUrl` parameter. Its default (also
-  when the variable is unset) is the public **"Request a higher limit"** GitHub issue form,
+- `upgrade_url`: on the Free plan with billing on, the dashboard's upgrade (`WEB_ORIGIN/settings#plan`), with
+  `upgrade_plan: "pro"`; the message ends "Pro has higher limits: upgrade in Settings, <url>", and the dashboard's
+  toast offers an **Upgrade to Pro** link. Only the account's owner gets that: someone refused on another account's
+  app (an editor deploying) gets neither field, and the message ends "Pro has higher limits: ask the app's owner to
+  upgrade." Otherwise (Pro, `internal`, or billing off) it's `EASIER_UPGRADE_URL`, set
+  from the control-plane stack's `UpgradeUrl` parameter. Its default (also when the variable is unset) is the public
+  **"Request a higher limit"** GitHub issue form,
   [`.github/ISSUE_TEMPLATE/limit-increase.yml`](../../.github/ISSUE_TEMPLATE/limit-increase.yml): no email needed, and
   it asks people not to post private details. An empty value means none (the message says to ask the Easier team).
 - Extras: `storage_bytes` adds `requested` (the release's bytes); `build_minutes_per_month` `resets_at` and
@@ -204,13 +235,18 @@ plane's task definition (it has `DATABASE_URL` and `EASIER_S3_BUCKET`), e.g. wit
 [Data-plane tokens](dataplane-tokens.md): `ops bun scripts/ops/quota.ts --account alice@acme.com`. The audit trail:
 `ops bun -e 'const sql = new Bun.SQL(process.env.DATABASE_URL); console.log(await sql\`SELECT created_at, actor_email, event_type, message FROM audit_events WHERE app_id LIKE ${"account:%"} ORDER BY created_at DESC LIMIT 50\`); process.exit(0)'`.
 
-Lowering a limit below current usage refuses only new things (no app is deleted, stopped or made private).
+Lowering a limit below current usage (an override, a plan change, a downgrade when a subscription ends) deletes,
+stops and makes private nothing. It refuses new things, and **deploys to the apps beyond the limit**: of the
+account's apps (`active_apps`) or open previews (`previews`), the oldest up to the limit stay deployable and newer
+ones are refused (402, `scope: "app"`, saying only the oldest can be deployed and to delete apps first); they keep
+serving their current release, and deleting apps brings them back within the limit. Always-on apps over a lowered
+`always_on_apps` go back to sleeping when idle when billing changes the plan (grandfathered ones excepted).
 
 ## Changing a plan's limits
 
 1. Edit the plan in `PLANS` in [`plans.ts`](../../apps/control-plane/src/plans.ts) (keep the rationale comment in step
    with this page), and the tables here.
-2. A new plan is a new key in `PLANS` (billing will set `users.plan` to it). An account whose stored plan no longer
-   exists falls back to `free`.
+2. A new plan is a new key in `PLANS`; billing sets only `free` and `pro` (`BILLED_PLANS`), and a new self-serve plan
+   also needs its Polar product (billing.ts). An account whose stored plan no longer exists falls back to `free`.
 3. Deploy the control plane; limits apply to the next request. Nothing is migrated: usage is counted from the records
    (apps, releases, builds, container slots) each time.

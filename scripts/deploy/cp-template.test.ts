@@ -147,14 +147,14 @@ describe("control-plane template: Aurora to RDS (docs/operations/database.md)", 
     );
     expect(task.slice(0, task.indexOf("          Secrets:"))).not.toContain("Name: PGPASSWORD");
     expect(template).toContain(
-      "  HasContainerSecrets: !Or [!Condition HasSmokeToken, !Condition HasEvalToken, !Condition EnableLambdaRuntime, !Condition UseRds, !Condition HasGoogleOAuth, !Condition HasCronSecret]\n",
+      "  HasContainerSecrets: !Or [!Condition HasSmokeToken, !Condition HasEvalToken, !Condition EnableLambdaRuntime, !Condition UseRds, !Condition HasGoogleOAuth, !Condition HasCronSecret, !Condition HasPolar]\n",
     );
     expect(task).toContain("          Secrets: !If\n            - HasContainerSecrets\n");
   });
 
   test("the execution role may read exactly that secret, from the instance's creation on", () => {
     expect(template).toContain(
-      "  HasTaskSecrets: !Or [!Condition HasSmokeToken, !Condition HasEvalToken, !Condition EnableLambdaRuntime, !Condition HasRds, !Condition HasGoogleOAuth, !Condition HasCronSecret]\n",
+      "  HasTaskSecrets: !Or [!Condition HasSmokeToken, !Condition HasEvalToken, !Condition EnableLambdaRuntime, !Condition HasRds, !Condition HasGoogleOAuth, !Condition HasCronSecret, !Condition HasPolar]\n",
     );
     const role = resource(template, "CpExecutionRole");
     const statement = role.slice(role.indexOf("Action: secretsmanager:GetSecretValue"));
@@ -178,6 +178,19 @@ describe("control-plane template: Aurora to RDS (docs/operations/database.md)", 
     );
     // Never a plain environment variable (the task definition would show it to anyone who can describe it).
     expect(task.slice(0, task.indexOf("          Secrets:"))).not.toContain("EASIER_GOOGLE_OAUTH");
+  });
+
+  test("billing's Polar settings come only from their secret, read by the execution role when configured", () => {
+    expect(template).toContain('  HasPolar: !Not [!Equals [!Ref PolarSecretArn, ""]]\n');
+    expect(template).toContain(
+      "  HasContainerSecrets: !Or [!Condition HasSmokeToken, !Condition HasEvalToken, !Condition EnableLambdaRuntime, !Condition UseRds, !Condition HasGoogleOAuth, !Condition HasCronSecret, !Condition HasPolar]\n",
+    );
+    const role = resource(template, "CpExecutionRole");
+    expect(role).toContain("                    - !If [HasPolar, !Ref PolarSecretArn, !Ref AWS::NoValue]\n");
+    const task = resource(template, "CpTaskDefinition");
+    const secrets = task.slice(task.indexOf("          Secrets:"));
+    expect(secrets).toContain("                - HasPolar\n                - Name: EASIER_POLAR\n                  ValueFrom: !Ref PolarSecretArn\n");
+    expect(task.slice(0, task.indexOf("          Secrets:"))).not.toContain("EASIER_POLAR");
   });
 
   test("the copy task gets the RDS password from the secret and Aurora's as before", () => {

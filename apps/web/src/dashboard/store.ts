@@ -19,7 +19,17 @@ import {
 import { type DeployProblem, explainDeployError } from "./deploy-errors.ts";
 import { type UsageReport, withGrantKeys } from "./model.ts";
 import type { DeployFiles } from "../files.ts";
-import { notify } from "./ui.tsx";
+import { notify, type ToastAction } from "./ui.tsx";
+
+/**
+ * On a plan-limit refusal the account can lift by upgrading (billing on, on Free: `upgrade_plan` "pro"), the toast
+ * offers the upgrade (Settings, the plan card).
+ */
+export function upgradeAction(err: unknown): ToastAction | undefined {
+  if (!(err instanceof ApiError) || err.code !== "quota_exceeded") return undefined;
+  const body = err.body as { upgrade_plan?: unknown } | null;
+  return body?.upgrade_plan === "pro" ? { label: "Upgrade to Pro", href: "/settings#plan" } : undefined;
+}
 
 export interface TokenSummary {
   readonly prefix: string;
@@ -136,7 +146,7 @@ export function createDashboardStore(initialUser: UserSummary, hooks: { readonly
       await refresh();
       return true;
     } catch (err) {
-      notify.err(failTitle, describeError(err));
+      notify.err(failTitle, describeError(err), upgradeAction(err));
       return false;
     }
   };
@@ -348,6 +358,33 @@ export function createDashboardStore(initialUser: UserSummary, hooks: { readonly
     }
   };
 
+  /** Sends the person to Polar's checkout for Pro (the plan changes once Polar confirms the payment). */
+  const startCheckout = async (interval: "month" | "year"): Promise<boolean> => {
+    try {
+      const { url } = await apiRequest<{ url: string }>("/v1/billing/checkout", {
+        method: "POST",
+        body: JSON.stringify({ interval }),
+      });
+      window.location.assign(url);
+      return true;
+    } catch (err) {
+      notify.err("Could not start the upgrade", describeError(err));
+      return false;
+    }
+  };
+
+  /** Sends the person to Polar's billing portal (cancel, invoices, payment method). */
+  const openBillingPortal = async (): Promise<boolean> => {
+    try {
+      const { url } = await apiRequest<{ url: string }>("/v1/billing/portal", { method: "POST" });
+      window.location.assign(url);
+      return true;
+    } catch (err) {
+      notify.err("Could not open billing", describeError(err));
+      return false;
+    }
+  };
+
   const revokeToken = (prefix: string) =>
     run("Could not revoke the token", async () => {
       await apiRequest(`/v1/auth/tokens/${encodeURIComponent(prefix)}`, { method: "DELETE" });
@@ -410,6 +447,8 @@ export function createDashboardStore(initialUser: UserSummary, hooks: { readonly
     createToken,
     listTokens,
     getUsage,
+    startCheckout,
+    openBillingPortal,
     revokeToken,
     revokeAgentTokens,
     requestPublicSharingReview,

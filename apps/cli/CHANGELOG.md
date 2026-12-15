@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **`easier usage` / `easier whoami`** show the subscription next to the plan (Pro renewing or canceled on a date, a
+  failed payment with the date Pro limits last until, an ended subscription) and, on Free with billing on, where to
+  upgrade (`Upgrade to Pro: …`). The new `always_on_apps` limit is listed with the others.
 - **`easier init [template] [dir]`**: start from a template (a prototype page, a dashboard from a CSV, a form saving
   to SQLite, a webhook logger). It writes the files into a folder (`./<template>` by default, which must be empty)
   with the app's name in `easier.toml` (a fresh `<template>-xxxx`, or `--name`); `--deploy` deploys it right away.

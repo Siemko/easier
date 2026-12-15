@@ -34,6 +34,11 @@ async function harness(options: Partial<Omit<HarnessOptions, "cleanups">> = {}) 
 }
 type Harness = Awaited<ReturnType<typeof harness>>;
 
+/** Free keeps no app always on (`always_on_apps` 0): the always-on tests run on Pro (1). */
+async function onPro(h: Harness) {
+  await h.store.quotas.setPlan((await h.alice()).id, "pro", "ops@easier.test", "always on");
+}
+
 const MINUTE = 60_000;
 const IAP = "arn:aws:ecs:eu-west-1:123456789012:task/easier-test-env/0000000000000000000000000000iap1";
 const DATAPLANE = "http://localhost:4000/v1/dataplane/environments/test-env";
@@ -465,6 +470,7 @@ for (const engine of ["sqlite", "postgres"] as const)
 
     test("always on: owner only; reserves a slot (409 when none) and wakes; never sleeps", async () => {
       const h = await harness({ perEnvironment: 1 });
+      await onPro(h);
       await asleep(h);
       const other = await h.createApp(h.api, "other-app");
       await h.deployLive(undefined, other);
@@ -886,6 +892,7 @@ for (const engine of ["sqlite", "postgres"] as const)
 
     test("always on wakes a sleeping app even in its failed-wake cooldown (the owner's action ends it)", async () => {
       const h = await harness();
+      await onPro(h);
       const release = await asleep(h);
       h.ecs.behaviour.set(release, "health-check-failure");
       await wake(h);
@@ -897,6 +904,58 @@ for (const engine of ["sqlite", "postgres"] as const)
       const row = await h.service();
       expect([row.next_op_kind, row.wake_failed_until, row.capacity_reserved]).toEqual(["wake", 0, 1]);
       expect((await h.settle()).state).toBe("running");
+    });
+
+    test("always on follows the plan's always_on_apps: none on Free, one on Pro; a refusal reserves nothing", async () => {
+      const h = await harness();
+      await asleep(h);
+      let res = await h.api("PUT", `/v1/apps/${h.appId}/always-on`, { always_on: true });
+      let body = (await res.json()) as any;
+      expect([res.status, body.error, body.limit, body.used, body.max]).toEqual([402, "quota_exceeded", "always_on_apps", 0, 0]);
+      expect(body.message).toStartWith("The Free plan doesn't keep apps always on");
+      expect((await h.app()).always_on).toBe(0);
+      expect((await h.service()).capacity_reserved).toBe(0);
+      expect((await h.service()).next_op_kind).not.toBe("wake");
+
+      await onPro(h);
+      res = await h.api("PUT", `/v1/apps/${h.appId}/always-on`, { always_on: true });
+      expect(res.status).toBe(200);
+      // On again: the app itself doesn't count against itself.
+      expect((await h.api("PUT", `/v1/apps/${h.appId}/always-on`, { always_on: true })).status).toBe(200);
+      await h.settle();
+      const other = await h.createApp(h.api, "second-app");
+      await h.deployLive(undefined, other);
+      res = await h.api("PUT", `/v1/apps/${other}/always-on`, { always_on: true });
+      body = (await res.json()) as any;
+      expect([res.status, body.limit, body.used, body.max]).toEqual([402, "always_on_apps", 1, 1]);
+      expect(body.message).toStartWith("You keep 1 of 1 always-on app on the Pro plan");
+      // Off frees it for another.
+      expect((await h.api("PUT", `/v1/apps/${h.appId}/always-on`, { always_on: false })).status).toBe(200);
+      expect((await h.api("PUT", `/v1/apps/${other}/always-on`, { always_on: true })).status).toBe(200);
+    });
+
+    test("always on re-reads the flag under the owner's lock: a downgrade clearing it in between can't skip the limit", async () => {
+      const h = await harness();
+      await onPro(h);
+      await asleep(h);
+      expect((await h.api("PUT", `/v1/apps/${h.appId}/always-on`, { always_on: true })).status).toBe(200);
+      await h.settle();
+      // Back on Free. Billing's downgrade clears the flag holding only the owner's lock: modelled as happening just
+      // before setAlwaysOn takes that lock (after it read the app as always on).
+      const alice = await h.alice();
+      await h.store.quotas.setPlan(alice.id, "free", "ops@easier.test", "downgrade");
+      const lock = h.store.quotas.lock.bind(h.store.quotas);
+      h.store.quotas.lock = async (tx, userId) => {
+        await tx.run("UPDATE apps SET always_on = 0 WHERE id = ?", h.appId);
+        return lock(tx, userId);
+      };
+      try {
+        const res = await h.api("PUT", `/v1/apps/${h.appId}/always-on`, { always_on: true });
+        const body = (await res.json()) as any;
+        expect([res.status, body.limit, body.max]).toEqual([402, "always_on_apps", 0]);
+      } finally {
+        h.store.quotas.lock = lock;
+      }
     });
 
     test("always on is refused (and stays off) while the app can't wake: a maintenance hold", async () => {
@@ -971,6 +1030,7 @@ for (const engine of ["sqlite", "postgres"] as const)
           await released;
         },
       });
+      await onPro(h);
       await h.deployLive();
       await registerIap(h);
       h.clock.now += 61 * MINUTE;

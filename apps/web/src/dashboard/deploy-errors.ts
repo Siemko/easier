@@ -14,6 +14,8 @@ export interface DeployProblem {
   readonly details?: readonly string[];
   /** The form field to fix, when the problem is one field's. */
   readonly field?: "name" | "repo" | "files";
+  /** A plan limit the account can lift by upgrading (billing on, on Free: `upgrade_plan` "pro"): link to the plan card. */
+  readonly upgrade?: { readonly label: string; readonly href: string };
 }
 
 const MB = (bytes: number) => `${Math.round(bytes / (1024 * 1024))} MB`;
@@ -161,6 +163,7 @@ export function explainDeployError(err: unknown, sent?: "zip" | "files" | "githu
       return {
         title: "You've reached a limit of your plan",
         fix: said ?? "Delete an app you no longer need, or ask the Easier team for a higher limit.",
+        ...(body["upgrade_plan"] === "pro" ? { upgrade: { label: "Upgrade to Pro", href: "/settings#plan" } } : {}),
       };
     case "dynamic_runtime_unavailable":
     case "persistent_storage_unavailable":

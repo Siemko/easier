@@ -26,6 +26,7 @@
     "@easier/schema": "workspace:*",
     "@easier/templates": "workspace:*",
     "@easier/varlock-bridge": "workspace:*",
+    "@polar-sh/sdk": "1.3.3",
     "effect": "^3.14.0",
     "openid-client": "6.9.1"
   },

@@ -18,6 +18,11 @@ import {
   signedOutReturnPath,
   slugFromRepoUrl,
   slugify,
+  billingStatusText,
+  canManageBilling,
+  canUpgrade,
+  proLimitsText,
+  type BillingSummary,
   type UsageLimit,
   usageAdvice,
   usageAmount,
@@ -334,6 +339,76 @@ describe("plan usage", () => {
     expect(usageAdvice(deploys, "en-GB")).toContain("You can deploy again at 11 Dec 2026");
     const minutes = limit({ name: "build_minutes_per_month", used: 120, max: 120, resets_at: "2027-01-01T00:00:00.000Z" });
     expect(usageAdvice(minutes, "en-GB")).toContain("static deploys still work");
+  });
+
+  test("a limit the plan doesn't include (always on, on Free) isn't shown as reached until something uses it", () => {
+    const alwaysOn = limit({ name: "always_on_apps", used: 0, max: 0 });
+    expect([usageTone(alwaysOn), usageAdvice(alwaysOn)]).toEqual(["ok", null]);
+    // A grandfathered always-on app on Free: reached.
+    const grandfathered = limit({ name: "always_on_apps", used: 1, max: 0 });
+    expect(usageTone(grandfathered)).toBe("err");
+    expect(usageAdvice(grandfathered)).toContain("Turn always on off");
+  });
+
+  test("the subscription in plain words", () => {
+    const billing = (over: Partial<BillingSummary>): BillingSummary => ({
+      enabled: true,
+      status: "active",
+      period_end: "2027-01-14T12:00:00.000Z",
+      cancel_at_period_end: false,
+      grace_until: null,
+      interval: "month",
+      intervals: ["month"],
+      ...over,
+    });
+    const pro = { id: "pro", name: "Pro" };
+    expect(billingStatusText({ plan: pro, billing: billing({}) }, "en-GB")).toBe("Billed monthly; renews on 14 January 2027.");
+    expect(billingStatusText({ plan: pro, billing: billing({ cancel_at_period_end: true }) }, "en-GB")).toBe(
+      "Canceled: Pro ends on 14 January 2027.",
+    );
+    expect(
+      billingStatusText({ plan: pro, billing: billing({ status: "past_due", grace_until: "2027-01-21T12:00:00.000Z" }) }, "en-GB"),
+    ).toBe("A payment failed. Pro limits stay until 21 January 2027; update your payment method to keep Pro.");
+    expect(
+      billingStatusText({ plan: pro, billing: billing({ status: "ended", grace_until: "2027-01-21T12:00:00.000Z" }) }, "en-GB"),
+    ).toBe("Your subscription ended. Pro limits stay until 21 January 2027.");
+    expect(billingStatusText({ plan: { id: "free", name: "Free" }, billing: billing({ status: "ended" }) })).toBe(
+      "Your Pro subscription ended.",
+    );
+    expect(billingStatusText({ plan: { id: "free", name: "Free" }, billing: billing({ status: "" }) })).toBeNull();
+    expect(billingStatusText({ plan: { id: "free", name: "Free" } })).toBeNull();
+  });
+
+  test("the upgrade is offered on Free and on Pro whose subscription ended; Pro's limits in a sentence", () => {
+    const billing = { enabled: true, status: "", period_end: null, cancel_at_period_end: false, grace_until: null, interval: "", intervals: ["month"] } as const;
+    const free = { id: "free", name: "Free" };
+    const pro = { id: "pro", name: "Pro" };
+    expect(canUpgrade({ plan: free, billing })).toBe(true);
+    expect(canUpgrade({ plan: free, billing: { ...billing, enabled: false } })).toBe(false);
+    expect(canUpgrade({ plan: free })).toBe(false);
+    expect(canUpgrade({ plan: pro, billing: { ...billing, status: "ended" } })).toBe(true);
+    expect(canUpgrade({ plan: pro, billing: { ...billing, status: "active" } })).toBe(false);
+    expect(canUpgrade({ plan: pro, billing: { ...billing, status: "past_due" } })).toBe(false);
+    expect(canUpgrade({ plan: { id: "internal", name: "Internal" }, billing: { ...billing, status: "ended" } })).toBe(false);
+    // The billing portal: for a Polar customer of ours in any state (an incomplete subscription's payment is fixed
+    // there), not while a payment failed (its own button), never with billing off.
+    expect(canManageBilling({ billing })).toBe(false);
+    expect(canManageBilling({ billing: { ...billing, customer: true } })).toBe(true);
+    expect(canManageBilling({ billing: { ...billing, status: "ended" } })).toBe(true);
+    expect(canManageBilling({ billing: { ...billing, customer: true, status: "past_due" } })).toBe(false);
+    expect(canManageBilling({ billing: { ...billing, customer: true, enabled: false } })).toBe(false);
+    expect(
+      proLimitsText({
+        active_apps: 100,
+        deploys_per_day: 200,
+        build_minutes_per_month: 3000,
+        storage_bytes: 20 * 1024 ** 3,
+        public_apps: 100,
+        awake_containers: 10,
+        previews: 20,
+        always_on_apps: 1,
+      }),
+    ).toBe("100 apps, 200 deploys a day, 3,000 build minutes, 20 GB, 100 public apps and one always-on app.");
   });
 });
 

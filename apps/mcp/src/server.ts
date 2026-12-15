@@ -131,11 +131,13 @@ export const EASIER_MCP_TOOLS: readonly McpToolSpec[] = [
     name: "get_usage",
     title: "Get plan usage",
     description:
-      "Return the account's plan and, for each limit (active apps, deploys in the last 24 hours, build minutes this " +
-      "month, storage, public apps, database apps awake at once, open pull request previews, scheduled crons), how much is used and the " +
-      "maximum. A tool refused for a limit answers error 'quota_exceeded' with limit, used, max, plan and a message to " +
-      "relay to the user (with upgrade_url, where they can ask for a higher limit); don't retry until something was " +
-      "freed (or, for deploys_per_day, until retry_after_s passed).",
+      "Return the account's plan (Free or Pro), its subscription when billing is on (billing.status: active, past_due " +
+      "with grace_until, ended; period_end, cancel_at_period_end) and, for each limit (active apps, deploys in the last " +
+      "24 hours, build minutes this month, storage, public apps, database apps awake at once, open pull request " +
+      "previews, always-on apps, scheduled crons), how much is used and the maximum. A tool refused for a limit answers error " +
+      "'quota_exceeded' with limit, used, max, plan and a message to relay to the user, with upgrade_url: with " +
+      "upgrade_plan 'pro', the dashboard page where the user (not the agent) can upgrade; otherwise where they can ask " +
+      "for a higher limit. Don't retry until something was freed (or, for deploys_per_day, until retry_after_s passed).",
     readOnly: true,
   },
   {

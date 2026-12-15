@@ -1,5 +1,6 @@
 import type { AclGrant } from "@easier/schema";
 import { notifyOperatorsOfAbuseReport, type EmailSender } from "../abuse-email.ts";
+import type { Billing } from "../billing.ts";
 import type { ContainerRuntime } from "../container-runtime.ts";
 import { cronSecretFromEnv, type CronRunnerDeps } from "../cron-runner.ts";
 import type { CronScheduler } from "../cron-scheduler.ts";
@@ -74,6 +75,8 @@ export interface ControlPlaneConfig {
   readonly emailSender?: EmailSender;
   /** Google sign-in's OAuth client (`EASIER_GOOGLE_OAUTH`); absent: Google sign-in is off. */
   readonly google?: GoogleSignInConfig;
+  /** Billing with Polar (`EASIER_POLAR`; billing.ts); absent: billing is off. */
+  readonly billing?: Billing;
   /**
    * Scheduled crons (`EASIER_CRON_SCHEDULER=enabled`, cron-scheduler.ts): asked to catch up after changes to apps'
    * crons, and deploys check crons against the plan. Absent: crons only run with "Run now".

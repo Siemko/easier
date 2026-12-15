@@ -70,12 +70,13 @@ Requires Node.js 20 or later.
 | `set_app_config` | Set non-sensitive config; refuses secret values |
 | `share_app` | Share with a person by email, the organization or the public: answers `approval_required` with a link for a human to confirm; revoking applies at once |
 | `rollback_app` | Roll back to a previous release |
-| `get_usage` | Your plan's limits and how much of each is used |
+| `get_usage` | Your plan (Free or Pro) and subscription status, its limits and how much of each is used |
 | `list_templates` | Starter templates (prototype page, CSV dashboard, form → SQLite, webhook logger) and whether you can deploy each; with `template`, its files to customize |
 | `deploy_template` | A new private app from a template (a fresh name unless you pass `name`; never an existing app), deployed in one step, with next steps for the user |
 
 A call refused by a plan limit returns `error: "quota_exceeded"` with `limit`, `used`, `max`, `plan` and a `message`
-to relay to the user (and `upgrade_url` when there is one).
+to relay to the user (and `upgrade_url` when there is one: with `upgrade_plan: "pro"` it's the dashboard page where
+the user can upgrade; agents can't change the plan).
 
 ## Configuration
 
