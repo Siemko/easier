@@ -23,12 +23,17 @@ export const FAQ: readonly FaqEntry[] = [
   {
     question: "Can I run Easier in my own AWS account?",
     answer:
-      "Yes. Start on the hosted cloud, or deploy the open-source CloudFormation stack into your own AWS account on the Team BYOC plan.",
+      "Yes. Start on the hosted cloud, or deploy the open-source CloudFormation stack into your own AWS account. We're looking for a few companies as design partners on SSO, custom domains and connectors.",
   },
   {
     question: "Do the people I share apps with have to pay?",
     answer:
-      "No. Viewers are always free. You pay per builder, so sharing a link with your whole team never costs extra.",
+      "No. Viewers are always free on every plan, so sharing a link with your whole team never costs extra.",
+  },
+  {
+    question: "What does Pro add?",
+    answer:
+      "Pro is $12 a month, or $120 a year, for when your tools matter: 100 apps that can all be public, 10 database apps awake at once with one always on, and ten times the build minutes. Free keeps unlimited sharing, SQLite apps and every agent.",
   },
 ];
 

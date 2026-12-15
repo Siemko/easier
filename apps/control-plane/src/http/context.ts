@@ -1,6 +1,7 @@
 import type { AclGrant } from "@easier/schema";
 import { notifyOperatorsOfAbuseReport, type EmailSender } from "../abuse-email.ts";
 import type { Billing } from "../billing.ts";
+import type { RateLimits } from "../contact.ts";
 import type { ContainerRuntime } from "../container-runtime.ts";
 import { cronSecretFromEnv, type CronRunnerDeps } from "../cron-runner.ts";
 import type { CronScheduler } from "../cron-scheduler.ts";
@@ -75,6 +76,8 @@ export interface ControlPlaneConfig {
   readonly emailSender?: EmailSender;
   /** Google sign-in's OAuth client (`EASIER_GOOGLE_OAUTH`); absent: Google sign-in is off. */
   readonly google?: GoogleSignInConfig;
+  /** Overrides the design-partner form's rate limits (tests; default `DESIGN_PARTNER_RATE_LIMITS`). */
+  readonly designPartnerRateLimits?: RateLimits;
   /** Billing with Polar (`EASIER_POLAR`; billing.ts); absent: billing is off. */
   readonly billing?: Billing;
   /**

@@ -184,6 +184,13 @@ Parameters:
       Comma-separated emails of the deployment's operators: they may read GET /v1/ops/funnel and get the weekly
       activation-funnel email (SES), and are left out of the funnel. Empty: no operators, and no weekly email
       (docs/operations/funnel.md).
+  ContactEmail:
+    Type: String
+    Default: ""
+    Description: >-
+      Where the landing page's design-partner form sends submissions (EASIER_CONTACT_EMAIL; comma-separated for
+      several). Set it at deploy time, never in the repository. Empty: the form is off and says so
+      (docs/operations/contact-form.md).
   UpgradeUrl:
     Type: String
     Default: "https://github.com/Siemko/easier/issues/new?template=limit-increase.yml"
@@ -365,6 +372,7 @@ Conditions:
   HasContainerSecrets: !Or [!Condition HasSmokeToken, !Condition HasEvalToken, !Condition EnableLambdaRuntime, !Condition UseRds, !Condition HasGoogleOAuth, !Condition HasCronSecret, !Condition HasPolar]
   HasLegacyDataPlaneToken: !Not [!Equals [!Ref DataPlaneToken, ""]]
   HasOperatorEmails: !Not [!Equals [!Ref OperatorEmails, ""]]
+  HasContactEmail: !Not [!Equals [!Ref ContactEmail, ""]]
   CreateDedicatedAlb: !Equals [!Ref DedicatedAlb, "enabled"]
   DedicatedAlbHttps: !And [!Condition CreateDedicatedAlb, !Condition HasHttpsCert]
   UseSharedAlb: !Not [!Equals [!Ref SharedAlbListenerArn, ""]]
@@ -1049,6 +1057,12 @@ Resources:
               - HasOperatorEmails
               - Name: EASIER_OPERATOR_EMAILS
                 Value: !Ref OperatorEmails
+              - !Ref AWS::NoValue
+            # The design-partner form's recipient (docs/operations/contact-form.md); unset when empty: the form is off.
+            - !If
+              - HasContactEmail
+              - Name: EASIER_CONTACT_EMAIL
+                Value: !Ref ContactEmail
               - !Ref AWS::NoValue
             # Server apps on AWS Lambda, built and deployed through the data plane's role (see lambda-runtime.ts).
             - !If

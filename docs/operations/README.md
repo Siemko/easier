@@ -24,6 +24,7 @@ profiles are that deployment's; adapt them for your own.
 | [Quotas and plans](quotas.md) | Per-account limits (apps, previews, deploys, build minutes, storage, public, awake and always-on apps), release pruning, the refusal, `scripts/ops/quota.ts` for exceptions and plans, `scripts/ops/releases.ts`. |
 | [Billing with Polar](billing.md) | Free and Pro, checkout and the customer portal, the webhook, grace periods and downgrades, the hourly reconcile, setup (sandbox first), release order, support (`scripts/ops/billing.ts`). |
 | [Abuse and public-sharing guardrails](abuse.md) | Public-sharing guardrails for new accounts, deploy-time phishing scan, abuse reporting (`/report`, `X-Easier-Report-Abuse`), `/ops/abuse` and `scripts/ops/abuse.ts`, quarantine and account suspension. |
+| [Design-partner form](contact-form.md) | The landing page's contact form: the `ContactEmail` parameter (`EASIER_CONTACT_EMAIL`, never committed), SES, the endpoint's checks and in-memory rate limits. |
 | [Costs](costs.md) | The baseline, the monthly budget, cost allocation tags per app and account, and `scripts/ops/usage-estimate.ts`. |
 | [One load balancer](load-balancer.md) | The API on the IAP's ALB (`SharedAlbListenerArn`, `DedicatedAlb`): design, the cutover with DNS, alarms, rollback. |
 | [Control-plane database](database.md) | Aurora Serverless v2 → RDS `db.t4g.micro` (`RdsDatabase`, `DatabaseEngine`, `AuroraDatabase`): the copy task, the maintenance window, rollback, removing Aurora. |
