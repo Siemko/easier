@@ -92,6 +92,19 @@ async function asleep(h: Harness) {
   return release;
 }
 
+/**
+ * Waits until the sleeping app's wake is queued: a Run Now or a scheduled cron asks for it from inside its own
+ * request, after auth and database work of unknown length. `h.settle()` returns at once while nothing is queued, and
+ * nothing else drives the reconciler: settling before the wake exists would leave the caller waiting for its deadline.
+ */
+async function untilWakeQueued(h: Harness, id = h.appId) {
+  for (;;) {
+    const row = await h.service(id);
+    if (row.next_op_kind || row.state !== "asleep") return;
+    await Bun.sleep(2);
+  }
+}
+
 /** The IAP's wake call. */
 async function wake(h: Harness, body: Record<string, unknown> = {}, id = h.appId) {
   const res = await h.handle(
@@ -135,16 +148,24 @@ function stuckGauge(h: Harness) {
 
 for (const engine of ["sqlite", "postgres"] as const)
   describe.skipIf(engine === "postgres" && !pgUrl)(`sleep and wake (item 4b.2 steps 2–4), ${engine}`, () => {
+    // The tests move no real time (the harness's clock is theirs; Run Now polls every few ms): what they spend is
+    // database work. On Postgres each harness migrates a fresh schema (~1 s idle, several times that on a loaded
+    // machine) and some tests build one per case, so the default 5 s is a race against load; SQLite needs nothing.
+    const timeoutMs = engine === "postgres" ? 60_000 : undefined;
     const test = (name: string, fn: () => Promise<void>) =>
-      testOn(name, async () => {
-        databaseUrl = engine === "postgres" ? pgUrl : undefined;
-        try {
-          await fn();
-        } finally {
-          databaseUrl = undefined;
-          await Promise.all(pools.splice(0).map((p) => p.close()));
-        }
-      });
+      testOn(
+        name,
+        async () => {
+          databaseUrl = engine === "postgres" ? pgUrl : undefined;
+          try {
+            await fn();
+          } finally {
+            databaseUrl = undefined;
+            await Promise.all(pools.splice(0).map((p) => p.close()));
+          }
+        },
+        timeoutMs,
+      );
 
     test("a confirmed idle app sleeps: route asleep + sleep op in one transaction; the stop waits 5 s; slot released", async () => {
       const h = await harness();
@@ -518,7 +539,8 @@ for (const engine of ["sqlite", "postgres"] as const)
       }) as typeof fetch;
       try {
         const pending = h.api("POST", `/v1/apps/${h.appId}/crons/nightly/run`);
-        await Bun.sleep(50);
+        await untilWakeQueued(h);
+        await Bun.sleep(50); // a POST sent without waiting for the app would be out by now
         expect(posts).toEqual([]); // nothing before the app runs
         await h.settle();
         const res = await pending;
@@ -541,7 +563,7 @@ for (const engine of ["sqlite", "postgres"] as const)
         h.appId,
       );
       const aws = new FakeScheduler();
-      const scheduler = new CronScheduler(h.store, aws, cronRunnerDeps(h.store, h.runtime, (host) => appOrigin(host, 8080)), {
+      const scheduler = new CronScheduler(h.store, aws, cronRunnerDeps(h.store, h.runtime, (host) => appOrigin(host, 8080), undefined, 10), {
         now: () => h.clock.now,
       });
       await scheduler.pass();
@@ -555,7 +577,8 @@ for (const engine of ["sqlite", "postgres"] as const)
       try {
         const [message] = await aws.receive("runs", 1, 0, new AbortController().signal);
         const pending = scheduler.handle(message!);
-        await Bun.sleep(50);
+        await untilWakeQueued(h);
+        await Bun.sleep(50); // a POST sent without waiting for the app would be out by now
         expect(posts).toEqual([]); // nothing before the app runs
         await h.settle();
         await pending;
@@ -712,7 +735,7 @@ for (const engine of ["sqlite", "postgres"] as const)
       try {
         const started = Date.now();
         const pending = h.api("POST", `/v1/apps/${h.appId}/crons/nightly/run`);
-        await Bun.sleep(50);
+        await untilWakeQueued(h);
         await h.settle();
         const res = await pending;
         const body = (await res.json()) as any;
