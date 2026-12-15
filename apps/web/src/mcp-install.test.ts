@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { buildHarnesses, isHarnessId, MCP_PACKAGE, PLUGIN_MARKETPLACE, TOKEN_PLACEHOLDER } from "./mcp-install.ts";
 
 describe("MCP install instructions", () => {
@@ -21,7 +23,7 @@ describe("MCP install instructions", () => {
     }
   });
 
-  test("deep links carry the stdio config", () => {
+  test("the Cursor link carries the stdio config", () => {
     const cursor = harnesses.find((h) => h.id === "cursor")!.deepLink!.href;
     const config = new URL(cursor).searchParams.get("config")!;
     expect(JSON.parse(atob(config))).toEqual({
@@ -29,13 +31,38 @@ describe("MCP install instructions", () => {
       args: ["-y", MCP_PACKAGE],
       env: { EASIER_AGENT_TOKEN: TOKEN_PLACEHOLDER },
     });
+  });
 
-    const vscode = harnesses.find((h) => h.id === "vscode")!.deepLink!.href;
-    expect(vscode.startsWith("vscode:mcp/install?")).toBe(true);
-    expect(JSON.parse(decodeURIComponent(vscode.slice("vscode:mcp/install?".length)))).toMatchObject({
+  test("the VS Code link prompts for the token, like the README's and docs/agents.md's", () => {
+    const params = (href: string) => {
+      const url = new URL(href);
+      return {
+        origin: url.origin + url.pathname,
+        name: url.searchParams.get("name"),
+        inputs: JSON.parse(url.searchParams.get("inputs")!),
+        config: JSON.parse(url.searchParams.get("config")!),
+      };
+    };
+    const link = params(buildHarnesses("eas_secret").find((h) => h.id === "vscode")!.deepLink!.href);
+    expect(link).toEqual({
+      origin: "https://vscode.dev/redirect/mcp/install",
       name: "easier",
-      command: "npx",
+      inputs: [
+        {
+          type: "promptString",
+          id: "easier_agent_token",
+          description: "Easier agent token (www.easier.sh → Settings)",
+          password: true,
+        },
+      ],
+      config: { command: "npx", args: ["-y", MCP_PACKAGE], env: { EASIER_AGENT_TOKEN: "${input:easier_agent_token}" } },
     });
+    for (const doc of ["../../../README.md", "../../../docs/agents.md"]) {
+      const text = readFileSync(join(import.meta.dir, doc), "utf8");
+      const href = /\((https:\/\/vscode\.dev\/redirect\/mcp\/install\?[^)\s]+)\)/.exec(text)?.[1];
+      expect(href, doc).toBeDefined();
+      expect(params(href!), doc).toEqual(link);
+    }
   });
 
   test("a real token replaces the placeholder", () => {

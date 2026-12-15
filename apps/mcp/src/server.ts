@@ -13,6 +13,8 @@ export interface McpToolSpec {
   readonly description: string;
   /** The tool only reads (MCP `readOnlyHint`). */
   readonly readOnly?: boolean;
+  /** MCP `destructiveHint` for a tool that writes; omitted means the MCP default (true). */
+  readonly destructive?: false;
   readonly requiresHumanApprovalWhen?: string;
 }
 
@@ -28,9 +30,11 @@ export const EASIER_MCP_INSTRUCTIONS =
   "public. No AWS account, Dockerfile or hosting config is needed.\n\n" +
   "Typical flow: build the app if it has a build step; call deploy_app with its folder (a static site's build " +
   "output, e.g. ./dist, or the project folder of a server app); for a server app, poll get_app_status until the " +
-  "build succeeded; then call share_app with the person's email. Every app starts private. Sharing asked for by an " +
-  "agent needs the user's confirmation: share_app returns an approval_url, which the user opens; then send the app's " +
-  "URL to the people it's shared with (they sign in with that email; the app needs no login code). Never put secrets " +
+  "build succeeded; then call share_app with the person's email. A newly created app starts private; deploying to " +
+  "an existing app keeps its sharing, so tell the user the visibility deploy_app returns (app.visibility). Sharing " +
+  "asked for by an agent needs the user's confirmation: share_app returns an approval_url, which the user opens; " +
+  "then send the app's URL to the people it's shared with (they sign in with that email; the app needs no login " +
+  "code). Revoke access (remove_email) in a share_app call of its own. Never put secrets " +
   "in deployed files: declare them in .env.schema and ask the user to set the values in the dashboard " +
   "(www.easier.sh) or with `easier env set`.";
 
@@ -61,11 +65,14 @@ export const EASIER_MCP_TOOLS: readonly McpToolSpec[] = [
       "single .html file, inline files, or a server app (server.ts, index.js, app.py, …; built in the cloud). Use it " +
       "whenever the user asks to deploy, host, publish, ship, put online, go live or get a link for something you " +
       "built; no AWS account, Dockerfile or hosting config is needed. Deploying again with the same name ships a new " +
-      "release of that app. Every app starts private (only its owner can open it): to give someone access, call " +
-      "share_app next. Files are scanned for hardcoded secrets before upload. Static apps are live when this " +
-      "returns. Server apps return build.status 'building': the release is NOT live yet (the previous one keeps " +
+      "release of that app and keeps its sharing as it is. A newly created app starts private (only its owner can " +
+      "open it); report the visibility this returns (app.visibility) rather than assuming it. To give someone " +
+      "access, call share_app next. Files are scanned for hardcoded secrets before upload. Static apps are live " +
+      "when this returns. Server apps return build.status 'building': the release is NOT live yet (the previous one keeps " +
       "serving), so poll get_app_status until build.status is 'succeeded' or 'failed' (see build.error), every ~5 " +
       "seconds; builds take a few minutes.",
+    // A deploy adds a release; the previous one stays and rollback_app restores it.
+    destructive: false,
   },
   {
     name: "get_app_logs",
@@ -96,7 +103,10 @@ export const EASIER_MCP_TOOLS: readonly McpToolSpec[] = [
       "Share an app with a colleague, teammate or client by email, or change who can open it: 'restricted' (only " +
       "people it's shared with), 'org' (everyone at the owner's organization) or 'public' (anyone with the link). Use " +
       "it when the user asks to share with someone, send someone a link, give or invite someone access, let a team " +
-      "see the app, make it public, or revoke someone's access (remove_email applies at once). Granting access or " +
+      "see the app, make it public, or revoke someone's access (remove_email applies at once). Revoke in a call of " +
+      "its own: when a call also grants access or widens visibility it needs approval, and its remove_email is " +
+      "dropped. 'restricted' turns off org and public access but keeps the people it's shared with; to make the " +
+      "app owner-only, also remove each of them (get_app_status lists the grants). Granting access or " +
       "widening visibility from an agent needs the user's confirmation: the call answers status " +
       "'approval_required' with an approval_url. That isn't an error and shouldn't be retried: give the link to the " +
       "user to open, then send the app's URL (get_app_status) to the people it's shared with; they sign in with that " +
@@ -131,7 +141,11 @@ function toolMeta(name: string) {
   return {
     title: spec.title,
     description: spec.description,
-    annotations: { title: spec.title, readOnlyHint: spec.readOnly ?? false },
+    annotations: {
+      title: spec.title,
+      readOnlyHint: spec.readOnly ?? false,
+      ...(spec.destructive === false ? { destructiveHint: false } : {}),
+    },
   };
 }
 
@@ -334,7 +348,10 @@ export function createEasierMcpServer(client: EasierMcpClient): McpServer {
         visibility: z
           .enum(["restricted", "org", "public"])
           .optional()
-          .describe("Who can open the app: restricted, org or public (widening to org/public needs the user's approval)"),
+          .describe(
+            "Who can open the app: restricted (only people it's shared with; keeps their grants), org or public " +
+              "(widening to org/public needs the user's approval)",
+          ),
         grant: z
           .object({
             email: z.string().email(),
@@ -342,7 +359,11 @@ export function createEasierMcpServer(client: EasierMcpClient): McpServer {
           })
           .optional()
           .describe("Share with one person by email (needs the user's approval); role 'user' opens the app, 'editor' can edit it"),
-        remove_email: z.string().email().optional().describe("Email to revoke immediately"),
+        remove_email: z
+          .string()
+          .email()
+          .optional()
+          .describe("Email to revoke immediately; send it in a call without grant or a widening visibility"),
       },
     },
     async ({ app, visibility, grant, remove_email }) => {

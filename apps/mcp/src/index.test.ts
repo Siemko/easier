@@ -205,6 +205,12 @@ describe("@easier/mcp", () => {
       for (const word of ["Share an app", "send someone a link", "make it public", "approval_required", "revoke"]) {
         expect(share.description).toContain(word);
       }
+      // What the backend does (routes/sharing.ts): a remove_email in a call that needs approval is dropped, and
+      // 'restricted' keeps individual grants. Redeploying keeps an existing app's sharing.
+      expect(share.description).toContain("Revoke in a call of its own");
+      expect(share.description).toContain("keeps the people it's shared with");
+      expect(deploy.description).toContain("keeps its sharing");
+      expect(instructions).toContain("deploying to an existing app keeps its sharing");
       expect(byName.get("get_app_status")!.description).toStartWith("Return the app's URL");
 
       // Titles and read-only hints, from the specs.
@@ -216,6 +222,9 @@ describe("@easier/mcp", () => {
       expect(byName.get("get_app_status")!.annotations?.readOnlyHint).toBe(true);
       expect(byName.get("deploy_app")!.annotations?.readOnlyHint).toBe(false);
       expect(byName.get("share_app")!.annotations?.readOnlyHint).toBe(false);
+      // A deploy adds a release that rollback_app can undo; the others keep the MCP default.
+      expect(byName.get("deploy_app")!.annotations?.destructiveHint).toBe(false);
+      expect(byName.get("share_app")!.annotations?.destructiveHint).toBeUndefined();
     } finally {
       await cleanup();
     }

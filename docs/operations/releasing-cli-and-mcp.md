@@ -70,17 +70,17 @@ two-factor authentication and disallow tokens" (trusted publishing keeps working
 
 ## The official MCP registry
 
-The MCP server is listed in the [official MCP registry](https://registry.modelcontextprotocol.io) as
-`io.github.Siemko/easier`; MCP clients and sub-registries (GitHub's, VS Code's, …) find it there. The listing is
+The MCP server's name in the [official MCP registry](https://registry.modelcontextprotocol.io) is
+`io.github.Siemko/easier`, listed from 0.1.3 (the first `mcp-v*` release with this job); MCP clients and sub-registries (GitHub's, VS Code's, …) find it there. The listing is
 [`apps/mcp/server.json`](../../apps/mcp/server.json) (schema `2025-12-11`). The registry accepts it only if the npm
 version it names is published and that version's `package.json` has `"mcpName": "io.github.Siemko/easier"`; the name
 must start with `io.github.Siemko/`, case included, because GitHub sign-in grants the repository owner's namespace.
 
 **Each MCP release:** bump `version` and `packages[0].version` in `server.json` together with `package.json` (the
 package's tests fail otherwise). After the `verify` job, an `mcp-v*` tag's run publishes `server.json` in the
-`mcp-registry` job. The job signs in with GitHub OIDC (`mcp-publisher login github-oidc`, no secret), skips a version
-the registry already lists, and uses a pinned `mcp-publisher` whose sigstore signature it verifies. Nothing needs
-setting up first. Check the listing:
+`mcp-registry` job. The job runs in the `npm` environment, behind the same tag rules and approval as the npm publish,
+signs in with GitHub OIDC (`mcp-publisher login github-oidc`, no secret), skips a version the registry already lists,
+and uses a pinned `mcp-publisher` whose sigstore signature it verifies. Nothing else needs setting up first. Check the listing:
 
 ```bash
 curl -s "https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.Siemko/easier" | jq '.servers[].server | {name, version}'

@@ -387,6 +387,10 @@ jobs:
     if: needs.plan.outputs.package == 'mcp' && needs.plan.outputs.publish == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # The same gate as the npm publish: the environment's deployment rules limit it to release tags.
+    environment:
+      name: npm
+      url: https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.Siemko/easier
     permissions:
       contents: read
       id-token: write # MCP registry login (GitHub OIDC)
@@ -410,7 +414,8 @@ jobs:
             echo "::error::$file must name version $VERSION (its version and packages[0].version)"
             exit 1
           fi
-          status="$(curl -sS -o /dev/null -w '%{http_code}' \
+          # --retry covers timeouts and 408/429/5xx answers, not a 404.
+          status="$(curl -sS --max-time 30 --retry 3 --retry-connrefused -o /dev/null -w '%{http_code}' \
             "https://registry.modelcontextprotocol.io/v0.1/servers/$(jq -rn --arg n "$name" '$n|@uri')/versions/$VERSION")"
           case "$status" in
             200) echo "::notice::$name $VERSION is already in the MCP registry; nothing to publish"; echo "skip=true" >> "$GITHUB_OUTPUT" ;;
@@ -426,8 +431,9 @@ jobs:
         run: |
           archive="mcp-publisher_linux_amd64.tar.gz"
           base_url="https://github.com/modelcontextprotocol/registry/releases/download/$MCP_PUBLISHER_VERSION"
-          curl --fail --location --silent --show-error --output "$RUNNER_TEMP/$archive" "$base_url/$archive"
-          curl --fail --location --silent --show-error --output "$RUNNER_TEMP/$archive.sigstore.json" "$base_url/$archive.sigstore.json"
+          fetch() { curl --fail --location --silent --show-error --max-time 120 --retry 3 --retry-connrefused "$@"; }
+          fetch --output "$RUNNER_TEMP/$archive" "$base_url/$archive"
+          fetch --output "$RUNNER_TEMP/$archive.sigstore.json" "$base_url/$archive.sigstore.json"
           cosign verify-blob \
             --bundle "$RUNNER_TEMP/$archive.sigstore.json" \
             --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/$MCP_PUBLISHER_VERSION" \

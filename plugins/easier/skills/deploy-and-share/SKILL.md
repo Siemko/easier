@@ -5,9 +5,10 @@ description: Deploy, host or publish a web app, static site, dashboard, prototyp
 
 # Deploy and share with Easier
 
-Easier puts an app online at its own HTTPS URL on AWS and shares it like a Google Doc. Every app starts **private**
-(only its owner can open it). Sharing it with a person, the user's organization or the public needs the user's
-confirmation. People it's shared with sign in with their email, so the app needs no login code of its own.
+Easier puts an app online at its own HTTPS URL on AWS and shares it like a Google Doc. A new app starts **private**
+(only its owner can open it); redeploying an existing app keeps the sharing it has. Sharing it with a person, the
+user's organization or the public needs the user's confirmation. People it's shared with sign in with their email, so
+the app needs no login code of its own.
 
 Use the Easier MCP tools (`deploy_app`, `get_app_status`, `share_app`, `get_app_logs`, `rollback_app`, `get_usage`).
 They come with this plugin. If they're missing, the agent token isn't set: ask the user to create one at
@@ -25,11 +26,12 @@ the session.
    hardcoded. Read secrets from environment variables and declare them in `.env.schema`. Only a human can set secret
    values (dashboard or `easier env set <app> KEY=value`), so tell the user which ones to set.
 4. Call `deploy_app` with `dir` (the folder or `.html` file) and a short `name` (lowercase, dashes). The same name
-   again ships a new release of that app.
+   again ships a new release of that app, with its sharing unchanged.
 5. A static app is live when `deploy_app` returns. A server app answers `build.status: "building"`. Poll
    `get_app_status` every ~5 seconds until `build.status` is `succeeded`, or `failed` (read `build.error` and
    `get_app_logs`, fix, redeploy). Don't tell the user it's live before that.
-6. Give the user the app's URL (`app.url`) and say it's private until shared.
+6. Give the user the app's URL (`app.url`) and who can open it, from the `app.visibility` that `deploy_app` returned
+   (and the grants `get_app_status` lists). Don't assume a redeployed app is private.
 
 ## Share
 
@@ -38,7 +40,11 @@ the session.
 - From an agent, both answer `status: "approval_required"` with an `approval_url`. That's expected, not an error. Don't
   retry. Give the user the link and ask them to open it and confirm. Then they send the app's URL to the people it's
   shared with. Easier doesn't email them.
-- **Revoke:** `share_app` with `remove_email` applies at once. `visibility: "restricted"` makes the app private again.
+- **Revoke:** `share_app` with `remove_email` applies at once. Send it in a call of its own: in a call that also has a
+  `grant` or widens visibility, that call waits for approval and its `remove_email` is dropped.
+- **Back to private:** `visibility: "restricted"` applies at once and turns off org and public access, but the people
+  the app is shared with keep it. For owner-only, also remove each of them with `remove_email` (`get_app_status`
+  lists the grants).
 
 ## When something is refused
 

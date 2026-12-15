@@ -5,7 +5,7 @@ Windsurf, VS Code, …) deploy, host, share, debug and roll back apps on [Easier
 to "put this online and share it with a colleague" and it uses these tools. Apps start **private**; sharing an app with
 someone, or widening access to your organization or the public, needs a human's approval.
 
-Listed in the official [MCP registry](https://registry.modelcontextprotocol.io) as `io.github.Siemko/easier`.
+Official [MCP registry](https://registry.modelcontextprotocol.io) name: `io.github.Siemko/easier` (listed from 0.1.3).
 
 ## Setup
 

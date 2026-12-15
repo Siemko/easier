@@ -42,9 +42,9 @@ tool used by 12 people.
    easier share my-dashboard colleague@example.com
    ```
 
-3. Or from your coding agent with the MCP server ([`easier-sh-mcp`](https://www.npmjs.com/package/easier-sh-mcp),
-   in the [MCP registry](https://registry.modelcontextprotocol.io) as `io.github.Siemko/easier`). Then "put this
-   online and share it with Anna" is enough.
+3. Or from your coding agent with the MCP server ([`easier-sh-mcp`](https://www.npmjs.com/package/easier-sh-mcp);
+   [MCP registry](https://registry.modelcontextprotocol.io) name `io.github.Siemko/easier`, listed from 0.1.3). Then
+   "put this online and share it with Anna" is enough.
 
    **Claude Code**: the plugin adds the server and a *deploy and share* skill, and asks for your agent token:
 
@@ -53,7 +53,7 @@ tool used by 12 people.
    /plugin install easier@easier
    ```
 
-   (On Claude Code 2.1.275 or later: `/plugin install easier --marketplace Siemko/easier`.) Or the server only:
+   From a shell: `claude plugin install easier --marketplace Siemko/easier`. Or the server only:
    `claude mcp add easier --scope user -e EASIER_AGENT_TOKEN=eas_… -- npx -y easier-sh-mcp`.
 
    **Codex**:

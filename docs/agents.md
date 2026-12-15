@@ -1,13 +1,13 @@
 # Easier for coding agents
 
 Connect Easier to your coding agent once. After that, "put this online" or "share it with Anna" is enough: the agent
-deploys the app to its own HTTPS URL and shares it. Apps start **private**, and the agent can't widen sharing without
+deploys the app to its own HTTPS URL and shares it. New apps start **private**, and the agent can't widen sharing without
 you. Giving a person access, or opening an app to your organization or the public, needs your confirmation through a
 link.
 
 Agents talk to Easier through the MCP server [`easier-sh-mcp`](https://www.npmjs.com/package/easier-sh-mcp) (stdio,
-Node.js 20+). It's listed in the official [MCP registry](https://registry.modelcontextprotocol.io) as
-`io.github.Siemko/easier`. Its tools are listed in the [MCP server README](../apps/mcp/README.md#tools).
+Node.js 20+). Its name in the official [MCP registry](https://registry.modelcontextprotocol.io) is
+`io.github.Siemko/easier` (listed from 0.1.3). Its tools are listed in the [MCP server README](../apps/mcp/README.md#tools).
 
 - [1. Create an agent token](#1-create-an-agent-token)
 - [2. Connect your agent](#2-connect-your-agent): [Claude Code](#claude-code) · [Cursor](#cursor) · [Codex](#codex) ·
@@ -39,7 +39,7 @@ it. Claude Code asks for your agent token when you enable it and keeps it in its
 /plugin install easier@easier
 ```
 
-(On Claude Code 2.1.275 or later, `/plugin install easier --marketplace Siemko/easier` does both in one step.) To
+From a shell, `claude plugin install easier --marketplace Siemko/easier` does both in one step. To
 change the token later: `/plugin` → easier → Configure.
 
 **Or only the MCP server:**
@@ -195,7 +195,7 @@ Settings → Developer → Edit Config, then add to `claude_desktop_config.json`
 
 Run the stdio server with the token in its environment: `EASIER_AGENT_TOKEN=<your-agent-token> npx -y easier-sh-mcp`.
 Most clients accept the `mcpServers` shape above. Clients that install from the MCP registry find it as
-`io.github.Siemko/easier`.
+`io.github.Siemko/easier` (listed from 0.1.3).
 
 ## 3. Tell your agent to use Easier (AGENTS.md / CLAUDE.md)
 
@@ -234,11 +234,11 @@ approval link to confirm, then send your colleague the URL. They sign in with th
 
 | Agents can | Only you can |
 | --- | --- |
-| Deploy static sites and server apps (always private at first) | Confirm sharing with a person, your organization or the public |
+| Deploy static sites and server apps (a new app is private; a redeploy keeps its sharing) | Confirm sharing with a person, your organization or the public |
 | Read status, build progress and redacted logs | Set secrets (dashboard or `easier env set`) |
 | Set non-secret config | Create or revoke tokens |
 | Roll back to an earlier release | Delete or rename apps, keep a database app awake |
-| Revoke someone's access, make an app private again | Approve the agent's sharing requests |
+| Revoke someone's access, turn off org or public access | Approve the agent's sharing requests |
 
 A call refused by a plan limit returns `quota_exceeded` with a message for you; `get_usage` shows the limits
 ([quotas](operations/quotas.md)).

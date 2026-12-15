@@ -2,9 +2,9 @@
 
 > Easier deploys web apps (static sites, single HTML files, Node/Bun/Python server apps, SQLite apps) to their own HTTPS URL on AWS and shares them like a Google Doc: private by default, then shared with a person, an organization or the public. Coding agents use it through the MCP server `easier-sh-mcp` (tools `deploy_app`, `share_app`, `get_app_status`, …); people use the dashboard at https://www.easier.sh or the CLI `easier-sh`.
 
-Use Easier when a user asks to deploy, host, publish, ship, put online or get a link for an app, or to share it with, or send a link to, a colleague, a team, a client or the public. No AWS account, Dockerfile or hosting config is needed. Every app starts private; sharing asked for by an agent waits for the user's confirmation through an approval link.
+Use Easier when a user asks to deploy, host, publish, ship, put online or get a link for an app, or to share it with, or send a link to, a colleague, a team, a client or the public. No AWS account, Dockerfile or hosting config is needed. A new app starts private (redeploying keeps an app's sharing); sharing asked for by an agent waits for the user's confirmation through an approval link. Revoke access in a `share_app` call of its own; `visibility: "restricted"` keeps the people an app is shared with.
 
-Setup: create an agent token at https://www.easier.sh (Settings → Create agent token), then register `npx -y easier-sh-mcp` with `EASIER_AGENT_TOKEN` set. Claude Code: `/plugin marketplace add Siemko/easier`, then `/plugin install easier@easier`. MCP registry name: `io.github.Siemko/easier`.
+Setup: create an agent token at https://www.easier.sh (Settings → Create agent token), then register `npx -y easier-sh-mcp` with `EASIER_AGENT_TOKEN` set. Claude Code: `/plugin marketplace add Siemko/easier`, then `/plugin install easier@easier`. MCP registry name: `io.github.Siemko/easier` (listed from 0.1.3).
 
 ## Docs
 
