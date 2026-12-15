@@ -1,5 +1,13 @@
 # Changelog: easier-sh-mcp
 
+## Unreleased
+
+- **`list_templates`**: the starter templates (a prototype page, a dashboard from a CSV, a form saving to SQLite, a
+  webhook logger), whether the account can deploy each here, and with `template` one template's files (to customize
+  and deploy with `deploy_app`).
+- **`deploy_template`**: creates a new private app from a template and deploys it in one call (never over an existing
+  app); returns the app, `next_steps` for the user and, for server templates, the build to wait for.
+
 ## 0.1.2
 
 - **`get_usage`**: the account's plan and, per limit, how much is used and the maximum. A call refused by a plan

@@ -154,6 +154,25 @@ export class Activation {
     return bounded;
   }
 
+  /**
+   * What the dashboard's first-run checklist (deploy → share → open as a viewer) can't tell from the app list: when
+   * the user signed up, and the first visit by someone else to any app they own (deleted ones included: it happened).
+   */
+  async firstRun(
+    userId: string,
+  ): Promise<{ readonly signedUpAt: string | null; readonly firstViewerVisit: { readonly appId: string; readonly at: number } | null }> {
+    const user = await this.db.get<{ created_at: string }>("SELECT created_at FROM users WHERE id = ?", userId);
+    const visit = await this.db.get<{ app_id: string; at: number | string }>(
+      `SELECT v.app_id, v.at FROM app_first_visits v JOIN apps a ON a.id = v.app_id
+       WHERE a.owner_user_id = ? ORDER BY v.at, v.app_id LIMIT 1`,
+      userId,
+    );
+    return {
+      signedUpAt: user?.created_at ?? null,
+      firstViewerVisit: visit ? { appId: visit.app_id, at: Number(visit.at) } : null,
+    };
+  }
+
   /** A user signed in to an app at its IAP (the auth-code exchange): their own day-7 activity. */
   async noteSignIn(visitor: UserRecord, now = Date.now()): Promise<void> {
     await this.users.noteActiveIfInWindow(visitor.id, now);

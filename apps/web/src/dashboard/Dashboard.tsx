@@ -8,6 +8,7 @@ import Bell from "lucide-solid/icons/bell";
 import ChartColumn from "lucide-solid/icons/chart-column";
 import ChevronsUpDown from "lucide-solid/icons/chevrons-up-down";
 import Cloud from "lucide-solid/icons/cloud";
+import LayoutTemplate from "lucide-solid/icons/layout-template";
 import LogOut from "lucide-solid/icons/log-out";
 import Menu from "lucide-solid/icons/menu";
 import Plug from "lucide-solid/icons/plug";
@@ -31,6 +32,7 @@ import { OpsAbusePage } from "./OpsAbusePage.tsx";
 import { createOperatorFlag, OpsFunnelPage } from "./OpsFunnelPage.tsx";
 import { SettingsPage } from "./SettingsPage.tsx";
 import { ShareDialog } from "./ShareDialog.tsx";
+import { TemplatesPage } from "./TemplatesPage.tsx";
 import { createDashboardStore, StoreContext, useStore } from "./store.ts";
 import { Avatar, Button, Callout, type ConfirmRequest, createConfirm, openerOf, ToastRegion } from "./ui.tsx";
 
@@ -113,6 +115,7 @@ export function Dashboard(props: {
           <Route path="/apps" component={() => <AppsPage scope="mine" />} />
           <Route path="/apps/:id" component={AppPage} />
           <Route path="/shared" component={() => <AppsPage scope="shared" />} />
+          <Route path="/templates" component={TemplatesPage} />
           <Route path="/approvals" component={ApprovalsPage} />
           <Route path="/connectors" component={ConnectorsPage} />
           <Route path="/environments" component={EnvironmentsPage} />
@@ -257,6 +260,9 @@ function SideContent(props: { readonly onSwitchUser?: (email: string) => void })
           </li>
           <li>
             <NavLink href="/shared" icon={<Users size={16} />} label="Shared with me" count={store.sharedApps().length} />
+          </li>
+          <li>
+            <NavLink href="/templates" icon={<LayoutTemplate size={16} />} label="Templates" />
           </li>
           <li>
             <NavLink href="/approvals" icon={<Bell size={16} />} label="Approvals" count={store.approvals().length} alert />

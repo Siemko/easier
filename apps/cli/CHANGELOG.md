@@ -1,5 +1,14 @@
 # Changelog: easier-sh (CLI)
 
+## Unreleased
+
+- **`easier init [template] [dir]`**: start from a template (a prototype page, a dashboard from a CSV, a form saving
+  to SQLite, a webhook logger). It writes the files into a folder (`./<template>` by default, which must be empty)
+  with the app's name in `easier.toml` (a fresh `<template>-xxxx`, or `--name`); `--deploy` deploys it right away.
+  `easier init` alone lists the templates. Works signed out (only `--deploy` needs a sign-in).
+- **`deploy` reads the app's name from `easier.toml`** (`name = "…"`) when `--name` isn't given, before falling back
+  to the folder's name.
+
 ## 0.1.2
 
 - **`easier usage`**: your plan's limits and how much of each you use. **`easier whoami`**: who you're signed in as,

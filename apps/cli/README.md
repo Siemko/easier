@@ -25,6 +25,9 @@ easier deploy ./dist --name my-dashboard
 easier share my-dashboard colleague@example.com
 ```
 
+No app yet? Start from a template: `easier init` lists them, and `easier init prototype --deploy` writes a working
+one-page app into `./prototype` and deploys it, private to you.
+
 `deploy` scans the files for secrets before uploading. Server apps (a `server.ts`, `index.js`, `app.py`, …) are
 built in the cloud; `deploy` waits for the build and prints its log tail if it fails.
 
@@ -35,7 +38,8 @@ built in the cloud; `deploy` waits for the build and prints its log tail if it f
 | `easier login --token <token>` | Sign in with a token from the dashboard (or set `EASIER_TOKEN`) |
 | `easier logout [--all [--agent-tokens]]` | Sign out here; `--all` signs out everywhere; `--agent-tokens` revokes agent tokens too |
 | `easier tokens list` / `easier tokens revoke <prefix>` | List your sessions and tokens, revoke one by its prefix |
-| `easier deploy [dir\|file] [--name <slug>]` | Secret scan and deploy (static or server app), private by default |
+| `easier init [template] [dir] [--name <slug>] [--deploy]` | Write a starter template (prototype page, CSV dashboard, form → SQLite, webhook logger) into a folder; `--deploy` deploys it too. No template: list them |
+| `easier deploy [dir\|file] [--name <slug>]` | Secret scan and deploy (static or server app), private by default. The app's name: `--name`, else `name` in `easier.toml`, else the folder's name |
 | `easier apps` | Your apps and the apps shared with you |
 | `easier whoami` / `easier usage` | Who you're signed in as; your plan's limits and how much of each you use |
 | `easier share <app> <email> [--role user\|editor]` | Share with a colleague |

@@ -71,7 +71,29 @@ export const EASIER_MCP_TOOLS: readonly McpToolSpec[] = [
       "relay to the user (with upgrade_url, where they can ask for a higher limit); don't retry until something was " +
       "freed (or, for deploys_per_day, until retry_after_s passed).",
   },
+  {
+    name: "list_templates",
+    description:
+      "List starter templates (a prototype page, a dashboard from a CSV, a form saving to SQLite, a webhook logger): " +
+      "id, name, summary, runtime (static: live in seconds; server/sqlite: built first, a few minutes), files, and " +
+      "whether this account can deploy it here (available, unavailable_reason). Pass `template` to get its files' " +
+      "contents, to customize them and deploy with deploy_app.",
+  },
+  {
+    name: "deploy_template",
+    description:
+      "Create a new private app from a starter template and deploy it in one step (it never redeploys an existing " +
+      "app). Returns the app (url), the release, next_steps for the user, and `build` for server templates: then the " +
+      "app is NOT live yet; poll get_app_status until build.status is 'succeeded' or 'failed'. To show it to someone " +
+      "else, share it with share_app.",
+  },
 ] as const;
+
+function toolDescription(name: string): string {
+  const spec = EASIER_MCP_TOOLS.find((t) => t.name === name);
+  if (!spec) throw new Error(`unknown tool ${name}`);
+  return spec.description;
+}
 
 function jsonResult(payload: unknown, isError = false) {
   return {
@@ -304,6 +326,45 @@ export function createEasierMcpServer(client: EasierMcpClient): McpServer {
     async () => {
       const res = await client.request("GET", "/v1/me/usage");
       return jsonResult(res.data, !res.ok);
+    },
+  );
+
+  server.registerTool(
+    "list_templates",
+    {
+      description: toolDescription("list_templates"),
+      inputSchema: {
+        template: z.string().optional().describe("A template id: returns its files' contents"),
+      },
+    },
+    async ({ template }) => {
+      const res = template
+        ? await client.request("GET", `/v1/templates/${encodeURIComponent(template)}`)
+        : await client.request("GET", "/v1/templates");
+      return jsonResult(res.data, !res.ok);
+    },
+  );
+
+  server.registerTool(
+    "deploy_template",
+    {
+      description: toolDescription("deploy_template"),
+      inputSchema: {
+        template: z.string().min(1).describe("Template id from list_templates (e.g. 'prototype')"),
+        name: z
+          .string()
+          .optional()
+          .describe("App name (slug); omit for a fresh '<template>-xxxx' name. A taken name is refused (409)."),
+      },
+    },
+    async ({ template, name }) => {
+      const res = await client.request<Record<string, unknown> & { template?: { next_steps?: readonly string[] } }>(
+        "POST",
+        `/v1/templates/${encodeURIComponent(template)}/deploy`,
+        name ? { name } : {},
+      );
+      if (!res.ok) return jsonResult(res.data, true);
+      return jsonResult({ ...res.data, next_steps: res.data.template?.next_steps ?? [] });
     },
   );
 

@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>CSV dashboard</title>
+  <!--
+    A dashboard drawn from data.csv, next to this file. Replace data.csv with your own export (the first row is the
+    header; number columns become totals and the chart) and deploy again. Nothing here needs a server or a build.
+  -->
+  <style>
+    :root { color-scheme: light dark; --bg: #f8fafc; --fg: #0f172a; --muted: #64748b; --card: #fff; --line: #e2e8f0; --bar: #4f46e5; }
+    @media (prefers-color-scheme: dark) { :root { --bg: #0b1020; --fg: #e2e8f0; --muted: #94a3b8; --card: #121a2e; --line: #1e293b; --bar: #818cf8; } }
+    * { box-sizing: border-box; }
+    body { margin: 0; font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--fg); }
+    main { max-width: 1000px; margin: 0 auto; padding: 2rem 1rem 3rem; }
+    header { display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: center; justify-content: space-between; }
+    h1 { font-size: 1.5rem; margin: 0; }
+    .muted { color: var(--muted); }
+    select, label.file { font: inherit; padding: 0.4rem 0.6rem; border: 1px solid var(--line); border-radius: 8px; background: var(--card); color: var(--fg); cursor: pointer; }
+    label.file input { display: none; }
+    .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 0.75rem; margin: 1.25rem 0; }
+    .tile { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 0.9rem 1rem; }
+    .tile .label { color: var(--muted); font-size: 0.85rem; }
+    .tile .value { font-size: 1.6rem; font-weight: 650; font-variant-numeric: tabular-nums; }
+    .panel { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 1rem; margin-bottom: 1rem; overflow-x: auto; }
+    .bars { display: grid; gap: 0.4rem; }
+    .bar-row { display: grid; grid-template-columns: minmax(80px, 160px) 1fr auto; gap: 0.6rem; align-items: center; font-size: 0.9rem; }
+    .bar-track { height: 14px; background: color-mix(in srgb, var(--bar) 12%, transparent); border-radius: 4px; }
+    .bar-fill { height: 100%; background: var(--bar); border-radius: 4px; }
+    .num { font-variant-numeric: tabular-nums; text-align: right; }
+    table { border-collapse: collapse; width: 100%; font-size: 0.9rem; }
+    th, td { padding: 0.45rem 0.6rem; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; }
+    th { cursor: pointer; user-select: none; color: var(--muted); font-weight: 600; }
+    .error { color: #dc2626; }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <div>
+        <h1 id="title">CSV dashboard</h1>
+        <div class="muted" id="source">Loading data.csv…</div>
+      </div>
+      <div>
+        <label for="metric" class="muted">Chart</label>
+        <select id="metric"></select>
+        <label class="file">Preview another CSV<input type="file" id="file" accept=".csv,text/csv" /></label>
+      </div>
+    </header>
+    <section class="tiles" id="tiles"></section>
+    <section class="panel"><div class="bars" id="bars"></div></section>
+    <section class="panel"><table id="table"></table></section>
+  </main>
+  <script>
+    // Splits CSV text into rows of cells (quoted cells may hold commas, quotes ("") and line breaks).
+    function parseCsv(text) {
+      var rows = [], row = [], cell = "", quoted = false;
+      for (var i = 0; i < text.length; i++) {
+        var c = text[i];
+        if (quoted) {
+          if (c === '"' && text[i + 1] === '"') { cell += '"'; i++; }
+          else if (c === '"') quoted = false;
+          else cell += c;
+        } else if (c === '"') quoted = true;
+        else if (c === ",") { row.push(cell); cell = ""; }
+        else if (c === "\n" || c === "\r") {
+          if (c === "\r" && text[i + 1] === "\n") i++;
+          row.push(cell); rows.push(row); row = []; cell = "";
+        } else cell += c;
+      }
+      if (cell !== "" || row.length) { row.push(cell); rows.push(row); }
+      return rows.filter(function (r) { return r.some(function (v) { return v.trim() !== ""; }); });
+    }
+
+    var state = { header: [], rows: [], numeric: [], sortBy: -1, desc: false };
+    var fmt = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
+    var asNumber = function (v) { return Number(String(v).replace(/[\s,]/g, "")); };
+
+    function load(text, label) {
+      var all = parseCsv(text);
+      if (all.length < 2) throw new Error("The CSV needs a header row and at least one data row.");
+      state.header = all[0].map(function (h) { return h.trim(); });
+      state.rows = all.slice(1);
+      state.numeric = state.header.map(function (_, col) {
+        return state.rows.every(function (r) { var v = (r[col] || "").trim(); return v === "" || !isNaN(asNumber(v)); });
+      });
+      state.sortBy = -1;
+      document.getElementById("source").textContent = label + " · " + state.rows.length + " rows";
+      var metric = document.getElementById("metric");
+      metric.innerHTML = "";
+      state.header.forEach(function (h, col) {
+        if (state.numeric[col]) metric.add(new Option(h, String(col)));
+      });
+      render();
+    }
+
+    function render() {
+      var tiles = document.getElementById("tiles");
+      tiles.innerHTML = "";
+      state.header.forEach(function (h, col) {
+        if (!state.numeric[col]) return;
+        var total = state.rows.reduce(function (s, r) { return s + (asNumber(r[col] || 0) || 0); }, 0);
+        var tile = document.createElement("div");
+        tile.className = "tile";
+        tile.innerHTML = '<div class="label"></div><div class="value"></div>';
+        tile.children[0].textContent = "Total " + h;
+        tile.children[1].textContent = fmt.format(total);
+        tiles.append(tile);
+      });
+
+      // The chart: the chosen number column, summed by the first text column.
+      var bars = document.getElementById("bars");
+      bars.innerHTML = "";
+      var metricCol = Number(document.getElementById("metric").value);
+      var labelCol = state.numeric.indexOf(false);
+      if (!isNaN(metricCol) && labelCol >= 0) {
+        var sums = new Map();
+        state.rows.forEach(function (r) {
+          var key = r[labelCol] || "(blank)";
+          sums.set(key, (sums.get(key) || 0) + (asNumber(r[metricCol] || 0) || 0));
+        });
+        var max = Math.max.apply(null, Array.from(sums.values()).concat([1]));
+        sums.forEach(function (value, key) {
+          var row = document.createElement("div");
+          row.className = "bar-row";
+          row.innerHTML = '<span></span><div class="bar-track"><div class="bar-fill"></div></div><span class="num"></span>';
+          row.children[0].textContent = key;
+          row.querySelector(".bar-fill").style.width = Math.max(0, (value / max) * 100) + "%";
+          row.children[2].textContent = fmt.format(value);
+          bars.append(row);
+        });
+      } else {
+        bars.innerHTML = '<span class="muted">Add a text column and a number column to see a chart.</span>';
+      }
+
+      var table = document.getElementById("table");
+      table.innerHTML = "";
+      var head = table.createTHead().insertRow();
+      state.header.forEach(function (h, col) {
+        var th = document.createElement("th");
+        th.textContent = h + (state.sortBy === col ? (state.desc ? " ↓" : " ↑") : "");
+        if (state.numeric[col]) th.className = "num";
+        th.onclick = function () { state.desc = state.sortBy === col ? !state.desc : false; state.sortBy = col; render(); };
+        head.append(th);
+      });
+      var rows = state.rows.slice();
+      if (state.sortBy >= 0) {
+        var col = state.sortBy, numeric = state.numeric[col];
+        rows.sort(function (a, b) {
+          var x = numeric ? asNumber(a[col] || 0) : String(a[col] || ""), y = numeric ? asNumber(b[col] || 0) : String(b[col] || "");
+          var d = numeric ? x - y : x.localeCompare(y);
+          return state.desc ? -d : d;
+        });
+      }
+      var body = table.createTBody();
+      rows.forEach(function (r) {
+        var tr = body.insertRow();
+        state.header.forEach(function (_, col) {
+          var td = tr.insertCell();
+          td.textContent = r[col] || "";
+          if (state.numeric[col]) td.className = "num";
+        });
+      });
+    }
+
+    function showError(message) {
+      var el = document.getElementById("source");
+      el.textContent = message;
+      el.className = "error";
+    }
+
+    document.getElementById("metric").onchange = render;
+    // Previews a CSV from your computer in this tab only: nothing is uploaded. Deploy it as data.csv to share it.
+    document.getElementById("file").onchange = function (e) {
+      var file = e.target.files && e.target.files[0];
+      if (!file) return;
+      file.text().then(function (text) {
+        try { load(text, file.name + " (preview, only in this tab)"); } catch (err) { showError(err.message); }
+      });
+    };
+    fetch("data.csv")
+      .then(function (r) { if (!r.ok) throw new Error("data.csv not found next to index.html"); return r.text(); })
+      .then(function (text) { load(text, "data.csv"); })
+      .catch(function (err) { showError(err.message); });
+  </script>
+</body>
+</html>

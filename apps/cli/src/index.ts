@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join, relative, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
+import { findTemplate, type Template, TEMPLATES } from "@easier/templates";
 import { scanTextForSecrets } from "@easier/varlock-bridge";
 import pkg from "../package.json" with { type: "json" };
 
@@ -128,6 +129,7 @@ export function formatHelp(): string {
     "  easier logout --all --agent-tokens                 Revoke everything, agent tokens included",
     "  easier tokens list                                 Your sessions and tokens (prefix, kind, expiry, last use)",
     "  easier tokens revoke <prefix>                      Revoke one token by its prefix",
+    "  easier init [template] [dir] [--name <slug>] [--deploy]  Start from a template (no template: list them)",
     "  easier deploy [dir|file] [--name <slug>]           Varlock scan + deploy (static, or a server app) (Private by default)",
     "  easier apps                                        List your apps and shared apps",
     "  easier whoami                                      Who you're signed in as, your plan and its usage",
@@ -142,6 +144,62 @@ export function formatHelp(): string {
     "  easier quarantine <app> | resume <app>             Instant Kill Switch pause/resume",
     "  easier version                                     Print CLI version",
   ].join("\n");
+}
+
+const RUNTIME_NOTES: Readonly<Record<Template["runtime"], string>> = {
+  static: "static files, live in seconds",
+  server: "a server app, built on its first deploy (a few minutes)",
+  sqlite: "a server app with a SQLite database, built on its first deploy (a few minutes)",
+};
+
+/** `easier init` without a template: what there is to start from. */
+export function formatTemplateList(): string {
+  const width = Math.max(...TEMPLATES.map((t) => t.id.length));
+  return [
+    "Start from a template:",
+    ...TEMPLATES.map((t) => `  ${t.id.padEnd(width)}  ${t.name}: ${t.summary}`),
+    "",
+    "Usage: easier init <template> [dir] [--name <slug>] [--deploy]",
+    "  e.g. easier init prototype --deploy   (writes ./prototype and deploys it, private to you)",
+  ].join("\n");
+}
+
+/**
+ * The value of easier.toml's top-level `name` (the app's name, docs/06-interfaces-and-ux.md §2), if it sets one.
+ * A small reader for that one key (the CLI runs on Node, without a TOML parser): `name = "..."` before any table.
+ */
+export function manifestName(toml: string): string | undefined {
+  for (const line of toml.split(/\r?\n/)) {
+    if (/^\s*\[/.test(line)) return undefined;
+    const m = /^\s*name\s*=\s*"([^"\\]*)"\s*(#.*)?$/.exec(line);
+    if (m) return m[1]?.trim() || undefined;
+  }
+  return undefined;
+}
+
+/** easier.toml for a template written to a folder: its own (if any), with `name` set first. */
+function manifestWithName(existing: string | undefined, name: string): string {
+  const head = `# The app this folder deploys to (easier deploy). Change it to deploy a separate copy.\nname = "${name}"\n`;
+  return existing ? `${head}\n${existing}` : head;
+}
+
+/** Writes template `t` into `dir` (which must be missing or empty), naming its app `name`. Returns what it wrote. */
+export function writeTemplate(t: Template, dir: string, name: string): readonly string[] {
+  if (existsSync(dir) && (!statSync(dir).isDirectory() || readdirSync(dir).length > 0)) {
+    throw new Error(`${dir} already exists and isn't empty. Pick another folder: easier init ${t.id} <dir>`);
+  }
+  const files: Record<string, string> = { ...t.files, "easier.toml": manifestWithName(t.files["easier.toml"], name) };
+  for (const [rel, content] of Object.entries(files)) {
+    const full = join(dir, rel);
+    mkdirSync(dirname(full), { recursive: true });
+    writeFileSync(full, content);
+  }
+  return Object.keys(files).sort();
+}
+
+/** A fresh app name for a template: its slug and 4 random hex digits (app names are unique across Easier). */
+function templateAppName(t: Template): string {
+  return `${t.slug}-${Math.floor(Math.random() * 0x10000).toString(16).padStart(4, "0")}`;
 }
 
 const LOGIN_USAGE = [
@@ -380,6 +438,45 @@ export async function runCli(
     return { exitCode: 0, output: `easier v${CLI_VERSION}` };
   }
 
+  if (cmd === "init") {
+    const nameFlag = flagValue(rest, "--name");
+    const positional = rest.filter((a, i) => !a.startsWith("--") && rest[i - 1] !== "--name");
+    const [templateId, dirArg] = positional;
+    if (!templateId || rest.includes("--list")) return { exitCode: 0, output: formatTemplateList() };
+    const t = findTemplate(templateId);
+    if (!t) return { exitCode: 1, output: `No template named "${templateId}".\n\n${formatTemplateList()}` };
+    const dir = resolve(dirArg ?? t.slug);
+    const name = nameFlag ?? templateAppName(t);
+    let written: readonly string[];
+    try {
+      written = writeTemplate(t, dir, name);
+    } catch (err) {
+      return { exitCode: 1, output: (err as Error).message };
+    }
+    const shown = relative(process.cwd(), dir) || ".";
+    const intro = [
+      `Created ${shown}/ from "${t.name}" (${RUNTIME_NOTES[t.runtime]}): ${written.join(", ")}`,
+      `It deploys to the app ${name} (set in easier.toml).`,
+    ];
+    if (rest.includes("--deploy")) {
+      cfg.onProgress?.(intro.join("\n"));
+      const deployed = await runCli(["deploy", dir], cfg);
+      if (deployed.exitCode !== 0) return deployed;
+      return { exitCode: 0, output: [deployed.output, "", "Next:", ...t.next_steps.map((s) => `  - ${s}`)].join("\n") };
+    }
+    return {
+      exitCode: 0,
+      output: [
+        ...intro,
+        "",
+        "Next:",
+        `  cd ${shown}`,
+        `  easier deploy          # live and private to you; open ${t.main_file} to make it yours`,
+        ...t.next_steps.map((s) => `  - ${s}`),
+      ].join("\n"),
+    };
+  }
+
   if (cmd === "scan-sample") {
     const findings = scanTextForSecrets(rest[0] ?? "");
     return { exitCode: findings.length > 0 ? 3 : 0, output: JSON.stringify({ findings }) };
@@ -587,7 +684,11 @@ async function runAuthenticated(
       };
     }
 
-    const appName = nameFlag ?? basename(absTarget).replace(/\.[^.]+$/, "");
+    const manifest = files["easier.toml"];
+    const appName =
+      nameFlag ??
+      (typeof manifest === "string" ? manifestName(manifest) : undefined) ??
+      basename(absTarget).replace(/\.[^.]+$/, "");
     const createRes = await doFetch(`${apiUrl}/v1/apps`, {
       method: "POST",
       headers: authHeaders,
