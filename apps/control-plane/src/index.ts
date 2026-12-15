@@ -5,7 +5,6 @@ import { LIMITS } from "./limits.ts";
 import { ReleasePruner, s3ReleaseArtifacts, startReleaseSweep } from "./release-pruning.ts";
 import { S3Client } from "@aws-sdk/client-s3";
 import { CostTagger } from "./cost-tagger.ts";
-import { parseSharePromo } from "./share-promo.ts";
 import { WeeklyFunnelEmail } from "./funnel-email.ts";
 import { createContainerAws, createCostTagAws, createRuntimeAws } from "./runtime-aws.ts";
 import { EVAL_EMAIL, syncEvalAccount } from "./eval-account.ts";
@@ -112,7 +111,7 @@ if (import.meta.main) {
   const handler = createControlPlaneHandler(
     store,
     sse,
-    { iapPort, webOrigin, sharePromo: parseSharePromo(process.env["EASIER_SHARE_PROMO"]), ...(google ? { google } : {}) },
+    { iapPort, webOrigin, ...(google ? { google } : {}) },
     lambdaRuntime,
     containerRuntime,
   );
