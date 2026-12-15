@@ -52,8 +52,9 @@ type RouteRecord struct {
 	ServingToken   string        `json:"serving_token,omitempty"`
 	Webhooks       []WebhookRule `json:"webhooks,omitempty"`
 	Crons          []CronRule    `json:"crons,omitempty"`
-	// RouteVersion is bumped by the control plane whenever the app's hostname changes (from 1; 0: a control plane
-	// that doesn't send it). A route.upsert older than the route held is stale, built before the change: dropped.
+	// RouteVersion is bumped by the control plane whenever the app's hostname changes, and when it is deleted or
+	// restored (from 1; 0: a control plane that doesn't send it); not by container-state changes or deploys. A
+	// route.upsert older than the route held is stale, built before the change: dropped. A newer one claims the hostname.
 	RouteVersion int64 `json:"route_version,omitempty"`
 	// RunningSince is when this IAP saw ContainerState become "running" (zero: not running, or running since before
 	// the IAP's first snapshot). Not part of the wire format.
@@ -155,6 +156,16 @@ func (s *EnvState) clone() *EnvState {
 		c.Tombstones[k] = v
 	}
 	return c
+}
+
+// dropHostOf removes the hostname index entry of a route being replaced or deleted, but only while the entry still
+// belongs to that app. A hostname is reused (a rename, or a deleted app's name going to a new app), so if events arrive
+// out of order the entry may already be another app's, and removing it would take that app offline.
+func (s *EnvState) dropHostOf(route RouteRecord) {
+	host := strings.ToLower(route.Hostname)
+	if cur, ok := s.RoutesByHost[host]; ok && cur.AppID == route.AppID {
+		delete(s.RoutesByHost, host)
+	}
 }
 
 // SecretsInvalidator drops cached control documents when sync events say they
@@ -307,11 +318,25 @@ func decodeEvent(eventType string, raw json.RawMessage) (decodedEvent, error) {
 				return
 			}
 			delete(next.Tombstones, payload.Route.AppID)
+			host := strings.ToLower(payload.Route.Hostname)
+			// A create, a rename onto this name, or any upsert with a newer route version claims the hostname and
+			// replaces whatever entry is there (a stale one of another app's). The control plane bumps route_version
+			// only for a route-shaping change (hostname, delete, restore), never for a container-state change, a deploy
+			// or a refresh, so a newer version means the app took the name after the version the IAP holds, even if it
+			// arrives after events of the other app that held the name in between. A refresh at the version held (or
+			// an unversioned one) of the hostname the app already has only updates its own entry: if another app holds
+			// it now, that app's create or rename came first and this upsert is the late one; if it is empty, the
+			// app's route was dropped from the index and a refresh doesn't resurrect it.
+			claims := !ok || strings.ToLower(prev.Hostname) != host || (version > 0 && version > prev.RouteVersion)
+			cur, held := next.RoutesByHost[host]
+			write := claims || (held && cur.AppID == payload.Route.AppID)
 			if ok {
-				delete(next.RoutesByHost, strings.ToLower(prev.Hostname))
+				next.dropHostOf(prev)
 			}
 			r := withRunningSince(payload.Route, prev, ok, true)
-			next.RoutesByHost[strings.ToLower(r.Hostname)] = r
+			if write {
+				next.RoutesByHost[host] = r
+			}
 			next.RoutesByID[r.AppID] = r
 		}}, nil
 
@@ -331,7 +356,7 @@ func decodeEvent(eventType string, raw json.RawMessage) (decodedEvent, error) {
 					return
 				}
 				version = max(version, prev.RouteVersion)
-				delete(next.RoutesByHost, strings.ToLower(prev.Hostname))
+				next.dropHostOf(prev)
 				delete(next.RoutesByID, payload.AppID)
 				delete(next.ACLsByApp, payload.AppID)
 			}
@@ -372,7 +397,11 @@ func decodeEvent(eventType string, raw json.RawMessage) (decodedEvent, error) {
 			if r, ok := next.RoutesByID[payload.AppID]; ok {
 				r.State = payload.State
 				next.RoutesByID[payload.AppID] = r
-				next.RoutesByHost[strings.ToLower(r.Hostname)] = r
+				// Only while the hostname is still this app's: it may have moved to another app since, or the app may
+				// be gone from the index (an empty entry isn't brought back by a state change).
+				if cur, held := next.RoutesByHost[strings.ToLower(r.Hostname)]; held && cur.AppID == r.AppID {
+					next.RoutesByHost[strings.ToLower(r.Hostname)] = r
+				}
 			}
 		}}, nil
 
