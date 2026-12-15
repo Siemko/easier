@@ -26,6 +26,8 @@ function app(over: Partial<AppSummary> = {}): AppSummary {
 const NOW = Date.parse("2026-12-15T12:00:00Z");
 const info = (over: Partial<FirstRunInfo> = {}): FirstRunInfo => ({
   signed_up_at: new Date(NOW - 60_000).toISOString(),
+  first_deploy_at: null,
+  first_share_at: null,
   first_viewer_visit: null,
   ...over,
 });
@@ -52,6 +54,26 @@ describe("first-run checklist", () => {
     const visited = firstRunState([grant], info({ first_viewer_visit: { app_id: "app_2", at: new Date(NOW).toISOString() } }));
     expect(visited.current).toBeNull();
     expect(visited.steps.every((s) => s.done)).toBe(true);
+  });
+
+  test("a step once done stays done: deleting or unsharing the app doesn't un-tick it", () => {
+    const at = new Date(NOW - 30_000).toISOString();
+    // Deployed, then the app was deleted: no apps left, deploy still done.
+    const deleted = firstRunState([], info({ first_deploy_at: at }));
+    expect(deleted.steps.map((s) => s.done)).toEqual([true, false, false]);
+    expect(deleted.current).toBe("share");
+    // Shared, then made private again (or the shared app deleted): share still done, on to the viewer visit.
+    const unshared = firstRunState([app()], info({ first_deploy_at: at, first_share_at: at }));
+    expect(unshared.steps.map((s) => s.done)).toEqual([true, true, false]);
+    expect(unshared.current).toBe("view");
+    expect(unshared.app?.id).toBe("app_1");
+    // Everything happened once, nothing live now: finished, the checklist doesn't come back.
+    const visit = { app_id: "app_gone", at };
+    const finished = firstRunState([], info({ first_deploy_at: at, first_share_at: at, first_viewer_visit: visit }));
+    expect(finished.current).toBeNull();
+    expect(showFirstRun({ state: finished, myAppCount: 0, info: info(), dismissed: false, now: NOW })).toBe(false);
+    // Before the milestones load (or with an older control plane), the app list alone decides.
+    expect(firstRunState([app({ visibility: "org" })], null).current).toBe("view");
   });
 
   test("shared means org or public, or a grant to someone besides the owner", () => {

@@ -19,9 +19,16 @@ export interface TemplateSummary {
   readonly unavailable_reason: string | null;
 }
 
-/** `GET /v1/me/first-run`. */
+/**
+ * `GET /v1/me/first-run`: each milestone's first time, as the funnel counts it, over every app the user owns (deleted
+ * ones included), so a step once done stays done.
+ */
 export interface FirstRunInfo {
   readonly signed_up_at: string | null;
+  /** A release of one of their apps first went live. */
+  readonly first_deploy_at: string | null;
+  /** A sharing change on one of their apps first widened access. */
+  readonly first_share_at: string | null;
   readonly first_viewer_visit: { readonly app_id: string; readonly at: string } | null;
 }
 
@@ -48,12 +55,17 @@ export function isShared(app: Pick<AppSummary, "visibility" | "grants">): boolea
   return app.visibility !== "restricted" || app.grants.some((g) => g.role !== "owner");
 }
 
+/**
+ * Each step is done once it happened (the funnel's first deploy, first share, first viewer visit, from `info`), so
+ * deleting or unsharing an app never un-ticks one. The app list ticks deploy and share as soon as they happen, before
+ * `info` is fetched again.
+ */
 export function firstRunState(myApps: readonly AppSummary[], info: FirstRunInfo | null): FirstRunState {
   const live = myApps.filter((a) => a.active_release_id);
   const shared = live.find(isShared) ?? null;
   const steps: FirstRunStep[] = [
-    { id: "deploy", done: live.length > 0 },
-    { id: "share", done: shared !== null },
+    { id: "deploy", done: Boolean(info?.first_deploy_at) || live.length > 0 },
+    { id: "share", done: Boolean(info?.first_share_at) || shared !== null },
     { id: "view", done: Boolean(info?.first_viewer_visit) },
   ];
   return { steps, app: shared ?? live[0] ?? null, current: steps.find((s) => !s.done)?.id ?? null };

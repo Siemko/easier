@@ -30,6 +30,11 @@ test("first run: a template is live in one click, then the checklist walks throu
   await expect(checklist.getByRole("button", { name: "Copy link" })).toBeVisible();
   await expectAccessible(page);
 
+  // Unshared again: the share happened, so the step stays done (the funnel's first share).
+  await api(page, `/v1/apps/${app.id}/shares`, { method: "PUT", body: { remove_email: "teammate@acme.com" } });
+  await page.reload();
+  await expect(checklist.getByText("2 of 3 done")).toBeVisible();
+
   // Dismissed: it stays gone (remembered in this browser).
   await checklist.getByRole("button", { name: "Dismiss the checklist" }).click();
   await expect(checklist).toBeHidden();

@@ -1,7 +1,8 @@
 // Logs webhooks so you can see exactly what a service sends. Services post to /hooks/incoming: easier.toml opens
 // that one path to the internet, and Easier checks each request's signature (WEBHOOK_SECRET) before it gets here.
 // The log itself (/) stays private to the people you share the app with. "Send a test event" works before any
-// secret is set. Requests are kept in SQLite at $EASIER_DB_PATH (the latest 500).
+// secret is set. Requests are kept in SQLite at $EASIER_DB_PATH (the latest 500). Every delivery is logged, a
+// service's retries and replays of the same event included (nothing is deduplicated).
 //
 // Run it locally with `bun server.ts` (data then goes to .easier-dev/, which deploys leave out).
 import { Database } from "bun:sqlite";
@@ -47,6 +48,24 @@ async function record(req: Request, path: string, body?: string): Promise<void> 
     text.length > MAX_BODY ? `${text.slice(0, MAX_BODY)}\n… (cut at 64 KB)` : text,
   );
   db.query("DELETE FROM requests WHERE id <= (SELECT MAX(id) FROM requests) - ?").run(KEEP);
+}
+
+/**
+ * Refuses a post sent from another site (cross-site request forgery: a page elsewhere pressing "Send a test event"
+ * with the visitor's sign-in). Browsers say where a request comes from in Sec-Fetch-Site and Origin.
+ */
+function fromThisSite(req: Request): boolean {
+  const site = req.headers.get("sec-fetch-site");
+  if (site && site !== "same-origin" && site !== "none") return false;
+  const origin = req.headers.get("origin");
+  if (origin === null) return true;
+  // Behind Easier, Host is the app's public address.
+  const host = req.headers.get("x-forwarded-host") || req.headers.get("host") || new URL(req.url).host;
+  try {
+    return new URL(origin).host === host;
+  } catch {
+    return false; // "null" (a sandboxed page, a redirect) or anything else that isn't a URL
+  }
 }
 
 const esc = (s: unknown) =>
@@ -120,6 +139,7 @@ Bun.serve({
       return Response.json({ ok: true });
     }
     if (url.pathname === "/test" && req.method === "POST") {
+      if (!fromThisSite(req)) return new Response("Test events can only be sent from this app's page.", { status: 403 });
       const from = req.headers.get("x-easier-user-email") || "you";
       await record(req, "/test", JSON.stringify({ event: "test", sent_by: from, at: new Date().toISOString() }));
       return new Response(null, { status: 303, headers: { Location: "/" } });

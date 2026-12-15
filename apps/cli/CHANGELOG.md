@@ -6,8 +6,13 @@
   to SQLite, a webhook logger). It writes the files into a folder (`./<template>` by default, which must be empty)
   with the app's name in `easier.toml` (a fresh `<template>-xxxx`, or `--name`); `--deploy` deploys it right away.
   `easier init` alone lists the templates. Works signed out (only `--deploy` needs a sign-in).
-- **`deploy` reads the app's name from `easier.toml`** (`name = "…"`) when `--name` isn't given, before falling back
-  to the folder's name.
+- **`deploy` reads the app's name from `easier.toml`** (`name = "…"` or `name = '…'`) when `--name` isn't given,
+  before falling back to the folder's name. **Behaviour change:** `deploy` now prints which app it deploys to (and
+  whether it's new) before deploying, and when only `easier.toml` names the app and that app already exists (a copied
+  folder, a cloned repo), it refuses instead of replacing the app's live release: "easier.toml names an existing app
+  X; deploy with --name X to update it". `--name X` or `--yes` deploys over it.
+- `init --name` checks the name the way the API names apps (lowercase letters, digits and dashes, at most 42
+  characters) and suggests one that is.
 
 ## 0.1.2
 

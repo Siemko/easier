@@ -74,6 +74,7 @@ const INFO: readonly TemplateInfo[] = [
     main_file: "server.ts",
     next_steps: [
       "Share it with the people who should fill it in; each answer is saved with their email.",
+      "Only you and the people you make editors see the answers and the CSV; everyone else just sends the form.",
       "Change FIELDS at the top of server.ts to ask your own questions.",
     ],
   },

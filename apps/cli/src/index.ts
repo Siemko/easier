@@ -130,7 +130,7 @@ export function formatHelp(): string {
     "  easier tokens list                                 Your sessions and tokens (prefix, kind, expiry, last use)",
     "  easier tokens revoke <prefix>                      Revoke one token by its prefix",
     "  easier init [template] [dir] [--name <slug>] [--deploy]  Start from a template (no template: list them)",
-    "  easier deploy [dir|file] [--name <slug>]           Varlock scan + deploy (static, or a server app) (Private by default)",
+    "  easier deploy [dir|file] [--name <slug>] [--yes]   Varlock scan + deploy (static, or a server app) (Private by default)",
     "  easier apps                                        List your apps and shared apps",
     "  easier whoami                                      Who you're signed in as, your plan and its usage",
     "  easier usage                                       Your plan's limits and how much of each you use",
@@ -166,15 +166,37 @@ export function formatTemplateList(): string {
 
 /**
  * The value of easier.toml's top-level `name` (the app's name, docs/06-interfaces-and-ux.md §2), if it sets one.
- * A small reader for that one key (the CLI runs on Node, without a TOML parser): `name = "..."` before any table.
+ * A small reader for that one key (the CLI runs on Node, without a TOML parser): `name = "..."` or `name = '...'`
+ * (a literal string) before any table.
  */
 export function manifestName(toml: string): string | undefined {
   for (const line of toml.split(/\r?\n/)) {
     if (/^\s*\[/.test(line)) return undefined;
-    const m = /^\s*name\s*=\s*"([^"\\]*)"\s*(#.*)?$/.exec(line);
-    if (m) return m[1]?.trim() || undefined;
+    const m = /^\s*name\s*=\s*(?:"([^"\\]*)"|'([^']*)')\s*(#.*)?$/.exec(line);
+    if (m) return (m[1] ?? m[2])?.trim() || undefined;
   }
   return undefined;
+}
+
+/** App names are DNS labels: the control plane's slug rules (apps/control-plane/src/store/records.ts `slugify`). */
+const MAX_APP_NAME_LENGTH = 42;
+
+/** What the control plane would name an app asked for as `input` ("" when nothing of it is usable). */
+export function appSlug(input: string): string {
+  return input
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, MAX_APP_NAME_LENGTH)
+    .replace(/-+$/, "");
+}
+
+/** Why `name` can't be an app's name as given (null: it can), with the name it could be instead. */
+export function appNameProblem(name: string): string | null {
+  const slug = appSlug(name);
+  if (slug === name) return null;
+  const rule = `App names use lowercase letters, digits and dashes (at most ${MAX_APP_NAME_LENGTH} characters, no dash at either end)`;
+  return slug ? `${rule}. Try --name ${slug}` : `${rule}.`;
 }
 
 /** easier.toml for a template written to a folder: its own (if any), with `name` set first. */
@@ -446,6 +468,8 @@ export async function runCli(
     const t = findTemplate(templateId);
     if (!t) return { exitCode: 1, output: `No template named "${templateId}".\n\n${formatTemplateList()}` };
     const dir = resolve(dirArg ?? t.slug);
+    const nameProblem = nameFlag === undefined ? null : appNameProblem(nameFlag);
+    if (nameProblem) return { exitCode: 1, output: `Can't name the app "${nameFlag}". ${nameProblem}` };
     const name = nameFlag ?? templateAppName(t);
     let written: readonly string[];
     try {
@@ -472,6 +496,7 @@ export async function runCli(
         "Next:",
         `  cd ${shown}`,
         `  easier deploy          # live and private to you; open ${t.main_file} to make it yours`,
+        `  easier deploy --name ${name}   # to deploy again once it exists`,
         ...t.next_steps.map((s) => `  - ${s}`),
       ].join("\n"),
     };
@@ -684,11 +709,11 @@ async function runAuthenticated(
       };
     }
 
+    // The app: --name, else easier.toml's `name`, else the folder's (or file's) name.
     const manifest = files["easier.toml"];
-    const appName =
-      nameFlag ??
-      (typeof manifest === "string" ? manifestName(manifest) : undefined) ??
-      basename(absTarget).replace(/\.[^.]+$/, "");
+    const fromManifest = typeof manifest === "string" ? manifestName(manifest) : undefined;
+    const appName = nameFlag ?? fromManifest ?? basename(absTarget).replace(/\.[^.]+$/, "");
+    const nameSource = nameFlag !== undefined ? "--name" : fromManifest !== undefined ? "easier.toml" : "the folder's name";
     const createRes = await doFetch(`${apiUrl}/v1/apps`, {
       method: "POST",
       headers: authHeaders,
@@ -697,7 +722,24 @@ async function runAuthenticated(
     if (!createRes.ok) {
       return { exitCode: 1, output: `Failed to register app (${createRes.status}): ${failureDetail(await createRes.text())}` };
     }
-    const { app } = (await createRes.json()) as { app: { id: string; slug: string; url: string; visibility: string } };
+    const { app, created } = (await createRes.json()) as {
+      app: { id: string; slug: string; url: string; visibility: string };
+      created?: boolean;
+    };
+    // A name only easier.toml gave (a copied folder, a cloned repo) never deploys over an app that already exists
+    // unless asked to: --name says which app on purpose, --yes accepts easier.toml's.
+    if (created === false && nameSource === "easier.toml" && !rest.includes("--yes")) {
+      return {
+        exitCode: 1,
+        output: [
+          `easier.toml names an existing app ${app.slug}; deploy with --name ${app.slug} to update it.`,
+          `(Nothing was deployed. To make a separate app instead, change name in easier.toml or pass --name <new-name>.)`,
+        ].join("\n"),
+      };
+    }
+    cfg.onProgress?.(
+      `Deploying to ${app.slug}${created === false ? " (an existing app: this replaces its live release)" : created ? " (a new app)" : ""}, named by ${nameSource}…`,
+    );
 
     const depRes = await doFetch(`${apiUrl}/v1/apps/${app.id}/deploy-static`, {
       method: "POST",

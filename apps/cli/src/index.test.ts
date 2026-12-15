@@ -180,7 +180,7 @@ describe("@easier/cli", () => {
       ]);
       expect(ok.exitCode).toBe(0);
       expect(ok.output).toContain("Live (restricted): https://srv.example.test");
-      expect(ok.progress).toEqual(["Building release #2 for AWS Lambda…", "Building…", "Deploying to AWS Lambda…"]);
+      expect(ok.progress).toEqual(["Deploying to srv, named by --name…", "Building release #2 for AWS Lambda…", "Building…", "Deploying to AWS Lambda…"]);
 
       const failed = await run([{ release_id: "rel_1", status: "failed", error: "BUILD phase failed" }]);
       expect(failed.exitCode).toBe(1);
@@ -249,7 +249,7 @@ describe("@easier/cli", () => {
         { build: { release_id: "rel_2", status: "succeeded" } },
       ]);
       expect(ok.exitCode).toBe(0);
-      expect(ok.progress).toEqual(["Building release #2 for Amazon ECS…", "Deploying to Amazon ECS…"]);
+      expect(ok.progress).toEqual(["Deploying to db, named by --name…", "Building release #2 for Amazon ECS…", "Deploying to Amazon ECS…"]);
 
       const failed = await run([
         {

@@ -1,8 +1,13 @@
 // A form whose answers are saved in SQLite. Easier signs people in before they reach the app and tells it who they
-// are (the x-easier-user-email header), so the form never asks for a name or email. Edit FIELDS to change the form.
+// are and what they may do (the x-easier-user-email and x-easier-user-role headers), so the form never asks for a
+// name or email. Edit FIELDS to change the form.
 //
-// The database lives at $EASIER_DB_PATH, on storage that survives restarts and redeploys. Answers download as CSV at
-// /answers.csv. Run it locally with `bun server.ts` (data then goes to .easier-dev/, which deploys leave out).
+// Who sees what: everyone the app is shared with can send the form; only its owner and editors (the roles you give
+// in Easier's Share dialog) see the answers and download them as CSV at /answers.csv. Someone who sends an answer
+// sees a thank-you and their own answer, never anyone else's.
+//
+// The database lives at $EASIER_DB_PATH, on storage that survives restarts and redeploys. Run it locally with
+// `bun server.ts` (data then goes to .easier-dev/, which deploys leave out; you're the owner there).
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 
@@ -11,6 +16,14 @@ const FIELDS = [
   { name: "topic", label: "Topic", type: "select", options: ["Idea", "Bug", "Question", "Kudos"] },
   { name: "message", label: "Your message", type: "textarea" },
 ] as const;
+/** The most answers kept: once reached, the form says it's full (raise it, or download and start a new form). */
+const MAX_ANSWERS = 10_000;
+/** The most a form post may send (bytes); each field keeps at most MAX_FIELD characters. */
+const MAX_BODY = 32 * 1024;
+const MAX_FIELD = 4000;
+/** The answers page shows the latest ones; the CSV has them all. */
+const SHOWN = 50;
+const CSV_PAGE = 500;
 
 const port = Number(process.env.PORT || 8080);
 let dbPath = process.env.EASIER_DB_PATH;
@@ -28,28 +41,104 @@ db.exec(`CREATE TABLE IF NOT EXISTS answers (
 
 type Answer = { id: number; submitted_by: string; submitted_at: string; data: string };
 
+/** Who's asking. Behind Easier its headers say so; run locally (no Easier headers), you're the owner. */
+function whoIs(req: Request): { email: string; canSeeAnswers: boolean; signedIn: boolean } {
+  if (!req.headers.get("x-easier-app-id")) return { email: "local@example.com", canSeeAnswers: true, signedIn: true };
+  const email = req.headers.get("x-easier-user-email");
+  const role = req.headers.get("x-easier-user-role");
+  // A public app's visitors may not be signed in: their answers are saved as "anonymous".
+  return { email: email || "anonymous", canSeeAnswers: role === "owner" || role === "editor", signedIn: Boolean(email) };
+}
+
+/**
+ * Refuses a post sent from another site (cross-site request forgery: a page elsewhere submitting this form with the
+ * visitor's sign-in). Browsers say where a request comes from in Sec-Fetch-Site and Origin.
+ */
+function fromThisSite(req: Request): boolean {
+  const site = req.headers.get("sec-fetch-site");
+  if (site && site !== "same-origin" && site !== "none") return false;
+  const origin = req.headers.get("origin");
+  if (origin === null) return true;
+  // Behind Easier, Host is the app's public address.
+  const host = req.headers.get("x-forwarded-host") || req.headers.get("host") || new URL(req.url).host;
+  try {
+    return new URL(origin).host === host;
+  } catch {
+    return false; // "null" (a sandboxed page, a redirect) or anything else that isn't a URL
+  }
+}
+
 const esc = (s: unknown) =>
   String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
-const csvCell = (s: unknown) => `"${String(s ?? "").replace(/"/g, '""')}"`;
+/** A CSV cell. One starting like a formula (=, +, -, @, tab, CR) gets a leading ' so a spreadsheet shows it as text. */
+const csvCell = (s: unknown) => {
+  const text = String(s ?? "");
+  const safe = /^[=+\-@\t\r]/.test(text) ? `'${text}` : text;
+  return `"${safe.replace(/"/g, '""')}"`;
+};
+const answerData = (a: Answer) => JSON.parse(a.data) as Record<string, string>;
+const countAnswers = () => (db.query("SELECT COUNT(*) AS n FROM answers").get() as { n: number }).n;
 
 function fieldHtml(f: (typeof FIELDS)[number]): string {
   const id = `f-${f.name}`;
   const input =
     f.type === "select"
       ? `<select id="${id}" name="${f.name}" required>${f.options.map((o) => `<option>${esc(o)}</option>`).join("")}</select>`
-      : `<textarea id="${id}" name="${f.name}" rows="4" maxlength="4000" required></textarea>`;
+      : `<textarea id="${id}" name="${f.name}" rows="4" maxlength="${MAX_FIELD}" required></textarea>`;
   return `<label for="${id}">${esc(f.label)}</label>${input}`;
 }
 
-function page(viewer: string, answers: Answer[], saved: boolean): string {
+function answersTable(answers: readonly Answer[]): string {
   const rows = answers
-    .map((a) => {
-      const data = JSON.parse(a.data) as Record<string, string>;
-      return `<tr><td>${esc(a.submitted_at.slice(0, 16).replace("T", " "))}</td><td>${esc(a.submitted_by)}</td>${FIELDS.map(
-        (f) => `<td>${esc(data[f.name])}</td>`,
-      ).join("")}</tr>`;
-    })
+    .map(
+      (a) =>
+        `<tr><td>${esc(a.submitted_at.slice(0, 16).replace("T", " "))}</td><td>${esc(a.submitted_by)}</td>${FIELDS.map(
+          (f) => `<td>${esc(answerData(a)[f.name])}</td>`,
+        ).join("")}</tr>`,
+    )
     .join("");
+  return `<table>
+        <thead><tr><th>When (UTC)</th><th>From</th>${FIELDS.map((f) => `<th>${esc(f.label)}</th>`).join("")}</tr></thead>
+        <tbody>${rows}</tbody>
+      </table>`;
+}
+
+interface PageState {
+  readonly who: ReturnType<typeof whoIs>;
+  /** The latest answers, for the owner and editors (null: not theirs to see). */
+  readonly answers: readonly Answer[] | null;
+  readonly total: number;
+  /** After a post: the visitor's own answer (when signed in), or just a thank-you. */
+  readonly saved: { readonly own: Answer | null } | null;
+  readonly notice?: string;
+}
+
+function page({ who, answers, total, saved, notice }: PageState): string {
+  const full = total >= MAX_ANSWERS;
+  const identity = who.signedIn
+    ? `Signed in as ${esc(who.email)}. Your answers are saved with your email.`
+    : "You aren't signed in, so your answers are saved as anonymous.";
+  const audience = who.canSeeAnswers
+    ? "You can see the answers because you own or edit this app. People you share it with as users can only send the form."
+    : "Only the people who run this form (its owner and editors) can see the answers.";
+  const thanks = saved
+    ? `<div class="panel" role="status"><p class="ok">Saved, thank you!</p>${
+        saved.own ? `<p class="muted">Your answer:</p>${answersTable([saved.own])}` : ""
+      }</div>`
+    : "";
+  const results =
+    answers === null
+      ? ""
+      : `<div class="panel">
+      <p><strong>${answers.length === 0 ? "No answers yet" : `Latest ${answers.length} of ${total} answers`}</strong> · <a href="/answers.csv">Download all as CSV</a></p>
+      ${answersTable(answers)}
+    </div>`;
+  const form = full
+    ? `<div class="panel"><p><strong>This form is full</strong> (${MAX_ANSWERS.toLocaleString("en")} answers), so it isn't taking new ones.</p></div>`
+    : `<form method="post" action="/answers">
+      ${FIELDS.map(fieldHtml).join("\n      ")}
+      <button type="submit">Send</button>
+    </form>`;
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -67,6 +156,7 @@ function page(viewer: string, answers: Answer[], saved: boolean): string {
     button { margin-top: 0.9rem; font: inherit; font-weight: 600; padding: 0.55rem 1rem; border: 0; border-radius: 8px; background: var(--accent); color: #fff; cursor: pointer; }
     .muted { color: var(--muted); }
     .ok { color: #16a34a; font-weight: 600; }
+    .warn { color: #b45309; font-weight: 600; }
     .panel { overflow-x: auto; }
     table { border-collapse: collapse; width: 100%; font-size: 0.9rem; }
     th, td { text-align: left; padding: 0.4rem 0.5rem; border-bottom: 1px solid var(--line); vertical-align: top; }
@@ -76,36 +166,73 @@ function page(viewer: string, answers: Answer[], saved: boolean): string {
 <body>
   <main>
     <h1>${esc(TITLE)}</h1>
-    <p class="muted">Signed in as ${esc(viewer)}. Answers are saved with your email.</p>
-    <form method="post" action="/answers">
-      ${FIELDS.map(fieldHtml).join("\n      ")}
-      <button type="submit">Send</button>
-      ${saved ? '<span class="ok">&nbsp; Saved, thank you!</span>' : ""}
-    </form>
-    <div class="panel">
-      <p><strong>${answers.length === 0 ? "No answers yet" : `Latest ${answers.length} answers`}</strong> · <a href="/answers.csv">Download all as CSV</a></p>
-      <table>
-        <thead><tr><th>When (UTC)</th><th>From</th>${FIELDS.map((f) => `<th>${esc(f.label)}</th>`).join("")}</tr></thead>
-        <tbody>${rows}</tbody>
-      </table>
-    </div>
+    <p class="muted">${identity} ${audience}</p>
+    ${notice ? `<p class="warn" role="alert">${esc(notice)}</p>` : ""}
+    ${thanks}
+    ${form}
+    ${results}
   </main>
 </body>
 </html>`;
 }
 
+const html = (body: string, status = 200) =>
+  new Response(body, { status, headers: { "Content-Type": "text/html; charset=utf-8" } });
+
+function renderPage(req: Request, extra: Pick<PageState, "saved" | "notice"> = { saved: null }, status = 200): Response {
+  const who = whoIs(req);
+  const answers = who.canSeeAnswers
+    ? (db.query("SELECT * FROM answers ORDER BY id DESC LIMIT ?").all(SHOWN) as Answer[])
+    : null;
+  return html(page({ who, answers, total: countAnswers(), ...extra }), status);
+}
+
+/** Every answer as CSV, read a page at a time (the table can be large). */
+function answersCsv(): Response {
+  const encoder = new TextEncoder();
+  const header = ["submitted_at", "submitted_by", ...FIELDS.map((f) => f.name)].map(csvCell).join(",");
+  let lastId = 0;
+  let headerSent = false;
+  const stream = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (!headerSent) {
+        headerSent = true;
+        controller.enqueue(encoder.encode(`${header}\n`));
+        return;
+      }
+      const batch = db.query("SELECT * FROM answers WHERE id > ? ORDER BY id LIMIT ?").all(lastId, CSV_PAGE) as Answer[];
+      if (batch.length === 0) return controller.close();
+      lastId = batch[batch.length - 1]!.id;
+      const lines = batch.map((a) =>
+        [a.submitted_at, a.submitted_by, ...FIELDS.map((f) => answerData(a)[f.name])].map(csvCell).join(","),
+      );
+      controller.enqueue(encoder.encode(`${lines.join("\n")}\n`));
+    },
+  });
+  return new Response(stream, {
+    headers: { "Content-Type": "text/csv; charset=utf-8", "Content-Disposition": 'attachment; filename="answers.csv"' },
+  });
+}
+
 Bun.serve({
   port,
+  // Bun refuses bigger bodies outright; the check below gives a friendlier answer when the size is announced.
+  maxRequestBodySize: MAX_BODY * 2,
   async fetch(req) {
     const url = new URL(req.url);
-    const viewer = req.headers.get("x-easier-user-email") || "local@example.com";
 
     if (url.pathname === "/answers" && req.method === "POST") {
+      if (!fromThisSite(req)) return new Response("This form only accepts answers sent from its own page.", { status: 403 });
+      if (Number(req.headers.get("content-length") ?? 0) > MAX_BODY) {
+        return renderPage(req, { saved: null, notice: "That answer is too long to save. Shorten it and send it again." }, 413);
+      }
+      if (countAnswers() >= MAX_ANSWERS) return renderPage(req, { saved: null }, 507);
       const form = await req.formData();
       const data: Record<string, string> = {};
-      for (const f of FIELDS) data[f.name] = String(form.get(f.name) ?? "").slice(0, 4000);
+      for (const f of FIELDS) data[f.name] = String(form.get(f.name) ?? "").slice(0, MAX_FIELD);
+      const who = whoIs(req);
       db.query("INSERT INTO answers (submitted_by, submitted_at, data) VALUES (?, ?, ?)").run(
-        viewer,
+        who.email,
         new Date().toISOString(),
         JSON.stringify(data),
       );
@@ -113,23 +240,19 @@ Bun.serve({
       return new Response(null, { status: 303, headers: { Location: "/?saved=1" } });
     }
 
-    if (url.pathname === "/answers.csv") {
-      const all = db.query("SELECT * FROM answers ORDER BY id").all() as Answer[];
-      const header = ["submitted_at", "submitted_by", ...FIELDS.map((f) => f.name)].map(csvCell).join(",");
-      const lines = all.map((a) => {
-        const data = JSON.parse(a.data) as Record<string, string>;
-        return [a.submitted_at, a.submitted_by, ...FIELDS.map((f) => data[f.name])].map(csvCell).join(",");
-      });
-      return new Response([header, ...lines].join("\n") + "\n", {
-        headers: { "Content-Type": "text/csv; charset=utf-8", "Content-Disposition": 'attachment; filename="answers.csv"' },
-      });
+    if (url.pathname === "/answers.csv" && req.method === "GET") {
+      if (!whoIs(req).canSeeAnswers) return new Response("Only this form's owner and editors can download its answers.", { status: 403 });
+      return answersCsv();
     }
 
-    if (url.pathname === "/") {
-      const latest = db.query("SELECT * FROM answers ORDER BY id DESC LIMIT 50").all() as Answer[];
-      return new Response(page(viewer, latest, url.searchParams.has("saved")), {
-        headers: { "Content-Type": "text/html; charset=utf-8" },
-      });
+    if (url.pathname === "/" && req.method === "GET") {
+      const who = whoIs(req);
+      // Someone who just sent an answer sees it (signed in: their latest; anonymous ones can't be told apart).
+      const own =
+        url.searchParams.has("saved") && who.signedIn
+          ? ((db.query("SELECT * FROM answers WHERE submitted_by = ? ORDER BY id DESC LIMIT 1").get(who.email) as Answer | null) ?? null)
+          : null;
+      return renderPage(req, { saved: url.searchParams.has("saved") ? { own } : null });
     }
     return new Response("Not found", { status: 404 });
   },

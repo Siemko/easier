@@ -3,11 +3,13 @@ import { findTemplate, type Template, TEMPLATES, templateInfo } from "@easier/te
 import { publishAppChangeInTx, publishRouteDeleteInTx } from "../app-events.ts";
 import type { RuntimeSupport } from "../deploy.ts";
 import { DomainError } from "../errors.ts";
+import type { DbQueries } from "../db/adapter.ts";
 import type { DeployFiles } from "../files.ts";
 import { optionalString, readJson } from "../http/body.ts";
 import type { AppContext, AppRouter, Session } from "../http/context.ts";
 import { jsonResponse } from "../http/respond.ts";
 import { type AppRecord, slugify } from "../store/index.ts";
+import { isDynamicRelease } from "../store/releases.ts";
 import { buildPayload } from "./deploys.ts";
 
 /** Tries at a free `<template slug>-<4 hex>` name before giving up (a clash is 1 in 65 536 per try). */
@@ -37,11 +39,19 @@ function encodeFiles(files: Readonly<Record<string, string>>): DeployFiles {
 export function registerTemplateRoutes(router: AppRouter, ctx: AppContext): void {
   const { store, sse } = ctx;
 
-  /** Creates a new app for `t`, never reusing one: `name` when given (409 when taken), else a free random name. */
-  const createApp = async (session: Session, t: Template, name: string | undefined): Promise<AppRecord> => {
+  /**
+   * Creates a new app for `t`, never reusing one: `name` when given (409 when taken), else a free random name. `admit`
+   * runs before the app is created, under the owner's account lock (the deploy's quotas): a refusal creates nothing.
+   */
+  const createApp = async (
+    session: Session,
+    t: Template,
+    name: string | undefined,
+    admit: (tx: DbQueries) => Promise<void>,
+  ): Promise<AppRecord> => {
     const create = (slug: string) =>
       store.db.transaction(async (tx) => {
-        const result = await store.apps.createOrGet(session.user, slug, tx);
+        const result = await store.apps.createOrGet(session.user, slug, tx, { admit });
         if (result.created) await publishAppChangeInTx(store, sse, tx, result.app.id, { acl: true, secrets: false });
         return result;
       });
@@ -59,11 +69,14 @@ export function registerTemplateRoutes(router: AppRouter, ctx: AppContext): void
     throw new DomainError("app_slug_taken", 409, "Couldn't find a free name for the app. Try again, or give it a name.");
   };
 
-  /** Removes an app this request created whose first deploy was refused, so no empty app is left behind. */
+  /**
+   * Removes an app this request created whose first deploy was still refused (a scan, or a quota a concurrent deploy
+   * used up after the admission), so no empty app is left behind. Audited as the caller (a person or their agent).
+   */
   const removeApp = async (app: AppRecord, session: Session) => {
     try {
       await store.db.transaction(async (tx) => {
-        await store.apps.delete(app.id, session.user, tx);
+        await store.apps.delete(app.id, session.user, tx, session.actorType);
         await ctx.containerRuntime?.stopAppInTx(tx, app.id, session.user);
         await publishRouteDeleteInTx(store, sse, tx, app.id);
       });
@@ -74,11 +87,16 @@ export function registerTemplateRoutes(router: AppRouter, ctx: AppContext): void
     }
   };
 
-  // The dashboard's first-run checklist (deploy → share → open as a viewer): what it can't tell from the app list.
+  // The dashboard's first-run checklist (deploy → share → open as a viewer): each step's first time, as the funnel
+  // counts it, so deleting or unsharing an app never un-ticks a step.
   router.get("/v1/me/first-run", "session", async ({ session }) => {
-    const { signedUpAt, firstViewerVisit: visit } = await store.activation.firstRun(session.user.id);
+    const { signedUpAt, firstDeployAt, firstShareAt, firstViewerVisit: visit } = await store.activation.firstRun(
+      session.user.id,
+    );
     return jsonResponse({
       signed_up_at: signedUpAt,
+      first_deploy_at: firstDeployAt,
+      first_share_at: firstShareAt,
       first_viewer_visit: visit ? { app_id: visit.appId, at: new Date(visit.at).toISOString() } : null,
     });
   });
@@ -100,7 +118,8 @@ export function registerTemplateRoutes(router: AppRouter, ctx: AppContext): void
     return jsonResponse({ template: t });
   });
 
-  // Creates a new private app and deploys the template to it. A refused deploy removes the app again.
+  // Creates a new private app and deploys the template to it. The deploy's quotas are checked before the app is created
+  // (a refusal creates nothing); a deploy refused after that (a scan) removes the app again.
   router.post("/v1/templates/:id/deploy", "session", async ({ req, params, session }) => {
     const t = findTemplate(params["id"]!);
     if (!t) return jsonResponse({ error: "template_not_found" }, 404);
@@ -112,10 +131,15 @@ export function registerTemplateRoutes(router: AppRouter, ctx: AppContext): void
     const reason = unavailableReason(t, ctx.deploys.runtimeSupport(session.user.email));
     if (reason) return jsonResponse({ error: "template_unavailable", message: reason }, 422);
 
-    const app = await createApp(session, t, name);
+    const files = encodeFiles(t.files);
+    const size = {
+      bytes: Object.values(files).reduce((sum, content) => sum + content.byteLength, 0),
+      needsBuild: isDynamicRelease(files),
+    };
+    const app = await createApp(session, t, name, (tx) => store.quotas.assertCanDeploy(tx, session.user.id, size));
     let published: Awaited<ReturnType<typeof ctx.deploys.publish>>;
     try {
-      published = await ctx.deploys.publish(app, session.user, session.actorType, encodeFiles(t.files));
+      published = await ctx.deploys.publish(app, session.user, session.actorType, files);
     } catch (err) {
       await removeApp(app, session);
       throw err;
