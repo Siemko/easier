@@ -1,3 +1,9 @@
+import { SHARE_PROMO_CSS, type SharePromoPlacement, sharePromoHtml } from "./share-promo.ts";
+
+/** The "Shared with Easier" line and its styles, or nothing when the promo is off. */
+const promo = (on: boolean | undefined, from: SharePromoPlacement) =>
+  on ? { css: SHARE_PROMO_CSS, html: sharePromoHtml(from) } : { css: "", html: "" };
+
 function escapeHtml(input: string): string {
   return input
     .replaceAll("&", "&amp;")
@@ -28,8 +34,11 @@ export function renderLoginPage(params: {
   readonly google: boolean;
   readonly devAuth: boolean;
   readonly error?: string;
+  /** Show the "Shared with Easier" line (share-promo.ts). */
+  readonly promo?: boolean;
 }): string {
   const fields = appFields(params);
+  const line = promo(params.promo, "signin");
   const quick = (email: string) => `<form method="POST" action="/auth/authorize" style="flex:1">
         ${fields}
         <input type="hidden" name="email" value="${escapeHtml(email)}" />
@@ -58,6 +67,7 @@ export function renderLoginPage(params: {
     .quick button { background: #262b38; font-weight: 500; font-size: 0.82rem; padding: 0.5rem; }
     .quick button:hover { background: #32394a; }
     .err { color: #fca5a5; font-size: 0.85rem; margin-bottom: 0.75rem; }
+    ${line.css}
   </style>
 </head>
 <body>
@@ -81,6 +91,7 @@ export function renderLoginPage(params: {
       <button type="submit">${params.devAuth ? "Continue (development sign-in)" : "Email me a sign-in link"}</button>
     </form>
     ${params.devAuth ? `<div class="quick">${quick("alice@acme.com")}${quick("bob@acme.com")}</div>` : ""}
+    ${line.html}
   </main>
 </body>
 </html>`;
@@ -123,7 +134,9 @@ export function renderRequestAccessPage(params: {
   readonly ownerEmail: string;
   readonly userEmail: string;
   readonly requested?: boolean;
+  readonly promo?: boolean;
 }): string {
+  const line = promo(params.promo, "request-access");
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -141,6 +154,7 @@ export function renderRequestAccessPage(params: {
     .meta { margin-top: 1.25rem; font-size: 0.82rem; color: #6b7280; }
     a { color: #93c5fd; }
     button.link { background: none; padding: 0; color: #93c5fd; font-weight: 400; font-size: inherit; text-decoration: underline; }
+    ${line.css}
   </style>
 </head>
 <body>
@@ -162,6 +176,7 @@ export function renderRequestAccessPage(params: {
         <button type="submit" class="link">Switch account</button>
       </form>
     </div>
+    ${line.html}
   </div>
 </body>
 </html>`;
@@ -177,7 +192,10 @@ export function renderMagicConfirmPage(params: {
   readonly token: string;
   readonly appSlug?: string;
   readonly otherBrowser?: boolean;
+  /** Shown only on the way to an app (`appSlug`): someone signing in to their own dashboard already knows Easier. */
+  readonly promo?: boolean;
 }): string {
+  const line = promo(params.promo && Boolean(params.appSlug), "confirm");
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -193,6 +211,7 @@ export function renderMagicConfirmPage(params: {
     button:hover { background: #2563eb; }
     .note { margin-top: 1rem; font-size: 0.78rem; color: #64748b; }
     .warn { text-align: left; background: #422006; border: 1px solid #f59e0b; color: #fde68a; padding: 0.8rem; border-radius: 8px; font-size: 0.88rem; line-height: 1.45; }
+    ${line.css}
   </style>
 </head>
 <body>
@@ -209,12 +228,18 @@ export function renderMagicConfirmPage(params: {
       <button type="submit">Complete Sign-In</button>
     </form>
     <div class="note">Single-use magic link · Protected against automated email link scanners.</div>
+    ${line.html}
   </div>
 </body>
 </html>`;
 }
 
-export function renderCheckInboxPage(params: { readonly email: string; readonly appSlug: string }): string {
+export function renderCheckInboxPage(params: {
+  readonly email: string;
+  readonly appSlug: string;
+  readonly promo?: boolean;
+}): string {
+  const line = promo(params.promo, "inbox");
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -225,12 +250,14 @@ export function renderCheckInboxPage(params: { readonly email: string; readonly 
     body { font-family: system-ui, -apple-system, sans-serif; background: #090b10; color: #f3f4f6; display: grid; place-items: center; min-height: 100vh; margin: 0; }
     .card { background: #111520; border: 1px solid #232b3e; border-radius: 14px; padding: 2rem; width: min(410px, 90vw); text-align: center; }
     p { color: #94a3b8; font-size: 0.92rem; line-height: 1.5; }
+    ${line.css}
   </style>
 </head>
 <body>
   <div class="card">
     <h1>Check your inbox</h1>
     <p>We sent a single-use Magic Link to <strong>${escapeHtml(params.email)}</strong> to open <code>${escapeHtml(params.appSlug)}</code>.</p>
+    ${line.html}
   </div>
 </body>
 </html>`;

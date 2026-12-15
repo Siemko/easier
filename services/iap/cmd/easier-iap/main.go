@@ -66,6 +66,15 @@ func ecsTaskARN(ctx context.Context, devMode bool) string {
 	}
 }
 
+// sharePromoOff: EASIER_SHARE_PROMO turns the "Shared with Easier" line off when set to off, false or 0.
+func sharePromoOff(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "off", "false", "0":
+		return true
+	}
+	return false
+}
+
 func main() {
 	devMode := os.Getenv("EASIER_DEV_MODE") == "true"
 	port := envOr("IAP_PORT", "8080")
@@ -172,6 +181,7 @@ func main() {
 		AllowLocalRuntime: allowLocalRuntime,
 		AllowPrivateProxy: devMode,
 		Activity:          tracker,
+		NoSharePromo:      sharePromoOff(os.Getenv("EASIER_SHARE_PROMO")),
 	}, st, kr)
 
 	httpSrv := &http.Server{

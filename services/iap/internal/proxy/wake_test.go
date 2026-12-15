@@ -333,3 +333,20 @@ func TestAnAppCannotMarkItsResponseUndelivered(t *testing.T) {
 		t.Fatalf("container app: %d %v %s", rec.Code, rec.Header(), rec.Body.String())
 	}
 }
+
+// The Starting page (people wait ~2 minutes there) carries the "Shared with Easier" line, a link to the control
+// plane's /go/easier; NoSharePromo leaves it off. Either way it is the IAP's own page, never an app response.
+func TestTheStartingPageCarriesTheSharePromoUnlessItIsOff(t *testing.T) {
+	cp := newFakeWakeCP(t, WakeAnswer{State: "starting"}, http.StatusOK)
+	srv, _ := sleepingServer(t, cp.URL, "asleep")
+	body := get(srv, http.MethodGet, "/", map[string]string{"Accept": "text/html"}).Body.String()
+	want := `href="` + cp.URL + `/go/easier?from=starting"`
+	if !strings.Contains(body, want) || !strings.Contains(body, "Deploy and share your own app") {
+		t.Fatalf("starting page without the promo line (%s): %s", want, body)
+	}
+
+	srv.cfg.NoSharePromo = true
+	if body := get(srv, http.MethodGet, "/", map[string]string{"Accept": "text/html"}).Body.String(); strings.Contains(body, "/go/easier") {
+		t.Fatalf("promo line shown while off: %s", body)
+	}
+}
