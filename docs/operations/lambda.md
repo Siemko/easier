@@ -350,6 +350,9 @@ per owner by `build_minutes_per_month` and the 2-at-once cap, and in total by `S
 AWS Budget or a CloudWatch billing alarm on the account's CodeBuild spend (`AWS CodeBuild` service) before widening the
 allowlist, and look at it after the first week: a spike there with no matching growth in `release_builds` rows is abuse of
 the project from outside the control plane (the role can't be assumed by anything but CodeBuild).
+Hosted-dev has one: the AWS Budget `easier-hosted-dev-codebuild`, $20 a month on the `AWS CodeBuild` service (server and
+static builds together), alerting the `easier-hosted-dev-alerts` topic at 25% and 100% of actual spend and at 100% of
+forecast.
 
 Follow-ups (known gaps):
 
