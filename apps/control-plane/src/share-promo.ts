@@ -34,11 +34,12 @@ export function sharePromoHtml(from: SharePromoPlacement, base = ""): string {
   return `<p class="promo"><a href="${base}${SHARE_PROMO_PATH}?from=${from}" target="_blank" rel="noopener noreferrer">Shared with <strong>Easier</strong> · Deploy and share your own app →</a></p>`;
 }
 
-/** Where a click goes: the web app's landing page, tagged with the placement it came from. */
+/** Narrows a link's `from` to a known placement, else `unknown`. */
 export function sharePromoPlacement(from: string | null): SharePromoPlacement | "unknown" {
   return (SHARE_PROMO_PLACEMENTS as readonly string[]).includes(from ?? "") ? (from as SharePromoPlacement) : "unknown";
 }
 
+/** Where a click goes: the web app's landing page, tagged with the placement it came from. */
 export function sharePromoTarget(webOrigin: string, placement: SharePromoPlacement | "unknown"): string {
   const url = new URL("/", webOrigin);
   url.searchParams.set("utm_source", "easier-app");

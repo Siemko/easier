@@ -216,7 +216,8 @@ fields from | filter event = "share_promo_click" | stats count() by from
 
 `EASIER_SHARE_PROMO=off` (or `false`, `0`) turns the line off. The control plane (its pages) and the IAP (the Starting
 page) each read it, so set it on both task definitions; neither stack template sets it, so the default is on.
-`/go/easier` keeps redirecting either way. Link prefetchers and bots can add a few clicks. The code is in `apps/control-plane/src/share-promo.ts` and `routes/share-promo.ts`.
+`/go/easier` keeps redirecting either way. Link prefetchers and bots can add a few
+clicks. The code is in `apps/control-plane/src/share-promo.ts` and `routes/share-promo.ts`.
 
 ## Checking the numbers by hand
 
