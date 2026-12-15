@@ -28,8 +28,10 @@ import { GetObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3
 import { PutSecretValueCommand, SecretsManagerClient } from "@aws-sdk/client-secrets-manager";
 import { ServiceDiscoveryClient } from "@aws-sdk/client-servicediscovery";
 import { AssumeRoleCommand, STSClient } from "@aws-sdk/client-sts";
+import { createPresignedPost } from "@aws-sdk/s3-presigned-post";
+import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { fromIni, fromTemporaryCredentials } from "@aws-sdk/credential-providers";
-import { Context, Data, Effect, Layer } from "effect";
+import { Cause, Context, Data, Effect, Exit, Layer } from "effect";
 import type { DatabaseEngine, RuntimeTier } from "@easier/schema";
 import {
   describeEcsServiceWith,
@@ -115,6 +117,36 @@ export interface TriggerContainerBuildInput {
   readonly outputS3Key?: string;
   /** A static site's build: the folder to publish (validated by the control plane; default: the usual ones). */
   readonly outputDir?: string;
+  /**
+   * A static site's build: presigned URLs (`presignStaticBuild`) for the source archive and the output archive. With
+   * them the project needs no S3 access of its own; without, it falls back to its role's (`aws s3 cp`).
+   */
+  readonly sourceUrl?: string;
+  readonly outputUpload?: PresignedUpload;
+}
+
+/** A presigned POST (S3 browser-based upload): the URL, and the form fields to send before the `file` field. */
+export interface PresignedUpload {
+  readonly url: string;
+  readonly fields: Readonly<Record<string, string>>;
+}
+
+export interface PresignStaticBuildInput {
+  readonly env: EnvironmentCredentials;
+  readonly bucketName: string;
+  /** The one object the source URL may read. */
+  readonly sourceS3Key: string;
+  /** The one object the output upload may write. */
+  readonly outputS3Key: string;
+  /** How long both are valid, in seconds. */
+  readonly expiresInSeconds: number;
+  /** The output upload is refused above this many bytes (and for an empty body). */
+  readonly maxOutputBytes: number;
+}
+
+export interface PresignedStaticBuild {
+  readonly sourceUrl: string;
+  readonly outputUpload: PresignedUpload;
 }
 
 export interface GetContainerBuildsInput {
@@ -230,6 +262,15 @@ export interface AwsReconcilerService {
   readonly uploadBuildSource: (
     input: UploadBuildSourceInput,
   ) => Effect.Effect<void, ReconcileError | StsAssumeRoleError>;
+
+  /**
+   * The URLs a static build reads its source from and writes its output to, so its role needs no S3 or KMS access:
+   * a GET for exactly `sourceS3Key` and a POST policy for exactly `outputS3Key` with a 1..`maxOutputBytes` body. Signed
+   * with a session that outlives `expiresInSeconds` (the environment role's cached 15-minute one would cut them short).
+   */
+  readonly presignStaticBuild: (
+    input: PresignStaticBuildInput,
+  ) => Effect.Effect<PresignedStaticBuild, ReconcileError | StsAssumeRoleError>;
 
   /**
    * A finished static build's output archive, or null when the build wrote none. Fails (reason `BuildOutputTooLarge`)
@@ -360,7 +401,7 @@ function contentTypeFor(filePath: string): string {
   }
 }
 
-function assumeRoleCredentials(env: EnvironmentCredentials, sessionName: string) {
+function assumeRoleCredentials(env: EnvironmentCredentials, sessionName: string, durationSeconds = 900) {
   return Effect.tryPromise({
     try: async () => {
       const sts = new STSClient({
@@ -372,7 +413,7 @@ function assumeRoleCredentials(env: EnvironmentCredentials, sessionName: string)
           RoleArn: env.roleArn,
           RoleSessionName: sessionName,
           ExternalId: env.externalId,
-          DurationSeconds: 900,
+          DurationSeconds: durationSeconds,
         }),
       );
       const c = res.Credentials;
@@ -383,6 +424,7 @@ function assumeRoleCredentials(env: EnvironmentCredentials, sessionName: string)
         accessKeyId: c.AccessKeyId,
         secretAccessKey: c.SecretAccessKey,
         sessionToken: c.SessionToken,
+        expiration: c.Expiration,
         assumedRoleArn: res.AssumedRoleUser?.Arn,
       };
     },
@@ -476,6 +518,87 @@ export async function readBuildOutputWith(
     offset += chunk.byteLength;
   }
   return out;
+}
+
+/** A presigned URL stops working when the credentials that signed it expire: the session must outlive the URLs. */
+export const PRESIGN_SESSION_MARGIN_SECONDS = 10 * 60;
+/** STS's floor for a session, and the ceiling of a chained one (the control plane's task role assumes the env role). */
+const MIN_SESSION_SECONDS = 900;
+const MAX_CHAINED_SESSION_SECONDS = 3600;
+
+export interface SigningSession {
+  readonly accessKeyId: string;
+  readonly secretAccessKey: string;
+  readonly sessionToken: string;
+  readonly expiration?: Date | undefined;
+}
+
+/**
+ * The presigned URLs of a static build (see `presignStaticBuild`), signed with a session of their own asked to last
+ * `expiresInSeconds` plus a margin, and checked to: when STS (or a role's maximum session duration) cut it shorter than
+ * the URLs, this fails rather than hand out URLs that die early. `now` is for tests.
+ */
+export async function presignStaticBuildWith(
+  deps: {
+    readonly region: string;
+    readonly session: (durationSeconds: number) => Promise<SigningSession>;
+    readonly now?: () => number;
+  },
+  input: Omit<PresignStaticBuildInput, "env">,
+): Promise<PresignedStaticBuild> {
+  const { expiresInSeconds } = input;
+  const duration = Math.min(
+    MAX_CHAINED_SESSION_SECONDS,
+    Math.max(MIN_SESSION_SECONDS, expiresInSeconds + PRESIGN_SESSION_MARGIN_SECONDS),
+  );
+  const session = await deps.session(duration);
+  const remainingSeconds = session.expiration ? (session.expiration.getTime() - (deps.now ?? Date.now)()) / 1000 : 0;
+  if (remainingSeconds < expiresInSeconds) {
+    throw new Error("The signing session would expire before the presigned URLs do");
+  }
+  const s3 = new S3Client({
+    region: deps.region,
+    credentials: {
+      accessKeyId: session.accessKeyId,
+      secretAccessKey: session.secretAccessKey,
+      sessionToken: session.sessionToken,
+      ...(session.expiration ? { expiration: session.expiration } : {}),
+    },
+  });
+  const sourceUrl = await getSignedUrl(s3, new GetObjectCommand({ Bucket: input.bucketName, Key: input.sourceS3Key }), {
+    expiresIn: expiresInSeconds,
+  });
+  // The policy pins the bucket and the exact key; the bucket's default KMS encryption applies, so no SSE fields are
+  // needed from the client. The signer's own S3 and KMS permissions are what count when the object is written.
+  const post = await createPresignedPost(s3, {
+    Bucket: input.bucketName,
+    Key: input.outputS3Key,
+    Expires: expiresInSeconds,
+    Conditions: [["content-length-range", 1, input.maxOutputBytes]],
+  });
+  return { sourceUrl, outputUpload: { url: post.url, fields: post.fields } };
+}
+
+/**
+ * The environment a build gets from `StartBuild`. A static build's presigned URLs are PLAINTEXT: each grants one object
+ * (the source's read, the output's write) until it expires, and the buildspec never echoes them.
+ */
+export function buildEnvironmentOverrides(input: TriggerContainerBuildInput) {
+  return [
+    { name: "APP_ID", value: input.appId, type: "PLAINTEXT" as const },
+    { name: "RELEASE_ID", value: input.releaseId, type: "PLAINTEXT" as const },
+    { name: "SOURCE_S3_KEY", value: input.sourceS3Key, type: "PLAINTEXT" as const },
+    ...(input.outputS3Key ? [{ name: "OUTPUT_S3_KEY", value: input.outputS3Key, type: "PLAINTEXT" as const }] : []),
+    ...(input.outputDir ? [{ name: "OUTPUT_DIR", value: input.outputDir, type: "PLAINTEXT" as const }] : []),
+    ...(input.shimImage ? [{ name: "SHIM_IMAGE", value: input.shimImage, type: "PLAINTEXT" as const }] : []),
+    ...(input.sourceUrl ? [{ name: "SOURCE_URL", value: input.sourceUrl, type: "PLAINTEXT" as const }] : []),
+    ...(input.outputUpload
+      ? [
+          { name: "OUTPUT_UPLOAD_URL", value: input.outputUpload.url, type: "PLAINTEXT" as const },
+          { name: "OUTPUT_UPLOAD_FIELDS", value: JSON.stringify(input.outputUpload.fields), type: "PLAINTEXT" as const },
+        ]
+      : []),
+  ];
 }
 
 function errorName(err: unknown): string | undefined {
@@ -868,16 +991,7 @@ export const AwsReconcilerLive = Layer.succeed(AwsReconciler, {
       const res = await envClients(input.env).codebuild.send(
         new StartBuildCommand({
           projectName: input.projectName,
-          environmentVariablesOverride: [
-            { name: "APP_ID", value: input.appId, type: "PLAINTEXT" },
-            { name: "RELEASE_ID", value: input.releaseId, type: "PLAINTEXT" },
-            { name: "SOURCE_S3_KEY", value: input.sourceS3Key, type: "PLAINTEXT" },
-            ...(input.outputS3Key
-              ? [{ name: "OUTPUT_S3_KEY", value: input.outputS3Key, type: "PLAINTEXT" as const }]
-              : []),
-            ...(input.outputDir ? [{ name: "OUTPUT_DIR", value: input.outputDir, type: "PLAINTEXT" as const }] : []),
-            ...(input.shimImage ? [{ name: "SHIM_IMAGE", value: input.shimImage, type: "PLAINTEXT" as const }] : []),
-          ],
+          environmentVariablesOverride: buildEnvironmentOverrides(input),
         }),
       );
       if (!res.build?.id) throw new Error("CodeBuild returned no build id");
@@ -936,6 +1050,24 @@ export const AwsReconcilerLive = Layer.succeed(AwsReconciler, {
         }),
       );
     }),
+
+  presignStaticBuild: (input) =>
+    awsCall("", () =>
+      presignStaticBuildWith(
+        {
+          region: input.env.region,
+          session: async (durationSeconds) => {
+            const exit = await Effect.runPromiseExit(
+              assumeRoleCredentials(input.env, "easier-presign-static-build", durationSeconds),
+            );
+            if (Exit.isSuccess(exit)) return exit.value;
+            const failure = Cause.squash(exit.cause) as { readonly reason?: string };
+            throw new Error(failure.reason ?? "STS AssumeRole failed");
+          },
+        },
+        input,
+      ),
+    ),
 
   readBuildOutput: (input) => awsCall("", () => readBuildOutputWith(envClients(input.env).s3, input)),
 
@@ -1028,6 +1160,11 @@ export const AwsReconcilerStubLive = Layer.succeed(AwsReconciler, {
   getContainerBuilds: (input) => Effect.succeed(input.buildIds.map((id) => ({ id, status: "SUCCEEDED" as const }))),
   getBuildLogTail: () => Effect.succeed([]),
   uploadBuildSource: () => Effect.void,
+  presignStaticBuild: (input) =>
+    Effect.succeed({
+      sourceUrl: `https://${input.bucketName}.s3.${input.env.region}.amazonaws.com/${input.sourceS3Key}?stub`,
+      outputUpload: { url: `https://${input.bucketName}.s3.${input.env.region}.amazonaws.com/`, fields: {} },
+    }),
   readBuildOutput: () => Effect.succeed(null),
   ensureAppExecutionRole: (input) =>
     Effect.succeed({ roleArn: `arn:aws:iam::${input.env.accountId}:role/${input.roleName}` }),

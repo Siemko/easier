@@ -3,8 +3,11 @@ import { Effect } from "effect";
 import {
   AwsReconciler,
   AwsReconcilerStubLive,
+  buildEnvironmentOverrides,
   CONCURRENT_CHANGE,
   deployFunctionWith,
+  PRESIGN_SESSION_MARGIN_SECONDS,
+  presignStaticBuildWith,
   readBuildOutputWith,
   sendConfiguration,
   type DeployLambdaImageInput,
@@ -202,5 +205,133 @@ describe("readBuildOutputWith (a static build's output archive)", () => {
   test("a stream longer than it declared is cut off at the limit", async () => {
     await expect(readBuildOutputWith(s3(() => ({ ContentLength: 3, Body: body(4, 4, 4) })), input)).rejects.toThrow("BuildOutputTooLarge");
     await expect(readBuildOutputWith(s3(() => ({ Body: body(11) })), input)).rejects.toThrow("BuildOutputTooLarge");
+  });
+});
+
+
+describe("presignStaticBuildWith (a static build's source URL and output upload)", () => {
+  const NOW = Date.parse("2026-12-15T12:00:00Z");
+  const EXPIRES = 30 * 60;
+  const MAX = 50 * 1024 * 1024;
+  const input = {
+    bucketName: "test-bucket",
+    sourceS3Key: "_staging/static-builds/app_1/abc/source.zip",
+    outputS3Key: "_staging/static-builds/app_1/abc/output.zip",
+    expiresInSeconds: EXPIRES,
+    maxOutputBytes: MAX,
+  };
+  // A session token as long as a real one (a chained role session's is around a kilobyte).
+  const TOKEN = "FwoGZXIvYXdz".repeat(100);
+  const session = (expiresInSeconds: number) => ({
+    accessKeyId: "ASIAEXAMPLEEXAMPLE12",
+    secretAccessKey: "secret-key-for-tests",
+    sessionToken: TOKEN,
+    expiration: new Date(NOW + expiresInSeconds * 1000),
+  });
+  const deps = (grant: (asked: number) => number, asked: number[] = []) => ({
+    region: "eu-west-1",
+    now: () => NOW,
+    session: async (durationSeconds: number) => {
+      asked.push(durationSeconds);
+      return session(grant(durationSeconds));
+    },
+  });
+  const policyOf = (fields: Readonly<Record<string, string>>) =>
+    JSON.parse(Buffer.from(fields["Policy"]!, "base64").toString("utf8")) as {
+      expiration: string;
+      conditions: Array<unknown>;
+    };
+
+  test("the source URL reads exactly source.zip, for the whole expiry", async () => {
+    const out = await presignStaticBuildWith(deps((d) => d), input);
+    const url = new URL(out.sourceUrl);
+    expect(url.protocol).toBe("https:");
+    expect(url.hostname).toBe("test-bucket.s3.eu-west-1.amazonaws.com");
+    expect(url.pathname).toBe("/_staging/static-builds/app_1/abc/source.zip");
+    expect(url.searchParams.get("X-Amz-Expires")).toBe(String(EXPIRES));
+    expect(url.searchParams.get("X-Amz-Security-Token")).toBe(TOKEN);
+    expect(url.searchParams.get("X-Amz-Date")).toMatch(/^\d{8}T\d{6}Z$/);
+    // A GET: nothing in the URL names another method, key or bucket.
+    expect(url.searchParams.get("x-id")).toBe("GetObject");
+  });
+
+  test("the output upload is a POST policy for exactly output.zip, 1 byte to the cap, expiring with the URLs", async () => {
+    const before = Date.now();
+    const { outputUpload } = await presignStaticBuildWith(deps((d) => d), input);
+    expect(outputUpload.url).toBe("https://test-bucket.s3.eu-west-1.amazonaws.com/");
+    expect(outputUpload.fields["key"]).toBe(input.outputS3Key);
+    expect(outputUpload.fields["X-Amz-Security-Token"]).toBe(TOKEN);
+    const policy = policyOf(outputUpload.fields);
+    expect(policy.conditions).toContainEqual(["content-length-range", 1, MAX]);
+    expect(policy.conditions).toContainEqual({ bucket: "test-bucket" });
+    // The key is pinned exactly (never a starts-with prefix).
+    expect(policy.conditions).toContainEqual({ key: input.outputS3Key });
+    expect(JSON.stringify(policy.conditions)).not.toContain("starts-with");
+    // Expires `expiresInSeconds` from now (the SDK reads the real clock).
+    const lifetime = (Date.parse(policy.expiration) - before) / 1000;
+    expect(lifetime).toBeGreaterThan(EXPIRES - 5);
+    expect(lifetime).toBeLessThan(EXPIRES + 5);
+  });
+
+  test("signs with a session asked to outlive the URLs by the margin", async () => {
+    const asked: number[] = [];
+    await presignStaticBuildWith(deps((d) => d, asked), input);
+    expect(asked).toEqual([EXPIRES + PRESIGN_SESSION_MARGIN_SECONDS]);
+    expect(asked[0]!).toBeGreaterThan(EXPIRES);
+    // STS's floor is 900 s: a short expiry never asks for less.
+    const short: number[] = [];
+    await presignStaticBuildWith(deps((d) => d, short), { ...input, expiresInSeconds: 60 });
+    expect(short).toEqual([900]);
+    // A chained session lasts an hour at most: never ask for more.
+    const long: number[] = [];
+    await presignStaticBuildWith(deps((d) => d, long), { ...input, expiresInSeconds: 3000 });
+    expect(long).toEqual([3600]);
+  });
+
+  test("refuses to hand out URLs when the session it got would expire before them", async () => {
+    // The role's maximum session duration (or the 15-minute default session) cut the session short.
+    await expect(presignStaticBuildWith(deps(() => 900), input)).rejects.toThrow("would expire before");
+    await expect(presignStaticBuildWith(deps(() => EXPIRES - 1), input)).rejects.toThrow("would expire before");
+    await presignStaticBuildWith(deps(() => EXPIRES), input);
+    // No expiry reported: can't be vouched for.
+    await expect(
+      presignStaticBuildWith({ region: "eu-west-1", session: async () => ({ ...session(3600), expiration: undefined }) }, input),
+    ).rejects.toThrow("would expire before");
+  });
+
+});
+
+describe("buildEnvironmentOverrides", () => {
+  const base = {
+    env: { accountId: "1", region: "eu-west-1", roleArn: "arn:aws:iam::1:role/r", externalId: "e" },
+    projectName: "p",
+    appId: "app_1",
+    releaseId: "rel_1",
+    sourceS3Key: "k/source.zip",
+  };
+  const asMap = (input: Parameters<typeof buildEnvironmentOverrides>[0]) =>
+    Object.fromEntries(buildEnvironmentOverrides(input).map((v) => [v.name, v.value]));
+
+  test("a server build gets exactly what it always did", () => {
+    expect(asMap({ ...base, shimImage: "shim:1" })).toEqual({
+      APP_ID: "app_1",
+      RELEASE_ID: "rel_1",
+      SOURCE_S3_KEY: "k/source.zip",
+      SHIM_IMAGE: "shim:1",
+    });
+  });
+
+  test("a static build gets its presigned URLs next to the keys (still set for the buildspec's fallback)", () => {
+    const vars = asMap({
+      ...base,
+      outputS3Key: "k/output.zip",
+      sourceUrl: "https://b.s3.eu-west-1.amazonaws.com/k/source.zip?X-Amz-Signature=s",
+      outputUpload: { url: "https://b.s3.eu-west-1.amazonaws.com/", fields: { key: "k/output.zip", Policy: "p" } },
+    });
+    expect(vars["SOURCE_URL"]).toContain("X-Amz-Signature=s");
+    expect(vars["OUTPUT_UPLOAD_URL"]).toBe("https://b.s3.eu-west-1.amazonaws.com/");
+    expect(JSON.parse(vars["OUTPUT_UPLOAD_FIELDS"]!)).toEqual({ key: "k/output.zip", Policy: "p" });
+    expect(vars["OUTPUT_S3_KEY"]).toBe("k/output.zip");
+    expect(buildEnvironmentOverrides({ ...base, sourceUrl: "https://x" }).every((v) => v.type === "PLAINTEXT")).toBe(true);
   });
 });

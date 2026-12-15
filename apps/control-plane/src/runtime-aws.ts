@@ -3,6 +3,7 @@ import {
   AwsReconcilerLive,
   CONCURRENT_CHANGE,
   type EnvironmentCredentials,
+  type PresignedUpload,
   type ReconcileError,
   type StsAssumeRoleError,
 } from "@easier/aws-reconciler";
@@ -46,6 +47,8 @@ export function createRuntimeAws(config: LambdaRuntimeConfig): RuntimeAws {
             readonly sourceS3Key: string;
             readonly outputS3Key: string;
             readonly outputDir?: string;
+            readonly sourceUrl: string;
+            readonly outputUpload: PresignedUpload;
           }) =>
             run(
               reconciler.triggerContainerBuild({
@@ -55,9 +58,18 @@ export function createRuntimeAws(config: LambdaRuntimeConfig): RuntimeAws {
                 releaseId: input.releaseId,
                 sourceS3Key: input.sourceS3Key,
                 outputS3Key: input.outputS3Key,
+                sourceUrl: input.sourceUrl,
+                outputUpload: input.outputUpload,
                 ...(input.outputDir ? { outputDir: input.outputDir } : {}),
               }),
             ),
+          // Signed with a session of its own that outlives the URLs (the shared client's is 15 minutes).
+          presignStaticBuild: (input: {
+            readonly sourceS3Key: string;
+            readonly outputS3Key: string;
+            readonly expiresInSeconds: number;
+            readonly maxOutputBytes: number;
+          }) => run(reconciler.presignStaticBuild({ env, bucketName: config.dataBucket, ...input })),
         }
       : {}),
     // Always available, with or without a static build project: builds in flight when static builds are turned off

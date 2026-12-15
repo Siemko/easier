@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import type { ContainerBuildStatus } from "@easier/aws-reconciler";
+import type { ContainerBuildStatus, PresignedUpload } from "@easier/aws-reconciler";
 import { publishAppChangeInTx } from "./app-events.ts";
 import type { DbQueries } from "./db/adapter.ts";
 import { DomainError } from "./errors.ts";
@@ -143,7 +143,21 @@ export interface RuntimeAws {
     readonly sourceS3Key: string;
     readonly outputS3Key: string;
     readonly outputDir?: string;
+    /** Presigned (`presignStaticBuild`): what the build reads its source from and writes its output to. */
+    readonly sourceUrl: string;
+    readonly outputUpload: PresignedUpload;
   }): Promise<{ readonly buildId: string }>;
+  /**
+   * The URLs a static build uses instead of S3 access of its own (absent with `startStaticBuild`: the environment has no
+   * static builder): a GET for exactly `sourceS3Key`, and a POST for exactly `outputS3Key` taking 1..`maxOutputBytes`
+   * bytes, both valid for `expiresInSeconds` and signed with credentials that last that long.
+   */
+  presignStaticBuild?(input: {
+    readonly sourceS3Key: string;
+    readonly outputS3Key: string;
+    readonly expiresInSeconds: number;
+    readonly maxOutputBytes: number;
+  }): Promise<{ readonly sourceUrl: string; readonly outputUpload: PresignedUpload }>;
   /**
    * The archive a static build wrote (null: none), refused when larger than `maxBytes`. Always available (it only needs
    * the environment role's S3 access), so builds in flight when static builds are turned off still finish.
@@ -163,6 +177,17 @@ export interface RuntimeAws {
    */
   deployFunction(spec: FunctionSpec, fence: Fence): Promise<{ readonly versionArn: string }>;
 }
+
+/**
+ * How long a static build's presigned URLs last: its queue wait (`QueuedTimeoutInMinutes`, 15) plus its run
+ * (`TimeoutInMinutes`, 10) plus a margin, as set in the data-plane template's StaticBuilderProject. The URLs are only
+ * read when the build runs, but a build may start the moment before the queue gives up.
+ */
+export const STATIC_BUILD_QUEUE_MINUTES = 15;
+export const STATIC_BUILD_RUN_MINUTES = 10;
+export const STATIC_BUILD_URL_MARGIN_MINUTES = 5;
+export const STATIC_BUILD_URL_EXPIRY_SECONDS =
+  (STATIC_BUILD_QUEUE_MINUTES + STATIC_BUILD_RUN_MINUTES + STATIC_BUILD_URL_MARGIN_MINUTES) * 60;
 
 const MEMORY_MB: Record<string, number> = { "128mb": 128, "256mb": 256, "512mb": 512, "1gb": 1024, "2gb": 2048 };
 const DEFAULT_MEMORY_MB = 512;
@@ -409,7 +434,7 @@ export class LambdaRuntime {
     options: { readonly outputDir?: string | null } = {},
   ): Promise<BuildRecord> {
     const build = await this.store.builds.get(release.id);
-    if (!this.aws.startStaticBuild || !build?.output_key) {
+    if (!this.aws.startStaticBuild || !this.aws.presignStaticBuild || !build?.output_key) {
       throw new DomainError("build_start_failed", 502, "Could not start the build. Try again in a moment.");
     }
     const sourceS3Key = LambdaRuntime.staticSourceKey(build.output_key);
@@ -417,12 +442,22 @@ export class LambdaRuntime {
     let buildId: string | undefined;
     try {
       await this.aws.uploadBuildSource(sourceS3Key, createZip(files));
+      // The build gets one object to read and one to write, and no S3 access of its own. The URLs go to CodeBuild as
+      // environment variables and nowhere else: they are never logged (a build's log ends up in the app's log tail).
+      const urls = await this.aws.presignStaticBuild({
+        sourceS3Key,
+        outputS3Key: build.output_key,
+        expiresInSeconds: STATIC_BUILD_URL_EXPIRY_SECONDS,
+        maxOutputBytes: LIMITS.releaseBytes,
+      });
       buildId = (
         await this.aws.startStaticBuild({
           appId: app.id,
           releaseId: release.id,
           sourceS3Key,
           outputS3Key: build.output_key,
+          sourceUrl: urls.sourceUrl,
+          outputUpload: urls.outputUpload,
           ...(options.outputDir ? { outputDir: options.outputDir } : {}),
         })
       ).buildId;

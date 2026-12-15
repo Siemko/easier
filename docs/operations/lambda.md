@@ -115,8 +115,9 @@ for a build is refused with `build_unavailable`), publish:
 2. creates the release **and its build row** (`release_builds`, `output_key` set) in one transaction, so the owner's
    quotas are admitted together: `deploys_per_day`, storage for the source's size, and the 10-minute reservation of
    `build_minutes_per_month`, exactly as for a server deploy; a GitHub deploy's fence is checked in that transaction;
-3. zips the source to `_staging/static-builds/<app>/<random 128 bits>/source.zip` and starts the build with
-   `SOURCE_S3_KEY` and `OUTPUT_S3_KEY` (the same folder's `output.zip`), then answers `202` with the build
+3. zips the source to `_staging/static-builds/<app>/<random 128 bits>/source.zip`, presigns the build's two URLs (below)
+   and starts the build with them and with `SOURCE_S3_KEY` and `OUTPUT_S3_KEY` (the same folder's `output.zip`), then
+   answers `202` with the build
    (`queued → building`); the app keeps serving its current release. Older in-flight builds of the app are superseded
    and stopped (`release_builds.superseded`), and a later release that goes live first supersedes this one;
 4. the reconcile loop (`LambdaRuntime`, every task) polls CodeBuild; on success the build goes `building → deploying`
@@ -144,17 +145,42 @@ dependencies the build needs) and `CI=true`; Node 22 and bun 1.4.5. The output i
 (the archive is never trusted beyond the scans above).
 
 **Isolation.** The project is not the server builder: a project and role of their own (`EasierStaticBuildRole-<env>`)
-with no Docker (`PrivilegedMode: false`), no ECR, no VPC, and no secrets in its environment (`DATA_BUCKET`, `CI`, and
-the build's `APP_ID`, `RELEASE_ID`, `SOURCE_S3_KEY`, `OUTPUT_S3_KEY`: no control-plane credentials, no app secrets). Its
-role may only `s3:GetObject` and `s3:PutObject` under `_staging/static-builds/*` (expires after a day), KMS through
-S3, and write log streams named `static/…` in the builds log group (the project's `LogsConfig` sets the prefix); it can't list the bucket, so a build reaches another build's objects only by guessing a
-128-bit key. The site's own scripts run without the project's AWS credentials in their environment (the credential
-variables are unset, as defence in depth: the container's credentials endpoint is reachable from it, as in the server
-builder's accepted gap below, which is why the role is that narrow). That `unset`, and leaving symlinks out of the archive,
-are **defence in depth only**: the site's code runs as root in the container and can read the credentials from `/proc` or the
-endpoint and put anything into its output. What bounds it is the role (below), the output scans and limits, and the quotas.
-Network egress is open, as for server builds (`bun install` needs the registry). The control plane starts, stops and reads the project's builds as its environment
-role (`ManageEnvStaticBuilds`); it reads and deletes nothing else new.
+with no Docker (`PrivilegedMode: false`), no ECR, no VPC, and no secrets of the control plane or the app in its
+environment (`DATA_BUCKET`, `CI`, the build's `APP_ID`, `RELEASE_ID`, `SOURCE_S3_KEY`, `OUTPUT_S3_KEY` and the presigned
+URLs below: no control-plane credentials, no app secrets). With `StaticBuildS3Access=presigned` the role may only write log
+streams named `static/…` in the builds log group (the project's `LogsConfig` sets the prefix): **no S3 and no KMS
+permission at all**. By default (`role`, the transition below) it still may `s3:GetObject` and `s3:PutObject` under
+`_staging/static-builds/*` (expires after a day) and use KMS through S3; it can't list the bucket, so a build reaches
+another build's objects only by guessing a 128-bit key. The site's own scripts run without the project's AWS credentials
+or the presigned URLs in their environment (unset, as defence in depth: the container's credentials endpoint is reachable
+from it, as in the server builder's accepted gap below, which is why the role is that narrow). That `unset`, and leaving
+symlinks out of the archive, are **defence in depth only**: the site's code runs as root in the container and can read the
+credentials and the URLs from `/proc` or the endpoint and put anything into its output. What bounds it is the role and the
+URLs (below), the output scans and limits, and the quotas. Network egress is open, as for server builds (`bun install`
+needs the registry). The control plane starts, stops and reads the project's builds as its environment role
+(`ManageEnvStaticBuilds`); it reads and deletes nothing else new.
+
+**Presigned URLs.** For each build the control plane (`LambdaRuntime.startStaticBuild`) presigns, as the environment role
+(`EasierControlPlaneRole-<env>`, which holds the bucket's S3 and KMS permissions: the signer's permissions are what count
+when a URL is used, so the role needed no change), and passes through `StartBuild`'s `environmentVariablesOverride`:
+
+| Variable | What it grants |
+| --- | --- |
+| `SOURCE_URL` | a GET of exactly `source.zip` of this build |
+| `OUTPUT_UPLOAD_URL`, `OUTPUT_UPLOAD_FIELDS` (JSON) | a presigned **POST** policy for exactly this build's `output.zip` with `content-length-range` 1 byte to 50 MB (the cap the control plane reads at most): one object, a larger or empty body is refused by S3 |
+
+They are `PLAINTEXT` variables, which is acceptable because each grants one object, only until it expires (30 minutes:
+the 15-minute queue limit, the 10-minute build timeout and a 5-minute margin). They are never logged: the buildspec
+doesn't print them (`curl -fsS`, no `-v`; the form is piped to curl so it is on no command line either), and the control
+plane's logs, audit trail and build rows don't hold them. The bucket's default KMS encryption applies to the object
+the POST writes, using the signer's KMS permission; nothing is asked of the client.
+
+A presigned URL **stops working when the credentials that signed it expire**, whatever its own expiry says. The control
+plane's usual environment-role session is 15 minutes (cached by the SDK), so each build's URLs are signed with a session
+of their own (`presignStaticBuild`: one STS `AssumeRole` per build, `easier-presign-static-build`) asked to last the URLs'
+expiry plus 10 minutes (40 minutes; STS allows an hour at most for a role that is assumed from another role's
+session, which the task role is, and the role's `MaxSessionDuration` is 3600). It checks the session it got lasts as long
+as the URLs and refuses to start the build otherwise (502 `build_start_failed`).
 
 **Configuration.** Data-plane stack `StaticBuilds` (`disabled` default: creates nothing, no IAM change, sites with a
 build script are refused as before) and control-plane stack `StaticBuilds` (`disabled` default; sets
@@ -206,6 +232,58 @@ the change set by hand, as for [Google sign-in](google-sign-in.md)):
 4. **Check it end to end**: deploy a small Vite site (e.g. `bun create vite`) with `easier deploy`: it answers "Building…"
    then goes live; deploy a site whose build fails and see the log lines; deploy one whose `dist/` writes a string like
    `AKIAIOSFODNN7EXAMPLE` and see `Build output refused`.
+
+**Static builder without S3 access (`StaticBuildS3Access`).** The data-plane parameter has two values. `role` (the
+default) keeps the role's S3 and KMS statements, so a normal CI deploy changes no IAM. `presigned` removes them, leaving the
+role its own log streams. The buildspec uses the presigned URLs when it is given them (`SOURCE_URL`, `OUTPUT_UPLOAD_*`)
+and otherwise falls back to the role's access (`aws s3 cp`), so a control plane from before presigning keeps building under
+the new template, and a new control plane builds under the old one. Rolling out (the IAM change needs an admin change set,
+as above):
+
+1. **Deploy the release normally** (`both`). The data-plane change set has no IAM change (`StaticBuildS3Access` defaults to
+   `role`, and the buildspec change is no IAM change), the control plane starts presigning. Builds now use the URLs.
+2. **Check the builds use the URLs**: deploy a small Vite site (`easier deploy`) and see it go live, then list the
+   *names* (never the values: they are the URLs) of that build's variables:
+
+   ```bash
+   aws codebuild batch-get-builds --ids <build id from the app's status> \
+     --query 'builds[0].environment.environmentVariables[].name' --output text
+   # Expect SOURCE_URL, OUTPUT_UPLOAD_URL and OUTPUT_UPLOAD_FIELDS next to the keys. The build log shows the buildspec's
+   # commands as written, including the `aws s3 cp` fallback's text: that is not proof either way.
+   ```
+
+3. **Admin change set on the data-plane stack** with `StaticBuildS3Access=presigned`, keeping every other parameter (as
+   for `StaticBuilds` above, with this parameter in its place), with the admin service role, **when no static build is
+   running** (a build started without URLs would lose its S3 access mid-build) **and every control-plane task presigns**
+   (one from before it would fail its builds at `aws s3 cp` with AccessDenied):
+
+   ```bash
+   aws cloudformation describe-stacks --stack-name easier-hosted-dev \
+     --query 'Stacks[0].Parameters[].ParameterKey' --output json \
+     | python3 -c 'import json,sys; keys = json.load(sys.stdin)
+   print(json.dumps([{"ParameterKey": "StaticBuildS3Access", "ParameterValue": "presigned"}]
+                    + [{"ParameterKey": k, "UsePreviousValue": True} for k in keys if k != "StaticBuildS3Access"]))' \
+     > /tmp/dp-params.json
+   aws cloudformation create-change-set --stack-name easier-hosted-dev --change-set-name admin-static-presigned \
+     --use-previous-template --capabilities CAPABILITY_NAMED_IAM --parameters file:///tmp/dp-params.json \
+     --role-arn arn:aws:iam::378529104742:role/easier-hosted-dev-cfn-admin
+   aws cloudformation wait change-set-create-complete --stack-name easier-hosted-dev --change-set-name admin-static-presigned
+   aws cloudformation describe-change-set --stack-name easier-hosted-dev --change-set-name admin-static-presigned \
+     --query 'Changes[].ResourceChange.[Action,LogicalResourceId,Replacement]' --output table
+   # Expect exactly: Modify StaticBuildServiceRole (the policy loses its S3 and KMS statements).
+   aws cloudformation execute-change-set --stack-name easier-hosted-dev --change-set-name admin-static-presigned
+   aws cloudformation wait stack-update-complete --stack-name easier-hosted-dev
+   ```
+
+4. **Verify**: `aws iam get-role-policy --role-name EasierStaticBuildRole-<env> --policy-name EasierStaticBuildScoped`
+   shows only `logs:CreateLogStream` / `logs:PutLogEvents`; deploy a small site and see it build and go live (this is the
+   proof that S3 accepts the POST policy and that the bucket's KMS key works with the signer's writes; the control plane
+   reads the output as the environment role, as before). If it fails, set `role` the same way and look at the build's log
+   tail: `curl: (22) … error: 403` is an expired or refused URL (signer session or policy), 400 a body over the size range.
+
+A new environment can enable `StaticBuilds` and set `StaticBuildS3Access=presigned` in the same admin change set once the
+control plane presigns. The buildspec's `aws s3 cp` fallback, and the `role` value, can be removed in a later release,
+once nothing runs without presigning.
 
 **Rolling back.** Set the control-plane stack's `StaticBuilds=disabled` (builds stop being accepted; the
 control plane still reads output with its environment role's S3 access, so builds already running finish and publish as

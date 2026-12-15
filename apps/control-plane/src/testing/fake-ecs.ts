@@ -670,6 +670,15 @@ export class FakeBuilder implements RuntimeAws {
     readonly sourceS3Key: string;
     readonly outputS3Key: string;
     readonly outputDir?: string;
+    readonly sourceUrl: string;
+    readonly outputUpload: { readonly url: string; readonly fields: Readonly<Record<string, string>> };
+  }> = [];
+  /** What static builds asked to have presigned. */
+  readonly presigned: Array<{
+    readonly sourceS3Key: string;
+    readonly outputS3Key: string;
+    readonly expiresInSeconds: number;
+    readonly maxOutputBytes: number;
   }> = [];
   /** What the static builds wrote, by output key (a zip archive). */
   readonly outputs = new Map<string, Uint8Array>();
@@ -696,11 +705,33 @@ export class FakeBuilder implements RuntimeAws {
     readonly sourceS3Key: string;
     readonly outputS3Key: string;
     readonly outputDir?: string;
+    readonly sourceUrl: string;
+    readonly outputUpload: { readonly url: string; readonly fields: Readonly<Record<string, string>> };
   }): Promise<{ readonly buildId: string }> => {
     const id = `easier-test-env-static-builder:${input.releaseId}`;
     this.builds.set(id, { id, status: "IN_PROGRESS" });
     this.staticStarted.push(input);
     return { buildId: id };
+  };
+
+  /** Fake URLs that name the key (a test can tell which object each grants). */
+  presignStaticBuild? = async (input: {
+    readonly sourceS3Key: string;
+    readonly outputS3Key: string;
+    readonly expiresInSeconds: number;
+    readonly maxOutputBytes: number;
+  }): Promise<{
+    readonly sourceUrl: string;
+    readonly outputUpload: { readonly url: string; readonly fields: Readonly<Record<string, string>> };
+  }> => {
+    this.presigned.push(input);
+    return {
+      sourceUrl: `https://test-bucket.s3.test.amazonaws.com/${input.sourceS3Key}?X-Amz-Signature=fake-source`,
+      outputUpload: {
+        url: "https://test-bucket.s3.test.amazonaws.com/",
+        fields: { key: input.outputS3Key, "X-Amz-Signature": "fake-output", Policy: "fake-policy" },
+      },
+    };
   };
 
   readBuildOutput = async (key: string, maxBytes: number): Promise<Uint8Array | null> => {

@@ -83,9 +83,21 @@ Parameters:
     Description: >-
       "enabled" creates the static builder: a CodeBuild project of its own (output CodeBuildStaticProjectName) that
       builds static sites with a build script (`bun install`, then the build script, then collects dist/) with a role
-      that can only read and write `_staging/static-builds/` in the data bucket, and lets the control plane's role start
-      it. Adds IAM, so an admin deploys it (docs/operations/lambda.md). "disabled" leaves everything as it was (sites with a
+      that can only read and write `_staging/static-builds/` in the data bucket (or, with StaticBuildS3Access=presigned,
+      not even that), and lets the control plane's role start it. Adds IAM, so an admin deploys it (docs/operations/lambda.md). "disabled" leaves everything as it was (sites with a
       build script are refused in production).
+
+  StaticBuildS3Access:
+    Type: String
+    Default: role
+    AllowedValues: ["role", "presigned"]
+    Description: >-
+      With StaticBuilds=enabled: how the static builder reaches the data bucket. "role" (default) keeps its role's S3
+      and KMS statements (it reads and writes `_staging/static-builds/` itself), so a normal CI deploy changes no IAM.
+      "presigned" removes them: the control plane presigns one GET (the source) and one POST (the output) per build and
+      the role keeps only its own log streams. Change it to "presigned" by an admin change set, once the control plane
+      that presigns is deployed (docs/operations/lambda.md, "Static builder without S3 access"). The buildspec uses the
+      URLs when it is given them and falls back to the role's access otherwise, so either order of rollout builds.
 
   StaticBuildConcurrency:
     Type: Number
@@ -99,6 +111,7 @@ Parameters:
 
 Conditions:
   EnableStaticBuilds: !Equals [!Ref StaticBuilds, "enabled"]
+  StaticBuildRoleHasS3: !Equals [!Ref StaticBuildS3Access, "role"]
   DeployIapService: !Not [!Equals [!Ref IapImageUri, ""]]
   UseLegacyDataPlaneToken: !Not [!Equals [!Ref DataPlaneToken, ""]]
   ManagedAppDomain: !And
@@ -756,21 +769,30 @@ Resources:
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
-              # The source archive a build reads and the output archive it writes: objects named by random folders, under
-              # a prefix nothing else uses. No ListBucket: a build can't find another build's objects.
-              - Effect: Allow
-                Action:
-                  - s3:GetObject
-                  - s3:PutObject
-                Resource: !Sub "${DataBucket.Arn}/_staging/static-builds/*"
-              - Effect: Allow
-                Action:
-                  - kms:Decrypt
-                  - kms:GenerateDataKey
-                Resource: !GetAtt EnvKmsKey.Arn
-                Condition:
-                  StringEquals:
-                    "kms:ViaService": !Sub "s3.${AWS::Region}.amazonaws.com"
+              # StaticBuildS3Access=role (default, the transition): the source archive a build reads and the output archive
+              # it writes: objects named by random folders, under a prefix nothing else uses. No ListBucket: a build can't
+              # find another build's objects. StaticBuildS3Access=presigned: neither statement. The control plane
+              # presigns one GET and one POST per build instead, so a build that escapes its container can write only
+              # the one object it was given.
+              - !If
+                - StaticBuildRoleHasS3
+                - Effect: Allow
+                  Action:
+                    - s3:GetObject
+                    - s3:PutObject
+                  Resource: !Sub "${DataBucket.Arn}/_staging/static-builds/*"
+                - !Ref AWS::NoValue
+              - !If
+                - StaticBuildRoleHasS3
+                - Effect: Allow
+                  Action:
+                    - kms:Decrypt
+                    - kms:GenerateDataKey
+                  Resource: !GetAtt EnvKmsKey.Arn
+                  Condition:
+                    StringEquals:
+                      "kms:ViaService": !Sub "s3.${AWS::Region}.amazonaws.com"
+                - !Ref AWS::NoValue
               # Only its own streams (StaticBuilderProject's LogsConfig names the prefix `static`): it can't write into the
               # server builder's.
               - Effect: Allow
@@ -810,7 +832,8 @@ Resources:
         ComputeType: BUILD_GENERAL1_SMALL
         Image: aws/codebuild/amazonlinux-aarch64-standard:3.0
         PrivilegedMode: false
-        # Nothing secret: the bucket's name and CI. StartBuild adds APP_ID, RELEASE_ID, SOURCE_S3_KEY, OUTPUT_S3_KEY and
+        # Nothing secret: the bucket's name and CI. StartBuild adds APP_ID, RELEASE_ID, SOURCE_S3_KEY, OUTPUT_S3_KEY,
+        # SOURCE_URL, OUTPUT_UPLOAD_URL and OUTPUT_UPLOAD_FIELDS (presigned: each grants one object until it expires) and
         # (when easier.toml names one) OUTPUT_DIR. The app's own environment variables (VITE_* and the like) aren't passed.
         EnvironmentVariables:
           - Name: DATA_BUCKET
@@ -829,7 +852,17 @@ Resources:
                 - npm install -g bun@1.4.5
             pre_build:
               commands:
-                - mkdir -p /tmp/app && aws s3 cp "s3://${DATA_BUCKET}/${SOURCE_S3_KEY}" /tmp/source.zip --only-show-errors
+                - mkdir -p /tmp/app
+                - |
+                  # The control plane presigns the source (SOURCE_URL): curl, and never print the URL (a build's log ends up
+                  # in the app's log tail; -f without -v shows no URL or response body). Without it (a control plane from
+                  # before presigning) the role's own S3 access is used: remove this fallback once every control plane
+                  # presigns and StaticBuildS3Access is "presigned".
+                  if [ -n "${SOURCE_URL:-}" ]; then
+                    curl -fsS --retry 2 -o /tmp/source.zip "$SOURCE_URL"
+                  else
+                    aws s3 cp "s3://${DATA_BUCKET}/${SOURCE_S3_KEY}" /tmp/source.zip --only-show-errors
+                  fi
                 - unzip -q /tmp/source.zip -d /tmp/app
             build:
               # A failed build must not upload anything (post_build is skipped).
@@ -845,7 +878,7 @@ Resources:
                   (
                     set -e
                     cd /tmp/app
-                    unset AWS_CONTAINER_CREDENTIALS_RELATIVE_URI AWS_CONTAINER_CREDENTIALS_FULL_URI AWS_CONTAINER_AUTHORIZATION_TOKEN AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+                    unset AWS_CONTAINER_CREDENTIALS_RELATIVE_URI AWS_CONTAINER_CREDENTIALS_FULL_URI AWS_CONTAINER_AUTHORIZATION_TOKEN AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN SOURCE_URL OUTPUT_UPLOAD_URL OUTPUT_UPLOAD_FIELDS
                     # The package manager follows the lockfile (bun when there is none).
                     if [ -f bun.lock ] || [ -f bun.lockb ]; then PM=bun
                     elif [ -f pnpm-lock.yaml ]; then PM=pnpm
@@ -907,7 +940,27 @@ Resources:
                   PY
             post_build:
               commands:
-                - aws s3 cp /tmp/output.zip "s3://${DATA_BUCKET}/${OUTPUT_S3_KEY}" --only-show-errors
+                - |
+                  # Presigned POST (OUTPUT_UPLOAD_*): the policy allows exactly this key and 1 byte to 50 MB (the cap the
+                  # control plane reads at most). The form goes to curl on stdin, so neither the URL nor the signature is
+                  # ever printed or on a command line. Without it, the role's own S3 access (see the source above).
+                  if [ -n "${OUTPUT_UPLOAD_URL:-}" ]; then
+                    if [ "$(wc -c < /tmp/output.zip)" -gt 52428800 ]; then
+                      echo "Easier: the built site is larger than 50 MB" >&2
+                      exit 1
+                    fi
+                    python3 - <<'PY' | curl -fsS -K - -o /dev/null
+                  import json, os
+                  def quote(value):
+                      return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+                  print("url = " + quote(os.environ["OUTPUT_UPLOAD_URL"]))
+                  for name, value in json.loads(os.environ["OUTPUT_UPLOAD_FIELDS"]).items():
+                      print("form-string = " + quote(name + "=" + value))
+                  print('form = "file=@/tmp/output.zip"')
+                  PY
+                  else
+                    aws s3 cp /tmp/output.zip "s3://${DATA_BUCKET}/${OUTPUT_S3_KEY}" --only-show-errors
+                  fi
       Tags:
         - Key: easier:managed
           Value: "true"
