@@ -130,6 +130,53 @@ export async function prepareActivityLock(db: DbQueries, envId: string): Promise
   await db.run("INSERT INTO runtime_capacity (env_id) VALUES (?) ON CONFLICT (env_id) DO NOTHING", `activity:${envId}`);
 }
 
+/**
+ * Runs a transaction that writes several apps' rows (an operator's quarantine of an app with its previews, an
+ * account's suspension) with every environment it touches locked first, in sorted order, before any owner or app row
+ * (the lock order in store/deploy-fence.ts). Without it such a walk takes `container_services` rows in the order it
+ * finds the apps in while a report (taking only the environment's activity lock) takes them in its own: two rows, two
+ * orders, a deadlock.
+ *
+ * `envsOf` reads the environments `run` will touch, outside the transaction. `run` gets the transaction with those
+ * locks held and re-reads what it touches once it has the owner's row; if that needs an environment not locked (an app
+ * created meanwhile), it throws `ActivityLocksMissing` (via `requireActivityLocks`): the transaction rolls back and
+ * starts again with the full set.
+ */
+export async function withActivityLocks<T>(
+  db: DbAdapter,
+  envsOf: (q: DbQueries) => Promise<readonly string[]>,
+  run: (tx: DbQueries, locked: ReadonlySet<string>) => Promise<T>,
+): Promise<T> {
+  let wanted: readonly string[] = await envsOf(db);
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const envs = [...new Set(wanted)].sort();
+    for (const envId of envs) await prepareActivityLock(db, envId);
+    try {
+      return await db.transaction(async (tx) => {
+        for (const envId of envs) await lockActivity(tx, envId);
+        return run(tx, new Set(envs));
+      });
+    } catch (err) {
+      if (!(err instanceof ActivityLocksMissing)) throw err;
+      wanted = [...envs, ...err.envIds];
+    }
+  }
+  throw new Error("the environments to lock kept changing");
+}
+
+/** Thrown inside `withActivityLocks` when the transaction found it needs environments beyond the ones it locked. */
+export class ActivityLocksMissing extends Error {
+  constructor(readonly envIds: readonly string[]) {
+    super("environment activity locks missing");
+  }
+}
+
+/** Throws `ActivityLocksMissing` unless every environment in `envIds` is in `locked`. */
+export function requireActivityLocks(locked: ReadonlySet<string>, envIds: Iterable<string>): void {
+  const missing = [...envIds].filter((e) => !locked.has(e));
+  if (missing.length) throw new ActivityLocksMissing(missing);
+}
+
 /** IAP membership and activity reports, the input of container apps' sleep decisions. */
 export class IapActivity {
   constructor(private readonly db: DbAdapter) {}
@@ -224,7 +271,9 @@ export class IapActivity {
       );
       const drained = Object.values(report.apps).every((line) => line.in_flight === 0);
       await tx.run("DELETE FROM iap_activity WHERE task_arn = ?", report.task_arn);
-      for (const [appId, line] of Object.entries(report.apps)) {
+      // In app-id order, whatever order the report lists them in: this transaction holds each `container_services` row
+      // it has updated until it commits (store/deploy-fence.ts).
+      for (const [appId, line] of Object.entries(report.apps).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
         if (!containerApps.has(appId)) continue;
         const lastRequest = now - line.ms_since_last_request;
         const lastAuth =

@@ -62,6 +62,21 @@ export type FenceDialect = "sqlite" | "postgres";
  * row, as reserving does), `leaveTierInTx` and `stopAppInTx`. Writers of `container_services` alone (leases, retry
  * times, task-definition bookkeeping, a wake request's queueing) hold no other row, so they cannot be part of a cycle.
  *
+ * That order holds per row of one kind, not only between kinds: two `container_services` rows are never held in
+ * opposite orders, because a transaction that writes several apps' rows does one of two things:
+ *
+ * - It takes the activity locks of every environment those apps are in first, in sorted environment order, before the
+ *   owner's row (`withActivityLocks`, store/iap-activity.ts): an operator's quarantine of an app with its previews
+ *   (`operatorQuarantineApp`) and an account's suspension (`suspendAccount`). An activity report holds its environment's
+ *   activity row the whole time it writes, so it cannot interleave with them; two such transactions queue on the
+ *   first activity row they share.
+ * - Or it holds nothing but its environment's activity lock and writes the rows in app-id order: the activity report
+ *   (`IapActivity.report`), whatever order the IAP listed the apps in.
+ *
+ * The apps such a walk visits are read in app-id order too, so the walks agree where they overlap. Without this, a
+ * report of `[preview, parent]` (the preview's row, then the parent's) and the quarantine of the parent (the parent's
+ * row, then its preview's) each waited for the row the other held: `deadlock detected`.
+ *
  * `lockFenceHead` takes the first row of the fence's order (a preview's PR row); `lockAppRow` the app's.
  */
 export async function lockFenceHead(q: DbQueries, raw: string | null | undefined, dialect: FenceDialect): Promise<void> {
