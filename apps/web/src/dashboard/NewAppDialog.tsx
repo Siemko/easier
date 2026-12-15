@@ -1,5 +1,5 @@
 import { Tabs } from "@kobalte/core/tabs";
-import { A, useNavigate } from "@solidjs/router";
+import { useNavigate } from "@solidjs/router";
 import Database from "lucide-solid/icons/database";
 import FileCode from "lucide-solid/icons/file-code";
 import FolderUp from "lucide-solid/icons/folder-up";
@@ -436,7 +436,16 @@ export function NewAppDialog(props: {
 
         {/* A problem with the picked files belongs to the Upload tab: other tabs don't deploy them (showProblem). */}
         <Show when={method() !== "cli" && (method() === "upload" || problem()?.field !== "files") && problem()}>
-          {(p) => <ProblemBox problem={p()} />}
+          {(p) => (
+            <ProblemBox
+              problem={p()}
+              onLeave={(href) => {
+                // Like after a deploy: the dialog (mounted across pages) closes first, then the page changes.
+                setOpen(false);
+                navigate(href);
+              }}
+            />
+          )}
         </Show>
 
         <Show when={method() !== "cli"}>
@@ -499,7 +508,7 @@ function isProblem(value: unknown): value is DeployProblem {
 }
 
 /** What went wrong, what to do about it, and the specifics (a file with a secret, a build's last lines). */
-function ProblemBox(props: { readonly problem: DeployProblem }) {
+function ProblemBox(props: { readonly problem: DeployProblem; readonly onLeave: (href: string) => void }) {
   return (
     <div class="newapp-problem" role="alert">
       <p class="newapp-problem-title">{props.problem.title}</p>
@@ -512,7 +521,17 @@ function ProblemBox(props: { readonly problem: DeployProblem }) {
       <Show when={props.problem.upgrade}>
         {(u) => (
           <p class="newapp-problem-fix">
-            <A href={u().href}>{u().label}</A>
+            {/* The dialog stays mounted across pages: it closes before the page changes (not left behind a modal). */}
+            <a
+              href={u().href}
+              onClick={(e) => {
+                if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+                e.preventDefault();
+                props.onLeave(u().href);
+              }}
+            >
+              {u().label}
+            </a>
           </p>
         )}
       </Show>
