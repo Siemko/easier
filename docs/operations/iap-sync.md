@@ -34,8 +34,10 @@ revoked person still getting in, a new share not working yet, a quarantined app 
   drops a `route.upsert` older than the route it has (or, for a deleted app, at or below its tombstone), a
   `route.delete` older than the live route, and an `acl.upsert` at or below the ACL's epoch it holds. A snapshot
   replaces everything. A route's delete, rename, state change or refresh only touches the hostname entry while it is
-  still that app's (only a create or a rename onto a name takes it), so a late event of one app can't take the route of
-  another that has the hostname now. The ACL is published before the route, so a restored route never meets an older
+  still that app's (only a create, or an upsert with a newer `route_version` than the one the IAP holds, takes it:
+  container-state changes and deploys don't bump the version, a rename, delete or restore does), so a late event of
+  one app can't take the route of another that has the hostname now, and the app that took the name last (by version)
+  ends up with it whatever the delivery order. The ACL is published before the route, so a restored route never meets an older
   ACL. Details: [App domain](app-domain.md) (stale route and ACL events).
 - **A deleted app's name goes to a new app.** Routes, tombstones, ACLs and sign-in cookies are per app id; only the
   hostname index is by name. When an owner creates (or renames to) the name of one of their deleted apps, the deleted

@@ -683,3 +683,157 @@ func TestRouteUpsertClaimsAndRefreshesHost(t *testing.T) {
 		t.Fatal("a delete must remove the route")
 	}
 }
+
+// The route version, not arrival order, says who took a hostname last. The control plane bumps it only for a hostname
+// change, a delete or a restore, never for a container-state change or a deploy, so an upsert of the hostname the app
+// already holds claims it only with a version newer than the one held.
+func TestRouteVersionDecidesWhoOwnsTheHostname(t *testing.T) {
+	const h, x, y = "h.easierapps.online", "x.easierapps.online", "y.easierapps.online"
+	upsert := func(app string, version int, hostname, state string) string {
+		return fmt.Sprintf(`{"type":"route.upsert","route":{"app_id":%q,"slug":"s","hostname":%q,"route_version":%d,"state":%q}}`, app, hostname, version, state)
+	}
+	owner := func(t *testing.T, s *Store, hostname string) string {
+		t.Helper()
+		r, ok := s.RouteForHost(hostname)
+		if !ok {
+			return ""
+		}
+		return r.AppID
+	}
+	seed := func(t *testing.T) *Store {
+		t.Helper()
+		s := NewStore()
+		mustApply(t, s, "snapshot", `{"env_id":"e","routes":[
+			{"app_id":"app_a","slug":"s","hostname":"`+h+`","route_version":1,"state":"active"},
+			{"app_id":"app_b","slug":"s","hostname":"`+x+`","route_version":1,"state":"active"}
+		],"acls":[],"revoked_users":{}}`)
+		return s
+	}
+
+	// Source order: A→y v2, B→h v2, B→x v3, A→h v3. Delivered: B/h/v2, A/h/v3, B/x/v3, A/y/v2.
+	t.Run("an app that renamed back onto its hostname keeps it though B's claim was delivered first", func(t *testing.T) {
+		s := seed(t)
+		mustApply(t, s, "route.upsert", upsert("app_b", 2, h, "active"))
+		mustApply(t, s, "route.upsert", upsert("app_a", 3, h, "active"))
+		mustApply(t, s, "route.upsert", upsert("app_b", 3, x, "active"))
+		mustApply(t, s, "route.upsert", upsert("app_a", 2, y, "active")) // older than A's v3: dropped
+		if got := owner(t, s, h); got != "app_a" {
+			t.Fatalf("expected app_a on %s, got %q", h, got)
+		}
+		if got := owner(t, s, x); got != "app_b" {
+			t.Fatalf("expected app_b on %s, got %q", x, got)
+		}
+		if _, ok := s.RouteForHost(y); ok {
+			t.Fatal("A's older rename was applied")
+		}
+		if r := s.Load().RoutesByID["app_a"]; r.RouteVersion != 3 || r.Hostname != h {
+			t.Fatalf("expected app_a at v3 on %s, got %+v", h, r)
+		}
+		// A refresh at the version held doesn't change anything, and the entry is app_a's own to refresh.
+		mustApply(t, s, "route.upsert", upsert("app_a", 3, h, "stopped"))
+		if r, ok := s.RouteForHost(h); !ok || r.AppID != "app_a" || r.State != "stopped" {
+			t.Fatalf("expected app_a's refresh on its entry, got %+v ok=%v", r, ok)
+		}
+	})
+
+	// The same events in commit order end the same way.
+	t.Run("in order", func(t *testing.T) {
+		s := seed(t)
+		mustApply(t, s, "route.upsert", upsert("app_a", 2, y, "active"))
+		mustApply(t, s, "route.upsert", upsert("app_b", 2, h, "active"))
+		mustApply(t, s, "route.upsert", upsert("app_b", 3, x, "active"))
+		mustApply(t, s, "route.upsert", upsert("app_a", 3, h, "active"))
+		if got := owner(t, s, h); got != "app_a" {
+			t.Fatalf("expected app_a on %s, got %q", h, got)
+		}
+		if got := owner(t, s, x); got != "app_b" {
+			t.Fatalf("expected app_b on %s, got %q", x, got)
+		}
+		if _, ok := s.RouteForHost(y); ok {
+			t.Fatal("app_a's old hostname is still indexed")
+		}
+	})
+
+	// Round 1: A holds h, B claims it, then a late container-state upsert of A (same version, same hostname: a
+	// container-state change doesn't bump the version) arrives, then A's rename and A's delete.
+	t.Run("a late container-state upsert of A doesn't take B's entry", func(t *testing.T) {
+		for _, then := range []struct{ name, typ, event string }{
+			{"rename", "route.upsert", upsert("app_a", 2, y, "active")},
+			{"delete", "route.delete", `{"type":"route.delete","app_id":"app_a","route_version":2}`},
+		} {
+			s := seed(t)
+			mustApply(t, s, "route.upsert", upsert("app_b", 2, h, "active"))
+			mustApply(t, s, "route.upsert", upsert("app_a", 1, h, "stopped"))
+			if got := owner(t, s, h); got != "app_b" {
+				t.Fatalf("%s: a late same-version upsert took app_b's entry: %q", then.name, got)
+			}
+			if r := s.Load().RoutesByID["app_a"]; r.State != "stopped" {
+				t.Fatalf("%s: app_a's own route must be refreshed, got %+v", then.name, r)
+			}
+			mustApply(t, s, "route.upsert", upsert("app_a", 1, h, "running")) // and again
+			mustApply(t, s, then.typ, then.event)
+			if got := owner(t, s, h); got != "app_b" {
+				t.Fatalf("%s: app_b lost %s, owner %q", then.name, h, got)
+			}
+		}
+	})
+
+	t.Run("a late upsert older than the version held is dropped whatever its hostname", func(t *testing.T) {
+		s := seed(t)
+		mustApply(t, s, "route.upsert", upsert("app_a", 3, y, "active"))
+		mustApply(t, s, "route.upsert", upsert("app_b", 2, h, "active"))
+		mustApply(t, s, "route.upsert", upsert("app_a", 2, h, "active"))
+		if got := owner(t, s, h); got != "app_b" {
+			t.Fatalf("a stale upsert took app_b's entry: %q", got)
+		}
+		if got := owner(t, s, y); got != "app_a" {
+			t.Fatalf("expected app_a still on %s, got %q", y, got)
+		}
+	})
+
+	// A hostname entry that's gone: a refresh at the version held leaves it empty, a newer version (the app took the
+	// name again after that) claims it.
+	t.Run("an empty entry", func(t *testing.T) {
+		s := seed(t)
+		mustApply(t, s, "route.upsert", upsert("app_b", 2, h, "active"))
+		mustApply(t, s, "route.delete", `{"type":"route.delete","app_id":"app_b","route_version":3}`)
+		if got := owner(t, s, h); got != "" {
+			t.Fatalf("setup: expected an empty entry, got %q", got)
+		}
+		mustApply(t, s, "route.upsert", upsert("app_a", 1, h, "stopped"))
+		if got := owner(t, s, h); got != "" {
+			t.Fatalf("a refresh at the held version resurrected the entry for %q", got)
+		}
+		mustApply(t, s, "route.upsert", upsert("app_a", 2, h, "active"))
+		if got := owner(t, s, h); got != "app_a" {
+			t.Fatalf("a newer version must claim the empty entry, got %q", got)
+		}
+	})
+
+	t.Run("unversioned upserts keep the old behaviour", func(t *testing.T) {
+		s := seed(t)
+		mustApply(t, s, "route.upsert", upsert("app_b", 2, h, "active"))
+		mustApply(t, s, "route.upsert", upsert("app_a", 0, h, "stopped"))
+		if got := owner(t, s, h); got != "app_b" {
+			t.Fatalf("an unversioned refresh took app_b's entry: %q", got)
+		}
+	})
+
+	// In order, through delete and restore, container-state changes and a deploy.
+	t.Run("in-order lifecycle", func(t *testing.T) {
+		s := seed(t)
+		mustApply(t, s, "route.upsert", upsert("app_a", 1, h, "running")) // container state
+		mustApply(t, s, "route.upsert", upsert("app_a", 1, h, "active"))  // a deploy
+		if r, ok := s.RouteForHost(h); !ok || r.AppID != "app_a" || r.State != "active" {
+			t.Fatalf("expected the refreshes on app_a's entry, got %+v ok=%v", r, ok)
+		}
+		mustApply(t, s, "route.delete", `{"type":"route.delete","app_id":"app_a","route_version":2}`)
+		if got := owner(t, s, h); got != "" {
+			t.Fatalf("a delete must free the hostname, got %q", got)
+		}
+		mustApply(t, s, "route.upsert", upsert("app_a", 3, h, "active")) // restored
+		if got := owner(t, s, h); got != "app_a" {
+			t.Fatalf("a restore must take the hostname, got %q", got)
+		}
+	})
+}
