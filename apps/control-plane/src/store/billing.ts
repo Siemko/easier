@@ -1,6 +1,7 @@
 import type { DbAdapter, DbQueries } from "../db/adapter.ts";
 import { isBilledPlan, type PlanId } from "../plans.ts";
 import type { AuditLog } from "./audit.ts";
+import { compareAppIds } from "./deploy-fence.ts";
 import type { Quotas } from "./quotas.ts";
 
 /**
@@ -421,13 +422,19 @@ export class BillingStore {
       userId,
     );
     let excess = rows.length - limits.always_on_apps;
-    const off: string[] = [];
+    const chosen: string[] = [];
     for (const row of rows) {
       if (excess <= 0) break;
       if (Number(row.always_on_grandfathered) === 1) continue;
-      await tx.run("UPDATE apps SET always_on = 0 WHERE id = ?", row.id);
+      chosen.push(row.id);
+      excess--;
+    }
+    // Written in app-id order, whichever were chosen: this holds only the owner's row, and an app-domain move writes
+    // the environment's apps in id order (the lock order in store/deploy-fence.ts).
+    for (const id of [...chosen].sort(compareAppIds)) {
+      await tx.run("UPDATE apps SET always_on = 0 WHERE id = ?", id);
       await this.audit.record(
-        row.id,
+        id,
         "billing@polar",
         "billing",
         "app.always_on.off",
@@ -435,10 +442,8 @@ export class BillingStore {
         { max: limits.always_on_apps },
         tx,
       );
-      off.push(row.id);
-      excess--;
     }
-    return off;
+    return chosen;
   }
 
   /**

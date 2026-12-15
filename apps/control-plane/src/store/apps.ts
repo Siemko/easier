@@ -5,6 +5,8 @@ import { DomainError } from "../errors.ts";
 import { appendResyncMarker } from "../sse.ts";
 import type { AbuseStore } from "./abuse.ts";
 import type { AuditLog } from "./audit.ts";
+import { compareAppIds, lockAppRow } from "./deploy-fence.ts";
+import { withActivityLocks } from "./iap-activity.ts";
 import type { Quotas } from "./quotas.ts";
 import {
   makeId,
@@ -318,7 +320,10 @@ export class Apps {
     const input = { envId, envIds: [envId], to, renameInvalid: options.renameInvalid ?? false };
     if (!options.apply) return planAppDomainMove(this.db, { ...input, from: await this.appDomainFor(envId) });
 
-    return this.db.transaction(async (tx) => {
+    // The environment's activity lock first (prepared outside the transaction), then the app domain's row, then the
+    // apps' rows in id order (the lock order in store/deploy-fence.ts): an operator's quarantine of an app with its
+    // previews, an account's suspension and an activity report write several of this environment's apps' rows too.
+    return withActivityLocks(this.db, async () => [envId], async (tx) => {
       const from = await this.lockAppDomain(tx, envId);
       const move = await planAppDomainMove(tx, { ...input, from });
       if (move.problems.length > 0) {
@@ -338,7 +343,7 @@ export class Apps {
         envId,
       );
       await tx.run("UPDATE environments SET app_domain = ? WHERE id = ?", to, envId);
-      for (const app of move.apps) {
+      for (const app of [...move.apps].sort((a, b) => compareAppIds(a.id, b.id))) {
         await tx.run(
           "UPDATE apps SET slug = ?, hostname = ?, route_version = route_version + 1 WHERE id = ?",
           app.newSlug ?? app.slug,
@@ -597,6 +602,15 @@ export class Apps {
    * takes) and checks, as the app is now, that it isn't deleted (404; unless `allowDeleted`) and that `actor` may
    * change its sharing (owner or editor; 403 otherwise). Both may have changed since the caller checked them. Returns
    * the app read under the lock.
+   *
+   * On Postgres it then locks the app's row and its live PR previews' in app-id order (`lockParentAndPreviews`)
+   * before reading the app: every caller (`updateSharing`, an approval's decision) writes the parent and then its
+   * previews, while an app-domain move writes an environment's apps in id order without the owner's row. Locking the
+   * parent alone first (as a `SELECT ... FOR UPDATE` did) deadlocked with the move when a preview's id is below its
+   * parent's. The row lock also keeps the guarantee that a release going live (which locks the app's row first, then
+   * flags the app) commits before the read or waits for this change, so a widening never misses that flag. It is the
+   * same lock the release takes (`lockAppRow`), not `FOR UPDATE`: a stronger lock on a row already held could wait
+   * for an in-flight foreign-key share lock whose holder waits for this transaction.
    */
   async lockSharing(
     q: DbQueries,
@@ -608,12 +622,11 @@ export class Apps {
     if (!app) throw new DomainError("app_not_found", 404);
     if (this.quotas) {
       await this.quotas.lock(q, app.owner_user_id);
-      // The app's row too (Postgres; SQLite serializes writers): a release going live (which locks it first, then
-      // flags the app) commits before this read or waits for this change, so a widening never misses that flag.
-      app =
-        this.db.kind === "postgres"
-          ? mapAppRow((await q.get<Record<string, unknown>>("SELECT * FROM apps WHERE id = ? FOR UPDATE", appId))!)
-          : (await this.getById(appId, q))!;
+      app = (await this.getById(appId, q))!;
+    }
+    if (this.db.kind === "postgres") {
+      await this.lockParentAndPreviews(q, appId);
+      app = (await this.getById(appId, q))!;
     }
     if (app.state === "deleted" && !options.allowDeleted) throw new DomainError("app_not_found", 404);
     if (!(await this.canEdit(app, actor, q))) throw new DomainError("forbidden", 403);
@@ -665,6 +678,21 @@ export class Apps {
       await this.followParent(q, updated, { visibility: patch.visibility, grants: grantsChange }, actor.email, actorType);
     }
     return updated;
+  }
+
+  /**
+   * Locks the app's row and its live PR previews' rows in app-id order (store/deploy-fence.ts), before a transaction
+   * writes the parent and then its previews (`followParent`): it holds only the owner's row, while an app-domain move
+   * writes the environment's apps in id order, so writing the parent first could meet it head-on. Run under the
+   * owner's account lock, which keeps the set of previews from changing.
+   */
+  private async lockParentAndPreviews(q: DbQueries, parentId: string): Promise<void> {
+    const previews = await q.all<{ id: string }>(
+      `SELECT a.id FROM apps a JOIN pr_previews p ON p.preview_app_id = a.id
+       WHERE p.parent_app_id = ? AND a.state != 'deleted'`,
+      parentId,
+    );
+    for (const id of [parentId, ...previews.map((p) => String(p.id))].sort(compareAppIds)) await lockAppRow(q, id);
   }
 
   /**
@@ -918,6 +946,7 @@ export class Apps {
       await this.quotas.lock(q, app.owner_user_id);
       app = (await this.getById(appId, q))!;
     }
+    await this.lockParentAndPreviews(q, appId);
     // A new route version: IAPs keep it as the deleted route's tombstone and drop older upserts of the app.
     await q.run(
       `UPDATE apps SET state = 'deleted', acl_epoch = acl_epoch + 1,

@@ -14,6 +14,7 @@ import { isOperator } from "../operators.ts";
 import { appendOutboxEvent } from "../sse.ts";
 import type { AuditLog } from "./audit.ts";
 import { listEnvIds } from "./dataplane.ts";
+import { requireActivityLocks, withActivityLocks } from "./iap-activity.ts";
 import { pendingFlaggedRelease } from "./releases.ts";
 import type { Quotas } from "./quotas.ts";
 import {
@@ -691,6 +692,17 @@ export class AbuseStore {
     return row ? mapAppRow(row) : null;
   }
 
+  /** The parent's PR previews that are live and not yet held by an operator, in app-id order. */
+  private async livePreviews(q: DbQueries, parentAppId: string): Promise<AppRecord[]> {
+    const rows = await q.all<Record<string, unknown>>(
+      `SELECT a.* FROM apps a JOIN pr_previews p ON p.preview_app_id = a.id
+       WHERE p.parent_app_id = ? AND a.state != 'deleted' AND a.operator_quarantined = 0
+       ORDER BY a.id`,
+      parentAppId,
+    );
+    return rows.map(mapAppRow);
+  }
+
   /**
    * Operator quarantine: works on any non-deleted app regardless of ownership, sets `operator_quarantined = 1` so the
    * owner/editors cannot self-resume it, publishes `app.state` to the environment's IAPs in the same transaction, and
@@ -703,12 +715,21 @@ export class AbuseStore {
     options: { readonly stopContainerInTx?: (tx: DbQueries, app: AppRecord) => Promise<void> } = {},
   ): Promise<AppRecord> {
     const cleanReason = reason.trim().slice(0, 500);
-    return this.db.transaction(async (tx) => {
+    // The app's and its previews' environments are locked first, in sorted order (`withActivityLocks`): this walk
+    // writes several apps' `container_services` rows, as an activity report does.
+    const envsOf = async (q: DbQueries): Promise<string[]> => {
+      const app = await this.findAppByKey(appKey, q);
+      return app && app.state !== "deleted" ? [app.env_id, ...(await this.livePreviews(q, app.id)).map((p) => p.env_id)] : [];
+    };
+    return withActivityLocks(this.db, envsOf, async (tx, locked) => {
       let app = await this.findAppByKey(appKey, tx);
       if (!app || app.state === "deleted") throw new DomainError("app_not_found", 404, `Unknown app '${appKey}'`);
       await this.quotas.lock(tx, app.owner_user_id);
       app = (await this.findAppByKey(app.id, tx))!;
       if (app.state === "deleted") throw new DomainError("app_not_found", 404, `Unknown app '${appKey}'`);
+      // Its live PR previews serve the same content: held with it (each is resumed on its own).
+      const previews = await this.livePreviews(tx, app.id);
+      requireActivityLocks(locked, [app.env_id, ...previews.map((p) => p.env_id)]);
 
       await tx.run(
         `UPDATE apps SET state = 'quarantined', operator_quarantined = 1, quarantine_reason = ?, acl_epoch = acl_epoch + 1
@@ -720,15 +741,8 @@ export class AbuseStore {
       await appendOutboxEvent(tx, { type: "app.state", app_id: app.id, state: "quarantined" }, app.env_id);
       const msg = `Operator quarantined app ${app.slug}${cleanReason ? `: ${cleanReason}` : ""}`;
       await this.audit.record(app.id, operator, "operator", "operator.app.quarantined", msg, { reason: cleanReason }, tx);
-      // Its live PR previews serve the same content: held with it (each is resumed on its own).
-      const previews = await tx.all<Record<string, unknown>>(
-        `SELECT a.* FROM apps a JOIN pr_previews p ON p.preview_app_id = a.id
-         WHERE p.parent_app_id = ? AND a.state != 'deleted' AND a.operator_quarantined = 0`,
-        app.id,
-      );
       const previewReason = `Parent app ${app.slug} quarantined by an operator${cleanReason ? `: ${cleanReason}` : ""}`.slice(0, 500);
-      for (const raw of previews) {
-        const preview = mapAppRow(raw);
+      for (const preview of previews) {
         await tx.run(
           `UPDATE apps SET state = 'quarantined', operator_quarantined = 1, quarantine_reason = ?, acl_epoch = acl_epoch + 1
            WHERE id = ?`,
@@ -806,6 +820,14 @@ export class AbuseStore {
     });
   }
 
+  private async ownedAppEnvs(q: DbQueries, userId: string): Promise<string[]> {
+    const rows = await q.all<{ env_id: string }>(
+      "SELECT DISTINCT env_id FROM apps WHERE owner_user_id = ? AND state != 'deleted'",
+      userId,
+    );
+    return rows.map((r) => String(r.env_id));
+  }
+
   /**
    * Suspends an account in one transaction:
    * - marks `users.suspended_at`, bumps `session_ver`, deletes EVERY token (session, cli, agent, service),
@@ -821,13 +843,20 @@ export class AbuseStore {
     options: { readonly stopContainerInTx?: (tx: DbQueries, app: AppRecord) => Promise<void> } = {},
   ): Promise<SuspendAccountResult> {
     const cleanReason = reason.trim().slice(0, 500);
-    return this.db.transaction(async (tx) => {
+    // Every environment the account's apps are in is locked first, in sorted order (`withActivityLocks`): a suspension
+    // writes all of them (their `container_services` rows too), as an activity report does.
+    const envsOf = async (q: DbQueries): Promise<string[]> => {
+      const user = await this.findUserByKey(accountKey, q);
+      return user ? this.ownedAppEnvs(q, user.id) : [];
+    };
+    return withActivityLocks(this.db, envsOf, async (tx, locked) => {
       const user = await this.findUserByKey(accountKey, tx);
       if (!user) throw new DomainError("user_not_found", 404, `Unknown account '${accountKey}'`);
       if (isOperator(user.email)) {
         throw new DomainError("cannot_suspend_operator", 400, `Refusing to suspend operator account ${user.email}.`);
       }
       await this.quotas.lock(tx, user.id);
+      requireActivityLocks(locked, await this.ownedAppEnvs(tx, user.id));
       const now = this.clock();
       const row = await tx.get<{ session_ver: number | string }>(
         `UPDATE users SET suspended_at = ?, suspended_by = ?, suspended_reason = ?,
@@ -844,7 +873,7 @@ export class AbuseStore {
       for (const envId of await listEnvIds(tx)) await appendOutboxEvent(tx, revokeEvent, envId);
 
       const appRows = await tx.all<Record<string, unknown>>(
-        "SELECT * FROM apps WHERE owner_user_id = ? AND state != 'deleted'",
+        "SELECT * FROM apps WHERE owner_user_id = ? AND state != 'deleted' ORDER BY id",
         user.id,
       );
       const quarantinedApps: { id: string; slug: string }[] = [];
