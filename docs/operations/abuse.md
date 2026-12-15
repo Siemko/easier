@@ -187,6 +187,17 @@ told, anyone else gets the usual taken-name error). The name stays held until an
 
   Otherwise the name stays with the deleted app, which is what a confirmed phishing URL should do.
 
+A **live** app is held the same way: while it is under operator quarantine, has an uncleared content flag or an open
+abuse report, its owner can't rename it (`PATCH /v1/apps/:id` answers `409 held_for_review`, "This app is under review,
+so it can't be renamed until the review is done"), because that would free the held URL for a fresh, unheld app to
+serve the same content. Releasing it is the usual act: `resume`, `clear-flag` plus `resolve` the scanner report, or
+`resolve` / `dismiss` the report. Nothing else changes about renaming.
+
+Two consequences of counting an open report as a hold. Anyone can file a report (the per-IP report limits are the only
+brake), so a single open report blocks the owner from renaming until an operator closes it. And a refused rename tells
+the app's editors that it is under review, which can mean it has been reported. Both are accepted: an unreviewed
+reported app must not be able to move its URL out from under the review.
+
 ### Running `scripts/ops/abuse.ts` in production
 Run as a one-off task of the control plane's task definition (same `ops` helper as
 [Data-plane tokens](dataplane-tokens.md) and [Quotas and plans](quotas.md)):

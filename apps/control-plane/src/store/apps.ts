@@ -65,6 +65,10 @@ export function heldNameMessage(slug: string, hold: "review" | "preview" | null)
     : `The name ${slug} belongs to a deleted pull request preview, which comes back if its pull request is reopened. Pick another name.`;
 }
 
+/** What a live app's owner is told when a rename is refused because the app is held for review (`Apps.rename`). */
+export const HELD_RENAME_MESSAGE =
+  "This app is under review, so it can't be renamed until the review is done. Its current name stays with it until then.";
+
 /** A slug that can be a hostname's first label: 1-63 lowercase letters, digits and inner hyphens. */
 export function isValidSlugLabel(slug: string): boolean {
   return /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(slug);
@@ -493,12 +497,21 @@ export class Apps {
    *   name is free.
    */
   async nameHold(app: AppRecord, q: DbQueries = this.db): Promise<"review" | "preview" | null> {
-    if (app.operator_quarantined || (app.content_flagged_at ?? 0) > 0) return "review";
-    // Read through `q`: the caller's transaction, under the owner's account lock (as the rest of the hold is).
-    const reported = await q.get("SELECT 1 AS x FROM abuse_reports WHERE app_id = ? AND status = 'open' LIMIT 1", app.id);
-    if (reported !== null) return "review";
+    if (await this.underReview(app, q)) return "review";
     const restorable = await q.get("SELECT 1 AS x FROM pr_previews WHERE preview_app_id = ? AND deleted_by_close = 1", app.id);
     return restorable === null ? null : "preview";
+  }
+
+  /**
+   * Whether `app` (live or deleted) is held for review: an operator holds it, a content scan flagged it and nobody
+   * cleared the flag, or an abuse report against it is still open. The `review` of `nameHold`, and what a rename of a
+   * live app is refused for (`rename`): its name must stay on it until an operator releases it.
+   */
+  private async underReview(app: AppRecord, q: DbQueries): Promise<boolean> {
+    if (app.operator_quarantined || (app.content_flagged_at ?? 0) > 0) return true;
+    // Read through `q`: the caller's transaction, under the owner's account lock (as the rest of the hold is).
+    const reported = await q.get("SELECT 1 AS x FROM abuse_reports WHERE app_id = ? AND status = 'open' LIMIT 1", app.id);
+    return reported !== null;
   }
 
   /**
@@ -1070,6 +1083,12 @@ export class Apps {
     // claim takes them). The holder of the name is read under it: a deleted app of the owner gives its name up (see
     // createOrGet), unless it has a hold.
     await this.quotas?.lock(q, app.owner_user_id);
+    // An app held for review keeps its name: a rename would free the held URL for a fresh, unheld app to serve the same
+    // content (#62; a deleted app's hold is `nameHold`). This is the early answer, so a held app is told so before it is
+    // told its new name is taken; the one that counts is read below, once the app's own row is locked.
+    if (await this.underReview((await this.getById(appId, q)) ?? app, q)) {
+      throw new DomainError("held_for_review", 409, HELD_RENAME_MESSAGE);
+    }
     const found = await this.getBySlug(newSlug, q);
     const holder = found && found.id !== appId ? found : null;
     if (holder && !(await this.nameReleasable(holder, app.owner_user_id, q))) {
@@ -1083,6 +1102,16 @@ export class Apps {
       throw new DomainError("slug_in_use", 409, `Slug '${newSlug}' is already in use`);
     }
     const domains = await this.lockAppDomains(q, [app.env_id, ...(holder ? [holder.env_id] : [])]);
+    // The app's own row, after the domains' (the order in store/deploy-fence.ts): the rename writes it below anyway. Not
+    // every writer of a hold takes the owner's lock (a report's insert, a built site's content flag don't), so what
+    // serializes them with this rename is this row: the flag is an UPDATE of it (`Releases.setContentFlag` locks it
+    // first), and a report locks it `FOR SHARE` before its insert (`AbuseStore.createReport`: `abuse_reports.app_id`
+    // has no foreign key to do that). A writer that committed first is read here, after the lock; one that comes later
+    // waits for this rename to commit. An operator's quarantine and clearing hold the owner's lock, which is held here.
+    await this.lockAppRowForRename(q, appId);
+    if (await this.underReview((await this.getById(appId, q)) ?? app, q)) {
+      throw new DomainError("held_for_review", 409, HELD_RENAME_MESSAGE);
+    }
     const hostname = appHostname(newSlug, domains.get(app.env_id)!);
     if (holder) await this.releaseName(holder, actor, "human", q, domains.get(holder.env_id)!);
     await q.run(
@@ -1096,6 +1125,16 @@ export class Apps {
     );
     await this.audit.record(appId, actor.email, "human", "app.renamed", `Renamed app to ${newSlug} (${hostname})`, {}, q);
     return (await this.getById(appId, q))!;
+  }
+
+  /**
+   * Postgres: locks the app's row `FOR UPDATE` until the transaction ends, the lock the rename's write of the unique
+   * slug and hostname takes anyway (asked for at once, not upgraded from a weaker one). The statements after it read
+   * what committed before the lock was granted. SQLite serializes write transactions.
+   */
+  private async lockAppRowForRename(q: DbQueries, appId: string): Promise<void> {
+    if (this.db.kind !== "postgres") return;
+    await q.get("SELECT 1 AS x FROM apps WHERE id = ? FOR UPDATE", appId);
   }
 
   async setLambdaArn(q: DbQueries, appId: string, lambdaArn: string): Promise<void> {

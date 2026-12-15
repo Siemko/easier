@@ -170,6 +170,41 @@ describe("POST /v1/apps with the name of a deleted app", () => {
     expect(((await res.json()) as Created).app.id).not.toBe(claim.app.id);
   });
 
+  test("renaming an app that is held for review is refused with 409 held_for_review, until the hold is lifted (PATCH)", async () => {
+    const held = ((await (await api(aliceToken, "POST", "/v1/apps", { name: "held-live-site" })).json()) as Created).app;
+    await store.abuse.operatorQuarantineApp(held.id, "ops@easier.test", "reported phishing");
+
+    const res = await api(aliceToken, "PATCH", `/v1/apps/${held.id}`, { slug: "escaped-site" });
+    expect(res.status).toBe(409);
+    const body = (await res.json()) as { error: string; message: string };
+    expect(body.error).toBe("held_for_review");
+    expect(body.message).toBe("This app is under review, so it can't be renamed until the review is done. Its current name stays with it until then.");
+    expect(body.message).not.toMatch(/deleted/i);
+    expect((await store.apps.getById(held.id))!.slug).toBe("held-live-site");
+    // The URL stays taken: it can't be created again either.
+    expect(((await (await api(aliceToken, "POST", "/v1/apps", { name: "held-live-site" })).json()) as Created).created).toBe(false);
+
+    await store.abuse.operatorResumeApp(held.id, "ops@easier.test", "verified");
+    const ok = await api(aliceToken, "PATCH", `/v1/apps/${held.id}`, { slug: "escaped-site" });
+    expect(ok.status).toBe(200);
+    expect(((await ok.json()) as { app: { slug: string } }).app.slug).toBe("escaped-site");
+  });
+
+  test("renaming an app with an open abuse report is refused too (PATCH)", async () => {
+    const app = ((await (await api(aliceToken, "POST", "/v1/apps", { name: "reported-live-site" })).json()) as Created).app;
+    const report = await store.abuse.createReport({
+      app: (await store.apps.getById(app.id))!,
+      source: "user",
+      reason: "phishing",
+      details: "fake sign-in",
+    });
+    const res = await api(aliceToken, "PATCH", `/v1/apps/${app.id}`, { slug: "unreported-site" });
+    expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([409, "held_for_review"]);
+
+    await store.abuse.resolveReport(report.id, "resolved", "ops@easier.test", "looked at it");
+    expect((await api(aliceToken, "PATCH", `/v1/apps/${app.id}`, { slug: "unreported-site" })).status).toBe(200);
+  });
+
   test("renaming an app to the name of the owner's deleted app works (PATCH)", async () => {
     const gone = ((await (await api(aliceToken, "POST", "/v1/apps", { name: "old-name" })).json()) as Created).app;
     await api(aliceToken, "DELETE", `/v1/apps/${gone.id}`);
