@@ -197,6 +197,9 @@ function outputOf(node: Ast, scope: Scope, depth: number, ctx: Context): Output 
       // the result depends on a condition, which is dynamic.
       const returns = returnArguments(body, ctx);
       if (returns === null || returns.length === 0) return "other";
+      // A body that can end without a `return` (`if (x) return { output: "export" }`) returns undefined on some path: dynamic.
+      const statements = body.body as Ast[];
+      if (statements.length === 0 || statements[statements.length - 1]?.type !== "ReturnStatement") return "other";
       let result: Output | null = null;
       for (const argument of returns) {
         const output = outputOf(argument, inner, depth + 1, ctx);
@@ -241,31 +244,62 @@ function returnArguments(body: Ast, ctx: Context): Ast[] | null {
 }
 
 /**
- * Whether the file sets `output` on something that is declared in it (or on `module.exports`) anywhere but directly in the
- * body of the program or of a function: inside an `if`, a loop, `try`, … (`if (process.env.X) config.output = "export"`).
- * Whether it runs depends on a condition, so the config is dynamic. Assignments to a function's parameter
- * (`webpack(config) { config.output = … }`, which is webpack's) are not this.
+ * Whether the file sets `output` on the config (a top-level binding, or `module.exports`) anywhere but directly in the
+ * body of the program: inside an `if`, a loop, `try`, or a function (`function server() { config.output = … }`, which
+ * runs only if and when it is called). Whether it runs depends on a condition, so the config is dynamic. A name a
+ * function declares itself, or takes as a parameter (`webpack(config) { config.output = … }`, which is webpack's), is
+ * that function's own and isn't the config.
  */
 function hasConditionalOutputAssignment(program: Ast, ctx: Context): boolean {
+  const body = program.body as Ast[];
   const direct = new Set<Ast>();
-  const declared = new Set<string>();
-  const assignments: Array<{ readonly target: string; readonly node: Ast }> = [];
-  const markDirect = (statements: readonly Ast[]): void => {
-    for (const s of statements) if (s.type === "ExpressionStatement" && s.expression.type === "AssignmentExpression") direct.add(s.expression as Ast);
+  for (const s of body) if (s.type === "ExpressionStatement" && s.expression.type === "AssignmentExpression") direct.add(s.expression as Ast);
+  const topLevel = new Set<string>();
+  for (const s of body) {
+    const declaration = s.type === "ExportNamedDeclaration" && s.declaration ? (s.declaration as Ast) : s;
+    if (declaration.type === "VariableDeclaration") {
+      for (const d of declaration.declarations as Ast[]) if (d.id.type === "Identifier") topLevel.add(d.id.name as string);
+    }
+  }
+  /** The names a function makes its own: parameters (plain, defaulted, rest, destructured) and the variables its body declares. */
+  const ownNames = (fn: Ast): Set<string> => {
+    const names = new Set<string>();
+    const bind = (pattern: Ast | null | undefined): void => {
+      if (!pattern) return;
+      spend(ctx);
+      if (pattern.type === "Identifier") names.add(pattern.name as string);
+      else if (pattern.type === "AssignmentPattern") bind(pattern.left as Ast);
+      else if (pattern.type === "RestElement") bind(pattern.argument as Ast);
+      else if (pattern.type === "ObjectPattern") for (const p of pattern.properties as Ast[]) bind((p.type === "RestElement" ? p.argument : p.value) as Ast);
+      else if (pattern.type === "ArrayPattern") for (const e of pattern.elements as Array<Ast | null>) bind(e);
+    };
+    for (const param of (fn.params as Ast[]) ?? []) bind(param);
+    const fnBody = fn.body as Ast;
+    if (fnBody.type === "BlockStatement") {
+      for (const s of fnBody.body as Ast[]) {
+        if (s.type === "VariableDeclaration") for (const d of s.declarations as Ast[]) bind(d.id as Ast);
+      }
+    }
+    return names;
   };
-  markDirect(program.body as Ast[]);
-  const visit = (node: Ast): void => {
+  let found = false;
+  const visit = (node: Ast, shadowed: ReadonlySet<string>): void => {
+    if (found) return;
     spend(ctx);
-    if (isFunction(node) && (node.body as Ast).type === "BlockStatement") markDirect((node.body as Ast).body as Ast[]);
-    if (node.type === "VariableDeclarator" && node.id.type === "Identifier") declared.add(node.id.name as string);
+    let inner = shadowed;
+    if (isFunction(node)) inner = new Set([...shadowed, ...ownNames(node)]);
     if (node.type === "AssignmentExpression") {
       const target = outputTarget(node.left as Ast);
-      if (target !== null) assignments.push({ target, node });
+      const config = target === "module.exports" || (target !== null && topLevel.has(target) && !shadowed.has(target));
+      if (config && (!direct.has(node) || node.operator !== "=")) {
+        found = true;
+        return;
+      }
     }
-    for (const child of children(node)) visit(child);
+    for (const child of children(node)) visit(child, inner);
   };
-  visit(program);
-  return assignments.some((a) => (!direct.has(a.node) || (a.node as Ast).operator !== "=") && (a.target === "module.exports" || declared.has(a.target)));
+  visit(program, new Set());
+  return found;
 }
 
 /** The `output` of the exported config, "unset" when the file exports none this can follow. */

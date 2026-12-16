@@ -239,5 +239,21 @@ describe("nextConfigExportsStatically: conditional mutations and functions with 
     expect(exports('export default () => { const f = () => ({ output: "standalone" }); return { output: "export", f }; }')).toBe(true);
     // A bare return somewhere: the config isn't always the object.
     expect(exports('export default () => { if (process.env.X) return; return { output: "export" }; }')).toBe(false);
+    // A path that ends without a return gives undefined: not established.
+    expect(exports('export default () => { if (process.env.STATIC) return { output: "export" }; }')).toBe(false);
+  });
+
+  test("an assignment to the config inside a function counts as conditional (it runs only if the function is called)", () => {
+    expect(exports('const config = { output: "export" };\nfunction server() { config.output = "standalone"; }\nif (process.env.SERVER) server();\nexport default config;')).toBe(false);
+    expect(exports('const config = { output: "export" };\nconst f = () => { config.output = "standalone" };\nexport default config;')).toBe(false);
+  });
+
+  test("a function's own parameter or variable named like the config isn't the config", () => {
+    // webpack's `config` parameter shadows a top-level `config` of the same name.
+    expect(
+      exports('const config = { output: "export", webpack: (config, { dev }) => { if (!dev) { config.output = { ...config.output, publicPath: "/x/" }; } return config; } };\nexport default config;'),
+    ).toBe(true);
+    expect(exports('const config = { output: "export" };\nfunction g() { const config = {}; config.output = "x"; return config; }\nexport default config;')).toBe(true);
+    expect(exports('const config = { output: "export" };\nfunction g({ config }) { config.output = "x"; }\nexport default config;')).toBe(true);
   });
 });

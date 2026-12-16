@@ -127,7 +127,9 @@ same decision (below). A release is a **server app** when any of these holds:
     one-line ASCII note; nothing else can reach the file, so an option smuggled into a dependency (`foo>=1 --extra-index-url
     …`) or a line break in a `python`/`platform`/marker value refuses the deploy (422, naming the dependency, never echoing the
     entry). Poetry `python` selectors are evaluated against Python 3.12.16 (the newest 3.12 patch when this was written: the
-    tag floats; `>3.12` holds, `<3.12.5` doesn't). What is
+    tag floats; `>3.12` holds, `<3.12.5` doesn't), compared as Poetry does on the full version: `<=3.12` and `!=3.12` mean
+    3.12.0, only `==3.12` is any 3.12.x. In a `[tool.uv.workspace]`, member lookup has a total work budget: patterns that
+    take too long against the deploy's folders refuse it (422). What is
     read: `[project].dependencies` and Poetry's `[tool.poetry.dependencies]` (minus `python`). Poetry constraints become
     pip's: `^`, `~`, `~=`, wildcards, pre-release bounds kept (`^1.2.3rc1` → `>=1.2.3rc1,<2`); with `||` or `|` the **last**
     alternative is installed (pip can't OR specifiers, and projects list them ascending: `^2.3 || ^3.0` installs

@@ -39,8 +39,8 @@ export const GENERATED_REQUIREMENTS_FILE = ".easier-requirements.txt";
  * The Python of the generated image (`python:3.12-slim`) that Poetry's `python` selectors are evaluated against. The tag
  * floats to the newest 3.12 patch release, so this is a concrete recent patch (3.12.16 when this was written), not 3.12.0:
  * `>3.12` holds (3.12.16 is above 3.12.0), `<3.12.5` doesn't. Ask for a patch above this one and the dependency is
- * skipped with a note in the build log. A bound written with only major.minor reads the way people mean it: `==3.12` and
- * `!=3.12` mean every 3.12.x, `<=3.12` means below 3.13.
+ * skipped with a note in the build log. As in Poetry, a bound is compared on the full version with missing parts as 0
+ * (`<=3.12` and `!=3.12` mean 3.12.0, so on 3.12.16 the first is false and the second true); only `==3.12` is any 3.12.x.
  */
 const IMAGE_PYTHON: readonly [number, number, number] = [3, 12, 16];
 /** What Poetry's `platform` key is compared to: the image is Linux. */
@@ -248,17 +248,15 @@ const alternativesOf = (constraint: string): string[] => constraint.split(/\|\|?
 
 /**
  * Whether the image's Python satisfies one pip specifier (specifiers this can't read hold). Versions are compared as
- * major.minor.patch, missing parts as 0; `==`, `===` and `!=` compare the parts that are written (a prefix).
+ * major.minor.patch, missing parts as 0, as Poetry does (`python_full_version`); only `==` / `===` compare the parts that
+ * are written (`==3.12` is any 3.12.x, Poetry's `python_version == "3.12"`). So `<=3.12` and `!=3.12` mean 3.12.0.
  */
 function holds(spec: string, python: readonly number[]): boolean {
   const m = /^(>=|<=|===|==|!=|>|<)(\d+(?:\.\d+)*)(?:\.\*)?$/.exec(spec);
   if (!m) return true;
   const op = m[1] as string;
   const version = (m[2] as string).split(".").map(Number);
-  if (op === "==" || op === "===" || op === "!=") {
-    const same = version.every((n, i) => n === (python[i] ?? 0));
-    return op === "!=" ? !same : same;
-  }
+  if (op === "==" || op === "===") return version.every((n, i) => n === (python[i] ?? 0));
   const compare = (a: readonly number[], b: readonly number[]): number => {
     for (let i = 0; i < 3; i++) {
       const diff = (a[i] ?? 0) - (b[i] ?? 0);
@@ -266,10 +264,8 @@ function holds(spec: string, python: readonly number[]): boolean {
     }
     return 0;
   };
-  // `<=3.12` (no patch written) means up to the end of 3.12.
-  if (op === "<=" && version.length < 3) return compare(python, [...version.slice(0, -1), (version[version.length - 1] as number) + 1]) < 0;
   const order = compare(python, version);
-  return { ">=": order >= 0, "<=": order <= 0, ">": order > 0, "<": order < 0 }[op as ">=" | "<=" | ">" | "<"];
+  return { ">=": order >= 0, "<=": order <= 0, ">": order > 0, "<": order < 0, "!=": order !== 0 }[op as ">=" | "<=" | ">" | "<" | "!="];
 }
 
 /** Whether the image's Python satisfies a Poetry `python` selector (`^3.9`, `>=3.8,<3.12`, `~3.10 || ^3.12`). */
@@ -374,18 +370,33 @@ function poetrySource(name: string, entry: Table): Source | null {
 
 const MAX_WORKSPACE_PATTERNS = 100;
 const MAX_WORKSPACE_PATTERN_LENGTH = 200;
+/** Character comparisons all workspace matching of one pyproject may take: caps the total, not one pattern. */
+const MAX_WORKSPACE_STEPS = 2_000_000;
+
+/** Counts matching work; refuses the deploy once it passes MAX_WORKSPACE_STEPS. */
+class StepBudget {
+  private steps = 0;
+  spend(n: number): void {
+    this.steps += n;
+    if (this.steps > MAX_WORKSPACE_STEPS) {
+      refuse("[tool.uv.workspace] patterns take too long to match against the deploy's folders. List the member folders plainly (packages/core) or with a simple glob (packages/*).");
+    }
+  }
+}
 
 /**
  * Whether a glob segment (`*` any run of characters, `?` one character) matches a path segment. Iterative with one
  * backtrack point (no regular expression, so no catastrophic backtracking): at most pattern × text steps. Runs of `*` are one.
  */
-function segmentMatches(pattern: string, text: string): boolean {
+function segmentMatches(pattern: string, text: string, budget: StepBudget): boolean {
   const p = pattern.replace(/\*+/g, "*");
+  budget.spend(1);
   let pi = 0;
   let ti = 0;
   let star = -1;
   let mark = 0;
   while (ti < text.length) {
+    budget.spend(1);
     if (pi < p.length && (p[pi] === "?" || p[pi] === text[ti])) {
       pi++;
       ti++;
@@ -402,7 +413,7 @@ function segmentMatches(pattern: string, text: string): boolean {
 }
 
 /** Whether a glob (as segments; a `**` segment is any number of folders, none included) matches a path (as segments). */
-function globMatches(pattern: readonly string[], path: readonly string[]): boolean {
+function globMatches(pattern: readonly string[], path: readonly string[], budget: StepBudget): boolean {
   const memo = new Map<number, boolean>();
   const go = (pi: number, ti: number): boolean => {
     const key = pi * (path.length + 1) + ti;
@@ -411,15 +422,22 @@ function globMatches(pattern: readonly string[], path: readonly string[]): boole
     let result: boolean;
     if (pi === pattern.length) result = ti === path.length;
     else if (pattern[pi] === "**") result = go(pi + 1, ti) || (ti < path.length && go(pi, ti + 1));
-    else result = ti < path.length && segmentMatches(pattern[pi] as string, path[ti] as string) && go(pi + 1, ti + 1);
+    else result = ti < path.length && segmentMatches(pattern[pi] as string, path[ti] as string, budget) && go(pi + 1, ti + 1);
     memo.set(key, result);
     return result;
   };
   return go(0, 0);
 }
 
+type Member = { readonly path: string; readonly name: string };
+/** Members found per parsed pyproject: computed once, however many dependencies are workspace members. */
+const membersCache = new WeakMap<Table, Member[]>();
+
 /** The project folders of a uv workspace (`[tool.uv.workspace].members`, minus `exclude`) that hold a pyproject.toml, with their project names. */
-function workspaceMembers(files: DeployFiles, data: Table): Array<{ readonly path: string; readonly name: string }> {
+function workspaceMembers(files: DeployFiles, data: Table): Member[] {
+  const cached = membersCache.get(data);
+  if (cached) return cached;
+  const budget = new StepBudget();
   const workspace = table(data, "tool", "uv", "workspace");
   const patterns = (key: string): string[][] => {
     const list = Array.isArray(workspace[key]) ? (workspace[key] as unknown[]) : [];
@@ -437,10 +455,11 @@ function workspaceMembers(files: DeployFiles, data: Table): Array<{ readonly pat
     if (!file.endsWith("/pyproject.toml")) continue;
     const dir = file.slice(0, -"/pyproject.toml".length);
     const segments = dir.split("/");
-    if (!members.some((g) => globMatches(g, segments)) || excluded.some((g) => globMatches(g, segments))) continue;
+    if (!members.some((g) => globMatches(g, segments, budget)) || excluded.some((g) => globMatches(g, segments, budget))) continue;
     const project = table(parseTomlOrNull(files[file] as Uint8Array), "project");
     if (typeof project["name"] === "string") found.push({ path: dir, name: project["name"] });
   }
+  membersCache.set(data, found);
   return found;
 }
 
@@ -577,6 +596,13 @@ function directLine(ctx: Context, dep: Requirement): string {
       parts.push(part);
     }
     fragment = `#${parts.join("&")}`;
+  }
+  if (m[1]) {
+    // A revision after the repository path (`…/repo.git@v1`) follows the same rule as a [tool.uv.sources] git rev.
+    const at = url.pathname.lastIndexOf("@");
+    if (at !== -1 && !REV.test(decodeURIComponent(url.pathname.slice(at + 1)))) {
+      refuse(`${where} installs "${shown(dep.name)}" from a git revision that isn't a plain branch, tag or commit name.`);
+    }
   }
   return `${dep.name}${extras} @ ${m[1] ? "git+" : ""}${urlText(url)}${fragment}${markerText(dep.marker)}`;
 }

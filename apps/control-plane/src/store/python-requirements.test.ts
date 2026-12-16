@@ -68,7 +68,8 @@ describe("Poetry constraints as pip specifiers", () => {
     expect(pythonSelectorMatches("~3.10")).toBe(false);
     expect(pythonSelectorMatches("<3.9")).toBe(false);
     expect(pythonSelectorMatches("==3.12.*")).toBe(true);
-    expect(pythonSelectorMatches("!=3.12")).toBe(false);
+    expect(pythonSelectorMatches("!=3.12")).toBe(true); // Poetry: python_full_version != "3.12.0"
+    expect(pythonSelectorMatches("!=3.12.16")).toBe(false);
     expect(pythonSelectorMatches("*")).toBe(true);
     expect(pythonSelectorMatches("^2.7 | ^3.5")).toBe(true);
   });
@@ -621,7 +622,7 @@ describe("duplicate PEP 621 names keep every line", () => {
 });
 
 describe("Python selectors are evaluated on a concrete patch of 3.12", () => {
-  test("`>3.12` holds on 3.12.x; `<3.12.5` doesn't; major.minor bounds read the way they are meant", () => {
+  test("`>3.12` holds on 3.12.x; `<3.12.5` doesn't; bounds read as Poetry's python_full_version (only == is a prefix)", () => {
     expect(pythonSelectorMatches(">3.12")).toBe(true);
     expect(pythonSelectorMatches(">=3.12")).toBe(true);
     expect(pythonSelectorMatches("<3.12.5")).toBe(false);
@@ -629,10 +630,12 @@ describe("Python selectors are evaluated on a concrete patch of 3.12", () => {
     expect(pythonSelectorMatches(">=3.12.5")).toBe(true);
     expect(pythonSelectorMatches(">3.12.99")).toBe(false);
     expect(pythonSelectorMatches("<3.13")).toBe(true);
-    expect(pythonSelectorMatches("<=3.12")).toBe(true);
+    expect(pythonSelectorMatches("<=3.12")).toBe(false); // Poetry: python_full_version <= "3.12.0"
+    expect(pythonSelectorMatches("<=3")).toBe(false);
     expect(pythonSelectorMatches("<=3.11")).toBe(false);
     expect(pythonSelectorMatches("==3.12")).toBe(true);
-    expect(pythonSelectorMatches("!=3.12")).toBe(false);
+    expect(pythonSelectorMatches("!=3.12")).toBe(true); // Poetry: python_full_version != "3.12.0"
+    expect(pythonSelectorMatches("!=3.12.16")).toBe(false);
     expect(pythonSelectorMatches("==3.12.0")).toBe(false);
     expect(pythonSelectorMatches("^3.12")).toBe(true);
     expect(pythonSelectorMatches("~3.12")).toBe(true);
@@ -716,9 +719,35 @@ describe("[tool.uv.workspace] globs can't backtrack", () => {
     expect(requirements(workspace(["./pkgs/b*", "pkgs/t*/a"]), tree)).toEqual(["./pkgs/team/a", "./pkgs/b1"]);
   });
 
+  test("many dependencies × many patterns × many deep folders is bounded (it took 21.8 s)", () => {
+    const deps = Array.from({ length: 20 }, (_, i) => `m${i}`);
+    const slow = `**/*${"a".repeat(194)}b`;
+    const pyproject = `[project]\nname = "root"\ndependencies = ${JSON.stringify(deps)}\n[tool.uv.sources]\n${deps
+      .map((d) => `${d} = { workspace = true }`)
+      .join("\n")}\n[tool.uv.workspace]\nmembers = ${JSON.stringify(["m*", ...Array.from({ length: 99 }, () => slow)])}\n`;
+    const seg = "a".repeat(255);
+    const tree: Record<string, string> = {};
+    for (const d of deps) Object.assign(tree, member(d, d));
+    for (let i = 0; i < 100; i++) Object.assign(tree, member(`${seg}/${seg}/${seg}/${seg}${i}`, `decoy${i}`));
+    const started = performance.now();
+    const err = refusal(pyproject, tree);
+    expect(performance.now() - started).toBeLessThan(1000);
+    expect(err?.status).toBe(422);
+    expect(err?.message).toContain("take too long");
+  });
+
   test("too many patterns or one that is too long is refused", () => {
     const tree = member("p/a", "a");
     expect(refusal(workspace(Array.from({ length: 101 }, (_, i) => `p${i}/*`)), tree)?.status).toBe(422);
     expect(refusal(workspace([`p/${"a".repeat(300)}`]), tree)?.status).toBe(422);
+  });
+});
+
+describe("a direct git reference's revision follows the git-source rule", () => {
+  test("a plain tag or branch is kept; one starting with a dash is refused", () => {
+    expect(requirements('[project]\nname = "app"\ndependencies = ["six @ git+https://github.com/benjaminp/six.git@1.16.0"]\n')).toEqual([
+      "six @ git+https://github.com/benjaminp/six.git@1.16.0",
+    ]);
+    expect(refusal('[project]\nname = "app"\ndependencies = ["foo @ git+https://github.com/o/r.git@--upload-pack=x"]\n')?.status).toBe(422);
   });
 });
