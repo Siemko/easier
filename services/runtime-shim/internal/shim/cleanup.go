@@ -32,29 +32,52 @@ func addrInUse(output []byte) string {
 	return ""
 }
 
-// tailSize is how much of the app's most recent output a run keeps (a crash prints its reason last).
-const tailSize = 16 << 10
-
-// tailBuffer keeps the last tailSize bytes written to it, from both stdout and stderr.
-type tailBuffer struct {
-	mu  sync.Mutex
-	buf []byte
+// markerWatch remembers the first address-in-use marker the app printed during a run. Each stream (stdout, stderr)
+// is scanned on its own as it is written, keeping only the last few bytes of the previous write, so a marker split
+// across writes is still found, interleaving with the other stream can't break it, and later output can't push it out.
+type markerWatch struct {
+	mu    sync.Mutex
+	found string
 }
 
-func (t *tailBuffer) Write(p []byte) (int, error) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.buf = append(t.buf, p...)
-	if len(t.buf) > tailSize {
-		t.buf = append(t.buf[:0], t.buf[len(t.buf)-tailSize:]...)
+// stream returns the writer for one of the app's output streams.
+func (m *markerWatch) stream() *markerStream { return &markerStream{watch: m} }
+
+func (m *markerWatch) marker() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.found
+}
+
+// maxMarkerLen is the longest marker: a write keeps that many bytes minus one of the one before.
+var maxMarkerLen = func() int {
+	n := 0
+	for _, m := range addrInUseMarkers {
+		n = max(n, len(m))
 	}
-	return len(p), nil
+	return n
+}()
+
+type markerStream struct {
+	watch *markerWatch
+	carry []byte
 }
 
-func (t *tailBuffer) bytes() []byte {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return append([]byte(nil), t.buf...)
+func (s *markerStream) Write(p []byte) (int, error) {
+	s.watch.mu.Lock()
+	defer s.watch.mu.Unlock()
+	if s.watch.found != "" {
+		return len(p), nil
+	}
+	buf := append(s.carry, p...)
+	if m := addrInUse(buf); m != "" {
+		s.watch.found = m
+		s.carry = nil
+		return len(p), nil
+	}
+	keep := min(len(buf), maxMarkerLen-1)
+	s.carry = append(s.carry[:0:0], buf[len(buf)-keep:]...)
+	return len(p), nil
 }
 
 // groupGoneTimeout bounds how long the shim waits for a killed process group to disappear.

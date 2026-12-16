@@ -214,9 +214,9 @@ func runApp(argv []string, environ []string, stdin io.Reader, stdout, stderr io.
 		cmd := exec.Command(argv[0], argv[1:]...)
 		cmd.Env = environ
 		cmd.Stdin = stdin
-		tail := &tailBuffer{}
-		cmd.Stdout = io.MultiWriter(tail, outW)
-		cmd.Stderr = io.MultiWriter(tail, errW)
+		markers := &markerWatch{}
+		cmd.Stdout = io.MultiWriter(markers.stream(), outW)
+		cmd.Stderr = io.MultiWriter(markers.stream(), errW)
 		// Bounds Wait if a grandchild keeps the output pipes open after the app exits.
 		cmd.WaitDelay = 5 * time.Second
 		// Its own process group, so that a restart (and the watchdog) can end everything the app started.
@@ -299,7 +299,7 @@ func runApp(argv []string, environ []string, stdin io.Reader, stdout, stderr io.
 		// hard-coded app is still forwarded to. Any other exit is the app's own and is not second-guessed.
 		marker := ""
 		if !restarted && forwarded && code != 0 && lifetime < window && sigs.endingSignal() == nil {
-			marker = addrInUse(tail.bytes())
+			marker = markers.marker()
 		}
 		if marker != "" {
 			if !killGroup(pid, groupGoneTimeout) {
