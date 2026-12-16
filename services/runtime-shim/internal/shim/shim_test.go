@@ -299,22 +299,35 @@ type selfHeal struct {
 	forwarded        bool
 	onStop           func()
 	window           time.Duration
+	margin           time.Duration
+	mu               sync.Mutex
+	cfgs             []portfwd.Config // the configuration each forwarder was started with
 }
 
 func (s *selfHeal) hooks() lockHooks {
+	margin := s.margin
+	if margin == 0 {
+		margin = time.Millisecond
+	}
 	return lockHooks{
 		clock:         writerlock.RealClock{},
 		restartWindow: s.window,
-		forward: func(portfwd.Config) forwarder {
+		restartMargin: margin,
+		forward: func(cfg portfwd.Config) forwarder {
 			s.started.Add(1)
+			s.mu.Lock()
+			s.cfgs = append(s.cfgs, cfg)
+			s.mu.Unlock()
 			return &fakeForwarder{forwarded: s.forwarded, started: &s.started, stopped: &s.stopped, onStop: s.onStop}
 		},
 	}
 }
 
-// failsFirst: the first run exits 3 (and notes it), later ones print their environment and exit 0.
+const addrInUseLine = `echo "Error: listen EADDRINUSE: address already in use :::8080" >&2`
+
+// failsFirst: the first run says it cannot bind and exits 3 (and notes it), later ones print their environment and exit 0.
 func failsFirst(dir string) string {
-	return `if [ -f ` + dir + `/ran ]; then echo "second forwarding=${EASIER_PORT_FORWARD:-unset} stopped=$([ -f ` + dir + `/stopped ] && echo yes || echo no)"; exit 0; fi; touch ` + dir + `/ran; echo "first"; exit 3`
+	return `if [ -f ` + dir + `/ran ]; then echo "second forwarding=${EASIER_PORT_FORWARD:-unset} stopped=$([ -f ` + dir + `/stopped ] && echo yes || echo no)"; exit 0; fi; touch ` + dir + `/ran; echo "first"; ` + addrInUseLine + `; exit 3`
 }
 
 func runHealing(t *testing.T, h *selfHeal, environ []string, script string, signals chan os.Signal) (int, string, string) {
@@ -327,31 +340,87 @@ func runHealing(t *testing.T, h *selfHeal, environ []string, script string, sign
 	return code, stdout.String(), stderr.String()
 }
 
-func TestRestartsOnceWithoutForwardingWhenTheAppFailsWhileForwarded(t *testing.T) {
+func TestRestartsOnceWithForwardingDelayedWhenTheAppCannotBindBecauseTheShimHoldsPort(t *testing.T) {
 	dir := t.TempDir()
-	h := &selfHeal{forwarded: true, window: time.Minute}
+	h := &selfHeal{forwarded: true, window: time.Minute, margin: 100 * time.Millisecond}
 	h.onStop = func() { _ = os.WriteFile(filepath.Join(dir, "stopped"), nil, 0o644) } // the first forwarder is closed before the restart
-	code, out, errOut := runHealing(t, h, env("EASIER_PORT_FORWARD=1", "PORT=8080"), failsFirst(dir), nil)
+	code, out, errOut := runHealing(t, h, env("PORT=8080"), "sleep 0.3; "+failsFirst(dir), nil)
 	if code != 0 {
 		t.Fatalf("exit code = %d, stderr %q", code, errOut)
 	}
-	if out != "first\nsecond forwarding=0 stopped=yes\n" {
+	// Forwarding stays on after the restart (the second run is not told to turn it off).
+	if out != "first\nsecond forwarding=unset stopped=yes\n" {
 		t.Fatalf("stdout = %q", out)
 	}
-	for _, want := range []string{"exited with code 3", "forwarding $PORT", "Restarting it once", "EASIER_PORT_FORWARD=0", "bind $PORT first"} {
+	for _, want := range []string{"exited with code 3", `"EADDRINUSE"`, "forwarding $PORT", "Starting it once more", "EASIER_PORT_FORWARD=0", "bind $PORT first", "run again"} {
 		if !strings.Contains(errOut, want) {
 			t.Errorf("stderr lacks %q: %q", want, errOut)
 		}
 	}
-	if h.started.Load() != 1 || h.stopped.Load() != 1 {
-		t.Fatalf("forwarders started %d, stopped %d; want 1 and 1 (none after the restart)", h.started.Load(), h.stopped.Load())
+	if h.started.Load() != 2 || h.stopped.Load() != 2 {
+		t.Fatalf("forwarders started %d, stopped %d; want 2 and 2 (forwarding stays on for the second run)", h.started.Load(), h.stopped.Load())
+	}
+	// The second run settles for max(default, 2 x the first run's lifetime + margin): a late binder gets $PORT first.
+	first, second := h.cfgs[0], h.cfgs[1]
+	if first.Settle != 0 {
+		t.Fatalf("first run's settle = %v, want the default (unset)", first.Settle)
+	}
+	if want := 2*300*time.Millisecond + 100*time.Millisecond; second.Settle < want {
+		t.Fatalf("second run's settle = %v, want at least 2 x 0.3 s + margin = %v", second.Settle, want)
+	}
+	if second.Settle < portfwd.DefaultSettle {
+		t.Fatalf("second run's settle = %v, below the default %v", second.Settle, portfwd.DefaultSettle)
+	}
+	if second.Window < second.Settle {
+		t.Fatalf("the second watch (%v) is shorter than its settle (%v)", second.Window, second.Settle)
+	}
+}
+
+// The settle of the second run grows with the first run's lifetime, and never drops below the default.
+func TestRestartSettleIsAtLeastTwiceTheFirstRunsLifetime(t *testing.T) {
+	dir := t.TempDir()
+	h := &selfHeal{forwarded: true, window: time.Minute, margin: 50 * time.Millisecond}
+	// The package default is 3 s; the first run lives 1.6 s, so twice that plus the margin (3.25 s) is the larger.
+	_, _, errOut := runHealing(t, h, env(), "sleep 1.6; "+failsFirst(dir), nil)
+	if len(h.cfgs) != 2 {
+		t.Fatalf("forwarders = %d; stderr %q", len(h.cfgs), errOut)
+	}
+	if got := h.cfgs[1].Settle; got < 3200*time.Millisecond || got > 4*time.Second {
+		t.Fatalf("settle = %v, want about 3.25 s (2 x 1.6 s + 50 ms)", got)
+	}
+}
+
+func TestEveryAddressInUseMarkerTriggersTheRestartAndIsNamed(t *testing.T) {
+	for _, marker := range []string{
+		"Error: listen EADDRINUSE: address already in use :::8080",
+		"OSError: [Errno 98] Address already in use",
+		"listen tcp :8080: bind: address already in use",
+		"bind() failed: Address already in use",
+		"socket.error: [Errno 98] something",
+		"address already in use",
+	} {
+		t.Run(strings.NewReplacer("(", "", ")", "", " ", "_", "[", "", "]", "").Replace(marker), func(t *testing.T) {
+			dir := t.TempDir()
+			h := &selfHeal{forwarded: true, window: time.Minute}
+			script := `echo run >> ` + dir + `/runs; printf '%s\n' '` + marker + `' >&2; exit 1`
+			code, _, errOut := runHealing(t, h, env(), script, nil)
+			if code != 1 {
+				t.Fatalf("exit code = %d", code)
+			}
+			if runs, _ := os.ReadFile(filepath.Join(dir, "runs")); strings.Count(string(runs), "run") != 2 {
+				t.Fatalf("ran %q times, want twice; stderr %q", runs, errOut)
+			}
+			if !strings.Contains(errOut, "Starting it once more") || !strings.Contains(errOut, "in its output") {
+				t.Fatalf("stderr = %q", errOut)
+			}
+		})
 	}
 }
 
 func TestRestartsOnlyOnce(t *testing.T) {
 	dir := t.TempDir()
 	h := &selfHeal{forwarded: true, window: time.Minute}
-	code, out, _ := runHealing(t, h, env(), `echo run >> `+dir+`/runs; echo again; exit 3`, nil)
+	code, out, _ := runHealing(t, h, env(), `echo run >> `+dir+`/runs; echo again; `+addrInUseLine+`; exit 3`, nil)
 	if code != 3 {
 		t.Fatalf("exit code = %d", code)
 	}
@@ -363,7 +432,9 @@ func TestRestartsOnlyOnce(t *testing.T) {
 	}
 }
 
-func TestDoesNotRestartWhenNothingWasForwardedOrTheAppExitedCleanlyOrLate(t *testing.T) {
+// Everything but "the shim held $PORT, the app died young, and said it could not bind" is the app's own exit: the shim
+// exits with its code, as it did before the forwarder existed.
+func TestDoesNotRestartForAnyOtherExit(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		forwarded bool
@@ -371,24 +442,35 @@ func TestDoesNotRestartWhenNothingWasForwardedOrTheAppExitedCleanlyOrLate(t *tes
 		window    time.Duration
 		want      int
 	}{
-		{"not forwarded", false, `echo run >> RUNS; exit 3`, time.Minute, 3},
-		{"clean exit", true, `echo run >> RUNS; exit 0`, time.Minute, 0},
-		{"after the window", true, `echo run >> RUNS; sleep 0.2; exit 3`, 50 * time.Millisecond, 3},
+		{"not forwarded", false, `echo run >> RUNS; ` + addrInUseLine + `; exit 3`, time.Minute, 3},
+		{"clean exit", true, `echo run >> RUNS; ` + addrInUseLine + `; exit 0`, time.Minute, 0},
+		{"after the window", true, `echo run >> RUNS; sleep 0.2; ` + addrInUseLine + `; exit 3`, 50 * time.Millisecond, 3},
+		{"an unrelated crash", true, `echo run >> RUNS; echo "TypeError: Cannot read properties of undefined" >&2; exit 1`, time.Minute, 1},
+		{"an unhandled rejection", true, `echo run >> RUNS; echo "UnhandledPromiseRejection: boom" >&2; exit 7`, time.Minute, 7},
+		{"no output at all", true, `echo run >> RUNS; exit 9`, time.Minute, 9},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			h := &selfHeal{forwarded: tc.forwarded, window: tc.window}
 			code, _, errOut := runHealing(t, h, env(), strings.ReplaceAll(tc.script, "RUNS", dir+"/runs"), nil)
 			if code != tc.want {
-				t.Fatalf("exit code = %d", code)
+				t.Fatalf("exit code = %d, want %d", code, tc.want)
 			}
 			if runs, _ := os.ReadFile(filepath.Join(dir, "runs")); strings.Count(string(runs), "run") != 1 {
 				t.Fatalf("ran %q times", runs)
 			}
-			if strings.Contains(errOut, "Restarting") {
+			if strings.Contains(errOut, "once more") {
 				t.Fatalf("stderr = %q", errOut)
 			}
 		})
+	}
+}
+
+// The marker has to come from the run that ended, not from the output the shim itself or an earlier run wrote, and
+// the default window is short.
+func TestTheDefaultRestartWindowIsShort(t *testing.T) {
+	if restartWindow > 30*time.Second {
+		t.Fatalf("restartWindow = %v: a crash later than start-up is the app's own", restartWindow)
 	}
 }
 
@@ -410,9 +492,9 @@ func TestSignalsDuringTheRestartAreForwardedToTheNewApp(t *testing.T) {
 		time.Sleep(100 * time.Millisecond) // the relay has taken it (no app: held)
 	}
 	// The held signal is delivered as the second app starts, and (it has no handler yet) ends it.
-	script := `if [ -f ` + dir + `/ran ]; then touch ` + dir + `/second; sleep 5; exit 0; fi; touch ` + dir + `/ran; exit 3`
+	script := `if [ -f ` + dir + `/ran ]; then touch ` + dir + `/second; sleep 5; exit 0; fi; touch ` + dir + `/ran; ` + addrInUseLine + `; exit 3`
 	code, _, errOut := runHealing(t, h, env(), script, signals)
-	if !strings.Contains(errOut, "Restarting") {
+	if !strings.Contains(errOut, "once more") {
 		t.Fatalf("the app was not restarted: stderr %q", errOut)
 	}
 	if code != 128+int(syscall.SIGUSR1) {
@@ -429,7 +511,7 @@ func TestATerminationSignalDuringTheRestartPreventsIt(t *testing.T) {
 		signals <- syscall.SIGTERM
 		time.Sleep(100 * time.Millisecond)
 	}
-	code, _, _ := runHealing(t, h, env(), `echo run >> `+dir+`/runs; exit 3`, signals)
+	code, _, _ := runHealing(t, h, env(), `echo run >> `+dir+`/runs; `+addrInUseLine+`; exit 3`, signals)
 	if code == 0 {
 		t.Fatal("exit code 0 after a failure")
 	}
@@ -450,7 +532,7 @@ func TestRestartKeepsTheWriterLockAndKillsTheFirstGroup(t *testing.T) {
 	pidFile := filepath.Join(dir, "bg.pid")
 	// First run: a background process, then fail. Second run: show the lock file is held (written) and the
 	// background process of the first run is dead.
-	script := `if [ -f ` + dir + `/ran ]; then bg=$(cat ` + pidFile + `); if kill -0 $bg 2>/dev/null && ! grep -q ') Z' /proc/$bg/stat 2>/dev/null; then echo bg-alive; else echo bg-dead; fi; cat ` + lockFile + `; exit 0; fi; touch ` + dir + `/ran; sleep 300 & echo $! > ` + pidFile + `; exit 3`
+	script := `if [ -f ` + dir + `/ran ]; then bg=$(cat ` + pidFile + `); if kill -0 $bg 2>/dev/null && ! grep -q ') Z' /proc/$bg/stat 2>/dev/null; then echo bg-alive; else echo bg-dead; fi; cat ` + lockFile + `; exit 0; fi; touch ` + dir + `/ran; sleep 300 & echo $! > ` + pidFile + `; ` + addrInUseLine + `; exit 3`
 	var stdout, stderr syncBuffer
 	code := runApp([]string{"sh", "-c", script}, lockEnv(dir), strings.NewReader(""), &stdout, &stderr, make(chan os.Signal), hooks)
 	if code != 0 {
@@ -472,7 +554,7 @@ func TestRestartKeepsTheWriterLockAndKillsTheFirstGroup(t *testing.T) {
 func TestRestartKeepsRedactingAndSeparatesLines(t *testing.T) {
 	dir := t.TempDir()
 	h := &selfHeal{forwarded: true, window: time.Minute}
-	script := `if [ -f ` + dir + `/ran ]; then echo "second $STRIPE_KEY"; exit 0; fi; touch ` + dir + `/ran; printf 'partial %s' "$STRIPE_KEY"; echo "err $STRIPE_KEY" >&2; exit 3`
+	script := `if [ -f ` + dir + `/ran ]; then echo "second $STRIPE_KEY"; exit 0; fi; touch ` + dir + `/ran; printf 'partial %s' "$STRIPE_KEY"; echo "err $STRIPE_KEY" >&2; ` + addrInUseLine + `; exit 3`
 	code, out, errOut := runHealing(t, h, env(), script, nil)
 	if code != 0 || out != "partial [REDACTED:STRIPE_KEY]\nsecond [REDACTED:STRIPE_KEY]\n" {
 		t.Fatalf("code=%d stdout=%q", code, out)

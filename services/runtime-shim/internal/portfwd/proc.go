@@ -97,11 +97,27 @@ func parseAddr(s string, v6 bool) (net.IP, int, error) {
 type Snapshot struct {
 	All  []Listener
 	Tree []Listener
+	// Refs says where the tree holds each socket of Tree: one process and descriptor per inode.
+	Refs map[uint64]SocketRef
 }
 
-// Take reads procRoot (normally /proc) and returns the listening sockets, and those held by root or its descendants.
-func Take(procRoot string, root int) (Snapshot, error) {
-	var snap Snapshot
+// SocketRef is a descriptor of a process: /proc/<Pid>/fd/<FD>.
+type SocketRef struct {
+	Pid int
+	FD  string
+}
+
+// Open reports whether the descriptor still is the socket with the given inode, with one readlink: a socket's inode never
+// changes and is never reused while the socket exists, so this is a cheap proof that the process still holds it.
+func (r SocketRef) Open(procRoot string, inode uint64) bool {
+	target, err := os.Readlink(filepath.Join(procRoot, strconv.Itoa(r.Pid), "fd", r.FD))
+	return err == nil && target == "socket:["+strconv.FormatUint(inode, 10)+"]"
+}
+
+// Listeners reads procRoot's TCP tables (normally /proc/net/tcp and tcp6) and returns every listening socket of the
+// network namespace. It does not look at processes, which makes it cheap.
+func Listeners(procRoot string) ([]Listener, error) {
+	var all []Listener
 	for _, t := range []struct {
 		file string
 		v6   bool
@@ -111,23 +127,36 @@ func Take(procRoot string, root int) (Snapshot, error) {
 			if t.v6 && os.IsNotExist(err) { // IPv6 can be disabled
 				continue
 			}
-			return Snapshot{}, err
+			return nil, err
 		}
 		ls, err := ParseTable(f, t.v6)
 		f.Close()
 		if err != nil {
-			return Snapshot{}, fmt.Errorf("%s: %w", t.file, err)
+			return nil, fmt.Errorf("%s: %w", t.file, err)
 		}
-		snap.All = append(snap.All, ls...)
+		all = append(all, ls...)
 	}
-	inodes := map[uint64]bool{}
+	return all, nil
+}
+
+// Take reads procRoot (normally /proc) and returns the listening sockets, and those held by root or its descendants.
+func Take(procRoot string, root int) (Snapshot, error) {
+	all, err := Listeners(procRoot)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	snap := Snapshot{All: all}
+	refs := map[uint64]SocketRef{}
 	for _, pid := range Tree(procRoot, root) {
-		for _, ino := range socketInodes(procRoot, pid) {
-			inodes[ino] = true
+		for ino, fd := range socketInodes(procRoot, pid) {
+			if _, ok := refs[ino]; !ok {
+				refs[ino] = SocketRef{Pid: pid, FD: fd}
+			}
 		}
 	}
+	snap.Refs = refs
 	for _, l := range snap.All {
-		if inodes[l.Inode] {
+		if _, ok := refs[l.Inode]; ok {
 			snap.Tree = append(snap.Tree, l)
 		}
 	}
@@ -177,21 +206,21 @@ func parentPid(stat string) (int, bool) {
 	return ppid, err == nil
 }
 
-// socketInodes lists the inodes of the sockets open in a process: fd links read "socket:[12345]".
-func socketInodes(procRoot string, pid int) []uint64 {
+// socketInodes lists the sockets open in a process, inode to descriptor name: fd links read "socket:[12345]".
+func socketInodes(procRoot string, pid int) map[uint64]string {
 	dir := filepath.Join(procRoot, strconv.Itoa(pid), "fd")
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil
 	}
-	var out []uint64
+	out := map[uint64]string{}
 	for _, e := range entries {
 		target, err := os.Readlink(filepath.Join(dir, e.Name()))
 		if err != nil || !strings.HasPrefix(target, "socket:[") || !strings.HasSuffix(target, "]") {
 			continue
 		}
 		if ino, err := strconv.ParseUint(target[len("socket:["):len(target)-1], 10, 64); err == nil {
-			out = append(out, ino)
+			out[ino] = e.Name()
 		}
 	}
 	return out

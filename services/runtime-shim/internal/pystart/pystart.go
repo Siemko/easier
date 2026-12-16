@@ -371,18 +371,27 @@ var (
 	reDotRun        = regexp.MustCompile(`\b([A-Za-z_][A-Za-z0-9_.]*)\.run(?:_server)?\s*\(`)
 )
 
-// notServers are the receivers of a `.run(` that start something other than a web server.
-var notServers = map[string]bool{
-	"subprocess": true, "asyncio": true, "trio": true, "anyio": true, "curio": true, "uvloop": true, "loop": true,
-	"runner": true, "unittest": true, "pytest": true, "nox": true, "invoke": true, "ctx": true, "conn": true,
-	"connection": true, "pool": true, "executor": true, "session": true,
+// reWebObject is an assignment of a web framework's application object: `api = Flask(__name__)`,
+// `sio = socketio.SocketIO(app)`, `dash_app: Dash = Dash(...)`.
+var reWebObject = regexp.MustCompile(`(?m)^\s*(?:self\.)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=\n]+)?=\s*(?:[A-Za-z_][A-Za-z0-9_]*\.)*(Flask|Quart|Bottle|Dash|SocketIO)\s*\(`)
+
+// webReceivers are the names a `.run(` / `.run_server(` can be called on to start a server: `app`, `application`,
+// `socketio` and `sio` (the SocketIO object is often created in another module), and every name the file assigns a
+// Flask / Quart / Bottle / Dash / SocketIO object to. Anything else (`chain.run(`, `agent.run(`,
+// `subprocess.run(`, `crew.run(`) is some other library's run.
+func webReceivers(src string) map[string]bool {
+	out := map[string]bool{"app": true, "application": true, "socketio": true, "sio": true}
+	for _, m := range reWebObject.FindAllStringSubmatch(src, -1) {
+		out[m[1]] = true
+	}
+	return out
 }
 
 // startsServer reports whether a line of code starts a web server: Flask / Flask-SocketIO / Dash / Quart / Bottle's
-// `x.run(`, `uvicorn.run(`, werkzeug's `run_simple(`, waitress's `serve(`, Bottle's `run(`, Gradio's `demo.launch(`. The
-// frameworks a bare `.run(` could be are told from `subprocess.run(`, `asyncio.run(`, `trio.run(` and the like by what
-// the file imports (src) and by the receiver.
-func startsServer(line, src string) bool {
+// `x.run(`, `uvicorn.run(`, werkzeug's `run_simple(`, waitress's `serve(`, Bottle's `run(`, Gradio's `demo.launch(`. A
+// bare `.run(` only counts in a file that imports one of those frameworks and on a receiver that is `app` or assigned
+// such an object in the file (webReceivers): `subprocess.run(`, `asyncio.run(`, `chain.run(`, `agent.run(` are not.
+func startsServer(line, src string, receivers map[string]bool) bool {
 	if reUvicornRun.MatchString(line) || reRunSimple.MatchString(line) {
 		return true
 	}
@@ -401,7 +410,7 @@ func startsServer(line, src string) bool {
 			if i := strings.LastIndexByte(recv, '.'); i >= 0 {
 				recv = recv[i+1:]
 			}
-			if !notServers[strings.ToLower(recv)] {
+			if receivers[recv] {
 				return true
 			}
 		}
@@ -412,12 +421,13 @@ func startsServer(line, src string) bool {
 // serverStarts reports whether any line of the file starts a web server (see startsServer), wherever it is: at the top
 // level, in a __main__ block, or in a function.
 func serverStarts(src string) bool {
+	receivers := webReceivers(src)
 	for _, line := range strings.Split(src, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || reDefOrComm.MatchString(line) {
 			continue
 		}
-		if startsServer(line, src) {
+		if startsServer(line, src, receivers) {
 			return true
 		}
 	}

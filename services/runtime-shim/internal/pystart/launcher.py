@@ -98,6 +98,11 @@ def serve_asgi(app, **kwargs):
 
 
 # --- the patches, applied when a module has finished importing -------------------------------------------------------
+#
+# A patch replaces a function or method with ours and keeps the original in _orig. It is applied every time the module
+# finishes executing, not once: `importlib.reload(uvicorn.main)` runs the module again and gives it a new, unpatched
+# `run`, and the patch has to be put back. A function that already is ours is left alone (a loader wrapped twice, or a
+# module patched at start-up and then imported through the hook).
 
 _patchers = {}
 
@@ -110,14 +115,45 @@ def _patches(name):
     return register
 
 
+def _rebind(original, new, skip):
+    """Point every module-level alias of `original` at `new`: `from uvicorn import run` bound it before we patched."""
+    for mod in list(sys.modules.values()):
+        if mod is None or mod is skip:
+            continue
+        try:
+            for key, value in list(vars(mod).items()):
+                if value is original:
+                    setattr(mod, key, new)
+        except Exception:  # a lazy or exotic module: leave it alone
+            pass
+
+
+def _replace(owner, attr, key, make):
+    """owner.attr = make(original), remembering the original as _orig[key]; aliases of it are rebound too."""
+    original = getattr(owner, attr)
+    if getattr(original, "_easier_patched", False):
+        return
+    new = make(original)
+    try:
+        new._easier_patched = True
+    except AttributeError:
+        pass
+    _orig[key] = original
+    setattr(owner, attr, new)
+    if not isinstance(owner, type):
+        _rebind(original, new, skip=owner)
+    return new
+
+
 @_patches("werkzeug.serving")
 def _patch_werkzeug(module):
-    _orig["run_simple"] = module.run_simple
+    def make(original):
+        def run_simple(hostname, port, application, *args, **kwargs):
+            serve_wsgi(application, prefer_werkzeug=_flags["werkzeug"])
 
-    def run_simple(hostname, port, application, *args, **kwargs):
-        serve_wsgi(application, prefer_werkzeug=_flags["werkzeug"])
+        return run_simple
 
-    module.run_simple = run_simple
+    _replace(module, "run_simple", "run_simple", make)
 
 
 def _load_dotenv(load_dotenv):
@@ -141,72 +177,87 @@ def _load_dotenv(load_dotenv):
 
 @_patches("flask.app")
 def _patch_flask(module):
-    def flask_run(self, host=None, port=None, debug=None, load_dotenv=True, **options):
-        _load_dotenv(load_dotenv)
-        serve_wsgi(self, prefer_werkzeug=_flags["werkzeug"])
+    def make(original):
+        def flask_run(self, host=None, port=None, debug=None, load_dotenv=True, **options):
+            _load_dotenv(load_dotenv)
+            serve_wsgi(self, prefer_werkzeug=_flags["werkzeug"])
 
-    module.Flask.run = flask_run
+        return flask_run
+
+    _replace(module.Flask, "run", "flask.run", make)
 
 
 @_patches("waitress")
 def _patch_waitress(module):
-    _orig["waitress.serve"] = module.serve
+    def make(original):
+        def waitress_serve(app, **kwargs):
+            for key in ("host", "port", "listen", "unix_socket", "unix_socket_perms", "sockets"):
+                kwargs.pop(key, None)
+            kwargs.setdefault("threads", THREADS)
+            _started.append(1)
+            log("serving WSGI with waitress on %s:%d" % (HOST, PORT))
+            _drain_on_sigterm()
+            _orig["waitress.serve"](app, host=HOST, port=PORT, **kwargs)
 
-    def waitress_serve(app, **kwargs):
-        for key in ("host", "port", "listen", "unix_socket", "unix_socket_perms", "sockets"):
-            kwargs.pop(key, None)
-        kwargs.setdefault("threads", THREADS)
-        _started.append(1)
-        log("serving WSGI with waitress on %s:%d" % (HOST, PORT))
-        _drain_on_sigterm()
-        _orig["waitress.serve"](app, host=HOST, port=PORT, **kwargs)
+        return waitress_serve
 
-    module.serve = waitress_serve
+    _replace(module, "serve", "waitress.serve", make)
 
 
 @_patches("uvicorn.main")
 def _patch_uvicorn(module):
-    # uvicorn/__init__.py does `from uvicorn.main import run`: patching it here is what `uvicorn.run` becomes.
-    _orig["uvicorn.run"] = module.run
-    module.run = serve_asgi
+    # uvicorn/__init__.py does `from uvicorn.main import run`: when uvicorn is imported through the hook, this runs before
+    # that line and `uvicorn.run` is ours; when it was imported before the launcher (a .pth file, sitecustomize), the
+    # public `uvicorn.run` is an alias of the original and _replace rebinds it.
+    _replace(module, "run", "uvicorn.run", lambda original: serve_asgi)
 
 
 @_patches("quart.app")
 def _patch_quart(module):
-    module.Quart.run = lambda self, *args, **kwargs: serve_asgi(self)
+    def make(original):
+        def quart_run(self, *args, **kwargs):
+            serve_asgi(self)
+
+        return quart_run
+
+    _replace(module.Quart, "run", "quart.run", make)
 
 
 @_patches("flask_socketio")
 def _patch_socketio(module):
-    original = module.SocketIO.run
+    def make(original):
+        def socketio_run(self, app, host=None, port=None, **kwargs):
+            # allow_unsafe_werkzeug is passed explicitly below: a caller's own would be "multiple values for keyword argument".
+            for key in ("host", "port", "debug", "use_reloader", "reloader_options", "log_output", "allow_unsafe_werkzeug"):
+                kwargs.pop(key, None)
+            _started.append(1)
+            _flags["werkzeug"] = True  # websockets need werkzeug's server in threading mode, not waitress
+            try:
+                original(self, app, host=HOST, port=PORT, debug=False, use_reloader=False, allow_unsafe_werkzeug=True,
+                         **kwargs)
+            finally:
+                _flags["werkzeug"] = False
 
-    def socketio_run(self, app, host=None, port=None, **kwargs):
-        # allow_unsafe_werkzeug is passed explicitly below: a caller's own would be "multiple values for keyword argument".
-        for key in ("host", "port", "debug", "use_reloader", "reloader_options", "log_output", "allow_unsafe_werkzeug"):
-            kwargs.pop(key, None)
-        _started.append(1)
-        _flags["werkzeug"] = True  # websockets need werkzeug's server in threading mode, not waitress
-        try:
-            original(self, app, host=HOST, port=PORT, debug=False, use_reloader=False, allow_unsafe_werkzeug=True,
-                     **kwargs)
-        finally:
-            _flags["werkzeug"] = False
+        return socketio_run
 
-    module.SocketIO.run = socketio_run
+    _replace(module.SocketIO, "run", "socketio.run", make)
 
 
 @_patches("bottle")
 def _patch_bottle(module):
-    def bottle_run(app=None, *args, **kwargs):
-        if app is None or isinstance(app, str):
-            app = module.default_app()
-        serve_wsgi(app)
+    def make(original):
+        def bottle_run(app=None, *args, **kwargs):
+            if app is None or isinstance(app, str):
+                app = module.default_app()
+            serve_wsgi(app)
 
-    module.run = bottle_run
+        return bottle_run
+
+    _replace(module, "run", "bottle.run", make)
 
 
 def _apply(name, module):
-    patcher = _patchers.pop(name, None)
+    patcher = _patchers.get(name)
     if patcher is None:
         return
     try:
@@ -216,7 +267,8 @@ def _apply(name, module):
 
 
 class _PostImportFinder:
-    """Applies a patch to a module right after its code ran, and before whoever imported it gets it."""
+    """Applies a patch to a module right after its code ran, and before whoever imported it gets it. It stays installed:
+    a module that is imported again (importlib.reload) gets its patch again."""
 
     def __init__(self):
         self._busy = set()
@@ -238,12 +290,15 @@ class _PostImportFinder:
         loader = getattr(spec, "loader", None)
         if spec is None or loader is None or not hasattr(loader, "exec_module"):
             return spec
+        if getattr(loader.exec_module, "_easier_hook", False):
+            return spec  # this loader was wrapped by an earlier lookup
         original = loader.exec_module
 
         def exec_module(module, _original=original, _name=fullname):
             _original(module)
             _apply(_name, module)
 
+        exec_module._easier_hook = True
         try:
             loader.exec_module = exec_module
         except (AttributeError, TypeError):
@@ -283,8 +338,12 @@ def run_entry():
     except SystemExit as exc:
         if _started:
             raise  # a server ran and the script ended the process: honour it
-        # A command line (click, argparse, typer) that ran with no arguments, printed its usage and exited, or a script
-        # that exits when it is not asked to do anything. The app is still served.
+        # A command line (click, argparse, typer) that ran with no arguments printed its usage and exited with 0 or 2 (or
+        # with no code): the app is still served. Any other exit is the script failing on purpose (`sys.exit(1)`,
+        # `sys.exit("FATAL: DATABASE_URL is not set")`): it ends the process as `python app.py` would, not hidden behind
+        # a server that then looks healthy.
+        if exc.code not in (None, 0, 2):
+            raise
         return module.__dict__, exc
     return module.__dict__, None
 

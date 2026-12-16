@@ -87,8 +87,9 @@ files), it says so and falls back: gunicorn to the launcher below, uvicorn to `p
   object, `uvicorn.run(...)`, `run_simple(...)`, waitress's `serve`, Bottle's `run`, Gradio's `demo.launch()`, wherever
   in the file, including inside a function; or it has an `if __name__ == "__main__":` block): this is where agent-written
   apps create their tables (`init_db()`, `db.create_all()`), seed data, set `app.secret_key` and start schedulers, so
-  the file is run as `__main__`. `subprocess.run`, `asyncio.run`, `trio.run`, `anyio.run` and the like are not server
-  starts. A script that starts its server from a function and has no top-level app object (`def main(): app =
+  the file is run as `__main__`. A bare `x.run(` only counts when `x` is `app` / `application` / `socketio` / `sio`
+  or a name the file assigns a Flask / Quart / Bottle / Dash / SocketIO object to: `subprocess.run`, `asyncio.run`,
+  `chain.run`, `agent.run` and the like are not server starts. A script that starts its server from a function and has no top-level app object (`def main(): app =
   Flask(__name__); app.run(...)`) takes this path too. The shim execs `python -c <launcher> <file> <object> <kind>`;
   the launcher is embedded in the shim binary (nothing else is added to the image). It executes the script as
   `__main__` (project root first on `sys.path`, as for `uvicorn app.main:app`) after redirecting the server calls
@@ -102,8 +103,12 @@ files), it says so and falls back: gunicorn to the launcher below, uvicorn to `p
   on SIGTERM it stops accepting and lets requests in flight finish for a few seconds), else werkzeug's threaded server,
   else the standard library's; ASGI apps by uvicorn. If the script returns without having started a server (or exits:
   a `click` / `argparse` command line in `__main__` that prints its usage and calls `sys.exit` does), the app object it
-  defined is served the same way, with the globals the script set up. `GRADIO_SERVER_NAME=0.0.0.0` and
-  `GRADIO_SERVER_PORT=$PORT` are set in the app's environment (unless the app sets them), so `demo.launch()` binds
+  defined is served the same way, with the globals the script set up. Only an exit with no code, `0` or `2` (what a
+  click / argparse / typer usage message ends with) falls back to serving the app; `sys.exit(1)` and
+  `sys.exit("FATAL: …")` end the process with that status, as `python app.py` would. The patches are applied each time
+  a library finishes importing (`importlib.reload` included) and also to a library that was imported before the
+  launcher started (a `.pth` file or `sitecustomize` that imports uvicorn), including its public alias `uvicorn.run`.
+  `GRADIO_SERVER_NAME=0.0.0.0` and `GRADIO_SERVER_PORT=$PORT` are set in the app's environment (unless the app sets them), so `demo.launch()` binds
   `$PORT` directly.
 - **No start-up code** (a plain FastAPI module, a factory, Django's `wsgi.py`, Dash's `server`):
   ASGI (FastAPI, Starlette, Quart, Litestar) is `python -m uvicorn <module>:<object> --host 0.0.0.0 --port $PORT`;
@@ -145,29 +150,46 @@ binds `$PORT` a little later, but it can't wait forever: an app that binds `$POR
 finds the shim on it. The safe way to write an app is to listen on `$PORT` before anything else (and not on a second
 port at all if it can be avoided). If an app does bind late, the shim heals it:
 
-- **Self-heal restart.** If the shim was forwarding `$PORT` and the app then exits with a non-zero status (or dies from a
-  signal other than the shim's own) within 60 s of starting, the shim closes its `$PORT` listener, ends the forwarded
-  connections, logs why (`the app exited with code 1 after 5.1s, while this shim was forwarding $PORT … Restarting it
-  once with port forwarding off (EASIER_PORT_FORWARD=0) …`) and starts the app once more with `EASIER_PORT_FORWARD=0` in
-  its environment, so it can have `$PORT`. It happens once; after that the app's exit status is the shim's. A start-up
-  that fails later than 60 s, or exits with status 0, is not a collision on `$PORT` and is not restarted. A SIGTERM or
-  SIGINT the shim received ends the run without a restart; other signals that arrive while the app is being restarted
-  are held and delivered to the new process. The restart works the same on Lambda (the shim is the container's entrypoint
-  under the Web Adapter extension) and on ECS. With `EASIER_WRITER_LOCK` the lock stays held across the restart, the
-  first run's process group is killed before the second starts, and the watchdog covers the new process; output of both
-  runs goes through the same redaction. The restart costs the first run's start-up time on top of the second's, which
-  on Lambda can be most of the 10 s init budget: another reason to bind `$PORT` first.
+- **Self-heal restart (narrow).** The shim restarts the app only when all three hold: it was forwarding `$PORT` (it had
+  taken it), the app exited with a non-zero status within about 20 s of starting, **and the app's own output (stdout or
+  stderr, the last 16 KiB of it, which the shim already passes through) contains an address-in-use marker**:
+  `EADDRINUSE`, `Address already in use`, `address already in use`, `Errno 98` or `bind: address already in use`. Any
+  other exit, whether a crash with another error (an unhandled promise rejection, a `TypeError`), a clean exit, or a
+  failure later than that, is the app's own: the shim exits with the app's status exactly as it did before port
+  forwarding existed, and the platform's retries and health checks take over. In particular a Node app on a hard-coded
+  port that crashes once for some other reason is **not** started a second time.
+  The restart closes the shim's `$PORT` listener and ends the forwarded connections, then logs why (`the app exited
+  with code 1 after 5.1s with "EADDRINUSE" in its output, while this shim was forwarding $PORT … Starting it once more
+  …`, which also names `EASIER_PORT_FORWARD=0`). Forwarding **stays on** for the second run, but its settle time is
+  `max(3 s, 2 × the first run's lifetime + 2 s)` and the watch is that much longer: an app that really binds `$PORT`
+  late gets `$PORT` first, and a hard-coded app is still forwarded to afterwards. It happens once per shim lifetime;
+  after that the app's exit status is the shim's. **The app's start-up side effects (migrations, seeding, a scheduler,
+  messages it sends) run twice in that one case**: another reason to bind `$PORT` first, and `EASIER_PORT_FORWARD=0`
+  turns forwarding, and with it the restart, off.
+  The app always runs in its own process group. Before the restart the shim SIGKILLs that group and waits (up to 5 s)
+  until no process of it is left, collecting the members that were reparented to it when it is PID 1 (a zombie keeps a
+  group alive). If a process the first run started in another session or process group (a daemonised helper) is still
+  running afterwards (seen when the shim is PID 1 or a subreaper: any child of the shim that wasn't there before the
+  app started), the shim does **not** restart: two copies of an app must never run under one writer lock. It logs
+  that and exits with the first run's status. A SIGTERM or SIGINT the shim received ends the run without a restart;
+  other signals that arrive while the app is being restarted are held and delivered to the new process. The restart
+  works the same on Lambda (the shim is the container's entrypoint under the Web Adapter extension) and on ECS. With
+  `EASIER_WRITER_LOCK` the lock stays held across the restart and the watchdog covers whichever process group runs;
+  output of both runs goes through the same redaction. The restart costs the first run's start-up time and the longer
+  settle on top of the second's, which on Lambda can exceed the 10 s init budget.
 - **Watching again.** When the app closes the socket the shim forwards to (it restarted a server, or switched ports),
   the shim stops forwarding, logs it, and starts watching again, with a fresh settle and no deadline, so an app that
   opens its port again later is forwarded to again. The watch ends for good when something listens on `$PORT`.
 
 **Ownership of every connection.** The shim only ever connects to a socket that is the app's. Before it dials for a
-client it checks `/proc` (a look at most 100 ms old is reused) that the target port's LISTEN socket inode is still open
-in the app's process tree, and again right after the dial, before any data is copied; if not, the client's connection is
-closed, the shim stops forwarding (it logs `the app no longer listens on …`) and starts watching again. An idle
-forwarder looks every 200 ms as well. A replacement socket that takes the port over (another process, or the app
-restarted by something else) therefore never receives a client's connection. A temporary accept error (out of file
-descriptors) is retried with a back-off instead of ending the forwarding.
+client, and again right after the dial (before any data is copied), it checks that the process and descriptor that held
+the target socket at the last full look still have exactly that socket open (one `readlink` of `/proc/<pid>/fd/<n>`: a
+socket's inode never changes and isn't reused while it exists). If that fails it reads the whole tree again (the TCP
+tables and every descriptor of the app's processes) to find where the socket went; if the app doesn't hold it any
+more, the client's connection is closed, the shim stops forwarding (it logs `the app no longer listens on …`) and
+starts watching again. An idle forwarder reads the whole tree every 200 ms as well. A replacement socket that takes the
+port over (another process, or the app restarted by something else) therefore never receives a client's connection. A
+temporary accept error (out of file descriptors) is retried with a back-off instead of ending the forwarding.
 
 ## Static sites with a build script
 

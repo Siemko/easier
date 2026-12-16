@@ -485,6 +485,22 @@ if __name__ == "__main__":
 			want: gunicorn("app:app"), kind: WSGI,
 		},
 		{
+			name: "chain.run and agent.run in a Flask handler are not server starts",
+			files: map[string]string{
+				"requirements.txt": "flask\nlangchain\n",
+				"app.py":           "from flask import Flask\n\napp = Flask(__name__)\n\n@app.route('/ask')\ndef ask():\n    answer = chain.run('q')\n    return agent.run(answer)\n",
+			},
+			want: gunicorn("app:app"), kind: WSGI,
+		},
+		{
+			name: "a renamed Flask object is a receiver too",
+			files: map[string]string{
+				"requirements.txt": "flask\n",
+				"web.py":           "from flask import Flask\n\nweb = Flask(__name__)\n\nif __name__ == '__main__':\n    web.run(port=5000)\n",
+			},
+			want: launcherArgv("web.py", "web", "wsgi"), kind: Runpy,
+		},
+		{
 			name: "a script that only calls subprocess.run is a plain script",
 			files: map[string]string{
 				"tool.py": "import subprocess\nsubprocess.run(['true'])\n",

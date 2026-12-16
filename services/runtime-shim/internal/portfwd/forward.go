@@ -107,8 +107,8 @@ type Config struct {
 // 10 s a Lambda function has to become ready.
 const DefaultSettle = 3 * time.Second
 
-// ownerCache is how long a look at /proc is reused by the per-connection ownership check.
-const ownerCache = 100 * time.Millisecond
+// DefaultWindow is how long the first watch looks for a port to forward to (Config.Window).
+const DefaultWindow = 20 * time.Second
 
 // Watcher is a running Start.
 type Watcher struct {
@@ -138,7 +138,7 @@ func Start(cfg Config) *Watcher {
 		cfg.Interval = 200 * time.Millisecond
 	}
 	if cfg.Window <= 0 {
-		cfg.Window = 20 * time.Second
+		cfg.Window = DefaultWindow
 	}
 	if cfg.Settle <= 0 {
 		cfg.Settle = DefaultSettle
@@ -224,31 +224,38 @@ func sameSocket(a, b Listener) bool {
 	return a.Port == b.Port && a.Inode == b.Inode && a.IP.Equal(b.IP)
 }
 
-// owner answers, from /proc, whether the target is still a socket of the app's process tree: the same address, port and
-// socket inode. A look is reused for ownerCache, and never for a connection that began after it was taken.
+// owner answers, from /proc, whether the target is still a socket of the app's process tree. A connection is checked
+// with one readlink: the process and descriptor that held the target's socket at the last look must still have exactly
+// that socket open (a socket's inode never changes and is not reused while the socket lives, so a closed or replaced
+// socket can't pass). Only when that fails is the whole tree read again (every /proc/<pid>/fd of it, and the TCP
+// tables), to find the socket where it moved to, or to find that it is gone. The idle check reads the whole tree on its
+// own schedule, off the connections' path.
 type owner struct {
 	cfg    Config
 	target Listener
 	mu     sync.Mutex
-	at     time.Time // when the last successful look started
-	held   bool
+	ref    *SocketRef // where the tree held the target at the last look
 }
 
-// holds reports whether the app's tree holds the target, using a look that started at or after notBefore. known is
-// false when /proc could not be read.
-func (o *owner) holds(notBefore time.Time) (held, known bool) {
+// holds reports whether the app's tree holds the target. full forces the look at the whole tree. known is false when
+// /proc could not be read.
+func (o *owner) holds(full bool) (held, known bool) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if !o.at.IsZero() && !o.at.Before(notBefore) {
-		return o.held, true
+	if !full && o.ref != nil && o.ref.Open(o.cfg.ProcRoot, o.target.Inode) {
+		return true, true
 	}
-	started := time.Now()
 	snap, err := Take(o.cfg.ProcRoot, o.cfg.Root)
 	if err != nil {
 		return false, false
 	}
-	o.at, o.held = started, holdsSocket(snap.Tree, o.target)
-	return o.held, true
+	if !holdsSocket(snap.Tree, o.target) {
+		o.ref = nil
+		return false, true
+	}
+	ref := snap.Refs[o.target.Inode]
+	o.ref = &ref
+	return true, true
 }
 
 // forward binds $PORT and serves it until ctx ends or the app's socket is gone. It reports whether the socket was lost
@@ -270,9 +277,10 @@ func forward(ctx context.Context, cfg Config, target Listener, w *Watcher) (lost
 	}()
 
 	// The forwarder only reaches a socket the app's tree holds. Every connection is checked before the shim dials and
-	// again once the dial succeeded (before a byte is copied), and an idle forwarder looks every Recheck: when the
-	// socket is gone (the app closed it, restarted, or something else took the port) forwarding stops and the client is
-	// dropped, rather than sending anyone to a stranger.
+	// again once the dial succeeded (before a byte is copied): a readlink that the app still has its socket open, which
+	// is cheap (see owner); and an idle forwarder reads the whole tree every Recheck. When the socket is gone (the app
+	// closed it, restarted, or something else took the port) forwarding stops and the client is dropped, rather than
+	// sending anyone to a stranger.
 	own := &owner{cfg: cfg, target: target}
 	var lostOnce sync.Once
 	var lostFlag atomic.Bool
@@ -283,14 +291,14 @@ func forward(ctx context.Context, cfg Config, target Listener, w *Watcher) (lost
 			cancel()
 		})
 	}
-	// verify is true when the app still holds the target according to a look that began at or after notBefore. A miss
-	// is confirmed by a fresh look before forwarding is given up.
-	verify := func(notBefore time.Time) bool {
-		held, known := own.holds(notBefore)
+	// verify is true when the app still holds the target. A miss is confirmed by a fresh look at the whole tree before
+	// forwarding is given up.
+	verify := func(full bool) bool {
+		held, known := own.holds(full)
 		if held || !known {
 			return held // not known: this connection is refused, forwarding goes on
 		}
-		if held, known = own.holds(time.Now()); held || !known {
+		if held, known = own.holds(true); held || !known {
 			return held
 		}
 		lose()
@@ -305,10 +313,10 @@ func forward(ctx context.Context, cfg Config, target Listener, w *Watcher) (lost
 				return
 			case <-tick.C:
 			}
-			verify(time.Now())
+			verify(true)
 		}
 	}()
-	if err := serve(ctx, ln, Targets(target), verify); err != nil && ctx.Err() == nil {
+	if err := serve(ctx, ln, Targets(target), func() bool { return verify(false) }); err != nil && ctx.Err() == nil {
 		cfg.Logf("runtime-shim: forwarding $PORT (%d) stopped: %v", cfg.Port, err)
 	}
 	return lostFlag.Load()
@@ -329,10 +337,9 @@ func Serve(ctx context.Context, ln net.Listener, targets []string) {
 	_ = serve(ctx, ln, targets, nil)
 }
 
-// serve is Serve with an ownership check around each upstream dial: verify(notBefore) says whether the targets are the
-// app's according to a look at /proc that began at or after notBefore, and a connection is dropped when it says no. It
-// returns nil when ln was closed, and the accept error otherwise.
-func serve(ctx context.Context, ln net.Listener, targets []string, verify func(notBefore time.Time) bool) error {
+// serve is Serve with an ownership check around each upstream dial: verify says whether the targets are the app's, and a
+// connection is dropped when it says no. It returns nil when ln was closed, and the accept error otherwise.
+func serve(ctx context.Context, ln net.Listener, targets []string, verify func() bool) error {
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	var delay time.Duration
@@ -377,13 +384,12 @@ func temporary(err error) bool {
 	return errors.As(err, &ne) && ne.Timeout()
 }
 
-func pipe(ctx context.Context, client net.Conn, targets []string, verify func(notBefore time.Time) bool) {
+func pipe(ctx context.Context, client net.Conn, targets []string, verify func() bool) {
 	defer client.Close()
-	// Before the dial, with a look at most ownerCache old: don't even connect to a stranger.
-	if verify != nil && !verify(time.Now().Add(-ownerCache)) {
+	// Before the dial: don't even connect to a stranger.
+	if verify != nil && !verify() {
 		return
 	}
-	began := time.Now()
 	var up net.Conn
 	var err error
 	for _, t := range targets {
@@ -396,9 +402,9 @@ func pipe(ctx context.Context, client net.Conn, targets []string, verify func(no
 		return
 	}
 	defer up.Close()
-	// After it, with a look that began before the dial: whoever accepted this connection held the port when it was made,
-	// and it must have been the app. Nothing has been sent to it yet.
-	if verify != nil && !verify(began) {
+	// After it: a socket that is still open now was open when the connection was made, so whoever accepted it was the
+	// app's. Nothing has been sent to it yet.
+	if verify != nil && !verify() {
 		return
 	}
 	// Ending the forwarder ends the connections too.

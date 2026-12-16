@@ -663,7 +663,7 @@ func TestServeDropsConnectionsWhenTheTargetIsNotTheAppsAnymore(t *testing.T) {
 	defer front.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go serve(ctx, front, []string{backend.Addr().String()}, func(time.Time) bool { return false })
+	go serve(ctx, front, []string{backend.Addr().String()}, func() bool { return false })
 	c, err := net.Dial("tcp", front.Addr().String())
 	if err != nil {
 		t.Fatal(err)
@@ -708,8 +708,8 @@ func countingServer(t *testing.T, addr string) (net.Listener, *atomic.Int32) {
 
 func TestEveryConnectionIsCheckedAgainstTheAppsTree(t *testing.T) {
 	// The idle recheck is turned off (an hour): only the check made for a connection can notice that the port is no
-	// longer the app's. The app's listener is replaced by a socket of a stranger on the same port; the connection must
-	// be dropped without a byte reaching it.
+	// longer the app's. The app closes its socket and a stranger takes the port over (a row with another inode, and the
+	// app's descriptor gone); the connection must be dropped without a byte reaching the stranger.
 	backend, accepted := countingServer(t, "127.0.0.1:0")
 	appPort := backend.Addr().(*net.TCPAddr).Port
 	port := freePort(t)
@@ -726,7 +726,9 @@ func TestEveryConnectionIsCheckedAgainstTheAppsTree(t *testing.T) {
 
 	// Same port, a socket nobody in the app's tree holds (inode 9999): a replacement that took the port over.
 	rewriteTable(t, p, listenRow(0, appPort, 9999)+listenRow(1, 9001, 100))
-	time.Sleep(ownerCache + 50*time.Millisecond) // a look is reused for ownerCache
+	if err := os.Remove(filepath.Join(p.root, "50", "fd", "10")); err != nil {
+		t.Fatal(err)
+	}
 	c, err := net.Dial("tcp", addr)
 	if err == nil {
 		defer c.Close()
@@ -745,25 +747,47 @@ func TestEveryConnectionIsCheckedAgainstTheAppsTree(t *testing.T) {
 	}
 }
 
-func TestAConnectionIsDroppedWhenTheSocketChangesDuringTheDial(t *testing.T) {
-	// The look made before the dial is still fresh (cached) and says "held", but the replacement took the port before
-	// the connection was made: the check after the dial, which needs a look that began before the dial, drops it.
-	backend, accepted := countingServer(t, "127.0.0.1:0")
-	appPort := backend.Addr().(*net.TCPAddr).Port
+// The per-connection check is one readlink of the descriptor that held the socket; the tree is read again only when
+// that fails.
+func TestOwnerChecksAConnectionWithAReadlinkAndRereadsTheTreeOnlyWhenItFails(t *testing.T) {
+	appPort := freePort(t)
 	p, root := startFixture(t, appPort, "")
 	o := &owner{cfg: Config{ProcRoot: p.root, Root: root}, target: Listener{IP: net.ParseIP("127.0.0.1"), Port: appPort, Inode: 4242}}
-	if held, known := o.holds(time.Now()); !held || !known {
-		t.Fatalf("holds = %v, %v", held, known)
+	if held, known := o.holds(false); !held || !known {
+		t.Fatalf("first look: holds = %v, %v", held, known)
 	}
-	rewriteTable(t, p, listenRow(0, appPort, 9999)+listenRow(1, 9001, 100))
-	if held, _ := o.holds(time.Now().Add(-time.Minute)); !held {
-		t.Fatal("a cached look should still be used for a connection that began before it")
+	if o.ref == nil || *o.ref != (SocketRef{Pid: 50, FD: "10"}) {
+		t.Fatalf("ref = %v, want pid 50 fd 10", o.ref)
 	}
-	if held, known := o.holds(time.Now()); held || !known {
-		t.Fatalf("a connection that began after the look must get a new one: holds = %v, %v", held, known)
+
+	// With the descriptor open the tables are not read at all: break them, the answer stays "held".
+	if err := os.Remove(filepath.Join(p.root, "net", "tcp")); err != nil {
+		t.Fatal(err)
 	}
-	if accepted.Load() != 0 {
-		t.Fatal("nothing should have connected")
+	if held, known := o.holds(false); !held || !known {
+		t.Fatalf("the check must not need the tables while the descriptor is open: %v, %v", held, known)
+	}
+	rewriteTable(t, p, listenRow(0, appPort, 4242)+listenRow(1, 9001, 100))
+
+	// The app moved its socket to another descriptor (dup2, a worker): the look finds it again.
+	fd := filepath.Join(p.root, "50", "fd")
+	if err := os.Rename(filepath.Join(fd, "10"), filepath.Join(fd, "77")); err != nil {
+		t.Fatal(err)
+	}
+	if held, _ := o.holds(false); !held || o.ref.FD != "77" {
+		t.Fatalf("holds = %v, ref = %v; want held, moved to fd 77", held, o.ref)
+	}
+
+	// The descriptor now is another socket (a reused number): not the app's socket.
+	_ = os.Remove(filepath.Join(fd, "77"))
+	if err := os.Symlink("socket:[9999]", filepath.Join(fd, "77")); err != nil {
+		t.Fatal(err)
+	}
+	if held, known := o.holds(false); held || !known {
+		t.Fatalf("a descriptor that is another socket now passed: %v, %v", held, known)
+	}
+	if o.ref != nil {
+		t.Fatalf("ref = %v after the socket was lost", o.ref)
 	}
 }
 

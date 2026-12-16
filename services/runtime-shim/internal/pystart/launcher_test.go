@@ -99,7 +99,16 @@ func launcherCmd(t *testing.T, files map[string]string, entry, variable, kind st
 	py := python(t)
 	project, stubDir := t.TempDir(), t.TempDir()
 	writeTree(t, stubDir, stubs)
-	writeTree(t, project, files)
+	// Files named "stub:<path>" go next to the library stand-ins, on PYTHONPATH (that is where a sitecustomize is found).
+	own := map[string]string{}
+	for name, content := range files {
+		if rest, ok := strings.CutPrefix(name, "stub:"); ok {
+			writeTree(t, stubDir, map[string]string{rest: content})
+		} else {
+			own[name] = content
+		}
+	}
+	writeTree(t, project, own)
 	cmd := exec.Command(py, "-c", Launcher, entry, variable, kind)
 	cmd.Dir = project
 	cmd.Env = append(os.Environ(), "PORT=9123", "PYTHONPATH="+stubDir, "PYTHONUNBUFFERED=1")
@@ -381,4 +390,81 @@ app.run()
 	if err := cmd.Wait(); err != nil {
 		t.Fatalf("exit: %v\n%s", err, errOut.String())
 	}
+}
+
+// A script that fails on purpose is not turned into a healthy server: only exit codes 0, 2 and none (a command line that
+// printed its usage) fall back to serving the app.
+func TestLauncherReraisesAFailingSystemExit(t *testing.T) {
+	script := func(exit string) map[string]string {
+		return map[string]string{"app.py": `
+import sys
+from flask import Flask
+
+app = Flask(__name__)
+
+if __name__ == "__main__":
+    ` + exit + `
+`}
+	}
+	for _, tc := range []struct {
+		exit    string
+		code    int
+		served  bool
+		message string
+	}{
+		{`sys.exit(1)`, 1, false, ""},
+		{`sys.exit(3)`, 3, false, ""},
+		{`sys.exit("FATAL: DATABASE_URL is not set")`, 1, false, "FATAL: DATABASE_URL is not set"},
+		{`sys.exit()`, 0, true, "serving 'app' instead"},
+		{`sys.exit(0)`, 0, true, "serving 'app' instead"},
+		{`sys.exit(2)`, 0, true, "serving 'app' instead"},
+	} {
+		t.Run(tc.exit, func(t *testing.T) {
+			l := launch2(t, script(tc.exit), "app.py", "app", "wsgi")
+			l.must(t, tc.code, tc.message)
+			if served := strings.Contains(l.stdout, "STUB waitress.serve"); served != tc.served {
+				t.Fatalf("served = %v, want %v\nstdout: %s\nstderr: %s", served, tc.served, l.stdout, l.stderr)
+			}
+		})
+	}
+}
+
+// uvicorn imported before the launcher runs (a .pth file, a sitecustomize): `uvicorn.run` is already bound to the original
+// function, and the script's `uvicorn.run(...)` and `from uvicorn import run` must still be moved to $PORT.
+func TestLauncherPatchesUvicornThatWasImportedBeforeIt(t *testing.T) {
+	l := launch2(t, map[string]string{
+		"stub:sitecustomize.py": "import uvicorn\n",
+		"main.py": `
+import sys
+assert "uvicorn" in sys.modules
+import uvicorn
+from uvicorn import run
+print("alias:", uvicorn.run is uvicorn.main.run)
+uvicorn.run("main:app", host="127.0.0.1", port=8000, reload=True)
+run("main:other", port=8001)
+`}, "main.py", "app", "asgi")
+	l.must(t, 0, "alias: True", "STUB uvicorn.run main:app", "('host', '0.0.0.0')", "('port', 9123)", "('reload', False)", "STUB uvicorn.run main:other")
+	l.mustNot(t, "('port', 8000)", "('port', 8001)", "AssertionError")
+}
+
+// importlib.reload runs a library again and gives it fresh, unpatched functions; the patches come back.
+func TestLauncherPatchesAgainWhenALibraryIsReloaded(t *testing.T) {
+	l := launch2(t, map[string]string{"main.py": `
+import importlib
+import uvicorn, uvicorn.main
+importlib.reload(uvicorn.main)
+print("main.run patched:", uvicorn.main.run.__name__)
+uvicorn.main.run("main:app", port=8000)
+uvicorn.run("main:app2", port=8002)
+
+import flask.app, werkzeug.serving, waitress
+importlib.reload(flask.app)
+importlib.reload(werkzeug.serving)
+importlib.reload(waitress)
+print("flask:", flask.app.Flask.run.__name__, "run_simple:", werkzeug.serving.run_simple.__name__, "serve:", waitress.serve.__name__)
+flask.app.Flask("x").run(port=5000)
+`}, "main.py", "", "asgi")
+	l.must(t, 0, "main.run patched: serve_asgi", "STUB uvicorn.run main:app", "STUB uvicorn.run main:app2", "('port', 9123)",
+		"flask: flask_run run_simple: run_simple serve: waitress_serve", "STUB waitress.serve 0.0.0.0 9123")
+	l.mustNot(t, "('port', 8000)", "('port', 8002)", "ORIGINAL")
 }
