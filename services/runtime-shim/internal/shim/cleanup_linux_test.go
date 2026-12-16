@@ -12,6 +12,13 @@ import (
 	"time"
 )
 
+// forBothModes runs a test without and with the orphan reaper: the restart must work the same either way.
+func forBothModes(t *testing.T, f func(t *testing.T, asInit bool)) {
+	t.Helper()
+	t.Run("plain", func(t *testing.T) { f(t, false) })
+	t.Run("as-pid-1", func(t *testing.T) { f(t, true) })
+}
+
 // asSubreaper makes the test process what the shim is when it is PID 1: the place orphans are reparented to.
 func asSubreaper(t *testing.T) {
 	t.Helper()
@@ -35,10 +42,14 @@ func reapAll() {
 // Members of the app's process group that outlive it are reparented to the shim when it is PID 1, and stay zombies
 // until somebody waits for them: the group is only "gone" once the shim reaped them. The restart waits for that.
 func TestRestartReapsGroupMembersThatWereReparentedToTheShim(t *testing.T) {
+	forBothModes(t, testRestartReapsGroupMembers)
+}
+
+func testRestartReapsGroupMembers(t *testing.T, asInit bool) {
 	asSubreaper(t)
 	defer reapAll()
 	dir := t.TempDir()
-	h := &selfHeal{forwarded: true, window: time.Minute}
+	h := &selfHeal{forwarded: true, window: time.Minute, asInit: asInit}
 	pidFile := filepath.Join(dir, "bg.pid")
 	script := `if [ -f ` + dir + `/ran ]; then echo second; exit 0; fi; touch ` + dir + `/ran; sleep 300 >/dev/null 2>&1 & echo $! > ` + pidFile + `; ` + addrInUseLine + `; exit 3`
 	began := time.Now()
@@ -59,6 +70,10 @@ func TestRestartReapsGroupMembersThatWereReparentedToTheShim(t *testing.T) {
 // A process the first run started in another session survives the group kill. Starting a second copy next to it could
 // mean two writers under one writer lock: the shim does not restart, and exits with the first run's code.
 func TestNoRestartWhileAProcessOfTheFirstRunSurvivesOutsideItsGroup(t *testing.T) {
+	forBothModes(t, testNoRestartWhileASurvivorIsOutsideItsGroup)
+}
+
+func testNoRestartWhileASurvivorIsOutsideItsGroup(t *testing.T, asInit bool) {
 	asSubreaper(t)
 	if _, err := os.Stat("/usr/bin/setsid"); err != nil {
 		if _, err := os.Stat("/bin/setsid"); err != nil {
@@ -76,7 +91,7 @@ func TestNoRestartWhileAProcessOfTheFirstRunSurvivesOutsideItsGroup(t *testing.T
 		time.Sleep(50 * time.Millisecond)
 		reapAll()
 	})
-	h := &selfHeal{forwarded: true, window: time.Minute}
+	h := &selfHeal{forwarded: true, window: time.Minute, asInit: asInit}
 	script := `echo run >> ` + dir + `/runs; setsid sleep 300 >/dev/null 2>&1 & echo $! > ` + pidFile + `; sleep 0.2; ` + addrInUseLine + `; exit 3`
 	code, _, errOut := runHealing(t, h, env(), script, nil)
 	if code != 3 {

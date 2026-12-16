@@ -211,6 +211,11 @@ func TestRefusesABadWriterLockConfiguration(t *testing.T) {
 // The heartbeat blocks (a hung fsync); the watchdog kills the app's whole process group, including a process it
 // started in the background.
 func TestWatchdogKillsTheAppsProcessGroup(t *testing.T) {
+	t.Run("plain", func(t *testing.T) { testWatchdogKillsTheAppsProcessGroup(t, false) })
+	t.Run("as-pid-1", func(t *testing.T) { testWatchdogKillsTheAppsProcessGroup(t, true) })
+}
+
+func testWatchdogKillsTheAppsProcessGroup(t *testing.T, asInit bool) {
 	dir := t.TempDir()
 	clock := fakeclock.New()
 	unblock := make(chan struct{})
@@ -227,6 +232,7 @@ func TestWatchdogKillsTheAppsProcessGroup(t *testing.T) {
 		},
 		exit:     func(code int) { exited <- code },
 		released: func() { released.Store(true) },
+		asInit:   asInit,
 	}
 	pidFile := filepath.Join(dir, "background.pid")
 	script := `sleep 300 & echo $! > ` + pidFile + `; echo ready; wait`
@@ -300,6 +306,7 @@ type selfHeal struct {
 	onStop           func()
 	window           time.Duration
 	margin           time.Duration
+	asInit           bool // run the orphan reaper, as when the shim is PID 1
 	mu               sync.Mutex
 	cfgs             []portfwd.Config // the configuration each forwarder was started with
 }
@@ -313,6 +320,7 @@ func (s *selfHeal) hooks() lockHooks {
 		clock:         writerlock.RealClock{},
 		restartWindow: s.window,
 		restartMargin: margin,
+		asInit:        s.asInit,
 		forward: func(cfg portfwd.Config) forwarder {
 			s.started.Add(1)
 			s.mu.Lock()
