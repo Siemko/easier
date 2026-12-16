@@ -16,14 +16,16 @@ import { fileText, type DeployFiles } from "../files.ts";
  *        server with no framework).
  *     Next.js in server mode is the one exception to "no build script": `next` in `dependencies`, a `start` script and
  *     no `output: "export"` in next.config.*. The Next image runs `npm run build` itself.
- *  3. A Python app: a top-level `.py` file (not a test or `setup.py`) imports a web framework (`PYTHON_WEB_FRAMEWORKS`)
- *     and either the release has a `requirements.txt` or `pyproject.toml`, or that file has a conventional entry name
- *     (`PYTHON_ENTRY_NAMES`; the builder then installs the imported frameworks itself). A root `index.html` without a
- *     Python dependency file means a static site with a dev script: the Python rule is skipped. The runtime shim's
- *     `start-python` (services/runtime-shim/internal/pystart) works out which file to run.
+ *  3. A Python app: a top-level `.py` file (not a test or `setup.py`), or `app/main.py` (the FastAPI tutorial layout; the
+ *     runtime shim's launcher looks there too), imports a web framework (`PYTHON_WEB_FRAMEWORKS`) and either the release
+ *     has a `requirements.txt` or `pyproject.toml`, or that file has a conventional entry name (`PYTHON_ENTRY_NAMES`; the
+ *     builder then installs the imported frameworks itself). A root `index.html` without a Python dependency file means a
+ *     static site with a dev script: the Python rule is skipped. The runtime shim's `start-python`
+ *     (services/runtime-shim/internal/pystart) works out which file to run.
  *
- * The control plane also tells the builder what it decided (`serverImageLang`, the `EASIER_APP_LANG` build variable), so
- * the image is the one for that decision and not a second guess from the files.
+ * The control plane also tells the builder what it decided (`serverImageLang`, the `EASIER_APP_LANG` build variable, and
+ * `pythonFrameworks`, the `EASIER_PY_FRAMEWORKS` one), so the image is the one for that decision and not a second guess
+ * from the files.
  */
 export const DYNAMIC_ENTRYPOINTS = ["server.ts", "index.ts", "server.js", "index.js", "app.py"] as const;
 
@@ -67,6 +69,8 @@ export const PYTHON_ENTRY_NAMES: ReadonlySet<string> = new Set([
   "application.py",
   "streamlit_app.py",
   "Home.py",
+  // The one nested entry the launcher (pystart's `priority`) looks for: the FastAPI tutorial layout.
+  "app/main.py",
 ]);
 
 /**
@@ -129,6 +133,12 @@ export function topLevelPythonFiles(files: DeployFiles): string[] {
   return Object.keys(files).filter((path) => !path.includes("/") && path.endsWith(".py") && !isHelperScript(path));
 }
 
+/** The top-level `.py` files plus `app/main.py`: where an app can be (what the runtime shim's launcher looks at). */
+const pythonCandidateFiles = (files: DeployFiles): string[] => [
+  ...topLevelPythonFiles(files),
+  ...(["app/main.py"] as const).filter((path) => path in files),
+];
+
 interface PackageJson {
   readonly main?: unknown;
   readonly scripts?: Record<string, unknown>;
@@ -167,38 +177,131 @@ const serverDependencies = (pkg: PackageJson): string[] =>
 
 /**
  * A `start` script that serves files (or runs a bundler's dev or preview server) rather than an app of its own: `serve`,
- * `npx serve`, `http-server`, `live-server`, `vite`, `vite preview`, `astro preview`, `next export`, … Never a server signal.
+ * `npx serve`, `http-server`, `live-server`, `vite`, `vite preview`, `astro preview`, `next export`, `bun index.html`
+ * (Bun's static dev server), … Never a server signal.
  */
 const STATIC_SERVER_SCRIPT =
-  /(?:^|[\s;&|(]|\.bin\/)(?:serve|http-server|live-server|lite-server|sirv|sirv-cli|browser-sync|vite|astro|parcel|webpack-dev-server|webpack\s+serve|next\s+export|python3?\s+-m\s+http\.server)(?=\s|$)/;
+  /(?:^|[\s;&|(]|\.bin\/)(?:serve|http-server|live-server|lite-server|sirv|sirv-cli|browser-sync|vite|astro|parcel|webpack-dev-server|webpack\s+serve|next\s+export|python3?\s+-m\s+http\.server)(?=\s|$)|(?:^|[\s;&|(])bun\s+(?:run\s+)?(?:-\S+\s+)*[^\s;&|]+\.html?(?=\s|$)/;
 export const isStaticServerScript = (command: string): boolean => STATIC_SERVER_SCRIPT.test(command);
 
-/** Options of `node` that take their value as the next word (`--require ./x.js`). */
-const FLAGS_WITH_VALUE = new Set(["-r", "--require", "--import", "--loader", "--experimental-loader", "--env-file", "--conditions", "-C"]);
+/** `npm run X`, `npm run-script X`, `bun run X`, `pnpm [run] X`, `yarn [run] X`: a script that hands over to another script. */
+const RUNS_ANOTHER_SCRIPT = /^(?:npm\s+run(?:-script)?|bun\s+run|pnpm\s+run|yarn\s+run)\s+([A-Za-z0-9:_.-]+)(?=\s|$)/;
 
 /**
- * The file a start script runs when it is `node|bun|tsx|ts-node [flags] <file> …` (env assignments and `cross-env` in
- * front are skipped) and that file is in the release, as a path in the release; else null. `deno run` isn't here: the
- * Node image has no Deno, so the builder couldn't start it.
+ * The `start` script, and when it only runs another script of the package (`npm run dev`, `bun run serve`) that script's
+ * command instead, one level deep (what the server image's `bun run start` ends up running). Null without a start script.
  */
-export function startScriptFile(command: string, files: DeployFiles): string | null {
+function effectiveStart(pkg: PackageJson): string | null {
+  const start = script(pkg, "start");
+  if (start === null) return null;
+  const delegate = RUNS_ANOTHER_SCRIPT.exec(start)?.[1];
+  const target = delegate !== undefined && delegate !== "start" ? script(pkg, delegate) : null;
+  return target ?? start;
+}
+
+/** Options of `node` and friends that take their value as the next word (`--require ./x.js`). */
+const FLAGS_WITH_VALUE = new Set([
+  "-r",
+  "--require",
+  "--import",
+  "--loader",
+  "--experimental-loader",
+  "--env-file",
+  "--conditions",
+  "-C",
+  "--tsconfig",
+  "--project",
+  "-P",
+  "--ignore",
+]);
+
+/** Subcommands of `tsx` and `ts-node` that run the file all the same (`tsx watch src/index.ts`). */
+const RUNNER_SUBCOMMANDS = new Set(["watch", "dev"]);
+
+/** Extensions of files `node`, `bun`, `tsx` or `ts-node` run as a program (not `bun index.html`, Bun's static dev server). */
+const SCRIPT_FILE = /\.(?:js|mjs|cjs|ts|mts|cts|jsx|tsx)$/;
+
+interface StartCommand {
+  readonly runner: "node" | "bun" | "tsx" | "ts-node";
+  /** The word after the runner and its flags, as a path (`./src/index.js` → `src/index.js`); not checked against anything. */
+  readonly target: string;
+}
+
+/** Parses `[cross-env] [ENV=x] node|bun|tsx|ts-node [flags] [watch] <file> …`; null when the command isn't one of those. */
+function parseStartCommand(command: string): StartCommand | null {
   const words = command.trim().split(/\s+/);
   let i = 0;
   while (i < words.length && (words[i] === "cross-env" || /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i] as string))) i++;
   const runner = words[i++];
   if (runner !== "node" && runner !== "bun" && runner !== "tsx" && runner !== "ts-node") return null;
   if (runner === "bun" && words[i] === "run") i++;
-  while (i < words.length && (words[i] as string).startsWith("-")) i += FLAGS_WITH_VALUE.has(words[i] as string) ? 2 : 1;
-  const file = (words[i] ?? "").replace(/^["']|["']$/g, "").replace(/^(?:\.\/)+/, "");
-  return file !== "" && !/[&|;<>$`]/.test(file) && file in files ? file : null;
+  for (;;) {
+    const word = words[i];
+    if (word === undefined) break;
+    if (word.startsWith("-")) i += FLAGS_WITH_VALUE.has(word) ? 2 : 1;
+    else if ((runner === "tsx" || runner === "ts-node") && RUNNER_SUBCOMMANDS.has(word)) i++;
+    else break;
+  }
+  const target = (words[i] ?? "").replace(/^["']|["']$/g, "").replace(/^(?:\.\/)+/, "");
+  return target !== "" && !/[&|;<>$`]/.test(target) ? { runner, target } : null;
 }
+
+/**
+ * The file a start script runs when it is `node|bun|tsx|ts-node [flags] [watch] <file> …` (env assignments and
+ * `cross-env` in front are skipped), the file is a script (.js .mjs .cjs .ts .mts .cts .jsx .tsx: not `bun index.html`)
+ * and it is in the release, as a path in the release; else null. `deno run` isn't here: the Node image has no Deno, so
+ * the builder couldn't start it.
+ */
+export function startScriptFile(command: string, files: DeployFiles): string | null {
+  const parsed = parseStartCommand(command);
+  return parsed !== null && SCRIPT_FILE.test(parsed.target) && parsed.target in files ? parsed.target : null;
+}
+
+/**
+ * JavaScript or TypeScript source with its comments removed (`// …`, `/* … *\/`); strings are kept as they are, so a
+ * `"//"` in a URL isn't taken for a comment.
+ */
+export function jsCodeOnly(source: string): string {
+  let out = "";
+  let i = 0;
+  while (i < source.length) {
+    const c = source[i] as string;
+    if (c === '"' || c === "'" || c === "`") {
+      let j = i + 1;
+      while (j < source.length && source[j] !== c) {
+        if (source[j] === "\\") j++;
+        else if (source[j] === "\n" && c !== "`") break; // an unterminated one-line string ends with its line
+        j++;
+      }
+      out += source.slice(i, j + 1);
+      i = j + 1;
+    } else if (c === "/" && source[i + 1] === "/") {
+      while (i < source.length && source[i] !== "\n") i++;
+    } else if (c === "/" && source[i + 1] === "*") {
+      const end = source.indexOf("*/", i + 2);
+      out += " ";
+      i = end === -1 ? source.length : end + 2;
+    } else {
+      out += c;
+      i++;
+    }
+  }
+  return out;
+}
+
+/**
+ * `output: "export"` as written in a config: also quoted keys (`"output": "export"`, `'output': 'export'`) and an
+ * assignment (`nextConfig.output = "export"`). A conditional or computed `output` (`process.env.X ? "export" : undefined`)
+ * doesn't match: it is a server (documented in lambda.md), which is what the build does when the condition is false.
+ */
+const NEXT_OUTPUT_EXPORT = /(?:\boutput|["'`]output["'`])\s*[:=]\s*["'`]export["'`]/;
 
 /** next.config.* with `output: "export"` (a static export, built into `out/`): Next.js as a static build, not a server. */
 function nextExports(files: DeployFiles): boolean {
   return Object.keys(files).some((path) => {
     if (!/^next\.config\.(?:js|mjs|cjs|ts|mts|cts)$/.test(path)) return false;
     const text = fileText(files[path] as Uint8Array);
-    return text !== null && /\boutput\s*:\s*["'`]export["'`]/.test(text);
+    return text !== null && NEXT_OUTPUT_EXPORT.test(jsCodeOnly(text));
   });
 }
 
@@ -215,7 +318,8 @@ function isNodeServer(files: DeployFiles): boolean {
   if (isNextServer(pkg, files)) return true;
   // A `build` script makes it a static build project (Vite, CRA, `tsc`, a Next export): the server image never runs it.
   if (script(pkg, "build") !== null) return false;
-  const start = script(pkg, "start");
+  // What `bun run start` ends up running: the start script, or the script it hands over to (`npm run dev`).
+  const start = effectiveStart(pkg);
   if (start !== null && isStaticServerScript(start)) return false;
   // The image runs `bun run start` whenever there is a start script, else a root entry or `main`.
   if (start !== null && startScriptFile(start, files) !== null) return true;
@@ -229,7 +333,7 @@ const hasPythonDependencyFile = (files: DeployFiles): boolean => "requirements.t
 function pythonServerFiles(files: DeployFiles): string[] {
   // A root index.html without a Python dependency file: a static site whose .py files are tooling (a dev script).
   if ("index.html" in files && !hasPythonDependencyFile(files)) return [];
-  return topLevelPythonFiles(files).filter((path) => {
+  return pythonCandidateFiles(files).filter((path) => {
     if (!hasPythonDependencyFile(files) && !PYTHON_ENTRY_NAMES.has(path)) return false;
     const source = fileText(files[path] as Uint8Array);
     return source !== null && WEB_FRAMEWORK_IMPORT.test(pythonCodeOnly(source));
@@ -237,6 +341,22 @@ function pythonServerFiles(files: DeployFiles): string[] {
 }
 
 const isPythonServer = (files: DeployFiles): boolean => pythonServerFiles(files).length > 0;
+
+/**
+ * The web frameworks the release's Python files import (in `PYTHON_WEB_FRAMEWORKS` order), for the builder to install when
+ * the release has no `requirements.txt` or `pyproject.toml` (`EASIER_PY_FRAMEWORKS`): the same parser that decided this
+ * is a Python server, so the installer and the detection can't disagree on an import form (`import os; import streamlit`).
+ */
+export function pythonFrameworks(files: DeployFiles): string[] {
+  const sources = pythonCandidateFiles(files).flatMap((path) => {
+    const source = fileText(files[path] as Uint8Array);
+    return source === null ? [] : [pythonCodeOnly(source)];
+  });
+  return PYTHON_WEB_FRAMEWORKS.filter((name) => {
+    const importsIt = pythonImportOf([name]);
+    return sources.some((code) => importsIt.test(code));
+  });
+}
 
 /** Whether a release is a Node server by a root entry file (rule 1, the Node ones). */
 function hasRootNodeEntry(files: DeployFiles): boolean {
@@ -279,13 +399,36 @@ export function staticReleaseWarning(files: DeployFiles): string | null {
   const reasons: string[] = [];
   const fixes: string[] = [];
   const pkg = packageJson(files);
-  const start = pkg ? script(pkg, "start") : null;
-  // A `build` script is a static build project; a static file server (`serve`, `vite preview`, …) is a static site.
-  if (pkg && start !== null && script(pkg, "build") === null && !isStaticServerScript(start)) {
+  // What `bun run start` would run: the start script, or the script it hands over to (`npm run dev`).
+  const start = pkg ? effectiveStart(pkg) : null;
+  const hasBuildScript = pkg !== null && script(pkg, "build") !== null;
+  const startsStaticServer = start !== null && isStaticServerScript(start);
+  if (pkg && start !== null && !hasBuildScript && !startsStaticServer) {
+    // A `build` script makes it a static build project; a static file server (`serve`, `vite preview`, …) is a static site.
     reasons.push(
       `its package.json has the start script "${start}", which isn't \`node <file>\` for a file in the release, and it lists none of ${quoted(NODE_SERVER_DEPENDENCIES)} in "dependencies" (devDependencies don't count)`,
     );
-    fixes.push('set the start script to `node <your server file>` (the file must be in the deploy), or list the server framework in "dependencies"');
+    fixes.push(
+      "set the start script to `node <your server file>` for JavaScript or `bun <your server file>` for TypeScript (not `node <file>.ts`; the file must be in the deploy), or list the server framework in \"dependencies\"",
+    );
+  }
+  if (pkg && hasBuildScript && !startsStaticServer) {
+    // The server image never runs `build` (Next excepted): a server whose start needs its output has nothing to start.
+    const frameworks = serverDependencies(pkg);
+    const parsed = start !== null ? parseStartCommand(start) : null;
+    const runsFile = parsed !== null && !/\.html?$/i.test(parsed.target);
+    if (frameworks.length > 0 || runsFile) {
+      const signs = [
+        ...(frameworks.length > 0 ? [`lists ${frameworks.join(", ")} in "dependencies"`] : []),
+        ...(runsFile ? [`has the start script "${start}"`] : []),
+      ];
+      reasons.push(
+        `its package.json has a build script and ${signs.join(" and ")}, but the server image never runs a build script (only Next.js is built there), so a server that needs the build's output (NestJS, \`tsc\` and \`node dist/index.js\`, SvelteKit's adapter-node and \`node build\`) has nothing to start`,
+      );
+      fixes.push(
+        "ship the built output in the deploy (build it first, include dist/ or build/, and start it with `node <file>`), or drop the build script and start the source with `bun src/index.ts`, or bring a Dockerfile",
+      );
+    }
   }
   const pythonNames = Object.keys(files).filter((path) => PYTHON_ENTRY_NAMES.has(path));
   const dependencyFileNamesFramework = ["requirements.txt", "pyproject.toml"].some((path) => {
@@ -295,8 +438,11 @@ export function staticReleaseWarning(files: DeployFiles): string | null {
   // Not for a static site with a dev script (a root index.html and no dependency file), nor for conf.py or a build script.
   const python = !("index.html" in files) || hasPythonDependencyFile(files);
   if (python && (pythonNames.length > 0 || dependencyFileNamesFramework)) {
-    const named = pythonNames.length > 0 ? `the entry-looking file ${pythonNames.slice(0, 3).join(", ")}` : "its dependency file names a web framework, but no top-level .py file";
-    reasons.push(`${named} imports none of ${quoted(PYTHON_WEB_FRAMEWORKS)} at the top level`);
+    reasons.push(
+      pythonNames.length > 0
+        ? `the entry-looking file ${pythonNames.slice(0, 3).join(", ")} doesn't import any of ${quoted(PYTHON_WEB_FRAMEWORKS)} at the top level`
+        : `its dependency file names a web framework, but no top-level .py file imports any of ${quoted(PYTHON_WEB_FRAMEWORKS)}`,
+    );
     fixes.push("make the entry .py file import its web framework at the top level (import flask, from fastapi import FastAPI, import streamlit)");
   }
   if (reasons.length === 0) return null;

@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -27,14 +27,18 @@ afterAll(() => {
 });
 
 /** Writes `tree` to a folder, runs the Dockerfile-generating command there and returns the Dockerfile (or null). */
-async function dockerfileFor(tree: Record<string, string>, lang?: string): Promise<{ dockerfile: string | null; output: string }> {
+async function dockerfileFor(
+  tree: Record<string, string>,
+  lang?: string,
+  extraEnv: Record<string, string> = {},
+): Promise<{ dockerfile: string | null; output: string; dir: string }> {
   const dir = mkdtempSync(join(tmpdir(), "easier-dataplane-buildspec-"));
   scratch.push(dir);
   for (const [path, text] of Object.entries(tree)) {
     mkdirSync(dirname(join(dir, path)), { recursive: true });
     writeFileSync(join(dir, path), text);
   }
-  const env: Record<string, string> = { PATH: process.env["PATH"] ?? "" };
+  const env: Record<string, string> = { PATH: process.env["PATH"] ?? "", ...extraEnv };
   if (lang !== undefined) env["EASIER_APP_LANG"] = lang;
   const proc = Bun.spawn(["bash", "-c", generator()], { cwd: dir, env, stdout: "pipe", stderr: "pipe" });
   const [out, err, code] = [await new Response(proc.stdout).text(), await new Response(proc.stderr).text(), await proc.exited];
@@ -45,8 +49,46 @@ async function dockerfileFor(tree: Record<string, string>, lang?: string): Promi
   } catch {
     // None written: the app brought its own.
   }
-  return { dockerfile, output: out + err };
+  return { dockerfile, output: out + err, dir };
 }
+
+/** The shell commands of a Dockerfile's `RUN` steps (line continuations joined, as Docker does). */
+const runSteps = (dockerfile: string): string[] =>
+  dockerfile
+    .replace(/\\\n/g, "")
+    .split("\n")
+    .filter((line) => line.startsWith("RUN "))
+    .map((line) => line.slice(4));
+
+/** A scratch folder holding a fake `pip` that logs what it is asked to install (the contents of each `-r` file, or the packages). */
+function fakePip(): { bin: string; log: string } {
+  const root = mkdtempSync(join(tmpdir(), "easier-fakepip-"));
+  scratch.push(root);
+  const bin = join(root, "bin");
+  mkdirSync(bin);
+  const log = join(root, "pip.log");
+  writeFileSync(
+    join(bin, "pip"),
+    `#!/bin/sh\nwhile [ $# -gt 0 ]; do case "$1" in -r) cat "$2" >> ${log}; shift;; install|--no-cache-dir) ;; *) echo "$1" >> ${log};; esac; shift; done\n`,
+    { mode: 0o755 },
+  );
+  // The image's `python` is Python 3.12; here it is whatever python3 is.
+  writeFileSync(join(bin, "python"), '#!/bin/sh\nexec python3 "$@"\n', { mode: 0o755 });
+  return { bin, log };
+}
+
+async function sh(command: string, cwd: string, path?: string): Promise<{ code: number; out: string }> {
+  const proc = Bun.spawn(["sh", "-c", command], {
+    cwd,
+    env: { PATH: `${path ? `${path}:` : ""}${process.env["PATH"]}` },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const out = (await new Response(proc.stdout).text()) + (await new Response(proc.stderr).text());
+  return { code: await proc.exited, out };
+}
+
+const hasTomllib = Bun.spawnSync(["python3", "-c", "import tomllib"]).exitCode === 0;
 
 const PYTHON_IMAGE = "FROM public.ecr.aws/docker/library/python:3.12-slim";
 const NODE_IMAGE = "FROM public.ecr.aws/docker/library/node:22-slim";
@@ -142,10 +184,50 @@ describe("the builder's buildspec", () => {
       expect(await decide({ scripts: { start: "tsx src/server.ts" }, devDependencies: { tsx: "^4" } })).toBe(true);
       expect(await decide({ scripts: { start: "ts-node src/server.ts" }, devDependencies: { "ts-node": "10", typescript: "5" } })).toBe(true);
       expect(await decide({ scripts: { start: "cross-env NODE_ENV=production node server.js" }, devDependencies: { "cross-env": "7" } })).toBe(true);
+      // Tool names are matched as words, with a `/` for a subpath, wherever the flag sits.
+      expect(await decide({ scripts: { start: "node -r ts-node/register src/index.ts" }, devDependencies: { "ts-node": "10" } })).toBe(true);
+      expect(await decide({ scripts: { start: "node --require=ts-node/register src/index.ts" }, devDependencies: { "ts-node": "10" } })).toBe(true);
+      expect(await decide({ scripts: { start: "node --loader ts-node/esm src/index.ts" }, devDependencies: { "ts-node": "10" } })).toBe(true);
+      expect(await decide({ scripts: { start: "node --import tsx src/index.ts" }, devDependencies: { tsx: "4" } })).toBe(true);
+      expect(await decide({ scripts: { start: "node --import=tsx src/index.ts" }, devDependencies: { tsx: "4" } })).toBe(true);
+      expect(await decide({ scripts: { start: "tsx watch src/index.ts" }, devDependencies: { tsx: "4" } })).toBe(true);
+      expect(await decide({ scripts: { start: "node --import @swc-node/register/esm-register src/index.ts" }, devDependencies: { "@swc-node/register": "1" } })).toBe(true);
+      // A look-alike isn't the tool.
+      expect(await decide({ scripts: { start: "node tsx-server.js" }, devDependencies: { tsx: "4" } })).toBe(false);
+      expect(await decide({ scripts: { start: "ts-node-dev src/index.ts" }, devDependencies: { "ts-node": "10" } })).toBe(false);
+      expect(await decide({ scripts: { start: "node ts-node.js" }, devDependencies: { "ts-node": "10" } })).toBe(false);
+      // One level of `npm run X` / `bun run X` in start: the script it hands over to is read.
+      expect(await decide({ scripts: { start: "npm run dev", dev: "tsx watch src/index.ts" }, devDependencies: { tsx: "4" } })).toBe(true);
+      expect(await decide({ scripts: { start: "bun run serve", serve: "node -r ts-node/register src/index.ts" }, devDependencies: { "ts-node": "10" } })).toBe(true);
+      expect(await decide({ scripts: { start: "npm run-script dev -- --x", dev: "nodemon src/index.js" }, devDependencies: { nodemon: "3" } })).toBe(true);
+      expect(await decide({ scripts: { start: "pnpm run dev", dev: "tsx src/index.ts" }, devDependencies: { tsx: "4" } })).toBe(true);
+      expect(await decide({ scripts: { start: "npm run dev", dev: "node src/index.js" }, devDependencies: { tsx: "4" } })).toBe(false);
+      expect(await decide({ scripts: { start: "npm run missing" }, devDependencies: { tsx: "4" } })).toBe(false);
       expect(await decide({ scripts: { start: "node src/server.js" }, devDependencies: { tsx: "^4" } })).toBe(false);
       expect(await decide({ scripts: { start: "tsx src/server.ts" }, dependencies: { tsx: "^4" } })).toBe(false);
       expect(await decide({ scripts: { start: "node src/server.js" } })).toBe(false);
       expect(await decide({})).toBe(false);
+    });
+
+    test("every RUN step of every generated image is valid shell (sh -n)", async () => {
+      const trees: Array<[Record<string, string>, string]> = [
+        [{ "pyproject.toml": "[project]\n", "main.py": "1" }, "python"],
+        [{ "requirements.txt": "flask\n", "app.py": "1" }, "python"],
+        [{ "package.json": "{}" }, "node"],
+        [{ "package.json": "{}" }, "next"],
+        [{ "go.mod": "module x\n" }, "go"],
+      ];
+      for (const [tree, lang] of trees) {
+        const { dockerfile } = await dockerfileFor(tree, lang, { EASIER_PY_FRAMEWORKS: "streamlit fastapi" });
+        for (const step of runSteps(dockerfile!)) {
+          const proc = Bun.spawn(["sh", "-n", "-c", step], { stdout: "pipe", stderr: "pipe" });
+          expect({ code: await proc.exited, err: await new Response(proc.stderr).text(), step: step.slice(0, 50) }).toEqual({
+            code: 0,
+            err: "",
+            step: step.slice(0, 50),
+          });
+        }
+      }
     });
 
     test("the Next image builds with npm ci when there is a lockfile and npm install when there is none", async () => {
@@ -159,6 +241,120 @@ describe("the builder's buildspec", () => {
       expect(dockerfile).toContain("pip install --no-cache-dir -r /tmp/detected-requirements.txt");
       expect(dockerfile).toContain('reqs="requirements.txt pyproject.toml /tmp/detected-requirements.txt"');
       expect(dockerfile).toContain("CMD [\"/opt/easier/runtime-shim\", \"start-python\"]");
+    });
+  });
+
+  describe("the Python image's dependencies", () => {
+    const python = (tree: Record<string, string>, env: Record<string, string> = {}) => dockerfileFor(tree, "python", env);
+    const frameworkStep = (dockerfile: string) => runSteps(dockerfile).find((step) => step.includes("@PY") || step.startsWith("FW="))!;
+
+    test("the frameworks the control plane found are baked in; unset, unknown or hostile values leave the grep fallback ('auto')", async () => {
+      const lone = { "streamlit_app.py": "import os; import streamlit as st\n" };
+      expect((await python(lone, { EASIER_PY_FRAMEWORKS: "streamlit fastapi" })).dockerfile).toContain('FW="streamlit fastapi"');
+      expect((await python(lone)).dockerfile).toContain('FW="auto"');
+      expect((await python(lone, { EASIER_PY_FRAMEWORKS: "" })).dockerfile).toContain('FW="auto"');
+      expect((await python(lone, { EASIER_PY_FRAMEWORKS: "left-pad; rm -rf /" })).dockerfile).toContain('FW="auto"');
+      // Only names from the fixed list get through.
+      const mixed = (await python(lone, { EASIER_PY_FRAMEWORKS: "flask evil;x $(id) dash" })).dockerfile!;
+      expect(mixed).toContain('FW="flask dash"');
+      expect(mixed).not.toContain("@PY_FRAMEWORKS@");
+    });
+
+    test("a lone streamlit_app.py with `import os; import streamlit as st` gets Streamlit installed: the control plane's list wins over the grep", async () => {
+      const { dockerfile, dir } = await python({ "streamlit_app.py": "import os; import streamlit as st\n" }, { EASIER_PY_FRAMEWORKS: "streamlit" });
+      const pip = fakePip();
+      const step = frameworkStep(dockerfile!);
+      const { code } = await sh(step, dir, pip.bin);
+      expect(code).toBe(0);
+      expect(readFileSync(pip.log, "utf8").trim().split("\n")).toEqual(["streamlit"]);
+      // The old grep (still the fallback for a control plane that sends nothing) missed this import form.
+      const old = await python({ "streamlit_app.py": "import os; import streamlit as st\n" });
+      const oldPip = fakePip();
+      await sh(frameworkStep(old.dockerfile!), old.dir, oldPip.bin);
+      expect(existsSync(oldPip.log) ? readFileSync(oldPip.log, "utf8").trim() : "").toBe("");
+    });
+
+    test("the grep fallback finds `import x, streamlit` and app/main.py; nothing is installed when a dependency file exists", async () => {
+      const lone = await python({ "streamlit_app.py": "import os, streamlit as st\n", "app/main.py": "from fastapi import FastAPI\n" });
+      const pip = fakePip();
+      expect((await sh(frameworkStep(lone.dockerfile!), lone.dir, pip.bin)).code).toBe(0);
+      expect(readFileSync(pip.log, "utf8").trim().split("\n").sort()).toEqual(["fastapi", "streamlit"]);
+      const withFile = await python({ "requirements.txt": "flask\n", "streamlit_app.py": "import streamlit\n" }, { EASIER_PY_FRAMEWORKS: "streamlit" });
+      const filePip = fakePip();
+      expect((await sh(frameworkStep(withFile.dockerfile!), withFile.dir, filePip.bin)).code).toBe(0);
+      expect(existsSync(filePip.log)).toBe(false);
+    });
+
+    test("the pyproject.toml helper is only written (and run) when there is a pyproject.toml and no requirements.txt", async () => {
+      expect(existsSync(join((await python({ "pyproject.toml": "[project]\n", "main.py": "1" })).dir, ".easier-pydeps.py"))).toBe(true);
+      expect(existsSync(join((await python({ "requirements.txt": "x\n", "pyproject.toml": "[project]\n" })).dir, ".easier-pydeps.py"))).toBe(false);
+      expect(existsSync(join((await python({ "main.py": "1" })).dir, ".easier-pydeps.py"))).toBe(false);
+      const { dockerfile } = await python({ "pyproject.toml": "[project]\n" });
+      expect(dockerfile).toContain("if [ ! -f requirements.txt ] && [ -f pyproject.toml ]; then");
+      expect(dockerfile).toContain("python .easier-pydeps.py");
+      expect(dockerfile).toContain("rm -f .easier-pydeps.py");
+    });
+
+    // The helper is what the image runs (python 3.12 there); here with whatever python3 has tomllib.
+    const depsOf = async (pyproject: string): Promise<string[]> => {
+      const { dir } = await python({ "pyproject.toml": pyproject });
+      rmSync("/tmp/pyproject-requirements.txt", { force: true });
+      const { code, out } = await sh("python3 .easier-pydeps.py", dir);
+      expect({ code, out }.code).toBe(0);
+      const file = readFileSync("/tmp/pyproject-requirements.txt", "utf8");
+      return file.split("\n").filter((l) => l !== "");
+    };
+
+    test.skipIf(!hasTomllib)("uv / PEP 621: [project].dependencies are installed as written", async () => {
+      expect(await depsOf('[project]\nname = "x"\nversion = "0.1"\ndependencies = ["fastapi[standard]>=0.115", "httpx"]\n')).toEqual([
+        "fastapi[standard]>=0.115",
+        "httpx",
+      ]);
+    });
+
+    test.skipIf(!hasTomllib)("Poetry: [tool.poetry.dependencies] minus python, constraints in pip's words, extras and markers kept", async () => {
+      const deps = await depsOf(
+        [
+          "[tool.poetry.dependencies]",
+          'python = "^3.12"',
+          'flask = "^3.0"',
+          'requests = { version = "~2.32.0", extras = ["socks"] }',
+          'zero = "^0.2.3"',
+          'pinned = "1.4.0"',
+          'any = "*"',
+          'ranged = ">=1.0,<2.0"',
+          'winonly = { version = "^1.0", markers = "sys_platform == \'win32\'" }',
+          'local = { path = "../local" }',
+          'vcs = { git = "https://example.com/x.git" }',
+          "",
+        ].join("\n"),
+      );
+      expect(deps).toEqual([
+        "flask>=3.0,<4",
+        "requests[socks]>=2.32.0,<2.33",
+        "zero>=0.2.3,<0.3",
+        "pinned==1.4.0",
+        "any",
+        "ranged>=1.0,<2.0",
+        "winonly>=1.0,<2; sys_platform == 'win32'",
+      ]);
+    });
+
+    test.skipIf(!hasTomllib)("both tables are read, and a broken pyproject.toml gives no dependencies instead of failing", async () => {
+      expect(await depsOf('[project]\ndependencies = ["a"]\n[tool.poetry.dependencies]\nb = "^1"\n')).toEqual(["a", "b>=1,<2"]);
+      expect(await depsOf("[project\nnot toml")).toEqual([]);
+      expect(await depsOf('[project]\nname = "x"\n')).toEqual([]);
+    });
+
+    test.skipIf(!hasTomllib)("the pyproject step installs /tmp/pyproject-requirements.txt only when it has content, and the later step still reads pyproject.toml for uvicorn and friends", async () => {
+      const { dockerfile } = await python({ "pyproject.toml": "[project]\n" });
+      const step = runSteps(dockerfile!).find((s) => s.includes(".easier-pydeps.py;"))!;
+      const { dir } = await python({ "pyproject.toml": "[project]\n" });
+      const pip = fakePip();
+      writeFileSync(join(dir, "pyproject.toml"), '[project]\ndependencies = ["fastapi[standard]>=0.115"]\n');
+      expect((await sh(step, dir, pip.bin)).code).toBe(0);
+      expect(readFileSync(pip.log, "utf8").trim()).toBe("fastapi[standard]>=0.115");
+      expect(dockerfile).toContain('reqs="requirements.txt pyproject.toml /tmp/detected-requirements.txt"');
     });
   });
 

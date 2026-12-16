@@ -363,6 +363,12 @@ describe("buildEnvironmentOverrides", () => {
     expect("EASIER_APP_LANG" in asMap(base)).toBe(false);
   });
 
+  test("the frameworks the Python files import ride along as EASIER_PY_FRAMEWORKS, space-separated, and are absent when empty", () => {
+    expect(asMap({ ...base, appLang: "python", appFrameworks: ["streamlit", "fastapi"] })["EASIER_PY_FRAMEWORKS"]).toBe("streamlit fastapi");
+    expect("EASIER_PY_FRAMEWORKS" in asMap({ ...base, appFrameworks: [] })).toBe(false);
+    expect("EASIER_PY_FRAMEWORKS" in asMap(base)).toBe(false);
+  });
+
   test("a static build gets its presigned URLs next to the keys (still set for the buildspec's fallback)", () => {
     const vars = asMap({
       ...base,

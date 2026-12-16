@@ -24,9 +24,11 @@ the session.
    whose `start` script is `node <file>` (also `bun`, `tsx`, `ts-node`) for a file in the folder, or that lists a server
    framework in `dependencies` (express, hono, fastify, koa, …) and has a `start` script or a `main` file (so
    `src/index.js` works); or Next.js in server mode (`next` in `dependencies`, no `output: "export"`); or a top-level
-   `.py` file that imports flask, fastapi, streamlit, gradio, … (with a `requirements.txt`, or named `main.py`,
-   `app.py`, `server.py`, `api.py`, …). A project with a `build` script (Vite, CRA, `tsc`, a Next export) is a static
-   build, not a server. If `deploy_app` answers with a `warning`, the release went out as static files: if the project is
+   `.py` file (or `app/main.py`) that imports flask, fastapi, streamlit, gradio, … (with a `requirements.txt` or
+   `pyproject.toml`, or named `main.py`, `app.py`, `server.py`, `api.py`, …). A project with a `build` script (Vite,
+   CRA, `tsc`, a Next export) is a static build, not a server: the server image never runs a `build` script (Next.js in
+   server mode excepted), so a server that needs one (NestJS, `tsc` + `node dist/index.js`, SvelteKit's adapter-node)
+   has to ship its built output, start the source with `bun src/index.ts` and no build script, or bring a `Dockerfile`. If `deploy_app` answers with a `warning`, the release went out as static files: if the project is
    meant to run as a server, do what the warning says and deploy again; if it is a static site, ignore it. The server
    must listen on the port in the `PORT` environment variable. An app that keeps
    data in SQLite opens the database at `EASIER_DB_PATH` (under `/data`, which persists and is backed up daily).

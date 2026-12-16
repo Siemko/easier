@@ -26,8 +26,10 @@ disabled in production`; then deploy the built output with **Upload** (or the CL
 the files to serve and whose `package.json` has no `build` script. A repository with a server entrypoint
 (`server.ts`, `app.py`, a Node `package.json` with no `build` script and a server dependency or a `node <file>` start
 script, Next.js in server mode, a Python file importing a web framework; see "Which releases are server apps" in
-[lambda.md](lambda.md)) is a server app and is built from its Dockerfile on deploy, never by its `build` script: it is
-published as it is, not built in this process, so it isn't refused for lack of in-process builds.
+[lambda.md](lambda.md)) is a server app and is built into an image on deploy, from its own `Dockerfile` or a generated
+one, never by its `build` script (the generated image doesn't run it; Next.js in server mode is the one exception: its
+image runs `npm run build` itself): it is published as it is, not built in this process, so it isn't refused for lack
+of in-process builds.
 
 **Creating an app from a repository.** Two entry points run the same flow. In **New app → GitHub**, a connected
 person gets a searchable list of the repositories they can link (private ones marked), a branch field that defaults to

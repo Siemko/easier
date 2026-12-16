@@ -72,43 +72,66 @@ same decision (below). A release is a **server app** when any of these holds:
 
 - it has a root `server.ts`, `index.ts`, `server.js`, `index.js` or `app.py` (with a root `index.html`, `index.js` and
   `index.ts` are browser scripts and don't count);
-- **Node**, with **no `build` script** (the server image runs `bun install`, never `build`; a project with a `build`
-  script is a static build: Vite, Create React App, `tsc` + `node dist/index.js`, Next's `output: "export"`):
+- **Node**, with **no `build` script** (the server image runs `bun install`, never `build` — Next.js in server mode, below,
+  is the one exception; a project with a `build` script is a static build: Vite, Create React App, `tsc` +
+  `node dist/index.js`, Next's `output: "export"`):
   - its `package.json` lists a server framework in `dependencies` (`express`, `hono`, `@hono/node-server`, `fastify`,
     `koa`, `@nestjs/core`, `h3`, `polka`, `restify`, `socket.io`, `elysia`; not `ws`, which is mostly a client library)
     and has a `start` script, or a `main` that names a file in the release (`src/index.js`); or
-  - its `start` script is `node|bun|tsx|ts-node <file>` and that file is in the release (a plain `node:http` server with
-    no framework). Deno isn't in the Node image, so `deno run` is not enough;
+  - its `start` script is `node|bun|tsx|ts-node [flags] <file>` and that file is a script (`.js`, `.mjs`, `.cjs`, `.ts`,
+    `.mts`, `.cts`, `.jsx`, `.tsx`) in the release (a plain `node:http` server with no framework). `tsx watch <file>`
+    and `ts-node dev <file>` run the file after the subcommand. `bun index.html` is Bun's static dev server, so it stays
+    static, as does anything that isn't a script. Deno isn't in the Node image, so `deno run` is not enough;
+  - a `start` script that only runs another script (`npm run dev`, `bun run serve`, `pnpm run x`) is read as that
+    script, one level deep: it is what the image's `bun run start` ends up running;
   - a `start` script that is a static file server (`serve`, `npx serve`, `http-server`, `live-server`, `vite`,
     `vite preview`, `astro preview`, `next export`, …) is never a server signal;
   - **Next.js in server mode**: `next` in `dependencies`, a `start` script and no `output: "export"` in `next.config.*`.
-    It has a `build` script, which the Next image runs itself (`npm ci` or `npm install`, then `npm run build`);
-- **Python**: a top-level `.py` file (not a test or `setup.py`) imports `flask`, `fastapi`, `starlette`, `quart`,
+    It has a `build` script, which the Next image runs itself (`npm ci` or `npm install`, then `npm run build`).
+    `output: "export"` is read as written (quoted keys such as `"output": "export"` and `nextConfig.output = "export"`
+    count); commented-out lines and blocks don't. A conditional or computed `output` (`output: process.env.X ? "export" :
+    undefined`, `output: mode`) is treated as a **server**: the config isn't evaluated, and the condition may be false;
+- **Python**: a top-level `.py` file (not a test or `setup.py`), or `app/main.py` (the FastAPI tutorial layout; the
+  launcher looks there too, and nowhere else below the root), imports `flask`, `fastapi`, `starlette`, `quart`,
   `litestar`, `django`, `bottle`, `streamlit`, `gradio` or `dash`, and the release has a `requirements.txt` or
   `pyproject.toml`, **or** that file is named like an entry (`main.py`, `app.py`, `server.py`, `api.py`, `wsgi.py`,
-  `asgi.py`, `application.py`, `streamlit_app.py`, `Home.py`). With no dependency file the builder installs the imported
-  frameworks itself (unpinned; the launcher's uvicorn, waitress and gunicorn stay pinned). A release with a root
-  `index.html` and no Python dependency file is a static site with a dev script: the Python rule is skipped.
+  `asgi.py`, `application.py`, `streamlit_app.py`, `Home.py`, `app/main.py`). A release with a root `index.html` and no
+  Python dependency file is a static site with a dev script: the Python rule is skipped. What the image installs:
+  - `requirements.txt`: as it is;
+  - no `requirements.txt` but a `pyproject.toml` (uv, Poetry): its `[project].dependencies` and Poetry's
+    `[tool.poetry.dependencies]` (minus `python`; `^`/`~` constraints turned into pip's, path/git entries skipped), read
+    with Python 3.12's `tomllib`. A `pyproject.toml` that can't be read installs nothing;
+  - neither: the frameworks the control plane found imported (`EASIER_PY_FRAMEWORKS`, below; unpinned), so
+    `import os; import streamlit as st` is installed too. A builder that gets no list greps the `.py` files instead.
+  The launcher's uvicorn, waitress and gunicorn stay pinned in every case.
 
 Everything else is static: a site with a `package.json` but no server dependency, a project with a `build` script, a
 `.py` file that imports no web framework. A server app with a `build` script has to ship what it needs (or bring a
-`Dockerfile`): the generated Node image never runs `build`, for uploads and for GitHub deploys alike (a server release
-from GitHub is published as it is, never built in the control plane, so it isn't refused with `build_failed`).
+`Dockerfile`): the generated Node image never runs `build` (only the Next image does, for Next.js in server mode), for
+uploads and for GitHub deploys alike (a server release from GitHub is published as it is, never built in the control
+plane, so it isn't refused with `build_failed`).
 
 When such a static release has a `package.json` with a `start` script (no `build` script, not a static file server)
 that runs no file of the release, or an entry-named `.py` file (or a Python dependency file naming a framework) with no
 framework import, the deploy response carries a `warning` ("if this is meant to run as a server, …"; shown by the CLI,
-returned by MCP `deploy_app`). `conf.py`, build scripts and static-server start scripts get none.
+returned by MCP `deploy_app`). A project with a `build` script that lists a server framework in `dependencies`, or whose
+`start` runs `node`/`bun` on a file (NestJS, `tsc` + `node dist/index.js`, SvelteKit's adapter-node and `node build`),
+gets one too: it says the server image never runs `build` (only Next is built there) and what to do (ship the built
+output, drop the build script and start the source with `bun src/index.ts`, or bring a `Dockerfile`). `conf.py`, build
+scripts and static-server start scripts (also behind `npm run dev`) get none.
 
 **The builder follows the control plane.** `LambdaRuntime.startBuild` passes its decision to CodeBuild as the build
 variable `EASIER_APP_LANG` (`go`, `python`, `node` or `next`; none when the files have their own `Dockerfile`), and the
-buildspec generates that image. A build without it (a control plane from before this variable) sniffs the files as it
+buildspec generates that image; for Python it also passes `EASIER_PY_FRAMEWORKS` (the frameworks the control plane's
+parser found imported, space-separated, only when there are some). A build without them (a control plane from before this variable) sniffs the files as it
 always did: `go.mod`, then Python files, then Next, then Node. That is why a `main.py` beside a Tailwind `package.json`
 needs the control plane to be updated too. Rollout order: **update the data-plane stack first** (it ignores a variable
 it doesn't know, and sniffs when it is absent), then deploy the control plane. Customer data planes (BYOC stacks) update
 on their own schedule, so until one does, the old buildspec sniffs and these cases can differ: Next found only by
-`next` in `package.json`, a lone `.py` file with the frameworks it imports installed, a `main` entry, dev dependencies
-for a `tsx` start script.
+`next` in `package.json`, a lone `.py` file with the frameworks it imports installed (and, without `EASIER_PY_FRAMEWORKS`,
+only the import forms its grep knows), a `pyproject.toml`'s dependencies, a `main` entry, dev dependencies for a `tsx`
+or `ts-node` start script. The launcher also reads `import os; import streamlit as st` (and `import os, streamlit`) as a
+Streamlit page from the next runtime shim release on; with an older shim such a file is run as a plain script.
 
 ### How Python apps start
 

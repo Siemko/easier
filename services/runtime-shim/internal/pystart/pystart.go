@@ -352,7 +352,7 @@ func moduleOf(rel string) string {
 
 var (
 	reIdent           = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
-	reStreamlitImport = regexp.MustCompile(`(?m)^\s*(?:import\s+streamlit\b|from\s+streamlit\b)`)
+	reStreamlitImport = regexp.MustCompile(`(?m)(?:^|;)[ \t]*(?:import\s+(?:[A-Za-z_][A-Za-z0-9_.]*(?:\s+as\s+\w+)?\s*,\s*)*streamlit\b|from\s+streamlit\b)`)
 	// `st.title(...)`, `with st.sidebar:` at the top level of a file: it draws a page when run.
 	reStreamlitCall = regexp.MustCompile(`(?m)^(?:with\s+|async\s+with\s+)?(?:st|streamlit)\.[A-Za-z_]`)
 	reMainGuard     = regexp.MustCompile(`(?m)^if\s+__name__\s*==\s*["']__main__["']\s*:`)

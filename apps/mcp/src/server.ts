@@ -66,7 +66,8 @@ export const EASIER_MCP_TOOLS: readonly McpToolSpec[] = [
       "Deploy, host or publish a web app and get its HTTPS URL: a static site or build output (e.g. ./dist), a " +
       "single .html file, inline files, or a server app (server.ts, index.js, app.py, a Node package.json with no build script " +
       "whose start script is `node <file>` or that lists a server framework such as express or hono and has a start " +
-      "script or main file, Next.js in server mode, a Python file importing flask, fastapi or streamlit; built in the cloud). Use it " +
+      "script or main file, Next.js in server mode, a Python file importing flask, fastapi or streamlit; built in the cloud, and a " +
+      "build script is never run there except for Next.js). Use it " +
       "whenever the user asks to deploy, host, publish, ship, put online, go live or get a link for something you " +
       "built; no AWS account, Dockerfile or hosting config is needed. Deploying again with the same name ships a new " +
       "release of that app and keeps its sharing as it is. A newly created app starts private (only its owner can " +

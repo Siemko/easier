@@ -31,7 +31,7 @@ one-page app into `./prototype` and deploys it, private to you.
 `deploy` scans the files for secrets before uploading. Server apps (a `server.ts`, `index.js`, `app.py`; a Node
 `package.json` with no `build` script whose `start` script is `node <file>`, or that lists a server framework such as
 express or hono and has a `start` script or `main` file; Next.js in server mode; a Python file importing flask, fastapi
-or streamlit) are built in the cloud; a release that may have been meant as a server but went out as static files
+or streamlit; its `app/main.py` too) are built in the cloud (never by a `build` script, except for Next.js); a release that may have been meant as a server but went out as static files
 prints a warning; `deploy` waits for the build and prints its log tail if it fails.
 
 ## Commands

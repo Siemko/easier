@@ -47,9 +47,9 @@ class FakeAws implements RuntimeAws {
   }
 
   /** What each StartBuild was given, in order. */
-  readonly startInputs: Array<{ readonly releaseId: string; readonly appLang?: string }> = [];
+  readonly startInputs: Array<{ readonly releaseId: string; readonly appLang?: string; readonly appFrameworks?: readonly string[] }> = [];
 
-  async startBuild(input: { readonly releaseId: string; readonly appLang?: string }): Promise<{ readonly buildId: string }> {
+  async startBuild(input: { readonly releaseId: string; readonly appLang?: string; readonly appFrameworks?: readonly string[] }): Promise<{ readonly buildId: string }> {
     this.startInputs.push(input);
     if (this.failStart) throw new Error("AccessDeniedException: not allowed");
     const id = this.buildId(input.releaseId);
@@ -265,6 +265,20 @@ describe("LambdaRuntime", () => {
     expect(langs[1]).toBe("python");
     expect(langs.at(-1)).toBe("node");
     expect(langs).toHaveLength(3);
+  });
+
+  test("StartBuild carries the frameworks the Python files import (the control plane's parser, not a grep), only for Python builds", async () => {
+    const h = await harness();
+    // `import os; import flask` is one the old grep missed. (A lone Streamlit app needs WebSockets: not this runtime.)
+    await h.deploy({ "main.py": "import os; import flask\napp = flask.Flask(__name__)\n" });
+    await h.deploy({ "app/main.py": "from fastapi import FastAPI\napp = FastAPI()\n", "requirements.txt": "fastapi\n" });
+    await h.deploy({ "server.ts": SERVER_TS });
+    const [flask, fastapi, node] = h.aws.startInputs;
+    expect(flask?.appLang).toBe("python");
+    expect(flask?.appFrameworks).toEqual(["flask"]);
+    expect(fastapi?.appFrameworks).toEqual(["fastapi"]);
+    expect(node?.appLang).toBe("node");
+    expect(node?.appFrameworks).toBeUndefined();
   });
 
   test("activation events go to the outbox in the activation transaction, not through broadcast()", async () => {

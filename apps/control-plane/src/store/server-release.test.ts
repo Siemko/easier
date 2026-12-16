@@ -1,7 +1,15 @@
 import { describe, expect, test } from "bun:test";
 import type { DeployFiles } from "../files.ts";
 import { releaseNeedsWebSockets } from "./releases.ts";
-import { isDynamicRelease, isStaticServerScript, serverImageLang, staticReleaseWarning, startScriptFile } from "./server-release.ts";
+import {
+  isDynamicRelease,
+  isStaticServerScript,
+  jsCodeOnly,
+  pythonFrameworks,
+  serverImageLang,
+  staticReleaseWarning,
+  startScriptFile,
+} from "./server-release.ts";
 
 const enc = new TextEncoder();
 const files = (input: Record<string, string>): DeployFiles =>
@@ -57,7 +65,12 @@ describe("isDynamicRelease: Node", () => {
     expect(startScriptFile("ts-node src/server.ts", f)).toBe("src/server.ts");
     expect(startScriptFile("node src/missing.js", f)).toBeNull();
     expect(startScriptFile("npm run dev", f)).toBeNull();
-    expect(startScriptFile("tsx watch src/server.ts", f)).toBeNull();
+    // `watch` and `dev` are subcommands of tsx and ts-node: the file after them is what runs.
+    expect(startScriptFile("tsx watch src/server.ts", f)).toBe("src/server.ts");
+    expect(startScriptFile("tsx watch --clear-screen=false ./src/server.ts", f)).toBe("src/server.ts");
+    expect(startScriptFile("tsx --tsconfig tsconfig.json watch src/server.ts", f)).toBe("src/server.ts");
+    expect(startScriptFile("bun --watch src/server.ts", f)).toBe("src/server.ts");
+    expect(startScriptFile("node --watch a.mjs", f)).toBe("a.mjs");
     // Deno isn't in the Node image, so the builder couldn't start it.
     expect(startScriptFile("deno run --allow-net src/server.ts", f)).toBeNull();
   });
@@ -69,6 +82,43 @@ describe("isDynamicRelease: Node", () => {
     });
     expect(isDynamicRelease(release)).toBe(true);
     expect(serverImageLang(release)).toBe("node");
+  });
+
+  test("only a script file counts as the file a start script runs: `bun index.html` (Bun's static dev server) stays static", () => {
+    const f = files({ "index.html": "x", "page.htm": "x", "src/server.ts": "1", Makefile: "x" });
+    expect(startScriptFile("bun index.html", f)).toBeNull();
+    expect(startScriptFile("bun run index.html", f)).toBeNull();
+    expect(startScriptFile("bun --hot index.html", f)).toBeNull();
+    expect(startScriptFile("node Makefile", f)).toBeNull();
+    for (const ext of ["js", "mjs", "cjs", "ts", "mts", "cts", "jsx", "tsx"]) {
+      expect(startScriptFile(`bun src/app.${ext}`, files({ [`src/app.${ext}`]: "1" }))).toBe(`src/app.${ext}`);
+    }
+    const release = files({ "index.html": "x", "package.json": pkg({ scripts: { start: "bun index.html" } }) });
+    expect(isDynamicRelease(release)).toBe(false);
+    expect(isStaticServerScript("bun index.html")).toBe(true);
+    // Not even beside a server dependency, and no warning.
+    const withExpress = files({ "index.html": "x", "package.json": pkg({ scripts: { start: "bun index.html" }, dependencies: { express: "4" } }) });
+    expect(isDynamicRelease(withExpress)).toBe(false);
+    expect(staticReleaseWarning(release)).toBeNull();
+    expect(staticReleaseWarning(withExpress)).toBeNull();
+  });
+
+  test("a start script that only runs another script is read through that script, one level deep", () => {
+    const f = { "src/server.ts": "1", "index.html": "x" };
+    const release = (scripts: Record<string, string>) => files({ ...f, "package.json": pkg({ scripts }) });
+    expect(isDynamicRelease(release({ start: "npm run dev", dev: "tsx watch src/server.ts" }))).toBe(true);
+    expect(isDynamicRelease(release({ start: "bun run serve", serve: "bun src/server.ts" }))).toBe(true);
+    expect(isDynamicRelease(release({ start: "npm run-script dev -- --port 3000", dev: "node src/server.ts" }))).toBe(true);
+    // Through a static dev server it is a static site, and says nothing.
+    for (const dev of ["vite", "serve .", "vite --host", "bun index.html"]) {
+      const r = release({ start: "npm run dev", dev });
+      expect(isDynamicRelease(r)).toBe(false);
+      expect(staticReleaseWarning(r)).toBeNull();
+    }
+    // Two levels deep isn't followed, and a missing script is just the start script as written.
+    expect(isDynamicRelease(release({ start: "npm run a", a: "npm run b", b: "node src/server.ts" }))).toBe(false);
+    expect(isDynamicRelease(release({ start: "npm run dev" }))).toBe(false);
+    expect(isDynamicRelease(release({ start: "npm run start" }))).toBe(false);
   });
 
   test("ws alone is a client library, not a server dependency; socket.io is", () => {
@@ -106,12 +156,53 @@ describe("isDynamicRelease: Node", () => {
       expect(isDynamicRelease(release)).toBe(false);
       expect(serverImageLang(release)).toBeNull();
     }
+    // Quoted keys and an assignment are the same setting.
+    for (const [name, config] of [
+      ["next.config.js", 'module.exports = { "output": "export" }'],
+      ["next.config.mjs", "export default { 'output': 'export' }"],
+      ["next.config.js", 'const c = {};\nc.output = "export";\nmodule.exports = c;'],
+      ["next.config.mjs", 'export default {\n  // a comment\n  output: "export", // static\n  basePath: "/docs//x",\n}'],
+    ] as const) {
+      const release = files({
+        "package.json": pkg({ scripts: { build: "next build", start: "next start" }, dependencies: { next: "15" } }),
+        [name]: config,
+      });
+      expect(isDynamicRelease(release)).toBe(false);
+    }
     // Another output mode is still a server.
     const standalone = files({
       "package.json": pkg({ scripts: { build: "next build", start: "next start" }, dependencies: { next: "15" } }),
       "next.config.js": "module.exports = { output: 'standalone' }",
     });
     expect(isDynamicRelease(standalone)).toBe(true);
+  });
+
+  test('commented-out `output: "export"` doesn\'t make a Next app static, and a conditional output is a server', () => {
+    const nextApp = (config: string) =>
+      files({
+        "package.json": pkg({ scripts: { build: "next build", start: "next start" }, dependencies: { next: "15" } }),
+        "next.config.mjs": config,
+      });
+    for (const config of [
+      'export default {\n  // output: "export",\n}',
+      "export default {\n  /* output: 'export', */\n}",
+      'export default {\n  /*\n   output: "export"\n  */\n  reactStrictMode: true,\n}',
+      '// output: "export"\nexport default {}',
+      'export default { reactStrictMode: true } // output: "export"',
+    ]) {
+      expect(isDynamicRelease(nextApp(config))).toBe(true);
+      expect(serverImageLang(nextApp(config))).toBe("next");
+    }
+    // A conditional or computed `output` is treated as a server (documented): the condition may well be false at build time.
+    for (const config of [
+      'export default { output: process.env.EXPORT ? "export" : undefined }',
+      'const mode = "export";\nexport default { output: mode }',
+    ]) {
+      expect(isDynamicRelease(nextApp(config))).toBe(true);
+    }
+    // A comment marker inside a string is not a comment.
+    expect(isDynamicRelease(nextApp('export default { env: { A: "http://x//y" }, output: "export" }'))).toBe(false);
+    expect(jsCodeOnly('a = "//x"; // gone\nb = 1 /* gone */ + 2')).toBe('a = "//x"; \nb = 1   + 2');
   });
 
   test("Next.js listed only in devDependencies, or with no start script, is not a Next server", () => {
@@ -293,6 +384,32 @@ describe("isDynamicRelease: Python", () => {
     expect(isDynamicRelease(files({ "index.html": "x", "scripts/serve.py": "import flask\n" }))).toBe(false);
   });
 
+  test("app/main.py (the FastAPI tutorial layout, which the launcher looks for) is a server with a dependency file or alone", () => {
+    const api = "from fastapi import FastAPI\napp = FastAPI()\n";
+    const tutorial = files({ "requirements.txt": "fastapi\n", "app/main.py": api, "app/__init__.py": "" });
+    expect(isDynamicRelease(tutorial)).toBe(true);
+    expect(serverImageLang(tutorial)).toBe("python");
+    expect(isDynamicRelease(files({ "app/main.py": api }))).toBe(true);
+    expect(serverImageLang(files({ "app/main.py": api }))).toBe("python");
+    // Only app/main.py (the launcher's list), only with a framework import, and not when a root index.html makes it a site.
+    expect(isDynamicRelease(files({ "src/main.py": api, "requirements.txt": "fastapi\n" }))).toBe(false);
+    expect(isDynamicRelease(files({ "app/main.py": "print(1)\n", "requirements.txt": "fastapi\n" }))).toBe(false);
+    expect(isDynamicRelease(files({ "app/main.py": api, "index.html": "x" }))).toBe(false);
+  });
+
+  test("pythonFrameworks lists what the Python files import, in any import form the detection accepts", () => {
+    const f = (source: string) => pythonFrameworks(files({ "streamlit_app.py": source }));
+    expect(f("import os; import streamlit as st\n")).toEqual(["streamlit"]);
+    expect(f("import os, streamlit as st\n")).toEqual(["streamlit"]);
+    expect(f("from fastapi import FastAPI\nimport uvicorn\n")).toEqual(["fastapi"]);
+    expect(f("import flask\nfrom gradio import Blocks\n")).toEqual(["flask", "gradio"]);
+    expect(f('"""import streamlit"""\n# import flask\nimport streamlit_aggrid\n')).toEqual([]);
+    expect(pythonFrameworks(files({ "app/main.py": "from fastapi import FastAPI\n", "test_x.py": "import flask\n", "sub/x.py": "import dash\n" }))).toEqual([
+      "fastapi",
+    ]);
+    expect(pythonFrameworks(files({ "index.html": "x" }))).toEqual([]);
+  });
+
   test("root app.py is still a server, and a Python app beside a Node entry follows its dependency file", () => {
     expect(isDynamicRelease(files({ "app.py": "print(1)\n" }))).toBe(true);
     expect(serverImageLang(files({ "app.py": "print(1)\n" }))).toBe("python");
@@ -322,13 +439,16 @@ describe("staticReleaseWarning", () => {
   test("an entry-named .py file that imports no web framework is explained, with every framework listed", () => {
     const warning = staticReleaseWarning(files({ "README.md": "x", "main.py": "print(1)\n" }));
     expect(warning).toContain("main.py");
+    // Readable: no "imports none of", no double negative.
+    expect(warning).toContain("the entry-looking file main.py doesn't import any of flask, fastapi,");
+    expect(warning).not.toContain("imports none of");
     expect(warning).toContain("flask, fastapi, starlette, quart, litestar, django, bottle, streamlit, gradio, dash");
     expect(warning).not.toContain("…");
   });
 
   test("a dependency file that names a framework with no importing file is explained", () => {
     const warning = staticReleaseWarning(files({ "requirements.txt": "flask==3.0\n", "factory.py": "def create(): ...\n" }));
-    expect(warning).toContain("dependency file names a web framework");
+    expect(warning).toContain("dependency file names a web framework, but no top-level .py file imports any of flask,");
     expect(staticReleaseWarning(files({ "requirements.txt": "requests\n", "tool.py": "1\n" }))).toBeNull();
   });
 
@@ -347,5 +467,54 @@ describe("staticReleaseWarning", () => {
     for (const start of ["serve", "npx serve", "http-server .", "live-server", "vite preview", "astro preview", "next export"]) {
       expect(staticReleaseWarning(files({ "index.html": "x", "package.json": pkg({ scripts: { start } }) }))).toBeNull();
     }
+  });
+
+  test("an entry-looking app/main.py with no framework import is named in the warning", () => {
+    expect(staticReleaseWarning(files({ "app/main.py": "print(1)\n", "README.md": "x" }))).toContain("app/main.py");
+  });
+
+  test("TypeScript advice names bun, not node", () => {
+    const warning = staticReleaseWarning(files({ "index.html": "x", "package.json": pkg({ scripts: { start: "npm run dev" } }) }))!;
+    expect(warning).toContain("`bun <your server file>` for TypeScript");
+    expect(warning).toContain("not `node <file>.ts`");
+  });
+
+  describe("a build script the server image never runs", () => {
+    const warns = (packageJson: Record<string, unknown>, extra: Record<string, string> = {}) =>
+      staticReleaseWarning(files({ "package.json": pkg(packageJson), "README.md": "x", ...extra }));
+
+    test("NestJS (a server framework in dependencies, a build script) says what to do", () => {
+      const warning = warns({
+        scripts: { build: "nest build", start: "nest start" },
+        dependencies: { "@nestjs/core": "10", "@nestjs/common": "10" },
+      })!;
+      expect(warning).toContain("has a build script");
+      expect(warning).toContain('lists @nestjs/core in "dependencies"');
+      expect(warning).toContain("never runs a build script (only Next.js is built there)");
+      expect(warning).toContain("If this is meant to run as a server, ship the built output");
+      expect(warning).toContain("`bun src/index.ts`");
+      expect(warning).toContain("bring a Dockerfile");
+      expect(warning).toContain("If it is a static site, ignore this");
+    });
+
+    test("tsc + node dist/index.js and SvelteKit's adapter-node `node build` are named", () => {
+      const tsc = warns({ scripts: { build: "tsc", start: "node dist/index.js" } })!;
+      expect(tsc).toContain('has the start script "node dist/index.js"');
+      expect(tsc).toContain("`tsc` and `node dist/index.js`");
+      const svelte = warns({ scripts: { build: "vite build", start: "node build" }, devDependencies: { "@sveltejs/adapter-node": "5" } })!;
+      expect(svelte).toContain('has the start script "node build"');
+      expect(svelte).toContain("`node build`");
+      // The start script's file when it is reached through another script.
+      expect(warns({ scripts: { build: "tsc", start: "npm run serve", serve: "bun dist/server.js" } })).toContain('"bun dist/server.js"');
+    });
+
+    test("no warning for a build project whose start isn't a server, or is a static file server", () => {
+      expect(warns({ scripts: { build: "vite build", start: "vite preview" } })).toBeNull();
+      expect(warns({ scripts: { build: "vite build", start: "npm run dev", dev: "vite" } })).toBeNull();
+      expect(warns({ scripts: { build: "vite build", start: "npx serve dist" }, dependencies: { express: "4" } })).toBeNull();
+      expect(warns({ scripts: { build: "vite build", start: "bun index.html" } })).toBeNull();
+      expect(warns({ scripts: { build: "vite build" }, devDependencies: { express: "4" } })).toBeNull();
+      expect(warns({ scripts: { build: "next build", start: "next start" }, dependencies: { next: "15" } })).toBeNull();
+    });
   });
 });
