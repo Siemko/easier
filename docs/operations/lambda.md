@@ -37,7 +37,7 @@ REGISTRY=378529104742.dkr.ecr.eu-west-1.amazonaws.com
 SHIM=$REGISTRY/easier-hosted-dev/runtime-shim
 PLATFORM=$REGISTRY/easier-hosted-dev/platform
 aws ecr get-login-password --profile private --region eu-west-1 | docker login --username AWS --password-stdin "$REGISTRY"
-docker buildx build --platform linux/arm64 -t "$SHIM:runtime-shim-0.3.0" --push services/runtime-shim
+docker buildx build --platform linux/arm64 -t "$SHIM:runtime-shim-0.3.1" --push services/runtime-shim
 docker buildx build --platform linux/arm64 -f apps/control-plane/Dockerfile -t "$PLATFORM:cp-<tag>" --push .
 docker buildx build --platform linux/arm64 -f services/iap/Dockerfile -t "$PLATFORM:iap-<tag>" --push services/iap
 ```
@@ -249,6 +249,18 @@ port at all if it can be avoided). If an app does bind late, the shim heals it:
   `EASIER_WRITER_LOCK` the lock stays held across the restart and the watchdog covers whichever process group runs;
   output of both runs goes through the same redaction. The restart costs the first run's start-up time and the longer
   settle on top of the second's, which on Lambda can exceed the 10 s init budget.
+- **Orphans (shim 0.3.1).** When the shim is PID 1 (the container tier: ECS doesn't run an init process in the app
+  container), processes the app starts and leaves behind (`sh -c 'cmd &'`, a daemonising helper, a wrapper that doesn't
+  wait) are reparented to the shim when their parent dies, and stay `<defunct>` until the shim waits for them (only orphans:
+  a child whose parent still runs is that parent's to collect). Before
+  0.3.1 it only did in the restart above, so an app that spawned a background process every few seconds ran out of PIDs.
+  Now one loop collects them: on each `SIGCHLD`, plus a 1 s tick as a safety net, it looks at the shim's next zombie child
+  with `waitid(P_ALL, WNOWAIT)` and `wait4`s it by pid unless it is the app. The app is never reaped there: it stays
+  with `exec.Cmd.Wait`, so its exit code, the `128+signal` rule, and the 5 s `WaitDelay` that bounds the output pipes
+  held open by a grandchild are the same as without the reaper. (A `wait4(-1)` loop, as tini does, would steal the app's
+  status from `exec.Cmd.Wait`.) The restart's group kill, stray detection and the writer-lock watchdog are unchanged:
+  the reaper only collects zombies, and a live stray is still a stray. On Lambda the shim is not PID 1 and the reaper is
+  off.
 - **Watching again.** When the app closes the socket the shim forwards to (it restarted a server, or switched ports),
   the shim stops forwarding, logs it, and starts watching again, with a fresh settle and no deadline, so an app that
   opens its port again later is forwarded to again. The watch ends for good when something listens on `$PORT`.

@@ -114,6 +114,11 @@ func ask(addr string) string {
 // fails ("address already in use"), and the shim restarts it once, with the forwarder waiting longer, so that it ends up
 // serving $PORT itself.
 func TestLateBinderEndsUpServingPortAfterTheRestart(t *testing.T) {
+	t.Run("plain", func(t *testing.T) { testLateBinderRestart(t, false) })
+	t.Run("as-pid-1", func(t *testing.T) { testLateBinderRestart(t, true) })
+}
+
+func testLateBinderRestart(t *testing.T, asInit bool) {
 	if !portfwd.ProcAvailable("/proc") {
 		t.Skip("needs Linux /proc")
 	}
@@ -135,6 +140,7 @@ func TestLateBinderEndsUpServingPortAfterTheRestart(t *testing.T) {
 			c.Interval, c.Settle, c.Window = 20*time.Millisecond, 150*time.Millisecond, 5*time.Second
 		},
 		restartMargin: 100 * time.Millisecond,
+		asInit:        asInit,
 	}
 	environ := env("PORT="+fmt.Sprint(port), "SHIM_TEST_APP=late-binder", "SHIM_TEST_LATE_MS=1000")
 	go func() {

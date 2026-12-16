@@ -20,6 +20,12 @@ checks once, or exits twice, while starting fails the deploy.
   advertises (`X-Easier-Target: <app_id>.<serving_token>`); the shim takes the writer lock `/data/.easier/writer.lock`
   before starting the app (defence in depth against two tasks writing at once; its watchdog kills the app when
   heartbeats stall for `EASIER_CONTAINER_WRITER_LOCK_STALL`, default 30 s);
+- the shim is PID 1 of the app container (the task definition doesn't set `initProcessEnabled`: the restart's stray
+  detection needs the app's orphans to land on the shim). From shim 0.3.1 it also reaps them: an orphan (a process
+  whose parent exited, like `sh -c 'cmd &'` or a helper that daemonises) is collected as soon as it exits, so a
+  long-running app that shells out no longer fills the task's PID limit with `<defunct>` processes. A child whose own
+  parent is still running is that parent's to wait for, as everywhere. Details in [the runtime shim's
+  restart and reaping notes](lambda.md#how-python-apps-start);
 - one op at a time per app: ops arriving meanwhile queue (the latest deploy/rollback/resume wins; a config change only
   fills an empty slot); quarantine, delete and a static deploy stop the task at once;
 - caps: 25 container apps (a database, Streamlit or Gradio) per environment (409 `container_capacity_reached`) and the owner's plan's
@@ -129,11 +135,11 @@ deploy or a rollback runs the previous release against a possibly newer schema.
 
 Enabling it (after the IAP stopped using EFS, i.e. EFS `ClientConnections` = 0):
 
-1. Publish `runtime-shim-0.3.0` ([Server apps on AWS Lambda](lambda.md)) and the control-plane and IAP images with container support.
+1. Publish `runtime-shim-0.3.1` ([Server apps on AWS Lambda](lambda.md)) and the control-plane and IAP images with container support.
 2. Update the data-plane stack (EFS policy without Allow, backups, Cloud Map namespace `easier-<env>.internal`, the
    shared task execution role, env-role permissions, SG port 8088, `IapImageUri` with the new IAP). Check that a mount
    without an access point, or through another app's, is denied, and do the restore drill below once.
-3. Update the control-plane stack with `RuntimeShimVersion=0.3.0`, `ContainerRuntime=ecs`,
+3. Update the control-plane stack with `RuntimeShimVersion=0.3.1`, `ContainerRuntime=ecs`,
    `ContainerRuntimeAllowlist` (owner emails or `*`; empty is refused) and the data plane's outputs
    `AppComputeSecurityGroupId`, `AppServiceNamespaceId`, `EfsFileSystemId`. The control plane refuses to start with
    `ContainerRuntime=ecs` unless the shim version is at least 0.2.0; releases built with an older shim can't be
