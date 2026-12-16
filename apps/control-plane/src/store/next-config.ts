@@ -286,6 +286,19 @@ function hasConditionalOutputAssignment(program: Ast, ctx: Context): boolean {
       }
     }
   }
+  // A top-level alias of something the config is built from (`const alias = config`) can change it too: it counts as
+  // reached, transitively.
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const d of topDeclarators) {
+      spend(ctx);
+      const init = d.init as Ast | null;
+      if (d.id.type === "Identifier" && init?.type === "Identifier" && ctx.reached.has(init.name as string) && !ctx.reached.has(d.id.name as string)) {
+        ctx.reached.add(d.id.name as string);
+        grew = true;
+      }
+    }
+  }
   /** The names a pattern binds (plain, defaulted, rest, destructured). */
   const bindNames = (pattern: Ast | null | undefined, names: Set<string>): void => {
     if (!pattern) return;
@@ -388,6 +401,17 @@ function hasConditionalOutputAssignment(program: Ast, ctx: Context): boolean {
     if (node.type === "AssignmentExpression" && (node.left as Ast).type === "MemberExpression" && (node.left as Ast).computed && outputTarget(node.left as Ast) === null && onReached(node.left as Ast)) {
       found = true;
       return;
+    }
+    if (node.type === "AssignmentExpression" && (!direct.has(node) || node.operator !== "=")) {
+      // The config itself replaced only on some paths: `if (env) config = {…}`, `if (env) module.exports = {…}`.
+      const left = node.left as Ast;
+      const n = left.type === "Identifier" ? (left.name as string) : "";
+      const replaced = isModuleExports(left) || (ctx.reached.has(n) && ((topLevel.has(n) && !shadowed.has(n)) || owners.has(n)));
+      const localDirect = owners.get(n);
+      if (replaced && !(localDirect?.has(node) && node.operator === "=")) {
+        found = true;
+        return;
+      }
     }
     if (node.type === "AssignmentExpression") {
       const target = outputTarget(node.left as Ast);

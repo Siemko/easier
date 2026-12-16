@@ -333,3 +333,21 @@ describe("nextConfigExportsStatically: module.exports changes, held references a
     expect(exports('export default { ["output"]: "export" };')).toBe(true);
   });
 });
+
+describe("nextConfigExportsStatically: aliases and conditional replacement of the whole config → server", () => {
+  test("a change through a top-level alias", () => {
+    expect(exports("const config = { output: 'export' };\nconst alias = config;\nObject.assign(alias, { output: 'standalone' });\nmodule.exports = config;", "next.config.js")).toBe(false);
+    expect(exports("const config = { output: 'export' };\nconst alias = config;\nmutate(alias);\nmodule.exports = config;", "next.config.js")).toBe(false);
+    expect(exports("const config = { output: 'export' };\nconst alias = config;\ndelete alias.output;\nmodule.exports = config;", "next.config.js")).toBe(false);
+  });
+
+  test("the config replaced on some paths", () => {
+    expect(exports("let config = { output: 'export' };\nif (process.env.S) config = { ...config, output: 'standalone' };\nexport default config;")).toBe(false);
+    expect(exports("module.exports = { output: 'export' };\nif (process.env.S) module.exports = { output: 'standalone' };", "next.config.js")).toBe(false);
+    expect(exports("export default () => { let c = { output: 'export' }; if (process.env.S) c = {}; return c; };")).toBe(false);
+  });
+
+  test("a whole-variable reassignment isn't followed: it counts as a server (the safe side)", () => {
+    expect(exports("let config = {};\nconfig = { output: 'export' };\nexport default config;")).toBe(false);
+  });
+});
