@@ -317,3 +317,19 @@ describe("nextConfigExportsStatically: only what the exported config is built fr
     expect(exports("const config = { output: 'export' };\nfor (const k in over) config[k] = over[k];\nexport default config;")).toBe(false);
   });
 });
+
+describe("nextConfigExportsStatically: module.exports changes, held references and unknown keys → server", () => {
+  test("module.exports changed after it is set", () => {
+    expect(exports('module.exports = { output: "export" };\nObject.defineProperty(module.exports, "output", { value: "standalone" });', "next.config.js")).toBe(false);
+    expect(exports('module.exports = { output: "export" };\ndelete module.exports.output;', "next.config.js")).toBe(false);
+    expect(exports('module.exports = { output: "export" };\nmodule.exports[key] = "standalone";', "next.config.js")).toBe(false);
+  });
+
+  test("the config held by another object or array, and a computed key", () => {
+    expect(exports('const config = { output: "export" };\nconst holder = { config };\nholder.config.output = "standalone";\nexport default config;')).toBe(false);
+    expect(exports('const config = { output: "export" };\nconst list = [config];\nlist[0].output = "standalone";\nexport default config;')).toBe(false);
+    expect(exports('export default { output: "export", ["out" + "put"]: "standalone" };')).toBe(false);
+    // A literal computed key is still read.
+    expect(exports('export default { ["output"]: "export" };')).toBe(true);
+  });
+});

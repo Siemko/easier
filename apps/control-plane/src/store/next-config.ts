@@ -165,6 +165,11 @@ function outputOf(node: Ast, scope: Scope, depth: number, ctx: Context): Output 
           const spread = outputOf(prop.argument as Ast, scope, depth + 1, ctx);
           if (spread !== "unset") output = spread;
         } else if (prop.type === "Property") {
+          if (prop.computed && !(prop.key as Ast).type.startsWith("Literal") && !(prop.key.type === "TemplateLiteral" && prop.key.expressions.length === 0)) {
+            // `[k]: …` with a key only known when it runs could be `output`.
+            output = "other";
+            continue;
+          }
           const key = prop.computed ? (isStringLiteral(prop.key as Ast, "output") ? "output" : null) : (prop.key.name ?? prop.key.value);
           // A getter, setter or method named output computes its value: dynamic.
           if (key === "output") output = prop.kind === "init" && !prop.method && isStringLiteral(prop.value as Ast, "export") ? "export" : "other";
@@ -314,6 +319,10 @@ function hasConditionalOutputAssignment(program: Ast, ctx: Context): boolean {
   /** Whether `id`, a reference to a top-level binding, lets something else change the config behind this analysis' back. */
   const escapes = (id: Ast, parent: Ast | null, grandparent: Ast | null): boolean => {
     if (!parent) return false;
+    // Held by another object or array (`const holder = { config }`, `[config]`): changed through it, unseen here.
+    // A spread (`{ ...config }`) copies and is fine.
+    if (parent.type === "Property" && parent.value === id && !parent.method) return true;
+    if (parent.type === "ArrayExpression") return true;
     // An alias inside a function or block (`const c = config`) or made by assignment (`x = config`): a change made through
     // it isn't seen here. One directly in the program body is followed, with its own top-level assignments.
     if (parent.type === "VariableDeclarator" && parent.init === id) return !topDeclarators.has(parent);
@@ -362,10 +371,16 @@ function hasConditionalOutputAssignment(program: Ast, ctx: Context): boolean {
     // `delete config.output` or a write through a computed key (`config[k] = …`) on a binding the config is built from.
     const onReached = (member: Ast): boolean => {
       const object = member.type === "MemberExpression" ? (member.object as Ast) : null;
+      if (object && isModuleExports(object)) return true;
       if (!object || object.type !== "Identifier") return false;
       const n = object.name as string;
       return ctx.reached.has(n) && ((topLevel.has(n) && !shadowed.has(n)) || owners.has(n));
     };
+    if (node.type === "CallExpression" && (node.arguments as Ast[]).length > 0 && isModuleExports((node.arguments as Ast[])[0] as Ast)) {
+      // `Object.defineProperty(module.exports, "output", …)`, `Object.assign(module.exports, …)`, `mutate(module.exports)`.
+      found = true;
+      return;
+    }
     if (node.type === "UnaryExpression" && node.operator === "delete" && onReached(node.argument as Ast)) {
       found = true;
       return;
