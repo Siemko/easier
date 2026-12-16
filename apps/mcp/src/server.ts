@@ -108,7 +108,8 @@ export const EASIER_MCP_TOOLS: readonly McpToolSpec[] = [
     description:
       "Set non-sensitive config variables (they become env vars); refuses secrets. A key counts as a secret unless " +
       "the app's .env.schema declares it `# @sensitive=false` on the line above `KEY=`, so for a new variable add " +
-      "that to .env.schema, deploy_app, wait for the build to succeed, then call this. A refusal lists the exact " +
+      "that to .env.schema, deploy_app the whole app again (dir; a deploy replaces every file), wait for the build to " +
+      "succeed, then call this. A refusal lists the exact " +
       "lines to add (schema_snippet), except for names that look like secrets (KEY, TOKEN, PASSWORD, DATABASE_URL…): " +
       "a human sets those with `easier env set` or in the Dashboard (secrets_url). For a server app the new " +
       ".env.schema applies only once the build succeeded (get_app_status).",

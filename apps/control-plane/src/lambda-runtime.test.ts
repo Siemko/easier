@@ -554,7 +554,7 @@ describe("LambdaRuntime", () => {
     expect(early.res.status).toBe(403);
     expect(early.body["error"]).toBe("sensitive_keys_require_human_channel");
     expect(early.body["undeclared_keys"]).toEqual(["GREETING"]);
-    expect(early.body["message"]).toContain("only once the deploy's build succeeds");
+    expect(early.body["message"]).toContain("new .env.schema takes effect only then");
     await h.reconcile(); // still building
     expect((await h.app()).active_release_id).toBe("");
     expect((await set({ GREETING: "again" })).res.status).toBe(403);

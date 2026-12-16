@@ -56,9 +56,11 @@ describe("setting config an agent can't declare as a secret", () => {
     expect(body["blocked_keys"]).toEqual(["GREETING"]);
     expect(body["undeclared_keys"]).toEqual(["GREETING"]);
     expect(body["schema_snippet"]).toBe("# @sensitive=false\nGREETING=");
-    expect(body["message"]).toContain("isn't declared in the app's .env.schema");
+    expect(body["message"]).toContain("isn't declared in the app's live .env.schema");
     expect(body["message"]).toContain("# @sensitive=false\nGREETING=");
-    expect(body["message"]).toContain("deploy again");
+    expect(body["message"]).toContain("deploy the whole app again");
+    expect(body["message"]).toContain("not only .env.schema");
+    expect(body["message"]).toContain("don't deploy again");
     expect(body["fix"]).toContain(".env.schema");
     // Nothing was stored.
     expect(await h.store.documents.read(ControlDocs.appConfig(h.appId))).toEqual({});
@@ -130,7 +132,7 @@ describe("setting config an agent can't declare as a secret", () => {
     const h = await harness();
     const { body } = await h.setConfig({ GREETING: "hi" });
     expect(body["message"]).toContain("If it IS a secret, a human sets it with `easier env set` or in the Dashboard (secrets_url)");
-    expect(body["message"]).toContain("only once the deploy's build succeeds");
+    expect(body["message"]).toContain("new .env.schema takes effect only then");
     expect(body["message"]).toContain("get_app_status");
     expect(body["message"]).toContain("fix that first");
     expect(body["secrets_url"]).toContain("app=");

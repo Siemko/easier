@@ -124,9 +124,10 @@ export class AppConfig {
       if (declarable.length > 0) {
         const one = declarable.length === 1;
         parts.push(
-          `${list(declarable)} ${one ? "isn't" : "aren't"} declared in the app's .env.schema, and undeclared keys count as secrets. ` +
-            `If ${one ? "it isn't a secret" : "they aren't secrets"}, add ${one ? "it" : "them"} to .env.schema marked non-sensitive, deploy again, then set ${one ? "it" : "them"} again. Add:\n${nonSensitiveSchemaSnippet(declarable)}\n` +
-            `For a server app the new .env.schema takes effect only once the deploy's build succeeds (check get_app_status; if the build failed, fix that first), so a retry right after the deploy returns 202 is refused again. ` +
+          `${list(declarable)} ${one ? "isn't" : "aren't"} declared in the app's live .env.schema, and undeclared keys count as secrets. ` +
+            `If you already added ${one ? "it" : "them"} and deployed: don't deploy again, wait until get_app_status shows the build succeeded (a server app's new .env.schema takes effect only then; if the build failed, fix that first), then set ${one ? "it" : "them"} again. ` +
+            `Otherwise, if ${one ? "it isn't a secret" : "they aren't secrets"}: add these lines to the app's .env.schema:\n${nonSensitiveSchemaSnippet(declarable)}\n` +
+            `then deploy the whole app again (deploy_app with dir: every file, not only .env.schema, since a deploy replaces the app's files), wait for the build, and set ${one ? "it" : "them"} again. ` +
             `If ${one ? "it IS a secret" : "they ARE secrets"}, ${humanChannel(declarable)}.`,
         );
       }
@@ -153,7 +154,7 @@ export class AppConfig {
           ...(declarable.length > 0
             ? {
                 schema_snippet: nonSensitiveSchemaSnippet(declarable),
-                fix: "If they aren't secrets: add schema_snippet to the app's .env.schema, deploy again, wait until get_app_status shows the build succeeded, then call set_app_config again.",
+                fix: "If you just deployed a .env.schema declaring them, don't deploy again: wait until get_app_status shows the build succeeded, then call set_app_config again. Otherwise, if they aren't secrets: add schema_snippet to the app's .env.schema, deploy the whole app again (deploy_app with dir, every file: a deploy replaces the app's files), wait until the build succeeded, then call set_app_config again.",
               }
             : {}),
         },
