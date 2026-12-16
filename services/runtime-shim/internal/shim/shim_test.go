@@ -123,6 +123,21 @@ func TestSecretsFromEnv(t *testing.T) {
 	}
 }
 
+// The shim's own lines never land in the middle of the app's.
+func TestLineWriterWriteLineEndsAPartialAppLineFirst(t *testing.T) {
+	var out bytes.Buffer
+	w := &lineWriter{out: &out}
+	_, _ = w.Write([]byte("app line\npartial"))
+	w.WriteLine("runtime-shim: forwarding")
+	_, _ = w.Write([]byte("rest\n"))
+	w.WriteLine("runtime-shim: again")
+	w.Flush()
+	want := "app line\npartial\nruntime-shim: forwarding\nrest\nruntime-shim: again\n"
+	if out.String() != want {
+		t.Fatalf("got %q, want %q", out.String(), want)
+	}
+}
+
 func TestLineWriterSplitsVeryLongLines(t *testing.T) {
 	var out bytes.Buffer
 	w := &lineWriter{out: &out}

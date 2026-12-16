@@ -22,6 +22,13 @@ func fakePython(t *testing.T) string {
 	return py
 }
 
+// helpOutput is a probe for a server module that is installed and prints help (with the given extra text).
+func helpOutput(help string) func([]string) (string, error) {
+	return func([]string) (string, error) { return help, nil }
+}
+
+func notInstalled([]string) (string, error) { return "", errors.New("exit status 1") }
+
 func TestStartPythonExecsTheDetectedServer(t *testing.T) {
 	py := fakePython(t)
 	dir := t.TempDir()
@@ -35,7 +42,7 @@ func TestStartPythonExecsTheDetectedServer(t *testing.T) {
 	code := startPython([]string{dir}, env, &stderr, func(path string, argv, e []string) error {
 		gotPath, gotArgv, gotEnv = path, argv, e
 		return nil
-	})
+	}, helpOutput("usage: gunicorn\n  --no-control-socket  Disable control socket.\n"))
 	if code != 0 {
 		t.Fatalf("code = %d", code)
 	}
@@ -44,7 +51,7 @@ func TestStartPythonExecsTheDetectedServer(t *testing.T) {
 	}
 	want := []string{
 		"python", "-m", "gunicorn", "main:web", "--bind", "0.0.0.0:9090", "--worker-tmp-dir", "/tmp",
-		"--threads", "8", "--timeout", "120", "--access-logfile", "-",
+		"--threads", "8", "--timeout", "120", "--access-logfile", "-", "--no-control-socket",
 	}
 	if !reflect.DeepEqual(gotArgv, want) {
 		t.Errorf("argv = %q, want %q", gotArgv, want)
@@ -69,7 +76,7 @@ func TestStartPythonDefaultsPortAndDirectory(t *testing.T) {
 	code := startPython(nil, nil, &bytes.Buffer{}, func(_ string, argv, _ []string) error {
 		gotArgv = argv
 		return nil
-	})
+	}, notInstalled)
 	if code != 0 || !reflect.DeepEqual(gotArgv, []string{"python", "app.py"}) {
 		t.Fatalf("code=%d argv=%q", code, gotArgv)
 	}
@@ -81,7 +88,7 @@ func TestStartPythonReportsMissingPythonAndFailedExec(t *testing.T) {
 	if code := startPython([]string{t.TempDir()}, nil, &stderr, func(string, []string, []string) error {
 		t.Fatal("exec called without python")
 		return nil
-	}); code != 127 || !strings.Contains(stderr.String(), "python") {
+	}, notInstalled); code != 127 || !strings.Contains(stderr.String(), "python") {
 		t.Fatalf("code=%d stderr=%q", code, stderr.String())
 	}
 
@@ -89,7 +96,69 @@ func TestStartPythonReportsMissingPythonAndFailedExec(t *testing.T) {
 	stderr.Reset()
 	if code := startPython([]string{t.TempDir()}, nil, &stderr, func(string, []string, []string) error {
 		return errors.New("exec format error")
-	}); code != 126 || !strings.Contains(stderr.String(), "exec format error") {
+	}, notInstalled); code != 126 || !strings.Contains(stderr.String(), "exec format error") {
 		t.Fatalf("code=%d stderr=%q", code, stderr.String())
+	}
+}
+
+// run is startPython with a flask or fastapi app in dir and the given probe; it returns the exec'd argv and stderr.
+func runDetected(t *testing.T, source string, probe func([]string) (string, error)) ([]string, string) {
+	t.Helper()
+	fakePython(t)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "app.py"), []byte(source), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var argv []string
+	var stderr bytes.Buffer
+	if code := startPython([]string{dir}, []string{"PORT=8080"}, &stderr, func(_ string, a, _ []string) error {
+		argv = a
+		return nil
+	}, probe); code != 0 {
+		t.Fatalf("code = %d: %s", code, stderr.String())
+	}
+	return argv, stderr.String()
+}
+
+const flaskApp = "from flask import Flask\napp = Flask(__name__)\n"
+
+func TestStartPythonDoesNotPassFlagsAnOlderGunicornLacks(t *testing.T) {
+	argv, _ := runDetected(t, flaskApp, helpOutput("usage: gunicorn [OPTIONS]\n  --threads INT\n"))
+	if argv[len(argv)-1] != "-" || argv[2] != "gunicorn" {
+		t.Fatalf("argv = %q", argv)
+	}
+}
+
+func TestStartPythonFallsBackToTheLauncherWhenGunicornIsMissing(t *testing.T) {
+	var probed []string
+	argv, stderr := runDetected(t, flaskApp, func(a []string) (string, error) {
+		probed = a
+		return "", errors.New("No module named gunicorn")
+	})
+	if !reflect.DeepEqual(probed, []string{"python", "-m", "gunicorn", "--help"}) {
+		t.Errorf("probed %q", probed)
+	}
+	if len(argv) != 6 || argv[1] != "-c" || !strings.Contains(argv[2], "runpy") || argv[3] != "app.py" || argv[4] != "app" || argv[5] != "wsgi" {
+		t.Fatalf("argv = %.80q", argv)
+	}
+	if !strings.Contains(stderr, "gunicorn can't be run") || strings.Contains(stderr, "import runpy") || strings.Count(stderr, "\n") != 2 {
+		t.Errorf("stderr = %q", stderr)
+	}
+}
+
+func TestStartPythonRunsTheScriptWhenUvicornIsMissing(t *testing.T) {
+	argv, _ := runDetected(t, "from fastapi import FastAPI\napp = FastAPI()\n", notInstalled)
+	if !reflect.DeepEqual(argv, []string{"python", "app.py"}) {
+		t.Fatalf("argv = %q", argv)
+	}
+}
+
+func TestStartPythonLauncherPlanSkipsTheProbe(t *testing.T) {
+	argv, _ := runDetected(t, flaskApp+"if __name__ == '__main__':\n    app.run()\n", func([]string) (string, error) {
+		t.Fatal("probed for a server the launcher plan doesn't use")
+		return "", nil
+	})
+	if argv[1] != "-c" {
+		t.Fatalf("argv = %.80q", argv)
 	}
 }

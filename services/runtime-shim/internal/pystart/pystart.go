@@ -1,13 +1,22 @@
 // Package pystart decides how to start a Python app from what is in its directory.
 //
 // The builder's generated Python image doesn't know the app: its entry file can be app.py, main.py or anything else,
-// the app object isn't always called `app`, and an existing Flask app usually ends in `app.run(...)`, which is wrong
-// on Lambda (werkzeug's debug mode needs /dev/shm; it also listens on its own port, not $PORT). Detect reads the
-// dependency files and the top-level .py files and returns the command that runs the app on $PORT with a production
-// server. It only reads files; nothing here starts a process.
+// the app object isn't always called `app`, and an existing Flask app usually ends in `app.run(port=5000, debug=True)`,
+// which is wrong on Lambda (werkzeug's debug mode needs /dev/shm; it also listens on its own port, not $PORT). Detect
+// reads the dependency files and the top-level .py files and returns the command that runs the app on $PORT. It only
+// reads files; nothing here starts a process.
+//
+// Two ways to serve a Python web app:
+//
+//   - The entry script runs something at start-up (`app.run(...)`, `uvicorn.run(...)`, an `if __name__ == "__main__":`
+//     block, where agent-written apps put `init_db()`, `db.create_all()`, seeding, a scheduler): it is executed as
+//     __main__ by an embedded launcher (Launcher) that moves the server call to 0.0.0.0:$PORT, without debug mode, a
+//     reloader or extra processes. If the script returns without starting a server, the app object it defined is served.
+//   - No such code (a plain FastAPI module, a factory, Django's wsgi.py): uvicorn or gunicorn serves `module:variable`.
 package pystart
 
 import (
+	_ "embed"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -17,12 +26,18 @@ import (
 	"strings"
 )
 
+// Launcher is the Python source of the embedded launcher, run as `python -c <Launcher> <file> <variable> <kind>`.
+//
+//go:embed launcher.py
+var Launcher string
+
 // Kind is how an app is served.
 type Kind string
 
 const (
-	ASGI      Kind = "asgi"      // uvicorn
-	WSGI      Kind = "wsgi"      // gunicorn
+	ASGI      Kind = "asgi"      // uvicorn module:variable
+	WSGI      Kind = "wsgi"      // gunicorn module:variable
+	Runpy     Kind = "runpy"     // the embedded launcher runs the entry script as __main__
 	Streamlit Kind = "streamlit" // streamlit run
 	Script    Kind = "script"    // python <file>: the app starts its own server
 )
@@ -32,6 +47,26 @@ type Plan struct {
 	Kind   Kind
 	Argv   []string
 	Reason string
+	// Needs is a module the command runs with `python -m` (uvicorn, gunicorn). When it can't be imported the caller
+	// runs Fallback instead: the Dockerfile's install step and this detection are separate readings of the same files
+	// and can disagree.
+	Needs    string
+	Fallback *Plan
+	// Flags are options the command takes when the installed Needs lists them in its --help (they are newer than
+	// some versions a user may have pinned).
+	Flags []string
+}
+
+// Display is the command for the log: the launcher's source is not printed.
+func (p Plan) Display() string {
+	parts := make([]string, len(p.Argv))
+	for i, a := range p.Argv {
+		if a == Launcher {
+			a = "<launcher>"
+		}
+		parts[i] = a
+	}
+	return strings.Join(parts, " ")
 }
 
 // Tunables of the gunicorn command. The Lambda function timeout is 60 s (FUNCTION_TIMEOUT_SECONDS in
@@ -41,12 +76,15 @@ const (
 	gunicornThreads = "8"
 	// maxSource bounds how much of a file is read; an entry file bigger than this is not an app file.
 	maxSource = 1 << 20
+	// NoControlSocket is the gunicorn option that keeps it from creating a control socket under $HOME (gunicorn >= 25),
+	// which fails with "Read-only file system" on Lambda. Older versions don't have it.
+	NoControlSocket = "--no-control-socket"
 )
 
 // priority is the order of the files that usually hold the app. Each is a path relative to the app directory.
 var priority = []string{
 	"app.py", "main.py", "server.py", "api.py", "application.py", "wsgi.py", "asgi.py", "streamlit_app.py",
-	"app/main.py",
+	"Home.py", "app/main.py",
 }
 
 // Detect inspects dir and returns what to run. port is the value of $PORT. It never fails: when nothing is
@@ -57,34 +95,58 @@ func Detect(dir, port string) Plan {
 	}
 	deps := readDeps(dir)
 	files := candidates(dir)
-
-	// First pass: a file that defines the app object, in priority order.
+	srcs := make(map[string]string, len(files))
 	for _, f := range files {
-		src := readSource(filepath.Join(dir, filepath.FromSlash(f)))
+		srcs[f] = readSource(filepath.Join(dir, filepath.FromSlash(f)))
+	}
+
+	// First pass, file by file in priority order: the first one that defines the app object, or is a Streamlit page.
+	for _, f := range files {
+		src := srcs[f]
 		if src == "" {
 			continue
 		}
 		if t, ok := findTarget(f, src); ok {
-			return serve(t, port, deps)
+			return serve(t, port)
+		}
+		if streamlitPage(f, src, srcs) {
+			return streamlit(f, port, "imports streamlit")
 		}
 	}
 	// Django: <project>/wsgi.py next to manage.py.
 	if t, ok := findDjango(dir, deps); ok {
-		return serve(t, port, deps)
+		return serve(t, port)
 	}
-	// Streamlit: a file that imports it, or, failing that, the first candidate when it is a dependency.
+	// Streamlit: a file that imports it (one that no other file imports first), or, failing that, the first
+	// candidate when it is a dependency.
+	var helper string
 	for _, f := range files {
-		if reStreamlitImport.MatchString(readSource(filepath.Join(dir, filepath.FromSlash(f)))) {
-			return streamlit(f, port, "imports streamlit")
+		if reStreamlitImport.MatchString(srcs[f]) {
+			if !importedByOthers(f, srcs) {
+				return streamlit(f, port, "imports streamlit")
+			}
+			if helper == "" {
+				helper = f
+			}
 		}
 	}
+	if helper != "" {
+		return streamlit(helper, port, "imports streamlit")
+	}
 	if deps["streamlit"] && len(files) > 0 {
-		return streamlit(files[0], port, "streamlit is a dependency")
+		pick := files[0]
+		for _, f := range files {
+			if !importedByOthers(f, srcs) {
+				pick = f
+				break
+			}
+		}
+		return streamlit(pick, port, "streamlit is a dependency")
 	}
 	// An app object built by a call we don't know (`app = create_application()`): trust the declared framework.
 	for _, f := range files {
-		if t, ok := namedObject(f, readSource(filepath.Join(dir, filepath.FromSlash(f))), deps); ok {
-			return serve(t, port, deps)
+		if t, ok := namedObject(f, srcs[f], deps); ok {
+			return serve(t, port)
 		}
 	}
 	entry := "app.py"
@@ -100,26 +162,41 @@ func Detect(dir, port string) Plan {
 type target struct {
 	kind      Kind
 	module    string // importable: "main" or "app.main"
-	variable  string // the object, or the factory
+	variable  string // the object, or the factory; "app.server" (dotted) only when runs
 	factory   bool
 	framework string
 	file      string
+	// runs: the file starts a server or has an `if __name__ == "__main__":` block.
+	runs bool
 }
 
-func serve(t target, port string, deps map[string]bool) Plan {
-	spec := t.module + ":" + t.variable
-	what := t.framework
-	where := fmt.Sprintf("%s in %s", what, t.file)
+func (t target) where() string {
 	if t.factory {
-		where = fmt.Sprintf("%s factory %s() in %s", what, t.variable, t.file)
+		return fmt.Sprintf("%s factory %s() in %s", t.framework, t.variable, t.file)
 	}
+	return fmt.Sprintf("%s in %s", t.framework, t.file)
+}
+
+func serve(t target, port string) Plan {
+	launcher := launch(t, port)
+	if t.runs {
+		return launcher
+	}
+	spec := t.module + ":" + t.variable
 	switch t.kind {
 	case ASGI:
 		argv := []string{"python", "-m", "uvicorn", spec, "--host", "0.0.0.0", "--port", port}
 		if t.factory {
 			argv = []string{"python", "-m", "uvicorn", "--factory", spec, "--host", "0.0.0.0", "--port", port}
 		}
-		return Plan{Kind: ASGI, Argv: argv, Reason: fmt.Sprintf("%s: uvicorn on $PORT (%s)", where, port)}
+		return Plan{
+			Kind: ASGI, Argv: argv, Needs: "uvicorn",
+			Reason: fmt.Sprintf("%s: uvicorn on $PORT (%s)", t.where(), port),
+			Fallback: &Plan{
+				Kind: Script, Argv: []string{"python", t.file},
+				Reason: fmt.Sprintf("uvicorn is not installed, running %s as a script", t.file),
+			},
+		}
 	default:
 		if t.factory {
 			spec += "()"
@@ -133,7 +210,33 @@ func serve(t target, port string, deps map[string]bool) Plan {
 			"--timeout", gunicornTimeout,
 			"--access-logfile", "-",
 		}
-		return Plan{Kind: WSGI, Argv: argv, Reason: fmt.Sprintf("%s: gunicorn on $PORT (%s); its __main__ block is not run", where, port)}
+		launcher.Reason = fmt.Sprintf("gunicorn is not installed: %s served by the embedded launcher on $PORT (%s)", t.where(), port)
+		return Plan{
+			Kind: WSGI, Argv: argv, Needs: "gunicorn", Flags: []string{NoControlSocket},
+			Reason:   fmt.Sprintf("%s: gunicorn on $PORT (%s)", t.where(), port),
+			Fallback: &launcher,
+		}
+	}
+}
+
+// launch is the plan that runs the entry script through the embedded launcher.
+func launch(t target, port string) Plan {
+	kind := "wsgi"
+	if t.kind == ASGI {
+		kind = "asgi"
+	}
+	if t.factory {
+		kind += "-factory"
+	}
+	server := "waitress, werkzeug or wsgiref"
+	if t.kind == ASGI {
+		server = "uvicorn"
+	}
+	return Plan{
+		Kind: Runpy,
+		Argv: []string{"python", "-c", Launcher, t.file, t.variable, kind},
+		Reason: fmt.Sprintf("%s: running it as __main__ (its start-up code runs), its server call moved to $PORT (%s) on %s",
+			t.where(), port, server),
 	}
 }
 
@@ -190,7 +293,7 @@ func candidates(dir string) []string {
 
 func skipFile(name string) bool {
 	switch name {
-	case "setup.py", "conftest.py", "manage.py", "__init__.py", "__main__.py", "noxfile.py", "fabfile.py":
+	case "setup.py", "conftest.py", "manage.py", "__init__.py", "__main__.py", "noxfile.py", "fabfile.py", "bottle.py":
 		return true
 	}
 	return strings.HasPrefix(name, "test_") || strings.HasSuffix(name, "_test.py")
@@ -222,14 +325,42 @@ func moduleOf(rel string) string {
 var (
 	reIdent           = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 	reStreamlitImport = regexp.MustCompile(`(?m)^\s*(?:import\s+streamlit\b|from\s+streamlit\b)`)
+	// `st.title(...)`, `with st.sidebar:` at the top level of a file: it draws a page when run.
+	reStreamlitCall = regexp.MustCompile(`(?m)^(?:with\s+|async\s+with\s+)?(?:st|streamlit)\.[A-Za-z_]`)
+	reMainGuard     = regexp.MustCompile(`(?m)^if\s+__name__\s*==\s*["']__main__["']\s*:`)
 	// `app = FastAPI(`, `app: Flask = flask.Flask(`; the framework is group 2. The call must start the right-hand side.
 	reObject = regexp.MustCompile(`(?m)^([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=\n]+)?=\s*(?:[A-Za-z_][A-Za-z0-9_]*\.)*(FastAPI|Starlette|Quart|Litestar|Flask|Bottle)\s*\(`)
 	// `server = app.server` after `app = dash.Dash(`: Dash's Flask app is its `.server`.
 	reDash       = regexp.MustCompile(`(?m)^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:[A-Za-z_][A-Za-z0-9_]*\.)*Dash\s*\(`)
-	reFactory    = regexp.MustCompile(`(?m)^(?:async\s+)?def\s+(create_app|make_app|build_app|get_app|app_factory)\s*\(([^)]*)\)`)
-	reWSGIDjango = regexp.MustCompile(`(?m)^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:[A-Za-z_][A-Za-z0-9_]*\.)*get_wsgi_application\s*\(`)
-	reNamedApp   = regexp.MustCompile(`(?m)^(app|application|api|server)\s*(?::[^=\n]+)?=[^=]`)
+	reFactoryDef = regexp.MustCompile(`(?m)^(?:async\s+)?def\s+(create_app|make_app|build_app|get_app|app_factory)\s*\(([^)]*)\)`)
+	// `app = create_app("production")`: an explicit app object built by a factory.
+	reFactoryCall = regexp.MustCompile(`(?m)^([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=\n]+)?=\s*(?:[A-Za-z_][A-Za-z0-9_]*\.)*(?:create_app|make_app|build_app|get_app|app_factory)\s*\(`)
+	reWSGIDjango  = regexp.MustCompile(`(?m)^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:[A-Za-z_][A-Za-z0-9_]*\.)*get_wsgi_application\s*\(`)
+	reNamedApp    = regexp.MustCompile(`(?m)^(app|application|api|server)\s*(?::[^=\n]+)?=[^=]`)
+
+	// A server being started: app.run(, uvicorn.run(, run_simple(, socketio.run(, waitress's serve(, Bottle's run(.
+	reRunCall   = regexp.MustCompile(`\.run\s*\(|\brun_simple\s*\(|\bserve\s*\(`)
+	reBareRun   = regexp.MustCompile(`^(?:bottle\.)?run\s*\(`)
+	reDefOrComm = regexp.MustCompile(`^(?:#|def\s|async\s+def\s|class\s)`)
 )
+
+// runsStartup reports whether running the file does more than define things: it starts a server, or has a
+// `if __name__ == "__main__":` block (where apps keep init_db(), seeding, create_all()).
+func runsStartup(src string) bool {
+	if reMainGuard.MatchString(src) {
+		return true
+	}
+	for _, line := range strings.Split(src, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || reDefOrComm.MatchString(line) {
+			continue
+		}
+		if reRunCall.MatchString(line) || reBareRun.MatchString(line) {
+			return true
+		}
+	}
+	return false
+}
 
 var frameworkKind = map[string]Kind{
 	"FastAPI": ASGI, "Starlette": ASGI, "Quart": ASGI, "Litestar": ASGI,
@@ -242,22 +373,32 @@ func findTarget(rel, src string) (target, bool) {
 	if mod == "" {
 		return target{}, false
 	}
+	runs := runsStartup(src)
 	if m := reObject.FindStringSubmatch(src); m != nil {
-		return target{kind: frameworkKind[m[2]], module: mod, variable: m[1], framework: m[2], file: rel}, true
+		return target{kind: frameworkKind[m[2]], module: mod, variable: m[1], framework: m[2], file: rel, runs: runs}, true
 	}
 	if m := reDash.FindStringSubmatch(src); m != nil {
 		// server = app.server
 		re := regexp.MustCompile(`(?m)^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*` + regexp.QuoteMeta(m[1]) + `\.server\b`)
 		if s := re.FindStringSubmatch(src); s != nil {
-			return target{kind: WSGI, module: mod, variable: s[1], framework: "Dash", file: rel}, true
+			return target{kind: WSGI, module: mod, variable: s[1], framework: "Dash", file: rel, runs: runs}, true
+		}
+		if runs { // app.run(): the launcher serves Dash's Flask app, app.server
+			return target{kind: WSGI, module: mod, variable: m[1] + ".server", framework: "Dash", file: rel, runs: true}, true
 		}
 	}
 	if m := reWSGIDjango.FindStringSubmatch(src); m != nil {
-		return target{kind: WSGI, module: mod, variable: m[1], framework: "Django", file: rel}, true
+		return target{kind: WSGI, module: mod, variable: m[1], framework: "Django", file: rel, runs: runs}, true
 	}
-	if m := reFactory.FindStringSubmatch(src); m != nil && factoryNeedsNoArgs(m[2]) {
+	// An explicit object beats the factory that builds it: `app = create_app("production")` is served as app:app.
+	if m := reFactoryCall.FindStringSubmatch(src); m != nil {
 		if fw, kind, ok := frameworkFromImports(src); ok {
-			return target{kind: kind, module: mod, variable: m[1], factory: true, framework: fw, file: rel}, true
+			return target{kind: kind, module: mod, variable: m[1], framework: fw, file: rel, runs: runs}, true
+		}
+	}
+	if m := reFactoryDef.FindStringSubmatch(src); m != nil && factoryNeedsNoArgs(m[2]) && !reFactoryCall.MatchString(src) {
+		if fw, kind, ok := frameworkFromImports(src); ok {
+			return target{kind: kind, module: mod, variable: m[1], factory: true, framework: fw, file: rel, runs: runs}, true
 		}
 	}
 	return target{}, false
@@ -317,7 +458,7 @@ func namedObject(rel, src string, deps map[string]bool) (target, bool) {
 		{"flask", "Flask", WSGI}, {"bottle", "Bottle", WSGI},
 	} {
 		if deps[fw.dep] {
-			return target{kind: fw.kind, module: mod, variable: m[1], framework: fw.name, file: rel}, true
+			return target{kind: fw.kind, module: mod, variable: m[1], framework: fw.name, file: rel, runs: runsStartup(src)}, true
 		}
 	}
 	return target{}, false
@@ -349,20 +490,77 @@ func findDjango(dir string, deps map[string]bool) (target, bool) {
 	return target{}, false
 }
 
-// readDeps returns the normalised names of the packages listed in requirements.txt and pyproject.toml.
+// streamlitPage reports whether a file is the page to `streamlit run`: it imports streamlit and draws something when
+// run (top-level st. calls or a __main__ block), or has a conventional name and isn't a module another file imports.
+// A helper module that only defines functions for the page to call is not.
+func streamlitPage(rel, src string, srcs map[string]string) bool {
+	if !reStreamlitImport.MatchString(src) {
+		return false
+	}
+	if reStreamlitCall.MatchString(src) {
+		return true
+	}
+	if importedByOthers(rel, srcs) {
+		return false
+	}
+	switch filepath.Base(rel) {
+	case "streamlit_app.py", "Home.py", "app.py", "main.py":
+		return true
+	}
+	return reMainGuard.MatchString(src)
+}
+
+// importedByOthers: another candidate file imports the module that rel is.
+func importedByOthers(rel string, srcs map[string]string) bool {
+	mod := moduleOf(rel)
+	if mod == "" {
+		return false
+	}
+	q := regexp.QuoteMeta(mod)
+	re := regexp.MustCompile(`(?m)^\s*(?:import\s+` + q + `\b|from\s+` + q + `\s+import\b)`)
+	for other, s := range srcs {
+		if other != rel && re.MatchString(s) {
+			return true
+		}
+	}
+	return false
+}
+
+// readDeps returns the normalised names of the packages listed in requirements.txt (and the files it includes with
+// `-r`, one level) and pyproject.toml.
 func readDeps(dir string) map[string]bool {
 	deps := map[string]bool{}
-	for _, line := range strings.Split(readSource(filepath.Join(dir, "requirements.txt")), "\n") {
-		line = strings.TrimSpace(line)
-		if i := strings.Index(line, "#"); i >= 0 {
-			line = strings.TrimSpace(line[:i])
+	addReqs := func(text string) (includes []string) {
+		for _, line := range strings.Split(text, "\n") {
+			line = strings.TrimSpace(line)
+			if i := strings.Index(line, "#"); i >= 0 {
+				line = strings.TrimSpace(line[:i])
+			}
+			if line == "" {
+				continue
+			}
+			if strings.HasPrefix(line, "-") {
+				for _, p := range []string{"-r", "--requirement"} {
+					if rest, ok := strings.CutPrefix(line, p); ok {
+						if f := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(rest), "=")); f != "" {
+							includes = append(includes, f)
+						}
+					}
+				}
+				continue
+			}
+			if m := reReqName.FindString(line); m != "" {
+				deps[normalize(m)] = true
+			}
 		}
-		if line == "" || strings.HasPrefix(line, "-") {
+		return includes
+	}
+	for _, inc := range addReqs(readSource(filepath.Join(dir, "requirements.txt"))) {
+		p := filepath.Join(dir, filepath.FromSlash(inc))
+		if rel, err := filepath.Rel(dir, p); err != nil || strings.HasPrefix(rel, "..") {
 			continue
 		}
-		if m := reReqName.FindString(line); m != "" {
-			deps[normalize(m)] = true
-		}
+		addReqs(readSource(p))
 	}
 	// pyproject.toml: every word that looks like a package name. A false hit needs a framework's name in a
 	// description, and only changes the fallback guesses.

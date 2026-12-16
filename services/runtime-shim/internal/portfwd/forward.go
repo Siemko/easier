@@ -2,12 +2,14 @@ package portfwd
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -88,15 +90,22 @@ type Config struct {
 	Root int
 	// ProcRoot is /proc.
 	ProcRoot string
-	// Interval between looks; Window is how long to keep looking.
+	// Interval between looks; Window is how long to keep looking for a port to forward to.
 	Interval, Window time.Duration
-	// Logf receives one line when forwarding starts, and one when it can't.
+	// Settle is how long the app must have had exactly one listener, other than $PORT, with nothing on $PORT, before
+	// the shim takes $PORT: an app that opens a helper port first and its real $PORT later must not find $PORT taken.
+	Settle time.Duration
+	// Logf receives one line when forwarding starts, one when it stops because the app's socket went away, and one
+	// when it can't.
 	Logf func(format string, args ...any)
 }
 
-// stableLooks is how many consecutive looks must agree before the shim binds $PORT: an app that listens on a
-// helper port first and on $PORT right after must not find $PORT taken.
-const stableLooks = 3
+// DefaultSettle is longer than an app's usual start-up between its first and its last listener, and shorter than the
+// 10 s a Lambda function has to become ready.
+const DefaultSettle = 3 * time.Second
+
+// lostLooks is how many consecutive looks must miss the app's socket before forwarding stops.
+const lostLooks = 2
 
 // Start watches the app and, if it listens on its own port instead of $PORT, forwards $PORT to it. The returned stop
 // ends the watch and the forwarder.
@@ -109,6 +118,9 @@ func Start(cfg Config) (stop func()) {
 	}
 	if cfg.Window <= 0 {
 		cfg.Window = 20 * time.Second
+	}
+	if cfg.Settle <= 0 {
+		cfg.Settle = DefaultSettle
 	}
 	if cfg.Logf == nil {
 		cfg.Logf = func(string, ...any) {}
@@ -132,7 +144,8 @@ func watch(ctx context.Context, cfg Config) {
 	tick := time.NewTicker(cfg.Interval)
 	defer tick.Stop()
 	var last Listener
-	agree := 0
+	var since time.Time // when `last` was first seen as the only listener
+	seen := false
 	for {
 		select {
 		case <-ctx.Done():
@@ -150,16 +163,14 @@ func watch(ctx context.Context, cfg Config) {
 			if why == whyTaken {
 				return // the app (or something else) serves $PORT: leave it alone
 			}
-			agree = 0
+			seen = false
 			continue
 		}
-		if agree > 0 && last.Port == target.Port {
-			agree++
-		} else {
-			agree = 1
+		if !seen || !sameSocket(last, target) {
+			last, since, seen = target, time.Now(), true
+			continue
 		}
-		last = target
-		if agree < stableLooks {
+		if time.Since(since) < cfg.Settle {
 			continue
 		}
 		forward(ctx, cfg, target)
@@ -167,37 +178,126 @@ func watch(ctx context.Context, cfg Config) {
 	}
 }
 
-// forward binds $PORT and serves it until ctx ends. A bind that fails (something listens there after all) is logged
-// and given up on.
+func sameSocket(a, b Listener) bool {
+	return a.Port == b.Port && a.Inode == b.Inode && a.IP.Equal(b.IP)
+}
+
+// forward binds $PORT and serves it until ctx ends or the app's socket is gone. A bind that fails (something listens
+// there after all) is logged and given up on.
 func forward(ctx context.Context, cfg Config, target Listener) {
 	ln, err := net.Listen("tcp4", net.JoinHostPort("0.0.0.0", strconv.Itoa(cfg.Port)))
 	if err != nil {
 		cfg.Logf("runtime-shim: the app listens on %s, not $PORT (%d), and $PORT can't be bound: %v", target, cfg.Port, err)
 		return
 	}
-	cfg.Logf("runtime-shim: the app listens on %s, not $PORT: forwarding 0.0.0.0:%d to it", target, cfg.Port)
+	cfg.Logf("runtime-shim: the app listens on %s, not $PORT: forwarding 0.0.0.0:%d to it (set %s=0 to turn this off)", target, cfg.Port, EnabledVar)
+
+	var owned atomic.Bool
+	owned.Store(true)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	go func() {
 		<-ctx.Done()
 		_ = ln.Close()
 	}()
-	Serve(ctx, ln, Targets(target))
+	// The forwarder only dials a socket the app's tree still holds: when it is gone (the app closed it, restarted, or
+	// something else took the port) forwarding stops rather than sending clients to a stranger.
+	go func() {
+		tick := time.NewTicker(cfg.Interval)
+		defer tick.Stop()
+		misses := 0
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+			}
+			snap, err := Take(cfg.ProcRoot, cfg.Root)
+			if err != nil {
+				continue
+			}
+			if holds(snap.Tree, target) {
+				misses = 0
+				continue
+			}
+			if misses++; misses < lostLooks {
+				continue
+			}
+			owned.Store(false)
+			cfg.Logf("runtime-shim: the app no longer listens on %s: stopped forwarding $PORT (%d)", target, cfg.Port)
+			cancel()
+			return
+		}
+	}()
+	if err := serve(ctx, ln, Targets(target), owned.Load); err != nil && ctx.Err() == nil {
+		cfg.Logf("runtime-shim: forwarding $PORT (%d) stopped: %v", cfg.Port, err)
+	}
+}
+
+// holds reports whether the listener is still one of the app tree's: same address, port and socket.
+func holds(tree []Listener, want Listener) bool {
+	for _, l := range tree {
+		if sameSocket(l, want) {
+			return true
+		}
+	}
+	return false
 }
 
 // Serve accepts connections on ln and copies each to the first of targets that accepts it, until ln is closed.
 func Serve(ctx context.Context, ln net.Listener, targets []string) {
+	_ = serve(ctx, ln, targets, nil)
+}
+
+// serve is Serve with a check made before each upstream dial: a connection is dropped when it says the targets are
+// no longer the app's. It returns nil when ln was closed, and the accept error otherwise.
+func serve(ctx context.Context, ln net.Listener, targets []string, allowed func() bool) error {
 	var wg sync.WaitGroup
 	defer wg.Wait()
+	var delay time.Duration
 	for {
 		c, err := ln.Accept()
 		if err != nil {
-			return
+			if errors.Is(err, net.ErrClosed) || ctx.Err() != nil {
+				return nil
+			}
+			// Like net/http: a temporary error (out of file descriptors, a connection reset before accept) is not the
+			// end of the listener; back off and try again.
+			if !temporary(err) {
+				return err
+			}
+			if delay == 0 {
+				delay = 5 * time.Millisecond
+			} else if delay *= 2; delay > time.Second {
+				delay = time.Second
+			}
+			select {
+			case <-time.After(delay):
+				continue
+			case <-ctx.Done():
+				return nil
+			}
 		}
+		delay = 0
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			if allowed != nil && !allowed() {
+				c.Close()
+				return
+			}
 			pipe(ctx, c, targets)
 		}()
 	}
+}
+
+func temporary(err error) bool {
+	var t interface{ Temporary() bool }
+	if errors.As(err, &t) && t.Temporary() {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
 }
 
 func pipe(ctx context.Context, client net.Conn, targets []string) {

@@ -10,7 +10,8 @@
 //	runtime-shim proxy                  the sidecar in front of the app (listens on :8088)
 //	runtime-shim healthcheck [--proxy]  container health checks (the app on $PORT, or the sidecar)
 //	runtime-shim start-python [dir]     the generated Python image's command: detect the app in dir (default .) and exec
-//	                                    its server (uvicorn, gunicorn, streamlit run, or python <file>) on $PORT
+//	                                    it on $PORT: the entry script run as __main__ by an embedded launcher when it has
+//	                                    start-up code, else uvicorn, gunicorn, streamlit run, or python <file>
 //	runtime-shim version
 //
 // In the `--` form the shim also watches the app: one that listens on a single port other than $PORT (a hard-coded
@@ -50,7 +51,7 @@ func main() {
 		case "healthcheck":
 			os.Exit(runHealthcheck(args[1:]))
 		case "start-python":
-			os.Exit(startPython(args[1:], os.Environ(), os.Stderr, syscall.Exec))
+			os.Exit(startPython(args[1:], os.Environ(), os.Stderr, syscall.Exec, runProbe))
 		case "version":
 			fmt.Println(Version)
 			return
@@ -118,10 +119,23 @@ func envOr(key, def string) string {
 	return def
 }
 
+// runProbe runs argv and returns what it printed; it fails when the command can't run or exits non-zero (for
+// `python -m gunicorn --help`: gunicorn is not installed).
+func runProbe(argv []string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, argv[0], argv[1:]...).CombinedOutput()
+	return string(out), err
+}
+
 // startPython detects how to run the Python app in the directory args names (default: the working directory), says
-// what it chose on stderr, and replaces this process with it. execFn is syscall.Exec. It returns only when it
-// couldn't exec.
-func startPython(args, environ []string, stderr io.Writer, execFn func(path string, argv, env []string) error) int {
+// what it chose on stderr, and replaces this process with it. execFn is syscall.Exec; probe runs a command and
+// returns its output (see runProbe). It returns only when it couldn't exec.
+//
+// The server a plan names (uvicorn, gunicorn) may not be installed: the image's install step and the detection read
+// the same files separately. Then the plan's fallback runs instead, and options newer than some pinned versions
+// (gunicorn's --no-control-socket) are only passed when the installed one lists them.
+func startPython(args, environ []string, stderr io.Writer, execFn func(path string, argv, env []string) error, probe func(argv []string) (string, error)) int {
 	dir := "."
 	if len(args) > 0 {
 		dir = args[0]
@@ -133,7 +147,23 @@ func startPython(args, environ []string, stderr io.Writer, execFn func(path stri
 		}
 	}
 	plan := pystart.Detect(dir, port)
-	fmt.Fprintf(stderr, "runtime-shim start-python: %s: %s\n", strings.Join(plan.Argv, " "), plan.Reason)
+	for plan.Needs != "" {
+		out, err := probe([]string{"python", "-m", plan.Needs, "--help"})
+		if err == nil {
+			for _, flag := range plan.Flags {
+				if strings.Contains(out, flag) {
+					plan.Argv = append(plan.Argv, flag)
+				}
+			}
+			break
+		}
+		if plan.Fallback == nil {
+			break
+		}
+		fmt.Fprintf(stderr, "runtime-shim start-python: %s can't be run (%v), falling back\n", plan.Needs, err)
+		plan = *plan.Fallback
+	}
+	fmt.Fprintf(stderr, "runtime-shim start-python: %s: %s\n", plan.Display(), plan.Reason)
 	path, err := exec.LookPath(plan.Argv[0])
 	if err != nil {
 		fmt.Fprintf(stderr, "runtime-shim start-python: %v\n", err)

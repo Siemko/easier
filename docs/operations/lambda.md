@@ -66,39 +66,71 @@ update the data-plane stack, publish the shim image, then update the control-pla
 ### How Python apps start
 
 The builder's generated Python image (used when the source has no `Dockerfile` and has a `requirements.txt`,
-`pyproject.toml` or `app.py`) installs `requirements.txt`, adds uvicorn (when the dependencies name FastAPI, Starlette,
-Quart or Litestar) or gunicorn (Flask, Django, Bottle, Dash) when the app doesn't list it, and starts with
-`runtime-shim start-python`. That subcommand looks at `/app`, prints one line to stderr saying what it chose and why
-(it is in the app's logs), and replaces itself with the server:
+`pyproject.toml` or `app.py`) installs `requirements.txt` and adds what the start command needs when the app doesn't
+list it, with pinned versions: uvicorn 0.57.0 (the dependencies name FastAPI, Starlette, Quart or Litestar), waitress
+3.0.2 and gunicorn 27.0.1 (Flask, Django, Bottle, Werkzeug), waitress for Dash (gunicorn only when the app has
+`server = app.server`). Package names match as whole words (`dash` is not `dashboard`) and `-r` includes in
+`requirements.txt` are read one level deep. The image starts with `runtime-shim start-python`. That subcommand looks at
+`/app`, prints one line to stderr saying what it chose and why (it is in the app's logs), and replaces itself with the
+server. If the server it chose isn't importable (the install step and the detection are separate readings of the same
+files), it says so and falls back: gunicorn to the launcher below, uvicorn to `python <file>`.
 
-- **Which file.** Files that define the app object win: `app.py`, `main.py`, `server.py`, `api.py`, `application.py`,
-  `wsgi.py`, `asgi.py`, `streamlit_app.py`, `app/main.py`, then the other top-level `.py` files (not `test_*`,
-  `setup.py`, `manage.py`). The object can have any name (`server = Flask(...)`); `create_app()`-style factories
-  without required arguments work; a Django project's `<project>/wsgi.py` is used. An `app = something()` the launcher
-  can't read is served as the framework named in `requirements.txt` / `pyproject.toml`.
-- **ASGI** (FastAPI, Starlette, Quart, Litestar): `python -m uvicorn <module>:<object> --host 0.0.0.0 --port $PORT`.
-- **WSGI** (Flask, Bottle, Dash's `server`, Django): `python -m gunicorn <module>:<object> --bind 0.0.0.0:$PORT
-  --worker-tmp-dir /tmp --threads 8 --timeout 120`: one worker (`WEB_CONCURRENCY` raises it), no `/dev/shm`, which
-  Lambda doesn't have, and a timeout above the function's 60 s. The file's `if __name__ == "__main__":` block is never
-  run, so an existing Flask app's `app.run(port=5000, debug=True)` neither starts werkzeug's reloader nor listens on
-  its own port. Work that block did (creating tables, say) has to happen at import time or in the app's startup.
+- **Which file.** Files are tried in this order: `app.py`, `main.py`, `server.py`, `api.py`, `application.py`,
+  `wsgi.py`, `asgi.py`, `streamlit_app.py`, `Home.py`, `app/main.py`, then the other top-level `.py` files (not
+  `test_*`, `setup.py`, `manage.py`, a vendored `bottle.py`). The first one that defines the app object (or is a
+  Streamlit page, see below) wins. The object can have any name (`server = Flask(...)`). An explicit object beats the
+  factory that builds it (`app = create_app("production")` is served as `app`); `create_app()`-style factories without
+  required arguments work otherwise; a Django project's `<project>/wsgi.py` is used. An `app = something()` it can't
+  read is served as the framework named in `requirements.txt` / `pyproject.toml`.
+- **The file runs start-up code** (it calls `app.run(...)`, `uvicorn.run(...)`, `run_simple(...)`, `socketio.run(...)`,
+  waitress's or Bottle's `serve` / `run`, or has an `if __name__ == "__main__":` block): this is where agent-written
+  apps create their tables (`init_db()`, `db.create_all()`), seed data, set `app.secret_key` and start schedulers, so
+  the file is run as `__main__`. The shim execs `python -c <launcher> <file> <object> <kind>`; the launcher is embedded
+  in the shim binary (nothing else is added to the image). It runs the script with `runpy`, after redirecting the
+  server calls (`Flask.run`, `werkzeug.serving.run_simple`, `uvicorn.run`, `waitress.serve`, `bottle.run`, Quart's `run`
+  and Flask-SocketIO's `SocketIO.run`) to `0.0.0.0:$PORT` with debug mode, the reloader and extra workers switched off.
+  WSGI apps are served by waitress (pure Python, threaded, no fork, no `/dev/shm`), else werkzeug's threaded server,
+  else the standard library's; ASGI apps by uvicorn. If the script returns without having started a server, the app
+  object it defined is served the same way.
+- **No start-up code** (a plain FastAPI module, a factory, Django's `wsgi.py`, Dash's `server`):
+  ASGI (FastAPI, Starlette, Quart, Litestar) is `python -m uvicorn <module>:<object> --host 0.0.0.0 --port $PORT`;
+  WSGI is `python -m gunicorn <module>:<object> --bind 0.0.0.0:$PORT --worker-tmp-dir /tmp --threads 8 --timeout 120
+  --access-logfile -`: one worker, no `/dev/shm`, which Lambda doesn't have, and a timeout above the function's 60 s.
+  `--no-control-socket` is added when the installed gunicorn lists it (gunicorn 25 and later try to create a control
+  socket under `$HOME`, which is read-only on Lambda); a gunicorn the app pinned that is older doesn't get it.
 - **Streamlit**: `python -m streamlit run <file> --server.port $PORT --server.address 0.0.0.0 --server.headless true
-  --browser.gatherUsageStats false`.
+  --browser.gatherUsageStats false`. Files are checked in the order above, so a Streamlit `app.py` wins over a FastAPI
+  `api.py`. Among several files that import Streamlit the page wins: one with top-level `st.` calls, or a `__main__`
+  block or a conventional name (`streamlit_app.py`, `Home.py`, `app.py`) that no other file imports; helper modules
+  that only define functions are skipped.
 - Anything else: `python <file>` (`app.py`, or the first candidate), as before.
 
 `pyproject.toml` alone installs nothing: the image only runs `pip install -r requirements.txt`.
+
+**Rollout order.** The image's command is `runtime-shim start-python`, so the shim 0.3.0 must exist before builds
+produce it: publish `runtime-shim-0.3.0` (deploy workflow, `shim_version=0.3.0`), then update the data-plane stack.
+If the stack is updated first, the builder notices that the shim it wraps with is older than 0.3.0 (it runs
+`runtime-shim version` on it), logs a warning, and uses the previous Python start command for that build, so apps
+keep deploying (without the new behaviour) until the shim is published.
 
 ### Apps that ignore `$PORT`
 
 The Lambda Web Adapter, the container task's health check and its sidecar only talk to `$PORT` (8080). With
 `runtime-shim -- <command>` the shim therefore watches the app for up to 20 s: when the app's own process tree (not
 other processes of the network namespace, like the Lambda runtime API or the sidecar) listens on exactly one TCP port,
-that port isn't `$PORT`, and nothing listens on `$PORT`, the shim listens on `0.0.0.0:$PORT` and forwards the
-connections to it (`0.0.0.0` is reached on `127.0.0.1`, `::` on `::1` then `127.0.0.1`). The sockets come from
-`/proc/net/tcp{,6}` rows whose inode is open in the app or its descendants, and the picture has to be the same on
-three looks 200 ms apart. It logs one line (`the app listens on …, not $PORT: forwarding 0.0.0.0:8080 to it`). An app
-that listens on two ports, or on `$PORT` itself, is left alone, and if `$PORT` can't be bound the shim logs that and
-carries on. `EASIER_PORT_FORWARD=0` turns it off. This is how an Express app with `app.listen(3000)` is served.
+that port isn't `$PORT`, and nothing listens on `$PORT`, **for 3 seconds in a row** (the same socket the whole time;
+the Lambda init budget is 10 s), the shim listens on `0.0.0.0:$PORT` and forwards the connections to it (`0.0.0.0` is
+reached on `127.0.0.1`, `::` on `::1` then `127.0.0.1`). The wait is what keeps the shim from taking `$PORT` from an app
+that opens a helper port first and binds `$PORT` a little later: as soon as anything listens on `$PORT` the shim leaves
+it alone for good. The sockets come from `/proc/net/tcp{,6}` rows whose inode is open in the app or its descendants.
+
+It keeps checking afterwards: if that socket is no longer one of the app's (the app closed it, restarted, or something
+else got the port) the shim closes its `$PORT` listener, logs it, and never dials the address again. A temporary accept
+error (out of file descriptors) is retried with a back-off instead of ending the forwarding. It logs one line when
+forwarding starts (`the app listens on …, not $PORT: forwarding 0.0.0.0:8080 to it (set EASIER_PORT_FORWARD=0 to turn
+this off)`), on its own line even when the app's stderr is in the middle of one. An app that listens on two ports, or
+on `$PORT` itself, is left alone, and if `$PORT` can't be bound the shim logs that and carries on.
+`EASIER_PORT_FORWARD=0` turns it off. This is how an Express app with `app.listen(3000)` is served.
 
 ## Static sites with a build script
 

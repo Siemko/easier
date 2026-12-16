@@ -2,6 +2,7 @@ package pystart
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -17,6 +18,10 @@ func gunicorn(spec string) []string {
 
 func uvicorn(spec string) []string {
 	return []string{"python", "-m", "uvicorn", spec, "--host", "0.0.0.0", "--port", "8080"}
+}
+
+func launcherArgv(file, variable, kind string) []string {
+	return []string{"python", "-c", Launcher, file, variable, kind}
 }
 
 func streamlitArgv(file string) []string {
@@ -76,7 +81,7 @@ func TestDetect(t *testing.T) {
 			want: uvicorn("app:app"), kind: ASGI,
 		},
 		{
-			name: "flask with app.run in a main block is served by gunicorn",
+			name: "flask with app.run in a main block runs as __main__",
 			files: map[string]string{
 				"requirements.txt": "Flask>=3\n",
 				"app.py": `from flask import Flask
@@ -90,7 +95,101 @@ if __name__ == "__main__":
     app.run(port=5000, debug=True)
 `,
 			},
-			want: gunicorn("app:app"), kind: WSGI, reason: "__main__ block is not run",
+			want: launcherArgv("app.py", "app", "wsgi"), kind: Runpy, reason: "start-up code runs",
+		},
+		{
+			name: "flask with init_db in the main block and a run call",
+			files: map[string]string{
+				"app.py": `import os
+from flask import Flask
+app = Flask(__name__)
+
+def init_db():
+    pass
+
+if __name__ == "__main__":
+    init_db()
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
+`,
+			},
+			want: launcherArgv("app.py", "app", "wsgi"), kind: Runpy,
+		},
+		{
+			name: "flask whose main block only sets up (no run call) still runs as __main__",
+			files: map[string]string{
+				"app.py": "from flask import Flask\napp = Flask(__name__)\nif __name__ == '__main__':\n    init_db()\n",
+			},
+			want: launcherArgv("app.py", "app", "wsgi"), kind: Runpy,
+		},
+		{
+			name: "fastapi with uvicorn.run in the main block",
+			files: map[string]string{
+				"app.py": "import uvicorn\nfrom fastapi import FastAPI\napp = FastAPI()\n\nif __name__ == '__main__':\n    uvicorn.run(app, port=8000)\n",
+			},
+			want: launcherArgv("app.py", "app", "asgi"), kind: Runpy,
+		},
+		{
+			name: "werkzeug run_simple",
+			files: map[string]string{
+				"server.py": "from flask import Flask\nfrom werkzeug.serving import run_simple\nserver = Flask(__name__)\nrun_simple('0.0.0.0', 5000, server)\n",
+			},
+			want: launcherArgv("server.py", "server", "wsgi"), kind: Runpy,
+		},
+		{
+			name: "flask-socketio run",
+			files: map[string]string{
+				"app.py": "from flask import Flask\nfrom flask_socketio import SocketIO\napp = Flask(__name__)\nsocketio = SocketIO(app)\nsocketio.run(app, port=5000)\n",
+			},
+			want: launcherArgv("app.py", "app", "wsgi"), kind: Runpy,
+		},
+		{
+			name: "waitress serve",
+			files: map[string]string{
+				"app.py": "from flask import Flask\nfrom waitress import serve\napp = Flask(__name__)\nserve(app, port=5000)\n",
+			},
+			want: launcherArgv("app.py", "app", "wsgi"), kind: Runpy,
+		},
+		{
+			name: "bottle run",
+			files: map[string]string{
+				"app.py": "from bottle import Bottle, run\napp = Bottle()\nrun(app, host='localhost', port=8080)\n",
+			},
+			want: launcherArgv("app.py", "app", "wsgi"), kind: Runpy,
+		},
+		{
+			name: "dash app.run serves its flask server",
+			files: map[string]string{
+				"app.py": "import dash\napp = dash.Dash(__name__)\nif __name__ == '__main__':\n    app.run(debug=True)\n",
+			},
+			want: launcherArgv("app.py", "app.server", "wsgi"), kind: Runpy,
+		},
+		{
+			name: "a function called run or serve and a commented call are not start-up code",
+			files: map[string]string{
+				"app.py": "from flask import Flask\napp = Flask(__name__)\n\ndef run(x):\n    return x\n\ndef serve(y):\n    return y\n\n# app.run(debug=True)\n",
+			},
+			want: gunicorn("app:app"), kind: WSGI,
+		},
+		{
+			name: "factory with a run call runs as __main__ and calls the factory",
+			files: map[string]string{
+				"app.py": "from flask import Flask\n\ndef create_app():\n    return Flask(__name__)\n\nif __name__ == '__main__':\n    create_app().run()\n",
+			},
+			want: launcherArgv("app.py", "create_app", "wsgi-factory"), kind: Runpy,
+		},
+		{
+			name: "an explicit app object built by a factory with arguments is served, not the factory",
+			files: map[string]string{
+				"app.py": "from flask import Flask\n\ndef create_app(name):\n    return Flask(name)\n\napp = create_app('production')\n",
+			},
+			want: gunicorn("app:app"), kind: WSGI,
+		},
+		{
+			name: "an explicit app object built by a factory without arguments is served, not the factory",
+			files: map[string]string{
+				"main.py": "from fastapi import FastAPI\n\ndef create_app():\n    return FastAPI()\n\napp = create_app()\n",
+			},
+			want: uvicorn("main:app"), kind: ASGI,
 		},
 		{
 			name: "flask object named server in server.py, app.py has no app",
@@ -218,6 +317,64 @@ if __name__ == "__main__":
 			want: streamlitArgv("app.py"), kind: Streamlit,
 		},
 		{
+			name: "streamlit app.py wins over a fastapi api.py",
+			files: map[string]string{
+				"app.py": "import streamlit as st\nst.title('x')\n",
+				"api.py": "from fastapi import FastAPI\napi = FastAPI()\n",
+			},
+			want: streamlitArgv("app.py"), kind: Streamlit,
+		},
+		{
+			name: "fastapi app.py wins over a streamlit file later in the order",
+			files: map[string]string{
+				"app.py":       "from fastapi import FastAPI\napp = FastAPI()\n",
+				"dashboard.py": "import streamlit as st\nst.title('x')\n",
+			},
+			want: uvicorn("app:app"), kind: ASGI,
+		},
+		{
+			name: "streamlit page beats a helper module that sorts first",
+			files: map[string]string{
+				"charts.py":    "import streamlit as st\n\ndef draw(df):\n    st.line_chart(df)\n",
+				"dashboard.py": "import streamlit as st\nfrom charts import draw\n\nst.set_page_config(page_title='x')\nst.title('x')\ndraw(None)\n",
+			},
+			want: streamlitArgv("dashboard.py"), kind: Streamlit,
+		},
+		{
+			name: "streamlit page without top-level calls is found by its main guard, not the helper",
+			files: map[string]string{
+				"helpers.py": "import streamlit as st\n\ndef show():\n    st.write('x')\n",
+				"ui.py":      "import streamlit as st\nimport helpers\n\ndef main():\n    helpers.show()\n\nif __name__ == '__main__':\n    main()\n",
+			},
+			want: streamlitArgv("ui.py"), kind: Streamlit,
+		},
+		{
+			name: "streamlit_app.py convention",
+			files: map[string]string{
+				"requirements.txt": "streamlit\n",
+				"streamlit_app.py": "import streamlit as st\ndef main():\n    st.write('x')\n",
+				"utils.py":         "import streamlit as st\ndef f():\n    pass\n",
+			},
+			want: streamlitArgv("streamlit_app.py"), kind: Streamlit,
+		},
+		{
+			name: "a vendored bottle.py is not the entry file",
+			files: map[string]string{
+				"bottle.py": "class Bottle: pass\napp = Bottle()\n",
+				"app.py":    "from bottle import Bottle\napp = Bottle()\n",
+			},
+			want: gunicorn("app:app"), kind: WSGI,
+		},
+		{
+			name: "requirements that include another file",
+			files: map[string]string{
+				"requirements.txt":     "-r requirements/web.txt\n",
+				"requirements/web.txt": "fastapi\n",
+				"main.py":              "from x import build\napp = build()\n",
+			},
+			want: uvicorn("main:app"), kind: ASGI,
+		},
+		{
 			name: "fastapi declared, app built by an unknown call",
 			files: map[string]string{
 				"requirements.txt": "fastapi\n",
@@ -292,6 +449,9 @@ if __name__ == "__main__":
 			if got.Kind != tc.kind {
 				t.Errorf("kind = %q, want %q", got.Kind, tc.kind)
 			}
+			if strings.Contains(got.Display(), "<launcher>") != (tc.kind == Runpy) || strings.Contains(got.Display(), "import runpy") {
+				t.Errorf("display = %q: the launcher source must not be logged", got.Display())
+			}
 			if got.Reason == "" || strings.Contains(got.Reason, "\n") {
 				t.Errorf("reason must be one non-empty line: %q", got.Reason)
 			}
@@ -344,5 +504,74 @@ func TestFactoryNeedsNoArgs(t *testing.T) {
 		if got := factoryNeedsNoArgs(params); got != want {
 			t.Errorf("factoryNeedsNoArgs(%q) = %v, want %v", params, got, want)
 		}
+	}
+}
+
+func TestPlansNameTheServerTheyNeedAndWhatToDoWithout(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("app.py", "from flask import Flask\napp = Flask(__name__)\n")
+	g := Detect(dir, "8080")
+	if g.Needs != "gunicorn" || !reflect.DeepEqual(g.Flags, []string{NoControlSocket}) || g.Fallback == nil {
+		t.Fatalf("gunicorn plan = %+v", g)
+	}
+	if want := launcherArgv("app.py", "app", "wsgi"); !reflect.DeepEqual(g.Fallback.Argv, want) {
+		t.Errorf("fallback = %q, want %q", g.Fallback.Argv, want)
+	}
+
+	write("app.py", "from fastapi import FastAPI\napp = FastAPI()\n")
+	u := Detect(dir, "8080")
+	if u.Needs != "uvicorn" || u.Fallback == nil || !reflect.DeepEqual(u.Fallback.Argv, []string{"python", "app.py"}) {
+		t.Fatalf("uvicorn plan = %+v", u)
+	}
+
+	write("app.py", "from flask import Flask\napp = Flask(__name__)\nif __name__ == '__main__':\n    app.run()\n")
+	if r := Detect(dir, "8080"); r.Needs != "" || r.Fallback != nil || len(r.Flags) != 0 {
+		t.Fatalf("the launcher needs no server module: %+v", r)
+	}
+}
+
+func TestLauncherIsValidPython(t *testing.T) {
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("no python3")
+	}
+	cmd := exec.Command(py, "-I", "-c", "import sys; compile(sys.stdin.read(), 'launcher', 'exec')")
+	cmd.Stdin = strings.NewReader(Launcher)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("launcher does not compile: %v\n%s", err, out)
+	}
+}
+
+func TestReadDepsFollowsIncludesOneLevel(t *testing.T) {
+	dir := t.TempDir()
+	files := map[string]string{
+		"requirements.txt":        "-r requirements/web.txt\n--requirement=base.txt\n-r ../outside.txt\nflask\n",
+		"requirements/web.txt":    "FastAPI\n-r deeper.txt\n",
+		"requirements/deeper.txt": "streamlit\n",
+		"base.txt":                "bottle\n",
+	}
+	for name, content := range files {
+		p := filepath.Join(dir, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deps := readDeps(dir)
+	for _, want := range []string{"flask", "fastapi", "bottle"} {
+		if !deps[want] {
+			t.Errorf("missing %q in %v", want, deps)
+		}
+	}
+	if deps["streamlit"] {
+		t.Errorf("followed an include two levels deep: %v", deps)
 	}
 }

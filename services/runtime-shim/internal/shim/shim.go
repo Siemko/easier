@@ -131,7 +131,7 @@ func runApp(argv []string, environ []string, stdin io.Reader, stdout, stderr io.
 		stopForward := portfwd.Start(portfwd.Config{
 			Port: portfwd.Port(environ),
 			Root: cmd.Process.Pid,
-			Logf: func(format string, args ...any) { fmt.Fprintf(errW, format+"\n", args...) },
+			Logf: func(format string, args ...any) { errW.WriteLine(fmt.Sprintf(format, args...)) },
 		})
 		defer stopForward()
 	}
@@ -204,6 +204,18 @@ func (w *lineWriter) Write(p []byte) (int, error) {
 		}
 	}
 	return len(p), nil
+}
+
+// WriteLine writes a line of the shim's own. A partial line of the app that is held back is ended first, so the shim's
+// line never lands in the middle of it.
+func (w *lineWriter) WriteLine(s string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(w.buf) > 0 {
+		_ = w.emit(append(w.buf, '\n'))
+		w.buf = w.buf[:0]
+	}
+	_ = w.emit([]byte(s + "\n"))
 }
 
 // Flush writes out a final line without a newline.
