@@ -364,6 +364,18 @@ function hasConditionalOutputAssignment(program: Ast, ctx: Context): boolean {
   const visit = (node: Ast, shadowed: ReadonlySet<string>, parent: Ast | null = null, grandparent: Ast | null = null, owners: Owners = new Map()): void => {
     if (found) return;
     spend(ctx);
+    // `module.exports` may only be set directly at the top level (`module.exports = …`, `module.exports.x = …`). Any other
+    // use (an alias `const c = module.exports`, `module["exports"]`, a wrapper given `module.exports`, `const m = module`)
+    // can change the config unseen: dynamic.
+    if (node.type === "Identifier" && node.name === "module" && !shadowed.has("module") && parent) {
+      const isExports = parent.type === "MemberExpression" && parent.object === node && !parent.computed && parent.property.name === "exports";
+      const setDirectly = (assignment: Ast | null, left: Ast): boolean => assignment?.type === "AssignmentExpression" && assignment.left === left && direct.has(assignment) && assignment.operator === "=";
+      const ok = isExports && (setDirectly(grandparent, parent) || (grandparent?.type === "MemberExpression" && grandparent.object === parent && !grandparent.computed));
+      if (!ok) {
+        found = true;
+        return;
+      }
+    }
     const name = node.type === "Identifier" ? (node.name as string) : "";
     // Only the bindings the exported config is built from: a helper (`path.join(…)`, `dotenv.config()`) can't change it.
     const relevant = ctx.reached.has(name) && ((objects.has(name) && !shadowed.has(name)) || owners.has(name));

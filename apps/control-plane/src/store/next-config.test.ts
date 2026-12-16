@@ -351,3 +351,18 @@ describe("nextConfigExportsStatically: aliases and conditional replacement of th
     expect(exports("let config = {};\nconfig = { output: 'export' };\nexport default config;")).toBe(false);
   });
 });
+
+describe("nextConfigExportsStatically: module.exports used other than set directly → server", () => {
+  test("an alias of module.exports, module['exports'], or module.exports held elsewhere", () => {
+    expect(exports('module.exports = { output: "export" };\nconst config = module.exports;\nconfig.output = "standalone";', "next.config.js")).toBe(false);
+    expect(exports('module.exports = { output: "export" };\ndelete module["exports"].output;', "next.config.js")).toBe(false);
+    expect(exports('module.exports = { output: "export" };\nconst holder = { c: module.exports };\nholder.c.output = "standalone";', "next.config.js")).toBe(false);
+    expect(exports('module.exports = { output: "export" };\nconst m = module;\nm.exports.output = "standalone";', "next.config.js")).toBe(false);
+  });
+
+  test("set directly at the top level is still read", () => {
+    expect(exports('module.exports = { output: "export" };', "next.config.js")).toBe(true);
+    expect(exports('module.exports = {};\nmodule.exports.output = "export";', "next.config.js")).toBe(true);
+    expect(exports('module.exports = { output: "export", images: { unoptimized: true } };\nmodule.exports.basePath = "/docs";', "next.config.js")).toBe(true);
+  });
+});
