@@ -78,9 +78,16 @@ function fakePip(exitCode = 0, aptExitCode = 0): { bin: string; log: string; apt
   );
   // The image's `python` is Python 3.12; here it is whatever python3 is.
   writeFileSync(join(bin, "python"), '#!/bin/sh\nexec python3 "$@"\n', { mode: 0o755 });
-  // `apt-get` (python:3.12-slim has no git: the install step adds it for git+ requirements) logs its commands; `rm -rf` is real, so the cache path is a no-op.
+  // `apt-get` (python:3.12-slim has no git: the install step adds it for git+ requirements) logs its commands.
   const apt = join(root, "apt.log");
   writeFileSync(join(bin, "apt-get"), `#!/bin/sh\necho "apt-get $*" >> ${apt}\nexit ${aptExitCode}\n`, { mode: 0o755 });
+  // The step's `rm -rf /var/lib/apt/lists/*` cleans the image's apt cache. On a CI runner that folder exists and isn't the
+  // test's to delete (on macOS it doesn't exist): those paths are skipped, everything else goes to the real rm.
+  writeFileSync(
+    join(bin, "rm"),
+    '#!/bin/sh\nfor a in "$@"; do shift; case "$a" in /var/lib/apt/lists/*) ;; *) set -- "$@" "$a";; esac; done\nexec /bin/rm "$@"\n',
+    { mode: 0o755 },
+  );
   return { bin, log, apt };
 }
 
