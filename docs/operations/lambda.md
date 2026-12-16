@@ -37,7 +37,7 @@ REGISTRY=378529104742.dkr.ecr.eu-west-1.amazonaws.com
 SHIM=$REGISTRY/easier-hosted-dev/runtime-shim
 PLATFORM=$REGISTRY/easier-hosted-dev/platform
 aws ecr get-login-password --profile private --region eu-west-1 | docker login --username AWS --password-stdin "$REGISTRY"
-docker buildx build --platform linux/arm64 -t "$SHIM:runtime-shim-0.3.1" --push services/runtime-shim
+docker buildx build --platform linux/arm64 -t "$SHIM:runtime-shim-0.3.2" --push services/runtime-shim
 docker buildx build --platform linux/arm64 -f apps/control-plane/Dockerfile -t "$PLATFORM:cp-<tag>" --push .
 docker buildx build --platform linux/arm64 -f services/iap/Dockerfile -t "$PLATFORM:iap-<tag>" --push services/iap
 ```
@@ -63,10 +63,153 @@ Enabling it: store the data-plane stack's ExternalId as a plain-string secret (e
 update the data-plane stack, publish the shim image, then update the control-plane stack with `DynamicRuntime=lambda`,
 `EnvExternalIdSecretArn=<full secret ARN>` and `DynamicRuntimeAllowlist`. `DynamicRuntime=disabled` turns it off.
 
+### Which releases are server apps
+
+`isDynamicRelease` (`apps/control-plane/src/store/server-release.ts`) decides, from the deployed files, between static
+hosting (or a static build) and the server runtime. The rule: **a release is a server release only when the builder
+will actually build and start it**; anything else keeps today's behaviour. The control plane and the builder make the
+same decision (below). A release is a **server app** when any of these holds:
+
+- it has a root `server.ts`, `index.ts`, `server.js`, `index.js` or `app.py` (with a root `index.html`, `index.js` and
+  `index.ts` are browser scripts and don't count);
+- **Node**, with **no `build` script** (the server image runs `bun install`, never `build` — Next.js in server mode, below,
+  is the one exception; a project with a `build` script is a static build: Vite, Create React App, `tsc` +
+  `node dist/index.js`, Next's `output: "export"`):
+  - its `package.json` lists a server framework in `dependencies` (`express`, `hono`, `@hono/node-server`, `fastify`,
+    `koa`, `@nestjs/core`, `h3`, `polka`, `restify`, `socket.io`, `elysia`; not `ws`, which is mostly a client library)
+    and has a `start` script, or a `main` that names a file in the release (`src/index.js`); or
+  - its `start` script is `node|bun|tsx|ts-node [flags] <file>` and that file is a script (`.js`, `.mjs`, `.cjs`, `.ts`,
+    `.mts`, `.cts`, `.jsx`, `.tsx`) in the release (a plain `node:http` server with no framework). `tsx watch <file>`
+    and `ts-node dev <file>` run the file after the subcommand. `bun index.html` is Bun's static dev server, so it stays
+    static, as does anything that isn't a script. Deno isn't in the Node image, so `deno run` is not enough;
+  - a `start` script is read as the **last command of an `a && b; c` chain** (`prisma migrate deploy && node
+    src/index.js` is a server, `npm run build:css && serve out` is a static server), and one that only runs another script
+    (`npm run dev`, `bun run serve`, `pnpm run x`) as that script, one level deep: it is what the image's `bun run start`
+    ends up running;
+  - a `start` script that is a static file server (`serve`, `npx serve`, `npx serve@latest out`, `http-server`,
+    `live-server`, `vite`, `vite preview`, `astro preview`, `next export`, …; a `@version` after the name is fine) is
+    never a server signal;
+  - **Next.js in server mode**: `next` in `dependencies`, a `start` script that isn't a static file server (`serve out` serves
+    a static export) and no `output: "export"` in `next.config.*`.
+    It has a `build` script, which the Next image runs itself (`npm ci` or `npm install`, then `npm run build`). If that
+    build makes a static export (Next writes `export-detail.json`, with the export's folder, only then; an uploaded `out/`
+    and a stale `export-detail.json` in any top-level folder, dot-folders included, are removed before the build; so a
+    Next.js app can't keep source files of its own in a folder named `out/`), the image serves that folder with `serve`
+    instead of running `next start` (which refuses an export config): a static export the config analysis below takes
+    for a server still works, as a server. The analysis is therefore cautious towards "server": anything that could
+    change what the exported config is built from (an alias, a call made for its effect, `Object.assign`, a method
+    call, `delete`, a computed write, a conditional or in-function assignment, any use of `module.exports` other than setting it at the top level) makes it one; helpers the config isn't
+    built from (`path.join(…)`, `dotenv.config()`) don't.
+    `next.config.*` is **parsed, not scanned** (`store/next-config.ts`): TypeScript is stripped with `Bun.Transpiler` (the
+    control plane runs on Bun) and the JavaScript is parsed with [acorn](https://github.com/acornjs/acorn) (pinned; tiny,
+    maintained, no dependencies, the parser under ESLint's espree and webpack), so strings, template literals (nested
+    ones too), comments and regular expressions can't be mistaken for the setting. It counts when the **exported** config
+    (`export default`, `module.exports = …`, `exports.default = …`, `export { x as default }`) is an object with a property
+    `output` (quoted or not) whose value is the string `"export"` (a template literal without substitutions too), the last
+    one winning, directly or through a `const` it refers to, a `...spread`, a wrapper call (`withBundleAnalyzer(config)`,
+    `withSentryConfig(config, {…})`: its arguments are read) or a function returning it (`() => ({…})`), or when
+    `nextConfig.output = "export"` is a top-level statement. Anything **dynamic is a server**: a conditional or computed
+    value (`output: process.env.X ? "export" : undefined`, `output: mode`), an assignment inside `if`, a loop or `try`
+    (`if (process.env.X) config.output = "export"`), a function with several `return`s that disagree, a config built by a
+    function call. The analysis is **bounded** (it runs on the request thread): each declaration is evaluated once, a
+    config that takes more than 10,000 syntax-node visits or is larger than 256 KB counts as a server (logged). A config that can't be parsed is treated as a server too, and logged (`could not parse next.config.mjs`);
+- **Python**: a top-level `.py` file (not a test or `setup.py`), or `app/main.py` (the FastAPI tutorial layout; the
+  launcher looks there too, and nowhere else below the root), imports `flask`, `fastapi`, `starlette`, `quart`,
+  `litestar`, `django`, `bottle`, `streamlit`, `gradio` or `dash`, and the release has a `requirements.txt` or
+  `pyproject.toml`, **or** that file is named like an entry (`main.py`, `app.py`, `server.py`, `api.py`, `wsgi.py`,
+  `asgi.py`, `application.py`, `streamlit_app.py`, `Home.py`, `app/main.py`). A release with a root `index.html` and no
+  Python dependency file is a static site with a dev script: the Python rule is skipped. What the image installs:
+  - `requirements.txt`: as it is;
+  - no `requirements.txt` but a `pyproject.toml` (uv, Poetry): **the control plane** turns it into pip requirement lines
+    (`store/python-requirements.ts`, unit-tested; the TOML is read with [smol-toml](https://github.com/squirrelchat/smol-toml),
+    pinned: a spec-compliant TOML 1.0 parser with no dependencies, so an unusual but valid `pyproject.toml` always parses,
+    which Bun's built-in TOML does not promise) and adds them to the build's source archive as **`.easier-requirements.txt`**.
+    That file exists only in the staged build archive, never in the release's stored or served files; a file of that name in
+    an upload is dropped, so the builder only reads the generated one, and an app's own `.dockerignore` gets a
+    `!.easier-requirements.txt` line so a `.*` pattern can't remove it. The Dockerfile runs `pip install -r
+    .easier-requirements.txt` when it is there and there is no `requirements.txt`; the build log gets the file's
+    `# easier:` lines (what was skipped or chosen), not the file (pip names each package it installs), and a failed install
+    **fails the build**. `git` is installed into the image (`apt-get`, python:3.12-slim has none) only when a line is a
+    `git+` reference. **Every line written is validated**: a PEP 508 requirement (name, extras, version specifiers, an
+    optional `@ URL`, an optional marker), a `./path`, one of the two index options built from a validated URL, or a
+    one-line ASCII note; nothing else can reach the file, so an option smuggled into a dependency (`foo>=1 --extra-index-url
+    …`) or a line break in a `python`/`platform`/marker value refuses the deploy (422, naming the dependency, never echoing the
+    entry). Poetry `python` selectors are evaluated against Python 3.12.16 (the newest 3.12 patch when this was written: the
+    tag floats; `>3.12` holds, `<3.12.5` doesn't), compared as Poetry does on the full version: `<=3.12` and `!=3.12` mean
+    3.12.0, only `==3.12` is any 3.12.x. In a `[tool.uv.workspace]`, member lookup has a total work budget: patterns that
+    take too long against the deploy's folders refuse it (422). What is
+    read: `[project].dependencies` and Poetry's `[tool.poetry.dependencies]` (minus `python`). Poetry constraints become
+    pip's: `^`, `~`, `~=`, wildcards, pre-release bounds kept (`^1.2.3rc1` → `>=1.2.3rc1,<2`); with `||` or `|` the **last**
+    alternative is installed (pip can't OR specifiers, and projects list them ascending: `^2.3 || ^3.0` installs
+    `>=3.0,<4`); in a list of constraints the first entry whose `python` selector matches 3.12 (and `platform` matches
+    Linux) is used, and a `python` or `platform` key in a table is evaluated for the image (Python 3.12, Linux: pywin32 with
+    `platform = "win32"` is dropped) instead of becoming a marker; `markers` are kept; `extras` may be a list or a string;
+    `optional = true` dependencies are left out. **What a project pins elsewhere is never fetched from PyPI by name**:
+    - a `path` source (uv `[tool.uv.sources]`, Poetry `path`/`develop`) or a uv `workspace = true` member that is in the
+      release is installed from its folder (`./libs/helpers`); one that is **not** in the upload (or points outside it)
+      **refuses the deploy** with a 422 (`unsupported_python_dependency`) before any build;
+    - `git` and `url` sources, and `name @ URL` direct references in `[project].dependencies`, are installed from the
+      declared URL (`name @ git+https://…@rev#egg=…`, `name @ https://…`); the URL must be https (`git+https` for a
+      repository) with no credentials in the userinfo and **no query string** (a `?token=` is a credential), a fragment
+      only as `#egg=`, `#subdirectory=` or `#sha256=`; `file:` only for a folder of the upload (it becomes `./path`). Else the
+      deploy is refused (the message never repeats the entry);
+    - an `index` pin (uv `[tool.uv.sources] x = { index = "name" }` with `[[tool.uv.index]]`, Poetry `source = "name"` with
+      `[[tool.poetry.source]]`) **requires a public https index URL** in the declaration: the package is installed by name and
+      the URL is added as `--extra-index-url` (a uv index with `default = true` replaces PyPI for everything:
+      `--index-url`; PyPI itself needs no option). pip, unlike uv's `explicit = true`, looks for *every* package in
+      *every* index, so pin a version for a package whose name also exists on PyPI (the PyTorch CPU index and `torch`). An
+      index that isn't declared, has no https URL, holds credentials (a user, a password or `${VAR}` in the URL, or uv's
+      `authenticate = "always"`) refuses the deploy. Indexes nothing points to are not used;
+    - several sources for one package, or a source with a `marker`, are refused too.
+    A refusal's message says what to do: add a `requirements.txt` (with its own `--extra-index-url` line) or bring a
+    `Dockerfile`. A `pyproject.toml` that isn't valid TOML, or has no dependencies (only `[tool.ruff]`), gives no file, and
+    then the frameworks list below applies, as if there were no `pyproject.toml`;
+  - neither: the frameworks the control plane found imported (`EASIER_PY_FRAMEWORKS`, below; unpinned), so
+    `import os; import streamlit as st` is installed too. A builder that gets no list greps the `.py` files instead.
+  The launcher's uvicorn, waitress and gunicorn stay pinned in every case.
+
+Everything else is static: a site with a `package.json` but no server dependency, a project with a `build` script, a
+`.py` file that imports no web framework. A server app with a `build` script has to ship what it needs (or bring a
+`Dockerfile`): the generated Node image never runs `build` (only the Next image does, for Next.js in server mode), for
+uploads and for GitHub deploys alike (a server release from GitHub is published as it is, never built in the control
+plane, so it isn't refused with `build_failed`).
+
+When such a static release has a `package.json` with a `start` script (no `build` script, not a static file server)
+that runs no file of the release, or an entry-named `.py` file (or a Python dependency file naming a framework) with no
+framework import, the deploy response carries a `warning` ("if this is meant to run as a server, …"; shown by the CLI,
+returned by MCP `deploy_app`). A project with a `build` script that lists a server framework in `dependencies`, or whose
+`start` runs `node`/`bun` on a file (NestJS, `tsc` + `node dist/index.js`, SvelteKit's adapter-node and `node build`),
+gets one too: it says the server image never runs `build` (only Next is built there) and what to do (ship the built
+output **and remove the `build` script** (any build script keeps the release a static build), or remove the build script
+and start the source with `bun src/index.ts`, or bring a `Dockerfile`). The detection stays strict about build scripts on
+purpose: a Vite + Express app whose `start` is `node server.js` would otherwise be a server release without the `dist/`
+it serves, because the built file isn't shipped. An entry-named `.py` file in a subfolder (`backend/main.py`,
+`src/main.py`, `server/app.py`) that imports a web framework gets a warning to move it to the root as `main.py` or to
+`app/main.py` (the only places the launcher looks). `conf.py`, build scripts and static-server start scripts (also behind
+`npm run dev`) get none.
+
+**The builder follows the control plane.** `LambdaRuntime.startBuild` passes its decision to CodeBuild as the build
+variable `EASIER_APP_LANG` (`go`, `python`, `node` or `next`; none when the files have their own `Dockerfile`), and the
+buildspec generates that image; for Python it also passes `EASIER_PY_FRAMEWORKS` (the frameworks the control plane's
+parser found imported, space-separated, only when there are some). A build without them (a control plane from before this variable) sniffs the files as it
+always did: `go.mod`, then Python files, then Next, then Node. That is why a `main.py` beside a Tailwind `package.json`
+needs the control plane to be updated too. Rollout order: **update the data-plane stack first** (it ignores a variable
+it doesn't know, and sniffs when it is absent), then deploy the control plane. Customer data planes (BYOC stacks) update
+on their own schedule, so until one does, the old buildspec sniffs and these cases can differ: Next found only by
+`next` in `package.json`, a lone `.py` file with the frameworks it imports installed (and, without `EASIER_PY_FRAMEWORKS`,
+only the import forms its grep knows), a `pyproject.toml`'s dependencies (the new buildspec installs them from the file the control plane generates, so they are installed only once the control plane is updated too), a `main` entry, dev dependencies for a `tsx`
+or `ts-node` start script. The launcher also reads `import os; import streamlit as st` (and `import os, streamlit`) as a
+Streamlit page from the next runtime shim release on; with an older shim such a file is run as a plain script.
+
+**The buildspec is inline and small.** CodeBuild limits an inline buildspec to 25,600 characters. `AppBuilderProject`'s was
+21.5k when it carried a base64 `pyproject.toml` helper; the translation now lives in the control plane and the buildspec is
+about 13.6k. `scripts/deploy/dataplane-buildspec.test.ts` fails above 20,000, so the next addition has room, or has to move
+into the control plane (as a generated file in the archive) too.
+
 ### How Python apps start
 
 The builder's generated Python image (used when the source has no `Dockerfile` and has a `requirements.txt`,
-`pyproject.toml` or `app.py`) installs `requirements.txt` and adds what the start command needs when the app doesn't
+`pyproject.toml` or `app.py`, or, with no `package.json`, any top-level `.py` file such as `streamlit_app.py`) installs `requirements.txt` and adds what the start command needs when the app doesn't
 list it, with pinned versions: uvicorn 0.57.0 with its `standard` extras, so WebSocket routes work (the dependencies name
 FastAPI, Starlette, Quart or Litestar; an uvicorn the app installed without a WebSocket library gets `websockets`), waitress
 3.0.2 and gunicorn 27.0.1 (Flask, Django, Bottle, Werkzeug), waitress for Dash (gunicorn only when the app has
@@ -123,7 +266,7 @@ files), it says so and falls back: gunicorn to the launcher below, uvicorn to `p
   that only define functions are skipped.
 - Anything else: `python <file>` (`app.py`, or the first candidate), as before.
 
-`pyproject.toml` alone installs nothing: the image only runs `pip install -r requirements.txt`.
+Without a `requirements.txt` the image installs the control plane's `.easier-requirements.txt` (a `pyproject.toml`'s dependencies, see above), or the frameworks the `.py` files import.
 
 **Rollout order.** The image's command is `runtime-shim start-python`, so the shim 0.3.0 must exist before builds
 produce it: publish `runtime-shim-0.3.0` (deploy workflow, `shim_version=0.3.0`), then update the data-plane stack.

@@ -8,12 +8,12 @@ import { buildProjectIfNeeded, cloneRepo, gitBuildMode } from "../deploy.ts";
 import { DomainError } from "../errors.ts";
 import { contentFlaggedError, isPublicLikeVisibility } from "../guardrails.ts";
 import { isClearedFor } from "../store/abuse.ts";
-import { collectDirFiles, decodeDeployFiles } from "../files.ts";
+import { collectDirFiles, decodeDeployFiles, type DeployFiles } from "../files.ts";
 import { readBody, readJson } from "../http/body.ts";
 import type { AppContext, AppRouter } from "../http/context.ts";
 import { jsonResponse } from "../http/respond.ts";
 import { LIMITS } from "../limits.ts";
-import { makeId, type BuildRecord } from "../store/index.ts";
+import { makeId, staticReleaseWarning, type BuildRecord, type ReleaseRecord } from "../store/index.ts";
 import { extractZip } from "../zip.ts";
 
 /** A build as deploy responses report it (also the template deploy's). */
@@ -24,6 +24,16 @@ export function buildPayload(build: BuildRecord) {
     error: build.error || null,
     created_at: build.created_at,
   };
+}
+
+/**
+ * `{ warning }` when a release published as plain static files looks like it was meant to run (a package.json with a
+ * `start` script, or Python files, and no server dependency or framework import): agents read it and fix the deploy.
+ */
+function staticWarning(release: Pick<ReleaseRecord, "runtime_tier">, files: DeployFiles, build: BuildRecord | undefined) {
+  if (build || release.runtime_tier !== "static") return {};
+  const warning = staticReleaseWarning(files);
+  return warning ? { warning } : {};
 }
 
 export function registerDeployRoutes(router: AppRouter, ctx: AppContext): void {
@@ -65,6 +75,7 @@ export function registerDeployRoutes(router: AppRouter, ctx: AppContext): void {
           app: await ctx.appPayload(updated, session.user),
           release,
           ...(build ? { build: buildPayload(build) } : {}),
+          ...staticWarning(release, files, build),
           missing_required_env: store.appConfig.envSchemaSummary(envSchema).missing_required,
         },
         build ? 202 : 200,
@@ -83,7 +94,12 @@ export function registerDeployRoutes(router: AppRouter, ctx: AppContext): void {
     const { app: updated, release, build } = await deploys.publish(app, session.user, session.actorType, files);
     ctx.config.cronScheduler?.kick();
     return jsonResponse(
-      { app: await ctx.appPayload(updated, session.user), release, ...(build ? { build: buildPayload(build) } : {}) },
+      {
+        app: await ctx.appPayload(updated, session.user),
+        release,
+        ...(build ? { build: buildPayload(build) } : {}),
+        ...staticWarning(release, files, build),
+      },
       build ? 202 : 200,
     );
   });
@@ -115,7 +131,12 @@ export function registerDeployRoutes(router: AppRouter, ctx: AppContext): void {
       ctx.config.cronScheduler?.kick();
       await store.apps.setGitRepo(app.id, repoUrl);
       return jsonResponse(
-        { app: await ctx.appPayload(updated, session.user), release, ...(build ? { build: buildPayload(build) } : {}) },
+        {
+          app: await ctx.appPayload(updated, session.user),
+          release,
+          ...(build ? { build: buildPayload(build) } : {}),
+          ...staticWarning(release, files, build),
+        },
         build ? 202 : 200,
       );
     } finally {

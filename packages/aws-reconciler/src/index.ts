@@ -113,6 +113,16 @@ export interface TriggerContainerBuildInput {
   readonly sourceS3Key: string;
   /** Overrides the project's SHIM_IMAGE (the runtime shim image every app image is wrapped with). */
   readonly shimImage?: string;
+  /**
+   * The control plane's decision of what image to build (`EASIER_APP_LANG`), so the builder doesn't guess it again from
+   * the files. Absent: the builder sniffs the files (what it did before this existed).
+   */
+  readonly appLang?: "go" | "python" | "node" | "next";
+  /**
+   * The web frameworks the app's Python files import (`EASIER_PY_FRAMEWORKS`, space-separated): what the Python image
+   * installs when the app has no requirements.txt or pyproject.toml. Absent: the builder greps the files for them.
+   */
+  readonly appFrameworks?: readonly string[];
   /** A static site's build (its own project): the bucket key the project writes the built site's archive to. */
   readonly outputS3Key?: string;
   /** A static site's build: the folder to publish (validated by the control plane; default: the usual ones). */
@@ -606,6 +616,10 @@ export function buildEnvironmentOverrides(input: TriggerContainerBuildInput) {
     ...(input.outputS3Key ? [{ name: "OUTPUT_S3_KEY", value: input.outputS3Key, type: "PLAINTEXT" as const }] : []),
     ...(input.outputDir ? [{ name: "OUTPUT_DIR", value: input.outputDir, type: "PLAINTEXT" as const }] : []),
     ...(input.shimImage ? [{ name: "SHIM_IMAGE", value: input.shimImage, type: "PLAINTEXT" as const }] : []),
+    ...(input.appLang ? [{ name: "EASIER_APP_LANG", value: input.appLang, type: "PLAINTEXT" as const }] : []),
+    ...(input.appFrameworks && input.appFrameworks.length > 0
+      ? [{ name: "EASIER_PY_FRAMEWORKS", value: input.appFrameworks.join(" "), type: "PLAINTEXT" as const }]
+      : []),
     ...(input.sourceUrl ? [{ name: "SOURCE_URL", value: input.sourceUrl, type: "PLAINTEXT" as const }] : []),
     ...(input.outputUpload
       ? [

@@ -323,6 +323,20 @@ if __name__ == "__main__":
 			want: streamlitArgv("app.py"), kind: Streamlit,
 		},
 		{
+			name: "streamlit imported after another import on the same line",
+			files: map[string]string{
+				"streamlit_app.py": "import os; import streamlit as st\nst.write(os.getcwd())\n",
+			},
+			want: streamlitArgv("streamlit_app.py"), kind: Streamlit,
+		},
+		{
+			name: "streamlit in a multi-name import",
+			files: map[string]string{
+				"streamlit_app.py": "import os, streamlit as st\nst.write(os.getcwd())\n",
+			},
+			want: streamlitArgv("streamlit_app.py"), kind: Streamlit,
+		},
+		{
 			name: "streamlit in another file",
 			files: map[string]string{
 				"requirements.txt": "streamlit\n",

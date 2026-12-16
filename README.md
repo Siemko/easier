@@ -105,7 +105,7 @@ tool used by 12 people.
 | | |
 | --- | --- |
 | **Static sites** | Upload files; served from S3 through the identity-aware proxy. |
-| **Server apps** | Built in the cloud (CodeBuild) from a `server.ts`, `index.js`, `app.py`, …; run on AWS Lambda, one immutable version per release. |
+| **Server apps** | Built in the cloud (CodeBuild) from a `server.ts`, `index.js`, `app.py`, a Node `package.json` with no `build` script (a `start` script that runs a file, or a server dependency), Next.js in server mode, or a Python file (or `app/main.py`) importing a web framework; the cloud build never runs a `build` script, except for Next.js; run on AWS Lambda, one immutable version per release. |
 | **SQLite apps** | One ECS Fargate task per app with `/data` on its own EFS access point and daily backups. Apps sleep after an hour without requests and wake on the next one, in about a minute. The owner can keep an app awake (the app's Settings in the dashboard, or `easier always-on <app> on`); it counts toward the plan's database apps awake at once. |
 | **Sharing** | Private, specific people (user or editor), organization or public; access requests; one-click revoke. |
 | **Agent tokens** | Agents can deploy, read logs, set non-secret config and roll back. Widening sharing needs a human's approval through a link; agents can't write secrets, mint tokens, or delete or rename apps. |

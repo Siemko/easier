@@ -46,7 +46,11 @@ class FakeAws implements RuntimeAws {
     this.uploads.set(key, body);
   }
 
-  async startBuild(input: { readonly releaseId: string }): Promise<{ readonly buildId: string }> {
+  /** What each StartBuild was given, in order. */
+  readonly startInputs: Array<{ readonly releaseId: string; readonly appLang?: string; readonly appFrameworks?: readonly string[] }> = [];
+
+  async startBuild(input: { readonly releaseId: string; readonly appLang?: string; readonly appFrameworks?: readonly string[] }): Promise<{ readonly buildId: string }> {
+    this.startInputs.push(input);
     if (this.failStart) throw new Error("AccessDeniedException: not allowed");
     const id = this.buildId(input.releaseId);
     this.builds.set(id, { id, status: "IN_PROGRESS" });
@@ -242,6 +246,93 @@ describe("LambdaRuntime", () => {
 
     await h.reconcile();
     expect(h.aws.deploys).toHaveLength(1);
+  });
+
+  test("StartBuild carries the control plane's language decision, so the builder doesn't guess it again from the files", async () => {
+    const h = await harness();
+    await h.deploy({ "server.ts": SERVER_TS });
+    // A Tailwind package.json next to main.py would send a file-sniffing builder to the Node image.
+    await h.deploy({
+      "main.py": "from fastapi import FastAPI\napp = FastAPI()\n",
+      "package.json": JSON.stringify({ scripts: { css: "tailwindcss -o out.css" }, devDependencies: { tailwindcss: "3" } }),
+    });
+    await h.deploy({
+      "package.json": JSON.stringify({ scripts: { start: "node src/server.js" } }),
+      "src/server.js": "require('node:http').createServer(() => {}).listen(process.env.PORT)",
+    });
+    const langs = h.aws.startInputs.map((input) => input.appLang);
+    expect(langs[0]).toBe("node");
+    expect(langs[1]).toBe("python");
+    expect(langs.at(-1)).toBe("node");
+    expect(langs).toHaveLength(3);
+  });
+
+  test("StartBuild carries the frameworks the Python files import (the control plane's parser, not a grep), only for Python builds", async () => {
+    const h = await harness();
+    // `import os; import flask` is one the old grep missed. (A lone Streamlit app needs WebSockets: not this runtime.)
+    await h.deploy({ "main.py": "import os; import flask\napp = flask.Flask(__name__)\n" });
+    await h.deploy({ "app/main.py": "from fastapi import FastAPI\napp = FastAPI()\n", "requirements.txt": "fastapi\n" });
+    await h.deploy({ "server.ts": SERVER_TS });
+    const [flask, fastapi, node] = h.aws.startInputs;
+    expect(flask?.appLang).toBe("python");
+    expect(flask?.appFrameworks).toEqual(["flask"]);
+    expect(fastapi?.appFrameworks).toEqual(["fastapi"]);
+    expect(node?.appLang).toBe("node");
+    expect(node?.appFrameworks).toBeUndefined();
+  });
+
+  test("a pyproject.toml-only Python release gets its pip requirements as .easier-requirements.txt in the build's archive, and nowhere else", async () => {
+    const h = await harness();
+    const { res, body } = await h.deploy({
+      "main.py": "from fastapi import FastAPI\napp = FastAPI()\n",
+      "pyproject.toml": '[project]\nname = "x"\ndependencies = ["fastapi[standard]>=0.115"]\n[tool.poetry.dependencies]\nrequests = "^2.31"\n',
+      // An upload can't smuggle its own copy in: the builder only ever reads the generated one.
+      ".easier-requirements.txt": "evil-package\n",
+    });
+    expect(res.status).toBeLessThan(300);
+    const archive = extractZip(h.aws.uploads.get(LambdaRuntime.buildSourceKey(h.appId, body["release"].id))!);
+    const generated = new TextDecoder().decode(archive[".easier-requirements.txt"]);
+    expect(generated).toContain("fastapi[standard]>=0.115");
+    expect(generated).toContain("requests>=2.31,<3");
+    expect(generated).not.toContain("evil-package");
+    expect(h.aws.startInputs.at(-1)?.appLang).toBe("python");
+    // The release's own files (what is stored and served) never include the generated file.
+    expect(Object.keys(archive).sort()).toEqual([".easier-requirements.txt", "main.py", "pyproject.toml"]);
+  });
+
+  test("no generated file for a release with a requirements.txt, a Node release, or a pyproject.toml with no dependencies", async () => {
+    const h = await harness();
+    const archiveOf = async (files: Record<string, string>) => {
+      const { body } = await h.deploy(files);
+      return extractZip(h.aws.uploads.get(LambdaRuntime.buildSourceKey(h.appId, body["release"].id))!);
+    };
+    const py = "from fastapi import FastAPI\napp = FastAPI()\n";
+    expect(await archiveOf({ "main.py": py, "requirements.txt": "fastapi\n", "pyproject.toml": '[project]\ndependencies = ["flask"]\n' })).not.toHaveProperty([".easier-requirements.txt"]);
+    expect(await archiveOf({ "main.py": py, "pyproject.toml": "[tool.ruff]\n" })).not.toHaveProperty([".easier-requirements.txt"]);
+    expect(await archiveOf({ "server.ts": SERVER_TS, "pyproject.toml": '[project]\ndependencies = ["flask"]\n' })).not.toHaveProperty([".easier-requirements.txt"]);
+  });
+
+  test("a dependency the builder can't install from is refused at deploy time (422), before any build or release", async () => {
+    const h = await harness();
+    const before = h.aws.startInputs.length;
+    const { res, body } = await h.deploy({
+      "main.py": "from fastapi import FastAPI\napp = FastAPI()\n",
+      "pyproject.toml": '[project]\ndependencies = ["helpers"]\n[tool.uv.sources]\nhelpers = { path = "libs/helpers" }\n',
+    });
+    expect(res.status).toBe(422);
+    expect(JSON.stringify(body)).toContain("isn't in the deploy");
+    expect(JSON.stringify(body)).toContain("requirements.txt");
+    expect(h.aws.startInputs).toHaveLength(before);
+    expect(h.aws.uploads.size).toBe(0);
+    // The same project with the folder in the deploy is built.
+    const ok = await h.deploy({
+      "main.py": "from fastapi import FastAPI\napp = FastAPI()\n",
+      "pyproject.toml": '[project]\ndependencies = ["helpers"]\n[tool.uv.sources]\nhelpers = { path = "libs/helpers" }\n',
+      "libs/helpers/pyproject.toml": '[project]\nname = "helpers"\n',
+    });
+    expect(ok.res.status).toBeLessThan(300);
+    const archive = extractZip(h.aws.uploads.get(LambdaRuntime.buildSourceKey(h.appId, ok.body["release"].id))!);
+    expect(new TextDecoder().decode(archive[".easier-requirements.txt"])).toContain("./libs/helpers");
   });
 
   test("activation events go to the outbox in the activation transaction, not through broadcast()", async () => {

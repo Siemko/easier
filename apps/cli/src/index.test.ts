@@ -136,6 +136,33 @@ describe("@easier/cli", () => {
     }
   });
 
+  test("a deploy's warning (a release published as static files that looks like a server app) is printed", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "easier-cli-warning-"));
+    try {
+      writeFileSync(join(dir, "index.html"), "<p>hi</p>\n");
+      const mockFetch = (async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url.endsWith("/v1/auth/login")) return Response.json({ token: "t", user: { email: "alice@acme.com", display_name: "Alice" } });
+        if (url.endsWith("/v1/apps")) return Response.json({ app: { id: "app_1", slug: "srv" } }, { status: 201 });
+        if (url.endsWith("/deploy")) {
+          return Response.json({
+            app: { slug: "srv", url: "https://srv.example.test", visibility: "restricted" },
+            release: { id: "rel_1", seq_num: 1, file_count: 1, runtime_tier: "static" },
+            warning: "Published as static files because it has top-level Python files.",
+          });
+        }
+        throw new Error(`Unexpected network call: ${url}`);
+      }) as typeof fetch;
+      const cfg = { apiUrl: "https://cp.example.test", configDir: dir, fetchImpl: mockFetch };
+      await runCli(["login", "--email", "alice@acme.com"], cfg);
+      const res = await runCli(["deploy", dir, "--name", "srv"], cfg);
+      expect(res.exitCode).toBe(0);
+      expect(res.output).toContain("Warning: Published as static files because it has top-level Python files.");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("deploying a server app waits for its build and reports failures", async () => {
     const dir = mkdtempSync(join(tmpdir(), "easier-cli-build-"));
     try {
@@ -620,6 +647,11 @@ describe("@easier/cli", () => {
         status: 403,
         error: "sensitive_keys_require_human_channel",
         message: "Refused to set API_KEY over the config API. A human sets it with `easier env set`.",
+      },
+      {
+        status: 422,
+        error: "unsupported_python_dependency",
+        message: '[tool.uv.sources] installs "helpers" from a path that isn\'t in the deploy. Include that folder in the deploy.',
       },
     ];
     try {

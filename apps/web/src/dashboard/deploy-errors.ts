@@ -144,7 +144,7 @@ export function explainDeployError(err: unknown, sent?: "zip" | "files" | "githu
     case "no_deployable_files_in_repo":
       return {
         title: "Nothing to deploy in that repository",
-        fix: "It needs your app's files at the top level: an index.html for a website, or a server.ts or app.py for a server.",
+        fix: "It needs your app's files at the top level: an index.html for a website, or for a server a server.ts, an app.py, a package.json with a start script, or a Python file that imports its web framework.",
         field: "repo",
       };
     case "payload_too_large":
@@ -233,6 +233,11 @@ export function explainDeployError(err: unknown, sent?: "zip" | "files" | "githu
       return {
         title: "This kind of app can't run here yet",
         fix: said ?? "Deploy a website (HTML, CSS and JavaScript files) instead.",
+      };
+    case "unsupported_python_dependency":
+      return {
+        title: "A Python dependency can't be installed from here",
+        fix: said ?? "Add a requirements.txt that lists what to install (with its --extra-index-url line for a package index), or bring a Dockerfile.",
       };
     case "upload_timed_out":
       return { title: "The upload took too long", fix: said ?? "Try again, or deploy fewer or smaller files." };

@@ -69,7 +69,7 @@ Parameters:
 
   RuntimeShimVersion:
     Type: String
-    Default: "0.3.1"
+    Default: "0.3.2"
     AllowedPattern: "^[0-9]+\\.[0-9]+\\.[0-9]+$"
     Description: >-
       Version of the runtime shim image (services/runtime-shim) the builder wraps every app image with; it must be
@@ -680,7 +680,21 @@ Resources:
                 - cd /tmp/app
                 - |
                   if [ ! -f Dockerfile ]; then
-                    if [ -f go.mod ]; then
+                    # The control plane says what it decided to build (EASIER_APP_LANG: go, python, node or next), so the
+                    # image is the one for its decision. Unset (a control plane from before this) or unknown: sniff the files.
+                    APP_LANG="${EASIER_APP_LANG:-}"
+                    case "$APP_LANG" in
+                      go|python|node|next) ;;
+                      *)
+                        if [ -f go.mod ]; then APP_LANG=go
+                        elif [ -f requirements.txt ] || [ -f pyproject.toml ] || [ -f app.py ] || { [ ! -f package.json ] && ls ./*.py >/dev/null 2>&1; }; then APP_LANG=python
+                        elif ls next.config.* >/dev/null 2>&1 || jq -e '.dependencies.next' package.json >/dev/null 2>&1; then APP_LANG=next
+                        else APP_LANG=node
+                        fi
+                        ;;
+                    esac
+                    echo "Building the app as: $APP_LANG"
+                    if [ "$APP_LANG" = go ]; then
                       cat <<'EOF' > Dockerfile
                   FROM public.ecr.aws/docker/library/golang:1.24-alpine AS builder
                   WORKDIR /src
@@ -693,19 +707,54 @@ Resources:
                   EXPOSE 8080
                   ENTRYPOINT ["/app"]
                   EOF
-                    elif [ -f requirements.txt ] || [ -f pyproject.toml ] || [ -f app.py ]; then
+                    elif [ "$APP_LANG" = python ]; then
+                      # The web frameworks to install when there is no requirements.txt and no generated one: the ones the control plane found
+                      # imported (EASIER_PY_FRAMEWORKS: the same parser that decided this is a Python app), or "auto" from a control plane
+                      # that doesn't send them: the image then greps the .py files for them.
+                      PY_FW=""
+                      for w in ${EASIER_PY_FRAMEWORKS:-}; do
+                        case "$w" in flask|fastapi|starlette|quart|litestar|django|bottle|streamlit|gradio|dash) PY_FW="$PY_FW $w" ;; esac
+                      done
+                      PY_FW=$(echo $PY_FW)
+                      PY_FW="${PY_FW:-auto}"
                       cat <<'EOF' > Dockerfile
                   FROM public.ecr.aws/docker/library/python:3.12-slim
                   COPY --from=public.ecr.aws/awsguru/aws-lambda-adapter:0.8.4 /lambda-adapter /opt/extensions/lambda-adapter
                   WORKDIR /app
                   COPY . .
                   RUN if [ -f requirements.txt ]; then pip install --no-cache-dir -r requirements.txt; fi
+                  # With no requirements.txt, install what the control plane worked out from a pyproject.toml (uv or Poetry: it translates
+                  # the dependencies, local, git and index sources included, and refuses at deploy time what can't be installed): its
+                  # generated .easier-requirements.txt, which only the build's archive has. A failed install fails the build. The build
+                  # log gets the file's notes (what was skipped and why), not the file: pip names each package it installs. python:3.12-slim has
+                  # no git, so it is installed only when a requirement is a git+ reference (a uv `git` source, `name @ git+https://…`).
+                  RUN if [ ! -f requirements.txt ] && [ -s .easier-requirements.txt ]; then \
+                        { grep '^# easier:' .easier-requirements.txt || true; }; \
+                        { ! grep -qE '^[^#]*git\+' .easier-requirements.txt || { apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*; }; } && \
+                        pip install --no-cache-dir -r .easier-requirements.txt; \
+                      fi
+                  # With no requirements.txt and no generated requirements (a pyproject.toml with no dependencies, or none at all), install
+                  # the web frameworks the .py files import (unpinned: there is no version to follow), so the app
+                  # can start. The list is the control plane's (EASIER_PY_FRAMEWORKS, filled in below);
+                  # "auto" (a control plane that doesn't send it) greps the top-level .py files and app/main.py for them instead.
+                  RUN FW="@PY_FRAMEWORKS@"; \
+                      if [ ! -f requirements.txt ] && [ ! -s .easier-requirements.txt ]; then \
+                        if [ "$FW" = auto ]; then \
+                          FW=""; \
+                          for m in flask fastapi starlette quart litestar django bottle streamlit gradio dash; do \
+                            if grep -qsE "^[[:space:]]*(from[[:space:]]+$m|import[[:space:]]+([A-Za-z0-9_., ]*,[[:space:]]*)?$m)([^A-Za-z0-9_]|\$)" ./*.py app/main.py; then FW="$FW $m"; fi; \
+                          done; \
+                        fi; \
+                        : > /tmp/detected-requirements.txt; \
+                        for m in $FW; do echo "$m" >> /tmp/detected-requirements.txt; done; \
+                        if [ -s /tmp/detected-requirements.txt ]; then pip install --no-cache-dir -r /tmp/detected-requirements.txt; fi; \
+                      fi
                   # runtime-shim start-python (the CMD below) serves the app with uvicorn (ASGI), waitress (WSGI, for apps that start
                   # their own server in __main__) or gunicorn (WSGI modules without start-up code). Add what the app needs and doesn't
                   # list, with pinned versions (uvicorn with its "standard" extras, so WebSocket routes work). A package name matches
                   # as a whole word ("dash" is not "dashboard"), and `-r` includes of requirements.txt are read one level deep.
                   # If this guess is wrong, start-python falls back to what is installed.
-                  RUN reqs="requirements.txt pyproject.toml"; \
+                  RUN reqs="requirements.txt pyproject.toml .easier-requirements.txt /tmp/detected-requirements.txt"; \
                       for inc in $(sed -n -E 's/^[[:space:]]*(-r|--requirement)[[:space:]=]*([^[:space:]#]+).*/\2/p' requirements.txt 2>/dev/null); do reqs="$reqs $inc"; done; \
                       has() { cat $reqs 2>/dev/null | grep -qiE "(^|[^A-Za-z0-9_.-])($1)([^A-Za-z0-9_.-]|\$)"; }; \
                       PKGS=""; \
@@ -713,7 +762,8 @@ Resources:
                       if has 'fastapi|starlette|quart|litestar'; then need uvicorn "uvicorn[standard]==0.57.0"; if python -c "import uvicorn" 2>/dev/null && ! python -c "import websockets" 2>/dev/null && ! python -c "import wsproto" 2>/dev/null; then PKGS="$PKGS websockets==15.0.1"; fi; fi; \
                       if has 'flask|django|bottle|werkzeug'; then need waitress waitress==3.0.2; need gunicorn gunicorn==27.0.1; fi; \
                       if has 'dash'; then need waitress waitress==3.0.2; if grep -qsE '^[A-Za-z_][A-Za-z0-9_]*[[:space:]]*=[[:space:]]*[A-Za-z_][A-Za-z0-9_]*\.server([^A-Za-z0-9_]|$)' *.py; then need gunicorn gunicorn==27.0.1; fi; fi; \
-                      if [ -n "$PKGS" ]; then set -f; pip install --no-cache-dir $PKGS; fi
+                      if [ -n "$PKGS" ]; then set -f; pip install --no-cache-dir $PKGS; fi; \
+                      rm -f /tmp/detected-requirements.txt .easier-requirements.txt
                   ENV PORT=8080 PYTHONUNBUFFERED=1
                   EXPOSE 8080
                   # The wrap step below copies the shim to /opt/easier/runtime-shim; `start-python` looks at /app (app.py,
@@ -722,16 +772,17 @@ Resources:
                   # replaces this CMD when the shim it wraps with is older than 0.3.0.
                   CMD ["/opt/easier/runtime-shim", "start-python"]
                   EOF
-                    elif ls next.config.* >/dev/null 2>&1; then
+                      sed -e "s|@PY_FRAMEWORKS@|$PY_FW|" Dockerfile > Dockerfile.tmp && mv Dockerfile.tmp Dockerfile
+                    elif [ "$APP_LANG" = next ]; then
                       cat <<'EOF' > Dockerfile
                   FROM public.ecr.aws/docker/library/node:22-alpine
                   COPY --from=public.ecr.aws/awsguru/aws-lambda-adapter:0.8.4 /lambda-adapter /opt/extensions/lambda-adapter
                   WORKDIR /app
                   COPY . .
-                  RUN npm ci && npm run build
+                  RUN rm -rf out .easier-static-export && find . -mindepth 2 -maxdepth 2 -name export-detail.json -exec rm -f {} + && if [ -f package-lock.json ]; then npm ci; else npm install; fi && npm run build && node -e 'const fs=require("fs");const dirs=fs.readdirSync(".").filter((d)=>{try{return d!=="node_modules"&&fs.statSync(d).isDirectory()}catch{return false}});for(const d of dirs){try{const j=JSON.parse(fs.readFileSync(d+"/export-detail.json","utf8"));if(j.success&&typeof j.outDirectory==="string"&&fs.existsSync(j.outDirectory+"/index.html")){fs.writeFileSync(".easier-static-export",j.outDirectory);console.log("easier: the build made a static export ("+j.outDirectory+"): serving it");break}}catch{}}' && if [ -f .easier-static-export ]; then npm install -g serve@14.2.6; fi
                   ENV PORT=8080
                   EXPOSE 8080
-                  CMD ["npm", "run", "start", "--", "-p", "8080"]
+                  CMD ["sh", "-c", "if [ -f .easier-static-export ]; then exec serve \"$(cat .easier-static-export)\" -l tcp://0.0.0.0:8080 --no-request-logging; else exec npm run start -- -p 8080; fi"]
                   EOF
                     else
                       cat <<'EOF' > Dockerfile
@@ -740,10 +791,15 @@ Resources:
                   COPY --from=public.ecr.aws/awsguru/aws-lambda-adapter:0.8.4 /lambda-adapter /opt/extensions/lambda-adapter
                   WORKDIR /app
                   COPY . .
-                  RUN if [ -f package.json ]; then bun install --production; fi
+                  # Dev dependencies are installed too when the start script (or the script it runs: `npm run dev`) uses one: `tsx src/server.ts`,
+                  # `node -r ts-node/register`, `node --import tsx`, `nodemon`, `cross-env`.
+                  RUN if [ -f package.json ]; then \
+                        if node -e 'const p=require("./package.json");const sc=p.scripts||{};let c=sc.start||"";const m=/^(?:npm\s+run(?:-script)?|bun\s+run|pnpm\s+run|yarn\s+run)\s+([A-Za-z0-9:_.-]+)/.exec(c.trim());if(m&&sc[m[1]])c+=" "+sc[m[1]];const w=c.split(/[\s=]+/);process.exit(Object.keys(p.devDependencies||{}).some(n=>w.some(x=>x===n||x.startsWith(n+"/")))?0:1)'; then bun install; else bun install --production; fi; \
+                      fi
                   ENV PORT=8080
                   EXPOSE 8080
-                  CMD ["sh", "-c", "if [ -f package.json ] && grep -q '\"start\"' package.json; then exec bun run start; elif [ -f server.ts ]; then exec bun run server.ts; elif [ -f index.ts ]; then exec bun run index.ts; elif [ -f server.js ]; then exec bun run server.js; else exec bun run index.js; fi"]
+                  # `start` script, else a root server/index file, else package.json's `main` (an entry such as src/index.js).
+                  CMD ["sh", "-c", "if [ -f package.json ] && grep -q '\"start\"' package.json; then exec bun run start; elif [ -f server.ts ]; then exec bun run server.ts; elif [ -f index.ts ]; then exec bun run index.ts; elif [ -f server.js ]; then exec bun run server.js; elif [ -f index.js ]; then exec bun run index.js; else M=$(node -p \"require('./package.json').main || ''\" 2>/dev/null); exec bun run \"${M:-index.js}\"; fi"]
                   EOF
                     fi
                   fi

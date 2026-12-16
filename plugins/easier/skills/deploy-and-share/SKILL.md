@@ -19,8 +19,18 @@ the session.
 
 1. **Build first** if the project has a build step (`npm run build`, `vite build`, …). Deploy the build output
    (`dist/`, `build/`, `out/`), not the source. A single `.html` file can be deployed directly.
-2. **Server apps** (an HTTP server in `server.ts`, `index.js`, `app.py`, …) deploy from the project folder. Easier
-   builds them in the cloud. The server must listen on the port in the `PORT` environment variable. An app that keeps
+2. **Server apps** deploy from the project folder. Easier builds them in the cloud. A folder is a server app when it has
+   a root `server.ts`, `index.ts`, `server.js`, `index.js` or `app.py`; or a `package.json` with **no `build` script**
+   whose `start` script is `node <file>` (also `bun`, `tsx`, `ts-node`) for a file in the folder, or that lists a server
+   framework in `dependencies` (express, hono, fastify, koa, …) and has a `start` script or a `main` file (so
+   `src/index.js` works); or Next.js in server mode (`next` in `dependencies`, no `output: "export"`); or a top-level
+   `.py` file (or `app/main.py`) that imports flask, fastapi, streamlit, gradio, … (with a `requirements.txt` or
+   `pyproject.toml`, or named `main.py`, `app.py`, `server.py`, `api.py`, …). A project with a `build` script (Vite,
+   CRA, `tsc`, a Next export) is a static build, not a server: the server image never runs a `build` script (Next.js in
+   server mode excepted), so a server that needs one (NestJS, `tsc` + `node dist/index.js`, SvelteKit's adapter-node)
+   has to ship its built output **and remove the `build` script** (any build script keeps it a static build), or remove the build script and start the source with `bun src/index.ts`, or bring a `Dockerfile`. A Python entry in a subfolder (`backend/main.py`, `src/main.py`, `server/app.py`) isn't started: put it at the root as `main.py` or at `app/main.py`. Next.js with a static-server `start` (`serve out`, also `npx serve@latest out` or `… && serve out`) is a static export, not Next server mode. A Python app with a `pyproject.toml` and no `requirements.txt` (uv, Poetry) has its dependencies installed; a dependency pinned to a local `path` (or uv workspace member) must be in the deploy, `git`/`url` sources must be https without credentials, and an `index` pin (`[tool.uv.sources]` + `[[tool.uv.index]]`, Poetry `source`) needs a public index URL: otherwise `deploy_app` is refused (422) with what to do. Add a `requirements.txt` (with `--extra-index-url …` if needed) or bring a `Dockerfile` then. If `deploy_app` answers with a `warning`, the release went out as static files: if the project is
+   meant to run as a server, do what the warning says and deploy again; if it is a static site, ignore it. The server
+   must listen on the port in the `PORT` environment variable. An app that keeps
    data in SQLite opens the database at `EASIER_DB_PATH` (under `/data`, which persists and is backed up daily).
 3. **No secrets in files.** Deploys are scanned and refused with `secret_leak_detected` if a key or token is
    hardcoded. Read secrets from environment variables and declare them in `.env.schema`. Only a human can set secret

@@ -23,14 +23,9 @@ import type { AuditLog } from "./audit.ts";
 import { createStaticBuild } from "./builds.ts";
 import type { Quotas } from "./quotas.ts";
 import { makeId, type AppRecord, type ReleaseRecord, type UserRecord } from "./records.ts";
+import { isDynamicRelease, pythonCodeOnly, pythonImportOf } from "./server-release.ts";
 
-export const DYNAMIC_ENTRYPOINTS = ["server.ts", "index.ts", "server.js", "index.js", "app.py"] as const;
-
-export function isDynamicRelease(files: DeployFiles): boolean {
-  // A root index.html means index.js/index.ts are browser scripts, not server entrypoints.
-  const entrypoints = "index.html" in files ? DYNAMIC_ENTRYPOINTS.filter((ep) => !ep.startsWith("index.")) : DYNAMIC_ENTRYPOINTS;
-  return entrypoints.some((ep) => ep in files);
-}
+export { DYNAMIC_ENTRYPOINTS, isDynamicRelease, pythonCodeOnly, staticReleaseWarning } from "./server-release.ts";
 
 /** Source text that means a server app uses SQLite (drivers for Bun, Node, Python, libSQL, and our DB path var). */
 const SQLITE_MARKERS = ["EASIER_DB_PATH", "bun:sqlite", "node:sqlite", "sqlite3", "better-sqlite3", "libsql"] as const;
@@ -54,50 +49,10 @@ const REQUIREMENT = new RegExp(`^\\s*(?:${FRAMEWORK_NAMES})\\s*(?:$|[\\[<>=!~;@(
 /** A Poetry dependency key (`streamlit = "^1.30"`). */
 const POETRY_KEY = new RegExp(`^(?:${FRAMEWORK_NAMES})$`, "i");
 /** `import streamlit`, `import streamlit as st`, `import os, gradio`, `from gradio import Blocks` (not `streamlit_aggrid`). */
-const PYTHON_IMPORT = new RegExp(
-  `(?:^|;)[ \\t]*(?:from\\s+(?:${FRAMEWORK_NAMES})\\b|import\\s+(?:[\\w.]+(?:\\s+as\\s+\\w+)?\\s*,\\s*)*(?:${FRAMEWORK_NAMES})\\b)`,
-  "m",
-);
+const PYTHON_IMPORT = pythonImportOf(WEBSOCKET_FRAMEWORKS);
 
 /** requirements.txt without its comments (`#` starts one at the line's start or after whitespace). */
 const requirementLines = (text: string): string[] => text.split(/\r?\n/).map((line) => line.replace(/(^|\s)#.*$/, ""));
-
-/**
- * Python source with its comments removed and every string replaced by `""`, so what's left is code only: an
- * `import streamlit` inside a docstring or a `"#"` before a real import on the same line can't fool the check. Newlines
- * inside triple-quoted strings are kept, so the code's lines stay lines.
- */
-export function pythonCodeOnly(source: string): string {
-  let out = "";
-  let i = 0;
-  while (i < source.length) {
-    const c = source[i] as string;
-    if (c === "#") {
-      while (i < source.length && source[i] !== "\n") i++;
-    } else if (c === '"' || c === "'") {
-      const quote = source.startsWith(c.repeat(3), i) ? c.repeat(3) : c;
-      let j = i + quote.length;
-      while (j < source.length && !source.startsWith(quote, j)) {
-        if (source[j] === "\\") {
-          if (source[j + 1] === "\n") out += "\n";
-          j += 2;
-          continue;
-        }
-        if (source[j] === "\n") {
-          if (quote.length === 1) break; // an unterminated one-line string ends with its line
-          out += "\n";
-        }
-        j++;
-      }
-      i = source.startsWith(quote, j) ? j + quote.length : j;
-      out += '""';
-    } else {
-      out += c;
-      i++;
-    }
-  }
-  return out;
-}
 
 /** A TOML `key = value` (or `[section]`) entry; `value` is its raw text, comments removed, arrays and tables joined. */
 interface TomlEntry {
