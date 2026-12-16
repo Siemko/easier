@@ -69,7 +69,7 @@ Parameters:
 
   RuntimeShimVersion:
     Type: String
-    Default: "0.2.0"
+    Default: "0.3.0"
     AllowedPattern: "^[0-9]+\\.[0-9]+\\.[0-9]+$"
     Description: >-
       Version of the runtime shim image (services/runtime-shim) the builder wraps every app image with; it must be
@@ -700,9 +700,27 @@ Resources:
                   WORKDIR /app
                   COPY . .
                   RUN if [ -f requirements.txt ]; then pip install --no-cache-dir -r requirements.txt; fi
-                  ENV PORT=8080
+                  # runtime-shim start-python (the CMD below) serves the app with uvicorn (ASGI), waitress (WSGI, for apps that start
+                  # their own server in __main__) or gunicorn (WSGI modules without start-up code). Add what the app needs and doesn't
+                  # list, with pinned versions (uvicorn with its "standard" extras, so WebSocket routes work). A package name matches
+                  # as a whole word ("dash" is not "dashboard"), and `-r` includes of requirements.txt are read one level deep.
+                  # If this guess is wrong, start-python falls back to what is installed.
+                  RUN reqs="requirements.txt pyproject.toml"; \
+                      for inc in $(sed -n -E 's/^[[:space:]]*(-r|--requirement)[[:space:]=]*([^[:space:]#]+).*/\2/p' requirements.txt 2>/dev/null); do reqs="$reqs $inc"; done; \
+                      has() { cat $reqs 2>/dev/null | grep -qiE "(^|[^A-Za-z0-9_.-])($1)([^A-Za-z0-9_.-]|\$)"; }; \
+                      PKGS=""; \
+                      need() { python -c "import $1" 2>/dev/null || PKGS="$PKGS $2"; }; \
+                      if has 'fastapi|starlette|quart|litestar'; then need uvicorn "uvicorn[standard]==0.57.0"; if python -c "import uvicorn" 2>/dev/null && ! python -c "import websockets" 2>/dev/null && ! python -c "import wsproto" 2>/dev/null; then PKGS="$PKGS websockets==15.0.1"; fi; fi; \
+                      if has 'flask|django|bottle|werkzeug'; then need waitress waitress==3.0.2; need gunicorn gunicorn==27.0.1; fi; \
+                      if has 'dash'; then need waitress waitress==3.0.2; if grep -qsE '^[A-Za-z_][A-Za-z0-9_]*[[:space:]]*=[[:space:]]*[A-Za-z_][A-Za-z0-9_]*\.server([^A-Za-z0-9_]|$)' *.py; then need gunicorn gunicorn==27.0.1; fi; fi; \
+                      if [ -n "$PKGS" ]; then set -f; pip install --no-cache-dir $PKGS; fi
+                  ENV PORT=8080 PYTHONUNBUFFERED=1
                   EXPOSE 8080
-                  CMD ["sh", "-c", "if grep -qi fastapi requirements.txt 2>/dev/null; then exec uvicorn main:app --host 0.0.0.0 --port ${PORT:-8080}; else exec python app.py; fi"]
+                  # The wrap step below copies the shim to /opt/easier/runtime-shim; `start-python` looks at /app (app.py,
+                  # main.py, ... and the framework they use) and runs the app: its entry script as __main__ with the
+                  # server call moved to $PORT, or uvicorn, gunicorn, `streamlit run`, or `python <file>`. The build step
+                  # replaces this CMD when the shim it wraps with is older than 0.3.0.
+                  CMD ["/opt/easier/runtime-shim", "start-python"]
                   EOF
                     elif ls next.config.* >/dev/null 2>&1; then
                       cat <<'EOF' > Dockerfile
@@ -739,6 +757,19 @@ Resources:
                 - |
                   ENTRY=$(docker image inspect -f '{{json .Config.Entrypoint}}' "easier-local/app:${RELEASE_ID}")
                   CMD=$(docker image inspect -f '{{json .Config.Cmd}}' "easier-local/app:${RELEASE_ID}")
+                  # The generated Python image starts with `runtime-shim start-python` (shim >= 0.3.0). A data-plane
+                  # stack updated before that shim was published would wrap it with an older one, where `start-python`
+                  # is run as a program (exit 127) and every Python app dies. Ask the shim that is about to be copied in;
+                  # if it is older (or can't tell), use the previous start command for this build instead.
+                  case "$CMD" in
+                    *start-python*)
+                      SHIM_V=$(docker run --rm --entrypoint /runtime-shim "$SHIM_IMAGE" version 2>/dev/null | tr -d '[:space:]')
+                      if ! printf '%s' "$SHIM_V" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$' || [ "$(printf '%s\n0.3.0\n' "$SHIM_V" | sort -V | head -n1)" != "0.3.0" ]; then
+                        echo "WARNING: the runtime shim in $SHIM_IMAGE is '${SHIM_V:-unknown}', older than 0.3.0 (start-python): using the previous Python start command for this build. Publish runtime-shim-0.3.0 and update the stack's RuntimeShimVersion." >&2
+                        CMD='["sh","-c","if grep -qi fastapi requirements.txt 2>/dev/null; then exec uvicorn main:app --host 0.0.0.0 --port ${PORT:-8080}; else exec python app.py; fi"]'
+                      fi
+                      ;;
+                  esac
                   jq -rn --arg shim "$SHIM_IMAGE" --arg base "easier-local/app:${RELEASE_ID}" --argjson e "$ENTRY" --argjson c "$CMD" '
                     "FROM \($shim) AS easier-shim",
                     "FROM \($base)",
