@@ -537,6 +537,46 @@ describe("LambdaRuntime", () => {
     expect(h.aws.deploys).toHaveLength(3);
   });
 
+  test("a server release's new .env.schema lets set_app_config accept a key only once its build succeeded, and the value reaches the function", async () => {
+    const h = await harness();
+    const set = async (vars: Record<string, string>) => {
+      const res = await h.api("PUT", `/v1/apps/${h.appId}/config`, { vars });
+      return { res, body: (await res.json()) as Record<string, any> };
+    };
+    const schema = "# @sensitive=false\nGREETING=\n";
+
+    const { res, body } = await h.deploy({ "server.ts": SERVER_TS, ".env.schema": schema });
+    expect(res.status).toBe(202);
+    const releaseId = body["release"].id as string;
+
+    // The release is still building, so its schema isn't the app's yet: GREETING is undeclared and refused again.
+    const early = await set({ GREETING: "Hello from config" });
+    expect(early.res.status).toBe(403);
+    expect(early.body["error"]).toBe("sensitive_keys_require_human_channel");
+    expect(early.body["undeclared_keys"]).toEqual(["GREETING"]);
+    expect(early.body["message"]).toContain("only once the deploy's build succeeds");
+    await h.reconcile(); // still building
+    expect((await h.app()).active_release_id).toBe("");
+    expect((await set({ GREETING: "again" })).res.status).toBe(403);
+
+    // The build succeeds and the release goes live (markActive stores its schema).
+    h.aws.finish(releaseId, "SUCCEEDED");
+    await h.reconcile();
+    expect((await h.app()).active_release_id).toBe(releaseId);
+    const deploysBefore = h.aws.deploys.length;
+
+    const ok = await set({ GREETING: "Hello from config" });
+    expect(ok.res.status).toBe(200);
+    expect(ok.body["updated_keys"]).toEqual(["GREETING"]);
+    expect((await h.status())["runtime_sync"]).toEqual({ pending: true, error: null });
+
+    // The env-generation resync republishes the function with the value in its environment.
+    await h.reconcile();
+    expect(h.aws.deploys.length).toBe(deploysBefore + 1);
+    expect(h.aws.versions.get((await h.app()).lambda_arn)!.environment["GREETING"]).toBe("Hello from config");
+    expect((await h.status())["runtime_sync"]).toEqual({ pending: false, error: null });
+  });
+
   test("secret and config changes the function's environment can't hold are refused before being stored", async () => {
     const h = await harness();
     await h.deployLive({

@@ -515,6 +515,15 @@ export function createDeployPipeline(
           "This app uses Streamlit or Gradio, which need WebSockets, and only apps on Amazon ECS (containers) serve those: AWS Lambda can't, so its page would never connect. Containers aren't enabled for this account here yet. For now, deploy an app that doesn't need WebSockets (a static site, or a server app with plain HTTP requests).",
         );
       }
+      if (dynamic && lambdaRuntime && app.runtime_tier === "container" && !container) {
+        // A Lambda release would leave the app's ECS task (and its capacity slot) running: Lambda activation never
+        // stops a container task, only a static deploy does. So it isn't moved silently.
+        throw new DomainError(
+          "container_runtime_unavailable",
+          422,
+          "This app runs on Amazon ECS (containers: a database, Streamlit or Gradio), and containers aren't available for it right now (they're not enabled for its owner here). Deploying a server release to AWS Lambda instead would leave its container running, so this deploy is refused. Ask the owner to get containers enabled again, or deploy a static release to stop the container first.",
+        );
+      }
       if (dynamic && !lambdaRuntime && !dynamicRuntimeEnabled) {
         throw new DomainError(
           "dynamic_runtime_unavailable",

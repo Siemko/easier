@@ -71,6 +71,48 @@ describe("releaseNeedsWebSockets", () => {
     }
   });
 
+  test("pyproject.toml: only dependency entries count, in every table that lists them", () => {
+    const yes = [
+      '[project]\noptional-dependencies = { ui = ["streamlit"] }\n',
+      '[project.optional-dependencies]\nui = [\n  "pandas",\n  "streamlit>=1.30",  # the page\n]\n',
+      '[dependency-groups]\ndev = ["pytest"]\napp = ["gradio"]\n',
+      '[tool.poetry.group.ui.dependencies]\nstreamlit = "^1.30"\n',
+      '[tool.poetry.dev-dependencies]\nGradio = "*"\n',
+      '[ project ]\ndependencies = [\n  "flask",\n  "gradio[oauth]",\n]\n',
+      '[tool.uv]\ndev-dependencies = ["streamlit"]\n',
+    ];
+    for (const pyproject of yes) {
+      expect([pyproject, releaseNeedsWebSockets(files({ "app.py": "x = 1\n", "pyproject.toml": pyproject }))]).toEqual([
+        pyproject,
+        true,
+      ]);
+    }
+    const no = [
+      '[project]\nname = "x"\ndescription = "Streamlit alternative"\ndependencies = ["flask"]\n',
+      '[project]\nname = "x"\nkeywords = ["gradio", "streamlit"]\n',
+      '[project]\nname = "streamlit"\ndependencies = ["flask"]\n',
+      '[project]\nname = "x"\ndependencies = ["flask"]\n[tool.x]\nstreamlit = "skip"\ngradio = { enabled = false }\n',
+      '[tool.poetry]\nname = "gradio"\ndescription = "streamlit"\n[tool.poetry.dependencies]\nflask = "*"\n',
+      '[tool.poetry.dependencies]\nflask = "streamlit"\n',
+      '[tool.other.dependencies]\nstreamlit = "1"\n',
+      '[project.urls]\nHomepage = "https://example.com/streamlit"\n',
+      '[project]\ndescription = """\nstreamlit\n"""\ndependencies = ["flask"]\n',
+    ];
+    for (const pyproject of no) {
+      expect([pyproject, releaseNeedsWebSockets(files({ "app.py": "x = 1\n", "pyproject.toml": pyproject }))]).toEqual([
+        pyproject,
+        false,
+      ]);
+    }
+  });
+
+  test("a # inside a pyproject string isn't a comment, and a real comment still is", () => {
+    const hash = '[project]\ndescription = "uses # signs"\ndependencies = ["flask", "streamlit"]\n';
+    expect(releaseNeedsWebSockets(files({ "app.py": "x = 1\n", "pyproject.toml": hash }))).toBe(true);
+    const comment = '[project]\ndependencies = ["flask"]  # "streamlit" later\n';
+    expect(releaseNeedsWebSockets(files({ "app.py": "x = 1\n", "pyproject.toml": comment }))).toBe(false);
+  });
+
   test("a top-level .py file importing them counts, without any requirements file", () => {
     const yes = [
       "import streamlit as st\nst.title('hi')\n",
@@ -94,6 +136,31 @@ describe("releaseNeedsWebSockets", () => {
     ];
     for (const source of no) {
       expect([source, releaseNeedsWebSockets(files({ "app.py": source }))]).toEqual([source, false]);
+    }
+  });
+
+  test("Python strings and comments are not code", () => {
+    const no = [
+      '"""\nimport streamlit\n"""\nprint("hi")\n',
+      "'''\nfrom gradio import Blocks\n'''\n",
+      'def f():\n    """Run it.\n\n    import streamlit as st\n    """\n    return 1\n',
+      'x = "import streamlit"\n',
+      "x = '''a\nimport streamlit\nb'''\n",
+      'print("a # b")  # import streamlit\n',
+    ];
+    for (const source of no) {
+      expect([source, releaseNeedsWebSockets(files({ "app.py": source }))]).toEqual([source, false]);
+    }
+    const yes = [
+      '"#"; import streamlit\n',
+      'x = "#"\nimport streamlit as st\n',
+      '"""doc"""\nimport streamlit\n',
+      '"""doc"""; import gradio\n',
+      "x = 'it\\'s'\nimport gradio\n",
+      'x = "unterminated\nimport streamlit\n',
+    ];
+    for (const source of yes) {
+      expect([source, releaseNeedsWebSockets(files({ "app.py": source }))]).toEqual([source, true]);
     }
   });
 

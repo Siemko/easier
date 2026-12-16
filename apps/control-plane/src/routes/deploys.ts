@@ -136,7 +136,7 @@ export function registerDeployRoutes(router: AppRouter, ctx: AppContext): void {
     const rolled = await store.releases.rollback(app, session.user, session.actorType, releaseId, {
       beforeActivate: async (target) => {
         if (target.runtime_tier === "container" && !containers) {
-          throw new DomainError("container_runtime_unavailable", 409, "Apps with persistent storage can't run here.");
+          throw new DomainError("container_runtime_unavailable", 409, "Container apps (a database, Streamlit or Gradio) can't run here.");
         }
         if (target.runtime_tier === "serverless" && app.runtime_tier === "container") {
           throw new DomainError(

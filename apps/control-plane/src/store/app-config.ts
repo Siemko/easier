@@ -14,6 +14,18 @@ export function nonSensitiveSchemaSnippet(keys: readonly string[]): string {
   return keys.map((key) => `# @sensitive=false\n${key}=`).join("\n\n");
 }
 
+/** Names that hold secrets: credentials by their name, and connection strings, which usually embed a password. */
+const SECRET_NAME = /KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL|PRIVATE|AUTH|DSN/i;
+const CONNECTION_STRING_NAME = /^(?:DATABASE_URL|REDIS_URL|MONGO\w*_URI)$/i;
+
+/** Whether a config key's name suggests a secret, so nobody is told to declare it non-sensitive. */
+export function looksLikeSecret(key: string): boolean {
+  return SECRET_NAME.test(key) || CONNECTION_STRING_NAME.test(key);
+}
+
+const list = (keys: readonly string[]): string => keys.join(", ");
+const be = (keys: readonly string[]): string => (keys.length === 1 ? "is" : "are");
+
 export class AppConfig {
   constructor(
     private readonly db: DbAdapter,
@@ -90,29 +102,44 @@ export class AppConfig {
 
     if (blockedSensitive.length > 0) {
       const declared = blockedSensitive.filter((key) => !undeclared.includes(key));
+      const secretLooking = undeclared.filter(looksLikeSecret);
+      const declarable = undeclared.filter((key) => !looksLikeSecret(key));
+      const humanChannel = (keys: readonly string[]): string =>
+        `a human sets ${keys.length === 1 ? "it" : "them"} with \`easier env set\` or in the Dashboard (secrets_url)`;
       const parts: string[] = [];
-      if (undeclared.length > 0) {
+      if (declarable.length > 0) {
+        const one = declarable.length === 1;
         parts.push(
-          `${undeclared.join(", ")} ${undeclared.length === 1 ? "isn't" : "aren't"} declared in the app's .env.schema, and undeclared keys count as secrets. ` +
-            `If ${undeclared.length === 1 ? "it isn't a secret" : "they aren't secrets"}, add ${undeclared.length === 1 ? "it" : "them"} to .env.schema marked non-sensitive, deploy again (wait for the build to succeed), then set ${undeclared.length === 1 ? "it" : "them"} again. Add:\n${nonSensitiveSchemaSnippet(undeclared)}`,
+          `${list(declarable)} ${one ? "isn't" : "aren't"} declared in the app's .env.schema, and undeclared keys count as secrets. ` +
+            `If ${one ? "it isn't a secret" : "they aren't secrets"}, add ${one ? "it" : "them"} to .env.schema marked non-sensitive, deploy again, then set ${one ? "it" : "them"} again. Add:\n${nonSensitiveSchemaSnippet(declarable)}\n` +
+            `For a server app the new .env.schema takes effect only once the deploy's build succeeds (check get_app_status; if the build failed, fix that first), so a retry right after the deploy returns 202 is refused again. ` +
+            `If ${one ? "it IS a secret" : "they ARE secrets"}, ${humanChannel(declarable)}.`,
+        );
+      }
+      if (secretLooking.length > 0) {
+        const one = secretLooking.length === 1;
+        parts.push(
+          `${list(secretLooking)} ${be(secretLooking)} not declared in .env.schema, and ${one ? "its name looks" : "their names look"} like ${one ? "a secret" : "secrets"}, so don't declare ${one ? "it" : "them"} non-sensitive: ` +
+            `${humanChannel(secretLooking)}. Agents can't set secrets.`,
         );
       }
       if (declared.length > 0) {
         parts.push(
-          `${declared.join(", ")} ${declared.length === 1 ? "is" : "are"} declared @sensitive=true in .env.schema. Refused to accept @sensitive variables over the config API: humans must set secrets directly via \`easier env set\` or the Dashboard.`,
+          `${list(declared)} ${be(declared)} declared @sensitive=true in .env.schema. Refused to accept @sensitive variables over the config API: ${humanChannel(declared)}.`,
         );
       }
       throw new DomainError(
         "sensitive_keys_require_human_channel",
         403,
-        `Refused to set ${blockedSensitive.join(", ")} over the config API. ${parts.join(" ")}`,
+        `Refused to set ${list(blockedSensitive)} over the config API. ${parts.join(" ")}`,
         {
           blocked_keys: blockedSensitive,
-          ...(undeclared.length > 0
+          ...(undeclared.length > 0 ? { undeclared_keys: undeclared } : {}),
+          ...(secretLooking.length > 0 ? { secret_looking_keys: secretLooking } : {}),
+          ...(declarable.length > 0
             ? {
-                undeclared_keys: undeclared,
-                schema_snippet: nonSensitiveSchemaSnippet(undeclared),
-                fix: "Add schema_snippet to the app's .env.schema, deploy again, wait for the build to succeed, then call set_app_config again.",
+                schema_snippet: nonSensitiveSchemaSnippet(declarable),
+                fix: "If they aren't secrets: add schema_snippet to the app's .env.schema, deploy again, wait until get_app_status shows the build succeeded, then call set_app_config again.",
               }
             : {}),
         },

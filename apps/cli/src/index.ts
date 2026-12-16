@@ -412,7 +412,7 @@ async function waitForBuild(
   headers: Record<string, string>,
   releaseId: string,
   cfg: CliConfig,
-  /** Where the release runs: "AWS Lambda", or "Amazon ECS" for apps with persistent storage. */
+  /** Where the release runs: "AWS Lambda", or "Amazon ECS" for container apps (a database, Streamlit or Gradio). */
   target = "AWS Lambda",
 ): Promise<{ readonly ok: boolean; readonly message?: string }> {
   const deadline = Date.now() + BUILD_WAIT_MS;
@@ -447,7 +447,7 @@ async function waitForBuild(
 const PORT_HINT = "Your app must listen on $PORT (8080) and keep running.";
 
 /**
- * Polls the app's status until a pending rollback to `releaseId` (an app with persistent storage) went live, failed
+ * Polls the app's status until a pending rollback to `releaseId` (a container app: a database, Streamlit or Gradio) went live, failed
  * (the previous release was restored), or the app moved on to another release.
  */
 async function waitForRollback(
@@ -484,7 +484,10 @@ const EXPLAINED_REFUSALS = new Set([
   "upload_timed_out",
   "name_held_by_deleted_app",
   "name_held_for_review",
+  "persistent_storage_unavailable",
   "websocket_runtime_unavailable",
+  "container_runtime_unavailable",
+  "sensitive_keys_require_human_channel",
 ]);
 
 /** Refusals the server answers with a code alone (it says no more, so it can't be told who else has the name): our words. */
@@ -608,7 +611,7 @@ const ALWAYS_ON_USAGE = "Usage: easier always-on <app> [on|off]";
 const ALWAYS_ON_REFUSALS: Readonly<Record<string, string>> = {
   agents_cannot_set_always_on: "Agent tokens can't keep apps awake; sign in with your own CLI token.",
   only_owner_can_set_always_on: "Only the app's owner can keep it awake.",
-  not_a_container_app: "Only apps with a database sleep, so only they can be kept awake.",
+  not_a_container_app: "Only container apps (a database, Streamlit or Gradio) sleep, so only they can be kept awake.",
 };
 
 /** An always-on refusal in plain words: ours, else the server's message (a plan limit says which and how to raise it). */
@@ -1091,7 +1094,7 @@ async function runAuthenticated(
     };
     const done = `Rolled back ${data.app.slug} to release #${data.release.seq_num}: ${data.app.url}`;
     if (data.rollback?.status !== "pending") return { exitCode: 0, output: done };
-    // Apps with persistent storage: the release goes live once its task is running.
+    // Container apps (a database, Streamlit or Gradio): the release goes live once its task is running.
     cfg.onProgress?.(`Rolling back ${data.app.slug} to release #${data.release.seq_num}; starting it…`);
     const outcome = await waitForRollback(
       doFetch,

@@ -90,7 +90,7 @@ class ExistingAppError extends Error {}
 const ALWAYS_ON_REFUSALS: Readonly<Record<string, string>> = {
   only_owner_can_set_always_on: "Only the app's owner can keep it awake.",
   agents_cannot_set_always_on: "Agents can't keep apps awake; a person has to.",
-  not_a_container_app: "Only apps with a database sleep, so only they can be kept awake.",
+  not_a_container_app: "Only container apps (a database, Streamlit or Gradio) sleep, so only they can be kept awake.",
 };
 
 export function createDashboardStore(initialUser: UserSummary, hooks: { readonly onSignedOut: () => void }) {

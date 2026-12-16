@@ -22,7 +22,7 @@ checks once, or exits twice, while starting fails the deploy.
   heartbeats stall for `EASIER_CONTAINER_WRITER_LOCK_STALL`, default 30 s);
 - one op at a time per app: ops arriving meanwhile queue (the latest deploy/rollback/resume wins; a config change only
   fills an empty slot); quarantine, delete and a static deploy stop the task at once;
-- caps: 25 apps with persistent storage per environment (409 `container_capacity_reached`) and the owner's plan's
+- caps: 25 container apps (a database, Streamlit or Gradio) per environment (409 `container_capacity_reached`) and the owner's plan's
   `awake_containers` across environments (3 on the free plan; 402 `quota_exceeded`, see [quotas.md](quotas.md)); a
   slot is reserved before the first boot and released once the task is confirmed STOPPED at desired 0 (and the
   reservation is at least 2 minutes old);
@@ -57,17 +57,30 @@ checks once, or exits twice, while starting fails the deploy.
   (`[container-runtime] <app>: …`) in the control plane's log group.
 
 **Which releases run here.** `deploy.ts` (`publish`) puts a server release on the container tier when it uses SQLite
-(`releaseDbEngine`), or needs WebSockets (`releaseNeedsWebSockets`, `store/releases.ts`): a Python release naming
-`streamlit` or `gradio` in `requirements.txt` or `pyproject.toml`, or importing either from a top-level `.py` file. Both
-need the container runtime and the owner on `ContainerRuntimeAllowlist`; otherwise the deploy is refused before
+(`releaseDbEngine`), or needs WebSockets (`releaseNeedsWebSockets`, `store/releases.ts`): a Python release that
+lists `streamlit` or `gradio` in `requirements.txt` or as a dependency in `pyproject.toml`, or imports either from a
+top-level `.py` file. For `pyproject.toml`, only dependency entries count: `[project].dependencies`,
+`[project.optional-dependencies]`, `[dependency-groups]`, Poetry's `[tool.poetry.dependencies]` and
+`[tool.poetry.group.*.dependencies]`, and uv's and PDM's dev dependencies; a project name, description, keywords or
+tool setting that merely mentions them doesn't. Imports are read from code only, so a docstring, string or comment
+that says `import streamlit` doesn't count. Known gap: `uv.lock`, `Pipfile` and `setup.py` aren't read.
+
+Both need the container runtime and the owner on `ContainerRuntimeAllowlist`; otherwise the deploy is refused before
 anything is created (422 `persistent_storage_unavailable` for SQLite, 422 `websocket_runtime_unavailable` for
-Streamlit and Gradio). An app already on the container tier stays on it for every server release (a Lambda release
-would leave its task running; only a static deploy stops it), and a rollback from a container app to a Lambda
-release is refused (409 `cross_runtime_rollback`: redeploy it). Apps without SQLite are container apps like the
-others: `db_engine` stays `none` (so the IAP's per-app SQLite request queue doesn't apply), they get the same
-`/data` access point and environment (unused), the health check GETs `/` on `$PORT` (Streamlit answers 200), and they
-hold a capacity slot, count against the plan's `awake_containers` while awake, and sleep after 60 idle minutes like
-the rest. Streamlit must start with `--server.port $PORT --server.address 0.0.0.0` (the builder's job).
+Streamlit and Gradio). **An app already on the container tier stays on it for every server release**: a Lambda
+release would leave its task (and its capacity slot) running, because only a static deploy stops it. So when the app's
+owner can no longer use containers (off the allowlist, a new owner, or the container runtime off), a server release
+that would have gone to Lambda (no SQLite, no Streamlit or Gradio) is refused with 422 `container_runtime_unavailable`
+instead of being moved silently; a static deploy still works and stops the task. A rollback from a container app to a
+Lambda release is refused (409 `cross_runtime_rollback`: redeploy it).
+
+Apps without SQLite are container apps like the others: `db_engine` stays `none` (so the IAP's per-app SQLite request
+queue doesn't apply), they get the same `/data` access point and environment (unused), the health check GETs `/` on
+`$PORT` (Streamlit answers 200), and they hold a capacity slot, count against the plan's `awake_containers` while
+awake (409 `container_capacity_reached`, 402 `quota_exceeded` when none is left) and sleep after 60 idle minutes like
+the rest. An existing Lambda app redeployed with Streamlit moves to containers: the capacity is reserved at deploy
+time and the Lambda release keeps serving until the new one is live; if the reservation is refused, the app stays on
+Lambda. Streamlit must start with `--server.port $PORT --server.address 0.0.0.0` (the builder's job).
 
 **Sleep and wake (4b.2).** The control-plane parameter `ContainerSleep` sets the mode:
 - `shadow`: the control plane only records when each app would sleep;

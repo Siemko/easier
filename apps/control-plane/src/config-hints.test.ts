@@ -6,7 +6,7 @@ import { parseEnvSchema } from "@easier/varlock-bridge";
 import { containerEnvironment, lambdaEnvironment } from "./lambda-env.ts";
 import { createControlPlaneHandler, ControlPlaneStore, IapSseHub } from "./index.ts";
 import { ControlDocs } from "./store/index.ts";
-import { nonSensitiveSchemaSnippet } from "./store/app-config.ts";
+import { looksLikeSecret, nonSensitiveSchemaSnippet } from "./store/app-config.ts";
 
 const BASE = "http://localhost:4000";
 const cleanups: Array<() => void> = [];
@@ -124,6 +124,63 @@ describe("setting config an agent can't declare as a secret", () => {
     const h = await harness();
     await h.deploySchema("# @defaultSensitive=false\n# ---\n\nOTHER=\n");
     expect((await h.setConfig({ GREETING: "hi" })).res.status).toBe(200);
+  });
+
+  test("the refusal also says where a real secret goes, and that a server app's schema applies once its build succeeds", async () => {
+    const h = await harness();
+    const { body } = await h.setConfig({ GREETING: "hi" });
+    expect(body["message"]).toContain("If it IS a secret, a human sets it with `easier env set` or in the Dashboard (secrets_url)");
+    expect(body["message"]).toContain("only once the deploy's build succeeds");
+    expect(body["message"]).toContain("get_app_status");
+    expect(body["message"]).toContain("fix that first");
+    expect(body["secrets_url"]).toContain("app=");
+  });
+
+  test("keys that look like secrets get the human-channel guidance and no schema snippet", async () => {
+    const h = await harness();
+    const names = [
+      "API_KEY",
+      "stripe_secret",
+      "GITHUB_TOKEN",
+      "DB_PASSWORD",
+      "DB_PASSWD",
+      "SMTP_PWD",
+      "AWS_CREDENTIALS",
+      "PRIVATE_KEY_PEM",
+      "AUTH_HEADER",
+      "SENTRY_DSN",
+      "DATABASE_URL",
+      "REDIS_URL",
+      "MONGODB_URI",
+      "MONGO_URI",
+    ];
+    for (const name of names) {
+      const { res, body } = await h.setConfig({ [name]: "x" });
+      expect([name, res.status]).toEqual([name, 403]);
+      expect([name, body["blocked_keys"]]).toEqual([name, [name]]);
+      expect([name, body["secret_looking_keys"]]).toEqual([name, [name]]);
+      expect([name, body["schema_snippet"]]).toEqual([name, undefined]);
+      expect([name, body["fix"]]).toEqual([name, undefined]);
+      expect(body["message"]).toContain("`easier env set`");
+      expect(body["message"]).toContain("secrets_url");
+      expect(body["message"]).not.toContain("@sensitive=false");
+    }
+    // Mixed: only the harmless name gets a snippet.
+    const { body } = await h.setConfig({ GREETING: "hi", API_KEY: "x" });
+    expect(body["secret_looking_keys"]).toEqual(["API_KEY"]);
+    expect(body["schema_snippet"]).toBe("# @sensitive=false\nGREETING=");
+    expect(body["message"]).not.toContain("# @sensitive=false\nAPI_KEY");
+    // Names that merely contain nothing secret-like stay declarable.
+    expect((await h.setConfig({ DATABASE_NAME: "x", REDIS_PORT: "1" })).body["schema_snippet"]).toBe(
+      "# @sensitive=false\nDATABASE_NAME=\n\n# @sensitive=false\nREDIS_PORT=",
+    );
+  });
+
+  test("looksLikeSecret", () => {
+    expect(["GREETING", "SITE_TITLE", "DATABASE_NAME", "FEATURE_FLAG"].map(looksLikeSecret)).toEqual([false, false, false, false]);
+    expect(["Api_Key", "TOKEN", "secret", "PASSWORD", "DATABASE_URL", "mongo_uri", "SENTRY_DSN"].map(looksLikeSecret)).toEqual(
+      Array(7).fill(true),
+    );
   });
 
   test("nonSensitiveSchemaSnippet lists one declaration per key", () => {

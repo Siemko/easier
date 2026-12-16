@@ -49,23 +49,134 @@ export function releaseDbEngine(app: Pick<AppRecord, "db_engine">, files: Deploy
 /** Python frameworks whose pages talk to the browser over WebSockets (Lambda can't serve those; ECS can). */
 const WEBSOCKET_FRAMEWORKS = ["streamlit", "gradio"] as const;
 const FRAMEWORK_NAMES = WEBSOCKET_FRAMEWORKS.join("|");
-/** A requirements.txt line naming the package (`streamlit`, `streamlit==1.3`, `Gradio[oauth]>=4`), not `streamlit-aggrid`. */
-const REQUIREMENT_LINE = new RegExp(`^\\s*(?:${FRAMEWORK_NAMES})\\s*(?:$|[\\[<>=!~;@\\s])`, "i");
-/** A pyproject.toml dependency: a PEP 621 string (`"streamlit>=1.30"`) or a Poetry/PDM key (`streamlit = "^1.30"`). */
-const PYPROJECT_STRING = new RegExp(`["']\\s*(?:${FRAMEWORK_NAMES})\\s*(?:["'\\[<>=!~;@\\s])`, "i");
-const PYPROJECT_KEY = new RegExp(`^\\s*(?:${FRAMEWORK_NAMES})\\s*=`, "im");
+/** A requirement naming the package (`streamlit`, `streamlit==1.3`, `Gradio[oauth]>=4`), not `streamlit-aggrid`. */
+const REQUIREMENT = new RegExp(`^\\s*(?:${FRAMEWORK_NAMES})\\s*(?:$|[\\[<>=!~;@(\\s])`, "i");
+/** A Poetry dependency key (`streamlit = "^1.30"`). */
+const POETRY_KEY = new RegExp(`^(?:${FRAMEWORK_NAMES})$`, "i");
 /** `import streamlit`, `import streamlit as st`, `import os, gradio`, `from gradio import Blocks` (not `streamlit_aggrid`). */
 const PYTHON_IMPORT = new RegExp(
-  `^\\s*(?:from\\s+(?:${FRAMEWORK_NAMES})\\b|import\\s+(?:[\\w.]+(?:\\s+as\\s+\\w+)?\\s*,\\s*)*(?:${FRAMEWORK_NAMES})\\b)`,
+  `(?:^|;)[ \\t]*(?:from\\s+(?:${FRAMEWORK_NAMES})\\b|import\\s+(?:[\\w.]+(?:\\s+as\\s+\\w+)?\\s*,\\s*)*(?:${FRAMEWORK_NAMES})\\b)`,
   "m",
 );
 
-const withoutComments = (text: string): string => text.replace(/#.*$/gm, "");
+/** requirements.txt without its comments (`#` starts one at the line's start or after whitespace). */
+const requirementLines = (text: string): string[] => text.split(/\r?\n/).map((line) => line.replace(/(^|\s)#.*$/, ""));
+
+/**
+ * Python source with its comments removed and every string replaced by `""`, so what's left is code only: an
+ * `import streamlit` inside a docstring or a `"#"` before a real import on the same line can't fool the check. Newlines
+ * inside triple-quoted strings are kept, so the code's lines stay lines.
+ */
+export function pythonCodeOnly(source: string): string {
+  let out = "";
+  let i = 0;
+  while (i < source.length) {
+    const c = source[i] as string;
+    if (c === "#") {
+      while (i < source.length && source[i] !== "\n") i++;
+    } else if (c === '"' || c === "'") {
+      const quote = source.startsWith(c.repeat(3), i) ? c.repeat(3) : c;
+      let j = i + quote.length;
+      while (j < source.length && !source.startsWith(quote, j)) {
+        if (source[j] === "\\") {
+          if (source[j + 1] === "\n") out += "\n";
+          j += 2;
+          continue;
+        }
+        if (source[j] === "\n") {
+          if (quote.length === 1) break; // an unterminated one-line string ends with its line
+          out += "\n";
+        }
+        j++;
+      }
+      i = source.startsWith(quote, j) ? j + quote.length : j;
+      out += '""';
+    } else {
+      out += c;
+      i++;
+    }
+  }
+  return out;
+}
+
+/** A TOML `key = value` (or `[section]`) entry; `value` is its raw text, comments removed, arrays and tables joined. */
+interface TomlEntry {
+  readonly section: string;
+  readonly key: string;
+  readonly value: string;
+}
+
+/** A tolerant TOML reader for what dependency detection needs (not a validator): entries with the table they sit in. */
+function tomlEntries(text: string): TomlEntry[] {
+  const entries: TomlEntry[] = [];
+  let section = "";
+  let i = 0;
+  while (i < text.length) {
+    // One logical line: it ends at a newline outside strings and brackets, so a multi-line array is one entry.
+    let depth = 0;
+    let line = "";
+    while (i < text.length) {
+      const c = text[i] as string;
+      if (c === '"' || c === "'") {
+        const quote = text.startsWith(c.repeat(3), i) ? c.repeat(3) : c;
+        let j = i + quote.length;
+        while (j < text.length && !text.startsWith(quote, j)) {
+          if (c === '"' && text[j] === "\\") j++;
+          else if (quote.length === 1 && text[j] === "\n") break;
+          j++;
+        }
+        const end = text.startsWith(quote, j) ? j + quote.length : j;
+        line += text.slice(i, end);
+        i = end;
+      } else if (c === "#") {
+        while (i < text.length && text[i] !== "\n") i++;
+      } else {
+        i++;
+        if (c === "[" || c === "{") depth++;
+        else if (c === "]" || c === "}") depth = Math.max(0, depth - 1);
+        else if (c === "\n" && depth === 0) break;
+        line += c;
+      }
+    }
+    const trimmed = line.trim();
+    const header = /^\[\[?\s*([^\[\]]+?)\s*\]\]?$/.exec(trimmed);
+    if (header) {
+      section = (header[1] as string).replace(/\s*\.\s*/g, ".").replace(/["']/g, "").toLowerCase();
+      continue;
+    }
+    const pair = /^([^=]+?)\s*=\s*([\s\S]*)$/.exec(trimmed);
+    if (pair) entries.push({ section, key: (pair[1] as string).replace(/["']/g, "").trim().toLowerCase(), value: pair[2] as string });
+  }
+  return entries;
+}
+
+const tomlStrings = (value: string): string[] =>
+  [...value.matchAll(/"((?:[^"\\\n]|\\.)*)"|'([^'\n]*)'/g)].map((m) => (m[1] ?? m[2]) as string);
+
+/**
+ * Whether a pyproject.toml declares Streamlit or Gradio as a dependency: in `[project].dependencies`,
+ * `[project.optional-dependencies]`, `[dependency-groups]`, Poetry's dependency tables or uv's/PDM's dev dependencies.
+ * Its name, description, keywords or any tool setting that merely mentions them don't count.
+ */
+function pyprojectNeedsWebSockets(text: string): boolean {
+  return tomlEntries(text).some(({ section, key, value }) => {
+    const requirementStrings =
+      (section === "project" && (key === "dependencies" || key.startsWith("optional-dependencies"))) ||
+      section === "project.optional-dependencies" ||
+      section === "dependency-groups" ||
+      section === "tool.pdm.dev-dependencies" ||
+      (section === "tool.uv" && key === "dev-dependencies");
+    if (requirementStrings) return tomlStrings(value).some((s) => REQUIREMENT.test(s));
+    const poetryTable = /^tool\.poetry\.(?:dev-)?dependencies$/.test(section) || /^tool\.poetry\.group\.[^.]+\.dependencies$/.test(section);
+    return poetryTable && POETRY_KEY.test(key);
+  });
+}
 
 /**
  * Whether a server release is a Python app that needs WebSockets: Streamlit or Gradio, named in `requirements.txt` or
- * `pyproject.toml`, or imported by a top-level `.py` file. Only the container tier (ECS) serves WebSockets, so such a
- * release runs there; the deploy is refused where it can't (`websocket_runtime_unavailable`).
+ * `pyproject.toml` (as a dependency), or imported by a top-level `.py` file. Only the container tier (ECS) serves
+ * WebSockets, so such a release runs there; the deploy is refused where it can't (`websocket_runtime_unavailable`).
+ * Known gap: other dependency files (`uv.lock`, `Pipfile`, `setup.py`) aren't read.
  */
 export function releaseNeedsWebSockets(files: DeployFiles): boolean {
   if (!isDynamicRelease(files)) return false;
@@ -74,18 +185,13 @@ export function releaseNeedsWebSockets(files: DeployFiles): boolean {
     return bytes ? fileText(bytes) : null;
   };
   const requirements = text("requirements.txt");
-  if (requirements !== null && withoutComments(requirements).split(/\r?\n/).some((line) => REQUIREMENT_LINE.test(line))) {
-    return true;
-  }
+  if (requirements !== null && requirementLines(requirements).some((line) => REQUIREMENT.test(line))) return true;
   const pyproject = text("pyproject.toml");
-  if (pyproject !== null) {
-    const toml = withoutComments(pyproject);
-    if (PYPROJECT_STRING.test(toml) || PYPROJECT_KEY.test(toml)) return true;
-  }
+  if (pyproject !== null && pyprojectNeedsWebSockets(pyproject)) return true;
   return Object.entries(files).some(([path, bytes]) => {
     if (path.includes("/") || !path.endsWith(".py")) return false;
     const source = fileText(bytes);
-    return source !== null && PYTHON_IMPORT.test(withoutComments(source));
+    return source !== null && PYTHON_IMPORT.test(pythonCodeOnly(source));
   });
 }
 

@@ -109,7 +109,9 @@ export const EASIER_MCP_TOOLS: readonly McpToolSpec[] = [
       "Set non-sensitive config variables (they become env vars); refuses secrets. A key counts as a secret unless " +
       "the app's .env.schema declares it `# @sensitive=false` on the line above `KEY=`, so for a new variable add " +
       "that to .env.schema, deploy_app, wait for the build to succeed, then call this. A refusal lists the exact " +
-      "lines to add (schema_snippet).",
+      "lines to add (schema_snippet), except for names that look like secrets (KEY, TOKEN, PASSWORD, DATABASE_URL…): " +
+      "a human sets those with `easier env set` or in the Dashboard (secrets_url). For a server app the new " +
+      ".env.schema applies only once the build succeeded (get_app_status).",
   },
   {
     name: "share_app",
@@ -133,8 +135,8 @@ export const EASIER_MCP_TOOLS: readonly McpToolSpec[] = [
     name: "rollback_app",
     title: "Roll back an app",
     description:
-      "Atomically roll back an app to a previous release. For apps using SQLite (persistent storage) it answers " +
-      "rollback.status 'pending': the release goes live once its task is running (poll get_app_status).",
+      "Atomically roll back an app to a previous release. For container apps (a database, Streamlit or Gradio) it " +
+      "answers rollback.status 'pending': the release goes live once its task is running (poll get_app_status).",
   },
   {
     name: "get_usage",

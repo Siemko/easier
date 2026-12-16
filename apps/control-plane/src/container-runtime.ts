@@ -46,7 +46,7 @@ import { awakeContainersExceeded } from "./store/quotas.ts";
 /** The oldest runtime shim with the proxy sidecar, the health check and the writer lock. */
 export const MIN_CONTAINER_SHIM = "0.2.0";
 
-/** Production wiring for SQLite apps on ECS Fargate + EFS (`EASIER_CONTAINER_RUNTIME=ecs`). */
+/** Production wiring for container apps (SQLite, Streamlit, Gradio) on ECS Fargate + EFS (`EASIER_CONTAINER_RUNTIME=ecs`). */
 export interface ContainerRuntimeConfig {
   readonly envId: string;
   readonly region: string;
@@ -463,7 +463,7 @@ const SYSTEM_ACTOR: UserRecord = {
 };
 
 /**
- * Runs SQLite apps as one ECS Fargate task each, with their data on EFS. Desired state lives in `container_services`
+ * Runs container apps (SQLite, Streamlit, Gradio) as one ECS Fargate task each, with their data on EFS. Desired state lives in `container_services`
  * and is written before any ECS call; a reconcile loop in every control-plane task compares it with ECS on each pass
  * and corrects drift, under the app's lease (see docs/design/4b-ecs-efs.md §3):
  *
@@ -752,7 +752,7 @@ export class ContainerRuntime {
       return (await this.store.apps.getById(app.id))!;
     }
     if (app.runtime_tier !== "container" || !(await this.store.containerServices.get(app.id))) {
-      throw new DomainError("not_a_container_app", 409, "Only apps with persistent storage (ECS) can be always on.");
+      throw new DomainError("not_a_container_app", 409, "Only container apps (a database, Streamlit or Gradio) can be always on.");
     }
     const { capacity } = this.config;
     await this.store.containerServices.prepareReservation(app.id, app.env_id);
@@ -1278,7 +1278,7 @@ export class ContainerRuntime {
         this.config.capacity,
         this.now(),
       );
-      if (!res.reserved) return fail("No capacity left for apps with persistent storage");
+      if (!res.reserved) return fail("No capacity left for container apps (a database, Streamlit or Gradio)");
     }
 
     // A wake reuses the revision the app served before it slept, unless the release or environment changed since: no

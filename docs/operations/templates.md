@@ -37,11 +37,13 @@ takes at most 32 KB per post, prefixes CSV cells starting with `=`, `+`, `-`, `@
 spreadsheet doesn't run them as formulas), and streams the CSV 500 rows at a time.
 
 **Streamlit is not a template yet.** Streamlit needs WebSockets, which only the container tier serves. The control
-plane puts a Python release on that tier when it names `streamlit` or `gradio` in `requirements.txt` or
-`pyproject.toml`, or a top-level `.py` file imports one (`releaseNeedsWebSockets`; see [containers.md](containers.md)),
-and refuses it with 422 `websocket_runtime_unavailable` where containers aren't enabled for the owner
-(`RuntimeSupport.websockets`). What's left for a template is the builder: it starts Python apps with `python app.py`
-(or `uvicorn` for FastAPI), so it must detect Streamlit in `requirements.txt` and run
+plane puts a Python release on that tier when it lists `streamlit` or `gradio` as a dependency in `requirements.txt`
+or `pyproject.toml`, or a top-level `.py` file imports one (`releaseNeedsWebSockets`; see
+[containers.md](containers.md)), and refuses it with 422 `websocket_runtime_unavailable` where containers aren't
+enabled for the owner (`RuntimeSupport.websockets`). An app already on containers is never moved back to Lambda by a
+server release: that deploy is refused (422 `container_runtime_unavailable`) if containers are no longer available
+for it. What's left for a template is the builder: it starts Python apps with `python app.py` (or `uvicorn` for
+FastAPI), so it must detect Streamlit in `requirements.txt` and run
 `streamlit run app.py --server.port $PORT --server.address 0.0.0.0`.
 
 ## Where they live and who uses them
