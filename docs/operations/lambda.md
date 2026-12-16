@@ -37,7 +37,7 @@ REGISTRY=378529104742.dkr.ecr.eu-west-1.amazonaws.com
 SHIM=$REGISTRY/easier-hosted-dev/runtime-shim
 PLATFORM=$REGISTRY/easier-hosted-dev/platform
 aws ecr get-login-password --profile private --region eu-west-1 | docker login --username AWS --password-stdin "$REGISTRY"
-docker buildx build --platform linux/arm64 -t "$SHIM:runtime-shim-0.3.1" --push services/runtime-shim
+docker buildx build --platform linux/arm64 -t "$SHIM:runtime-shim-0.3.2" --push services/runtime-shim
 docker buildx build --platform linux/arm64 -f apps/control-plane/Dockerfile -t "$PLATFORM:cp-<tag>" --push .
 docker buildx build --platform linux/arm64 -f services/iap/Dockerfile -t "$PLATFORM:iap-<tag>" --push services/iap
 ```

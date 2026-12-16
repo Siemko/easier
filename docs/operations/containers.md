@@ -135,11 +135,11 @@ deploy or a rollback runs the previous release against a possibly newer schema.
 
 Enabling it (after the IAP stopped using EFS, i.e. EFS `ClientConnections` = 0):
 
-1. Publish `runtime-shim-0.3.1` ([Server apps on AWS Lambda](lambda.md)) and the control-plane and IAP images with container support.
+1. Publish `runtime-shim-0.3.2` ([Server apps on AWS Lambda](lambda.md)) and the control-plane and IAP images with container support.
 2. Update the data-plane stack (EFS policy without Allow, backups, Cloud Map namespace `easier-<env>.internal`, the
    shared task execution role, env-role permissions, SG port 8088, `IapImageUri` with the new IAP). Check that a mount
    without an access point, or through another app's, is denied, and do the restore drill below once.
-3. Update the control-plane stack with `RuntimeShimVersion=0.3.1`, `ContainerRuntime=ecs`,
+3. Update the control-plane stack with `RuntimeShimVersion=0.3.2`, `ContainerRuntime=ecs`,
    `ContainerRuntimeAllowlist` (owner emails or `*`; empty is refused) and the data plane's outputs
    `AppComputeSecurityGroupId`, `AppServiceNamespaceId`, `EfsFileSystemId`. The control plane refuses to start with
    `ContainerRuntime=ecs` unless the shim version is at least 0.2.0; releases built with an older shim can't be
