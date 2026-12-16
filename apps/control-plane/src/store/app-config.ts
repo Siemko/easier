@@ -21,7 +21,7 @@ const SECRET_WORD = new Set([
 ]);
 /** The same inside a joined word: `APIKEY`, `GITHUBTOKEN`, `DBPASSWORD`. */
 const SECRET_INFIX = /(?:API|ACCESS|SECRET|PRIVATE|SIGNING|MASTER|ENCRYPTION)KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL/;
-/** A connection string usually embeds a password: `DATABASE_URL`, `POSTGRES_URL`, `CELERY_BROKER_URL`, `MONGO_URI`. */
+/** Connection strings usually carry credentials too: `DATABASE_URL`, `POSTGRES_URL`, `CELERY_BROKER_URL`, `MONGO_URI`. */
 const SERVICE_WORD = new Set([
   "DATABASE", "DB", "POSTGRES", "POSTGRESQL", "PG", "MYSQL", "MARIADB", "REDIS", "MONGO", "MONGODB", "AMQP",
   "RABBITMQ", "BROKER", "CELERY", "SMTP", "KAFKA", "NATS", "ELASTICSEARCH", "SUPABASE",
