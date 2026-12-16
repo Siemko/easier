@@ -382,3 +382,36 @@ test("a refresh that adds or reorders settings and jobs keeps each row with its 
   await expect(runNightly).toBeFocused();
   await expect(page.getByRole("listitem").filter({ hasText: "hourly" })).toContainText("/jobs/hourly");
 });
+
+test("a setting .env.schema says isn't secret is changed as config, shown, never saved as a secret", async ({ page }) => {
+  const app = await createStaticApp(page, "greeter", {
+    "index.html": "<h1>hi</h1>",
+    ".env.schema": "# @sensitive=false\nGREETING=Hello\n\n# @sensitive @required\nAPI_KEY=\n",
+  });
+  await page.goto(`/apps/${app.id}?tab=config`);
+  const panel = page.getByRole("tabpanel", { name: "Config & secrets" });
+  const row = panel.getByRole("row", { name: /GREETING/ });
+  await expect(row).toContainText("Hello");
+
+  // Its button starts from the current value, in plain text: it isn't a secret.
+  await row.getByRole("button", { name: "Change GREETING" }).click();
+  const value = panel.getByLabel("Value", { exact: true });
+  await expect(value).toHaveValue("Hello");
+  await expect(value).toHaveAttribute("type", "text");
+  await expect(panel.getByRole("heading", { name: "Change a setting" })).toBeVisible();
+  await expect(panel).toContainText("isn't a secret");
+  await expectAccessible(page);
+
+  await value.fill("Good morning");
+  const saved = page.waitForRequest((r) => r.method() === "PUT" && r.url().endsWith(`/v1/apps/${app.id}/config`));
+  await panel.getByRole("button", { name: "Save setting" }).click();
+  expect((await saved).postDataJSON()).toEqual({ vars: { GREETING: "Good morning" } });
+  await expect(page.getByRole("status").filter({ hasText: "Saved GREETING" })).toBeVisible();
+  await expect(row).toContainText("Good morning");
+
+  // A secret's key turns the form back: hidden value, saved as a secret.
+  await panel.getByRole("row", { name: /API_KEY/ }).getByRole("button", { name: "Set API_KEY" }).click();
+  await expect(value).toHaveValue("");
+  await expect(value).toHaveAttribute("type", "password");
+  await expect(panel.getByRole("button", { name: "Save secret" })).toBeVisible();
+});

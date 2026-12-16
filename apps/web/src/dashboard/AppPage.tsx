@@ -29,6 +29,7 @@ import {
   type CronScheduleState,
   cronScheduleBadge,
   parseAppTab,
+  peopleSummary,
   runtimeLabel,
   slugify,
 } from "./model.ts";
@@ -526,6 +527,7 @@ function OverviewTab(props: {
   readonly onRetry: () => Promise<void>;
 }) {
   const ui = useUi();
+  const store = useStore();
   const missing = () => props.ws.env.filter((e) => e.required && !e.is_set);
   /** Its first release is being built: the header says so, and it isn't "nothing online" for long. */
   const firstBuildRunning = () => {
@@ -624,14 +626,24 @@ function OverviewTab(props: {
       </Card>
 
       <Card title="People with access" actions={<Button size="sm" variant="ghost" onClick={(e) => ui.openShare(props.app, e)}>Manage</Button>}>
-        <p class="ui-muted">
-          {props.app.grants.map((g) => g.principal_id).join(", ")}
-          {props.app.visibility === "org" ? `, and anyone at ${props.app.org_domain}` : ""}
-          {props.app.visibility === "public" ? ", and anyone with the link" : ""}
-        </p>
+        <p class="ui-muted">{peopleSummary(props.app, store.user().email)}</p>
       </Card>
     </div>
   );
+}
+
+/** Where a release came from, in plain words (its `actor_type`). */
+function releaseSource(actorType: string): string {
+  switch (actorType) {
+    case "human":
+      return "uploaded by a person (dashboard or CLI)";
+    case "agent":
+      return "deployed by an AI agent";
+    case "git":
+      return "from a GitHub push";
+    default:
+      return `via ${actorType}`;
+  }
 }
 
 function ReleasesTab(props: { readonly app: AppSummary; readonly ws: Workspace; readonly onChanged: () => Promise<void> }) {
@@ -669,7 +681,7 @@ function ReleasesTab(props: { readonly app: AppSummary; readonly ws: Workspace; 
               <span class="release-seq">#{rel.seq_num}</span>
               <span class="release-meta">
                 <span>
-                  {rel.file_count} file{rel.file_count === 1 ? "" : "s"} · via {rel.actor_type}
+                  {rel.file_count} file{rel.file_count === 1 ? "" : "s"} · {releaseSource(rel.actor_type)}
                 </span>
                 <span class="ui-muted">
                   <Time iso={rel.created_at} />
@@ -742,6 +754,15 @@ function ConfigTab(props: { readonly app: AppSummary; readonly ws: Workspace; re
   const [keyError, setKeyError] = createSignal("");
   const [busy, setBusy] = createSignal(false);
   let valueInput: HTMLInputElement | undefined;
+  /**
+   * The key typed is one `.env.schema` declares non-sensitive: a setting, saved as config (its value shown here, and
+   * agents may change it). Never as a secret: a secret of the same name wins at runtime, so the app would use a value
+   * this page doesn't show, and an agent's later change to the setting would do nothing.
+   */
+  const plain = () => {
+    const declared = props.ws.env.find((e) => e.key === key().trim());
+    return !!declared && !declared.sensitive;
+  };
 
   const save = async (e: SubmitEvent) => {
     e.preventDefault();
@@ -753,14 +774,23 @@ function ConfigTab(props: { readonly app: AppSummary; readonly ws: Workspace; re
     if (!value()) return;
     setKeyError("");
     setBusy(true);
+    const setting = plain();
     try {
-      await apiRequest(`/v1/apps/${props.app.id}/secrets`, {
-        method: "POST",
-        body: JSON.stringify({ secrets: { [k]: value() } }),
-      });
+      if (setting) {
+        await apiRequest(`/v1/apps/${props.app.id}/config`, {
+          method: "PUT",
+          body: JSON.stringify({ vars: { [k]: value() } }),
+        });
+      } else {
+        await apiRequest(`/v1/apps/${props.app.id}/secrets`, {
+          method: "POST",
+          body: JSON.stringify({ secrets: { [k]: value() } }),
+        });
+      }
       setKey("");
       setValue("");
-      notify.ok(`Saved ${k}`, "Injected at runtime and redacted from logs.");
+      if (setting) notify.ok(`Saved ${k}`, "The app picks it up within moments; no deploy needed.");
+      else notify.ok(`Saved ${k}`, "Injected at runtime and redacted from logs.");
       await props.onChanged();
     } catch (err) {
       notify.err(`Could not save ${k}`, describeError(err));
@@ -813,6 +843,8 @@ function ConfigTab(props: { readonly app: AppSummary; readonly ws: Workspace; re
                         variant="ghost"
                         onClick={() => {
                           setKey(e.key);
+                          // A setting's value is shown, so it starts from the current one; a secret's never is.
+                          setValue(e.sensitive ? "" : (e.value ?? ""));
                           valueInput?.focus();
                         }}
                       >
@@ -828,23 +860,31 @@ function ConfigTab(props: { readonly app: AppSummary; readonly ws: Workspace; re
         </Show>
       </Card>
 
-      <Card title="Add or change a secret">
+      <Card title={plain() ? "Change a setting" : "Add or change a secret"}>
         <form class="secret-form" onSubmit={save} novalidate>
           <Field label="Key" placeholder="API_KEY" value={key()} onChange={setKey} error={keyError()} mono />
           <Field
             label="Value"
-            type="password"
-            placeholder="Never shown to agents"
+            type={plain() ? "text" : "password"}
+            placeholder={plain() ? undefined : "Never shown to agents"}
             value={value()}
             onChange={setValue}
-            autocomplete="new-password"
+            autocomplete={plain() ? "off" : "new-password"}
             ref={(el) => (valueInput = el)}
           />
           <Button type="submit" variant="primary" disabled={busy() || !key().trim() || !value()}>
-            {busy() ? "Saving…" : "Save secret"}
+            {busy() ? "Saving…" : plain() ? "Save setting" : "Save secret"}
           </Button>
         </form>
-        <p class="ui-help">Given to the app when it runs and hidden in its logs. Once saved, a value is never shown again, to you or to agents.</p>
+        <p class="ui-help">
+          <Show
+            when={plain()}
+            fallback="Given to the app when it runs and hidden in its logs. Once saved, a value is never shown again, to you or to agents."
+          >
+            <code>{key().trim()}</code> isn't a secret: the app's <code>.env.schema</code> says so. Its value is shown
+            here, agents can change it too, and the app picks a change up within moments, without a deploy.
+          </Show>
+        </p>
       </Card>
     </div>
   );

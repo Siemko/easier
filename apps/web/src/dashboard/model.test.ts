@@ -4,6 +4,7 @@ import { deployBodyBytes, planUpload, UPLOAD_LIMITS, uploadBudgetError } from ".
 import {
   accessLabel,
   appStatus,
+  peopleSummary,
   type CronRun,
   cronRunStatus,
   cronRunSummary,
@@ -538,5 +539,27 @@ describe("isValidBranchName", () => {
     ]) {
       expect(isValidBranchName(bad)).toBe(false);
     }
+  });
+});
+
+describe("peopleSummary", () => {
+  const grant = (email: string, role: "owner" | "editor" | "user") => ({ principal_type: "invite_email" as const, principal_id: email, role });
+  const app = (grants: ReturnType<typeof grant>[], visibility: "restricted" | "org" | "public" = "restricted") => ({
+    visibility,
+    grants,
+    org_domain: "acme.com",
+  });
+
+  test("names each person, you as You, and the general access last", () => {
+    expect(peopleSummary(app([grant("me@acme.com", "owner")]), "me@acme.com")).toBe("Only you");
+    expect(peopleSummary(app([grant("me@acme.com", "owner"), grant("anna@acme.com", "editor"), grant("bob@acme.com", "user")]), "ME@acme.com")).toBe(
+      "You (owner), anna@acme.com (editor) and bob@acme.com",
+    );
+    expect(peopleSummary(app([grant("me@acme.com", "owner")], "org"), "me@acme.com")).toBe("You (owner) and anyone at acme.com");
+    expect(peopleSummary(app([grant("boss@acme.com", "owner")], "public"), "me@acme.com")).toBe(
+      "boss@acme.com (owner) and anyone with the link",
+    );
+    expect(peopleSummary(app([], "org"), "me@acme.com")).toBe("Anyone at acme.com");
+    expect(peopleSummary(app([]), "me@acme.com")).toBe("Nobody yet");
   });
 });
