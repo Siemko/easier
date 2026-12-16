@@ -150,8 +150,18 @@ function tomlEntries(text: string): TomlEntry[] {
   return entries;
 }
 
+/**
+ * The requirement strings in a dependency value: its quoted strings, except an inline table's keys (`{ "streamlit" =
+ * ["flask"] }` names a group) and `include-group` references (`{include-group = "streamlit"}`), which aren't packages.
+ */
 const tomlStrings = (value: string): string[] =>
-  [...value.matchAll(/"((?:[^"\\\n]|\\.)*)"|'([^'\n]*)'/g)].map((m) => (m[1] ?? m[2]) as string);
+  [...value.matchAll(/"((?:[^"\\\n]|\\.)*)"|'([^'\n]*)'/g)]
+    .filter((m) => {
+      const before = value.slice(0, m.index);
+      const after = value.slice(m.index + m[0].length);
+      return !/^\s*=/.test(after) && !/include-group\s*=\s*$/i.test(before);
+    })
+    .map((m) => (m[1] ?? m[2]) as string);
 
 /**
  * Whether a pyproject.toml declares Streamlit or Gradio as a dependency: in `[project].dependencies`,
