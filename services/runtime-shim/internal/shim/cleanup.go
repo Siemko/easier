@@ -19,6 +19,9 @@ var addrInUseMarkers = []string{
 	"Address already in use",
 	"address already in use",
 	"Errno 98",
+	// Spring Boot ("Port 8080 was already in use."), Vite strictPort ("Port 5173 is already in use"): checked last, so a
+	// more specific marker is the one named.
+	"already in use",
 }
 
 // addrInUse returns the first marker found in the app's output, or "".

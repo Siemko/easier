@@ -46,3 +46,11 @@ func TestNoMarkerInOrdinaryOutput(t *testing.T) {
 		t.Fatalf("marker = %q, want none", got)
 	}
 }
+
+func TestGenericAlreadyInUseIsAMarker(t *testing.T) {
+	w := &markerWatch{}
+	_, _ = w.stream().Write([]byte("Web server failed to start. Port 8080 was already in use.\n"))
+	if got := w.marker(); got != "already in use" {
+		t.Fatalf("marker = %q, want already in use", got)
+	}
+}

@@ -166,7 +166,9 @@ port at all if it can be avoided). If an app does bind late, the shim heals it:
   after that the app's exit status is the shim's. **The app's start-up side effects (migrations, seeding, a scheduler,
   messages it sends) run twice in that one case**: another reason to bind `$PORT` first, and `EASIER_PORT_FORWARD=0`
   turns forwarding, and with it the restart, off.
-  The app always runs in its own process group. Before the restart the shim SIGKILLs that group and waits (up to 5 s)
+  The app always runs in its own process group (so, run locally with a terminal attached, it's a background group:
+  Ctrl-C reaches it through the shim's signal relay, and it can't read the terminal; Lambda and ECS have no terminal).
+  Before the restart the shim SIGKILLs that group and waits (up to 5 s)
   until no process of it is left, collecting the members that were reparented to it when it is PID 1 (a zombie keeps a
   group alive). If a process the first run started in another session or process group (a daemonised helper) is still
   running afterwards (seen when the shim is PID 1 or a subreaper: any child of the shim that wasn't there before the
