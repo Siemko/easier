@@ -37,7 +37,7 @@ REGISTRY=378529104742.dkr.ecr.eu-west-1.amazonaws.com
 SHIM=$REGISTRY/easier-hosted-dev/runtime-shim
 PLATFORM=$REGISTRY/easier-hosted-dev/platform
 aws ecr get-login-password --profile private --region eu-west-1 | docker login --username AWS --password-stdin "$REGISTRY"
-docker buildx build --platform linux/arm64 -t "$SHIM:runtime-shim-0.2.0" --push services/runtime-shim
+docker buildx build --platform linux/arm64 -t "$SHIM:runtime-shim-0.3.0" --push services/runtime-shim
 docker buildx build --platform linux/arm64 -f apps/control-plane/Dockerfile -t "$PLATFORM:cp-<tag>" --push .
 docker buildx build --platform linux/arm64 -f services/iap/Dockerfile -t "$PLATFORM:iap-<tag>" --push services/iap
 ```
@@ -62,6 +62,43 @@ CMD ["sh", "-c", "echo up; sleep 3600"]
 Enabling it: store the data-plane stack's ExternalId as a plain-string secret (e.g. `easier/hosted-dev/env-external-id`),
 update the data-plane stack, publish the shim image, then update the control-plane stack with `DynamicRuntime=lambda`,
 `EnvExternalIdSecretArn=<full secret ARN>` and `DynamicRuntimeAllowlist`. `DynamicRuntime=disabled` turns it off.
+
+### How Python apps start
+
+The builder's generated Python image (used when the source has no `Dockerfile` and has a `requirements.txt`,
+`pyproject.toml` or `app.py`) installs `requirements.txt`, adds uvicorn (when the dependencies name FastAPI, Starlette,
+Quart or Litestar) or gunicorn (Flask, Django, Bottle, Dash) when the app doesn't list it, and starts with
+`runtime-shim start-python`. That subcommand looks at `/app`, prints one line to stderr saying what it chose and why
+(it is in the app's logs), and replaces itself with the server:
+
+- **Which file.** Files that define the app object win: `app.py`, `main.py`, `server.py`, `api.py`, `application.py`,
+  `wsgi.py`, `asgi.py`, `streamlit_app.py`, `app/main.py`, then the other top-level `.py` files (not `test_*`,
+  `setup.py`, `manage.py`). The object can have any name (`server = Flask(...)`); `create_app()`-style factories
+  without required arguments work; a Django project's `<project>/wsgi.py` is used. An `app = something()` the launcher
+  can't read is served as the framework named in `requirements.txt` / `pyproject.toml`.
+- **ASGI** (FastAPI, Starlette, Quart, Litestar): `python -m uvicorn <module>:<object> --host 0.0.0.0 --port $PORT`.
+- **WSGI** (Flask, Bottle, Dash's `server`, Django): `python -m gunicorn <module>:<object> --bind 0.0.0.0:$PORT
+  --worker-tmp-dir /tmp --threads 8 --timeout 120`: one worker (`WEB_CONCURRENCY` raises it), no `/dev/shm`, which
+  Lambda doesn't have, and a timeout above the function's 60 s. The file's `if __name__ == "__main__":` block is never
+  run, so an existing Flask app's `app.run(port=5000, debug=True)` neither starts werkzeug's reloader nor listens on
+  its own port. Work that block did (creating tables, say) has to happen at import time or in the app's startup.
+- **Streamlit**: `python -m streamlit run <file> --server.port $PORT --server.address 0.0.0.0 --server.headless true
+  --browser.gatherUsageStats false`.
+- Anything else: `python <file>` (`app.py`, or the first candidate), as before.
+
+`pyproject.toml` alone installs nothing: the image only runs `pip install -r requirements.txt`.
+
+### Apps that ignore `$PORT`
+
+The Lambda Web Adapter, the container task's health check and its sidecar only talk to `$PORT` (8080). With
+`runtime-shim -- <command>` the shim therefore watches the app for up to 20 s: when the app's own process tree (not
+other processes of the network namespace, like the Lambda runtime API or the sidecar) listens on exactly one TCP port,
+that port isn't `$PORT`, and nothing listens on `$PORT`, the shim listens on `0.0.0.0:$PORT` and forwards the
+connections to it (`0.0.0.0` is reached on `127.0.0.1`, `::` on `::1` then `127.0.0.1`). The sockets come from
+`/proc/net/tcp{,6}` rows whose inode is open in the app or its descendants, and the picture has to be the same on
+three looks 200 ms apart. It logs one line (`the app listens on …, not $PORT: forwarding 0.0.0.0:8080 to it`). An app
+that listens on two ports, or on `$PORT` itself, is left alone, and if `$PORT` can't be bound the shim logs that and
+carries on. `EASIER_PORT_FORWARD=0` turns it off. This is how an Express app with `app.listen(3000)` is served.
 
 ## Static sites with a build script
 

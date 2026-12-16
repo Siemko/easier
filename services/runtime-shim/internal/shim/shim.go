@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Siemko/easier/services/runtime-shim/internal/portfwd"
 	"github.com/Siemko/easier/services/runtime-shim/internal/redact"
 	"github.com/Siemko/easier/services/runtime-shim/internal/writerlock"
 )
@@ -123,6 +124,16 @@ func runApp(argv []string, environ []string, stdin io.Reader, stdout, stderr io.
 			exit(128 + int(syscall.SIGKILL))
 		})
 		defer stop()
+	}
+
+	// An app that ignores $PORT (a hard-coded app.listen(3000)) is served anyway: see package portfwd.
+	if portfwd.Enabled(environ) && portfwd.ProcAvailable("/proc") {
+		stopForward := portfwd.Start(portfwd.Config{
+			Port: portfwd.Port(environ),
+			Root: cmd.Process.Pid,
+			Logf: func(format string, args ...any) { fmt.Fprintf(errW, format+"\n", args...) },
+		})
+		defer stopForward()
 	}
 
 	done := make(chan struct{})

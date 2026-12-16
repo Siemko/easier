@@ -36,11 +36,12 @@ Easier. Both server templates refuse cross-site posts (a
 takes at most 32 KB per post, prefixes CSV cells starting with `=`, `+`, `-`, `@`, a tab or a CR with `'` (so a
 spreadsheet doesn't run them as formulas), and streams the CSV 500 rows at a time.
 
-**Streamlit is not a template yet.** The builder starts Python apps with `python app.py` (or `uvicorn` for FastAPI),
-never `streamlit run`, and Streamlit needs WebSockets, which only the container tier serves, and the control plane
-puts an app on that tier only when it uses SQLite. It needs: the builder detecting Streamlit in `requirements.txt`
-and running `streamlit run app.py --server.port $PORT --server.address 0.0.0.0`, and `runtime = "container"` in
-`easier.toml` choosing the container tier (today the manifest's `runtime` doesn't).
+**Streamlit is not a template yet.** The start command is done: the Python image's launcher (`runtime-shim
+start-python`, [Server apps on AWS Lambda](lambda.md#how-python-apps-start)) runs a Streamlit app with
+`streamlit run <file> --server.port $PORT --server.address 0.0.0.0 --server.headless true`. What is missing is the tier:
+Streamlit needs WebSockets, which only the container tier serves, and the control plane puts an app on that tier only
+when it uses SQLite. It needs `runtime = "container"` in `easier.toml` choosing the container tier (today the
+manifest's `runtime` doesn't).
 
 ## Where they live and who uses them
 

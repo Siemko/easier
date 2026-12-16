@@ -19,7 +19,7 @@ Users should not have to write a Dockerfile or config file to deploy 90% of Smal
 | `package.json` with Vite / Astro / CRA static output | `static` | `npm ci && npm run build` → publish `dist/` or `build/`. |
 | `package.json` with Next.js / Remix / Express / Hono / Fastify | `serverless` (or `container` if WebSocket deps detected) | Install deps, build, wrap with Lambda Web Adapter on `$PORT`. |
 | `pyproject.toml` / `requirements.txt` with Streamlit or Gradio | `container` | Auto-start `streamlit run` / `gradio` on `$PORT` (WebSockets supported). |
-| `pyproject.toml` / `requirements.txt` with FastAPI / Flask / Django | `serverless` | Auto-start via `uvicorn` / `gunicorn` behind Lambda Web Adapter. |
+| `pyproject.toml` / `requirements.txt` with FastAPI / Flask / Django | `serverless` | Auto-start via `uvicorn` (FastAPI, Starlette) / `gunicorn` (Flask, Django) behind Lambda Web Adapter; the app object is found in the source, whatever the file or variable is called ([how](operations/lambda.md#how-python-apps-start)). |
 | `go.mod` | `serverless` | Static Go binary compiled for `linux/arm64` + Lambda Web Adapter. |
 | `Dockerfile` | `container` (or `serverless` if opted in) | Build OCI image via rootless BuildKit, run exposing `$PORT`. |
 

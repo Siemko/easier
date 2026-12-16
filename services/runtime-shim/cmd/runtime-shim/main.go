@@ -9,27 +9,37 @@
 //
 //	runtime-shim proxy                  the sidecar in front of the app (listens on :8088)
 //	runtime-shim healthcheck [--proxy]  container health checks (the app on $PORT, or the sidecar)
+//	runtime-shim start-python [dir]     the generated Python image's command: detect the app in dir (default .) and exec
+//	                                    its server (uvicorn, gunicorn, streamlit run, or python <file>) on $PORT
 //	runtime-shim version
+//
+// In the `--` form the shim also watches the app: one that listens on a single port other than $PORT (a hard-coded
+// app.listen(3000)) is reached through a forwarder on $PORT, unless EASIER_PORT_FORWARD=0.
 package main
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/Siemko/easier/services/runtime-shim/internal/health"
 	"github.com/Siemko/easier/services/runtime-shim/internal/proxy"
+	"github.com/Siemko/easier/services/runtime-shim/internal/pystart"
 	"github.com/Siemko/easier/services/runtime-shim/internal/shim"
 )
 
 // Version is the shim's release; the control plane refuses container deploys of images wrapped with < 0.2.0.
-const Version = "0.2.0"
+// 0.3.0 added start-python and the $PORT forwarder.
+const Version = "0.3.0"
 
 func main() {
 	args := os.Args[1:]
@@ -39,6 +49,8 @@ func main() {
 			os.Exit(runProxy())
 		case "healthcheck":
 			os.Exit(runHealthcheck(args[1:]))
+		case "start-python":
+			os.Exit(startPython(args[1:], os.Environ(), os.Stderr, syscall.Exec))
 		case "version":
 			fmt.Println(Version)
 			return
@@ -47,7 +59,7 @@ func main() {
 		}
 	}
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: runtime-shim -- <command> [args...] | proxy | healthcheck [--proxy] | version")
+		fmt.Fprintln(os.Stderr, "usage: runtime-shim -- <command> [args...] | proxy | healthcheck [--proxy] | start-python [dir] | version")
 		os.Exit(2)
 	}
 	signals := make(chan os.Signal, 4)
@@ -104,4 +116,32 @@ func envOr(key, def string) string {
 		return v
 	}
 	return def
+}
+
+// startPython detects how to run the Python app in the directory args names (default: the working directory), says
+// what it chose on stderr, and replaces this process with it. execFn is syscall.Exec. It returns only when it
+// couldn't exec.
+func startPython(args, environ []string, stderr io.Writer, execFn func(path string, argv, env []string) error) int {
+	dir := "."
+	if len(args) > 0 {
+		dir = args[0]
+	}
+	port := "8080"
+	for _, kv := range environ {
+		if v, ok := strings.CutPrefix(kv, "PORT="); ok && v != "" {
+			port = v
+		}
+	}
+	plan := pystart.Detect(dir, port)
+	fmt.Fprintf(stderr, "runtime-shim start-python: %s: %s\n", strings.Join(plan.Argv, " "), plan.Reason)
+	path, err := exec.LookPath(plan.Argv[0])
+	if err != nil {
+		fmt.Fprintf(stderr, "runtime-shim start-python: %v\n", err)
+		return 127
+	}
+	if err := execFn(path, plan.Argv, environ); err != nil {
+		fmt.Fprintf(stderr, "runtime-shim start-python: cannot start %s: %v\n", path, err)
+		return 126
+	}
+	return 0
 }
