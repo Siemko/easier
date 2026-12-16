@@ -21,6 +21,7 @@ import type { IapSseHub } from "./sse.ts";
 import {
   isDynamicRelease,
   releaseDbEngine,
+  releaseNeedsWebSockets,
   type AppRecord,
   type BuildRecord,
   type ControlPlaneStore,
@@ -259,8 +260,8 @@ export interface DeployPipeline {
   needsBuild(app: Pick<AppRecord, "env_id" | "owner_email">, files: DeployFiles, choice?: BuildChoice): boolean;
   /**
    * Which releases apps owned by `ownerEmail` may deploy here, by the same rules `publish` refuses with: `server`
-   * (a server entrypoint) and `sqlite` (a server app using SQLite). Lets a caller say so before creating anything
-   * (the template gallery).
+   * (a server entrypoint), `sqlite` (a server app using SQLite) and `websockets` (Streamlit or Gradio). Lets a
+   * caller say so before creating anything (the template gallery).
    */
   runtimeSupport(ownerEmail: string): RuntimeSupport;
 }
@@ -268,6 +269,8 @@ export interface DeployPipeline {
 export interface RuntimeSupport {
   readonly server: boolean;
   readonly sqlite: boolean;
+  /** A server app that needs WebSockets (Streamlit, Gradio), which only the container tier serves. */
+  readonly websockets: boolean;
 }
 
 /** Rejects with the signal's reason once it's aborted. */
@@ -457,9 +460,12 @@ export function createDeployPipeline(
       const owner = { owner_email: ownerEmail };
       // Mirrors publish's refusals below: with Lambda, the allowlists decide (SQLite also needs the container runtime);
       // without it, server releases run only where the dynamic runtime is enabled (dev, or EASIER_DYNAMIC_RUNTIME).
-      if (!lambdaRuntime) return { server: dynamicRuntimeEnabled, sqlite: dynamicRuntimeEnabled };
+      if (!lambdaRuntime) {
+        return { server: dynamicRuntimeEnabled, sqlite: dynamicRuntimeEnabled, websockets: dynamicRuntimeEnabled };
+      }
       const server = lambdaAllowed(owner);
-      return { server, sqlite: server && Boolean(containerRuntime) && containerAllowed(owner) };
+      const containers = server && Boolean(containerRuntime) && containerAllowed(owner);
+      return { server, sqlite: containers, websockets: containers };
     },
     async publish(app, actor, actorType, files, options = {}) {
       scanFilesForSecrets(files);
@@ -488,13 +494,25 @@ export function createDeployPipeline(
           "Server apps are in limited preview in this environment. Deploy prebuilt static files for now.",
         );
       }
+      // Two things send a server release to the container tier (ECS): SQLite (its data lives on EFS) and WebSockets
+      // (Streamlit, Gradio: Lambda can't serve them). An app already there stays there: nothing but a static deploy
+      // stops its task (a Lambda release would leave it running), and a rollback across the tiers is refused.
       const usesSqlite = dynamic && releaseDbEngine(app, files) === "sqlite";
-      const container = Boolean(usesSqlite && lambdaRuntime && containerRuntime && containerAllowed(app));
+      const usesWebSockets = dynamic && releaseNeedsWebSockets(files);
+      const containerAvailable = Boolean(lambdaRuntime && containerRuntime && containerAllowed(app));
+      const container = dynamic && containerAvailable && (usesSqlite || usesWebSockets || app.runtime_tier === "container");
       if (usesSqlite && lambdaRuntime && !container) {
         throw new DomainError(
           "persistent_storage_unavailable",
           422,
           "This app uses SQLite, which needs persistent storage. Apps using SQLite will run on ECS with persistent storage soon; for now only stateless server apps can be deployed here.",
+        );
+      }
+      if (usesWebSockets && lambdaRuntime && !container) {
+        throw new DomainError(
+          "websocket_runtime_unavailable",
+          422,
+          "This app uses Streamlit or Gradio, which need WebSockets, and only apps on Amazon ECS (containers) serve those: AWS Lambda can't, so its page would never connect. Containers aren't enabled for this account here yet. For now, deploy an app that doesn't need WebSockets (a static site, or a server app with plain HTTP requests).",
         );
       }
       if (dynamic && !lambdaRuntime && !dynamicRuntimeEnabled) {

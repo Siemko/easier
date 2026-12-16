@@ -67,7 +67,7 @@ Requires Node.js 20 or later.
 | `deploy_app` | Deploy, host or publish: secret scan, build and deploy a directory, `.html` file or inline files (a new app starts private; a redeploy keeps its sharing) |
 | `get_app_status` | URL, state, sharing, releases, build progress, runtime state and whether the app is kept awake (always on; only its owner can change that) |
 | `get_app_logs` | Redacted runtime, deploy and audit logs |
-| `set_app_config` | Set non-sensitive config; refuses secret values |
+| `set_app_config` | Set non-sensitive config (a key must be declared `# @sensitive=false` in the app's `.env.schema`, else it counts as a secret and the refusal says what to add); refuses secret values |
 | `share_app` | Share with a person by email, the organization or the public: answers `approval_required` with a link for a human to confirm; revoking applies at once |
 | `rollback_app` | Roll back to a previous release |
 | `get_usage` | Your plan (Free or Pro) and subscription status, its limits and how much of each is used |

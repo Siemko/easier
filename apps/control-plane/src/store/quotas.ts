@@ -523,7 +523,7 @@ export class Quotas {
         "Files of your apps' releases. Each app keeps its last 10 releases; older ones are removed. Data in apps' databases isn't counted.",
       build_minutes_per_month: `Builds of server apps and of static sites with a build script. A build in progress counts at least ${BUILD_RESERVATION_MINUTES} minutes until it ends. Static files deployed without a build don't use build minutes.`,
       public_apps: "Apps anyone with the link can open. A pull request preview of a public app doesn't count.",
-      awake_containers: "Apps with a database (persistent storage) that are running now; sleeping apps don't count.",
+      awake_containers: "Apps on containers (a database, Streamlit or Gradio) that are running now; sleeping apps don't count.",
       previews: "Preview apps of open pull requests; a preview is deleted when its pull request closes.",
       always_on_apps:
         "Apps with a database you keep awake (they never sleep). Apps kept always on before this limit existed keep it.",

@@ -36,11 +36,13 @@ Easier. Both server templates refuse cross-site posts (a
 takes at most 32 KB per post, prefixes CSV cells starting with `=`, `+`, `-`, `@`, a tab or a CR with `'` (so a
 spreadsheet doesn't run them as formulas), and streams the CSV 500 rows at a time.
 
-**Streamlit is not a template yet.** The builder starts Python apps with `python app.py` (or `uvicorn` for FastAPI),
-never `streamlit run`, and Streamlit needs WebSockets, which only the container tier serves, and the control plane
-puts an app on that tier only when it uses SQLite. It needs: the builder detecting Streamlit in `requirements.txt`
-and running `streamlit run app.py --server.port $PORT --server.address 0.0.0.0`, and `runtime = "container"` in
-`easier.toml` choosing the container tier (today the manifest's `runtime` doesn't).
+**Streamlit is not a template yet.** Streamlit needs WebSockets, which only the container tier serves. The control
+plane puts a Python release on that tier when it names `streamlit` or `gradio` in `requirements.txt` or
+`pyproject.toml`, or a top-level `.py` file imports one (`releaseNeedsWebSockets`; see [containers.md](containers.md)),
+and refuses it with 422 `websocket_runtime_unavailable` where containers aren't enabled for the owner
+(`RuntimeSupport.websockets`). What's left for a template is the builder: it starts Python apps with `python app.py`
+(or `uvicorn` for FastAPI), so it must detect Streamlit in `requirements.txt` and run
+`streamlit run app.py --server.port $PORT --server.address 0.0.0.0`.
 
 ## Where they live and who uses them
 

@@ -1,7 +1,8 @@
-# SQLite apps on ECS Fargate + EFS
+# SQLite, Streamlit and Gradio apps on ECS Fargate + EFS
 
 Design: [`docs/design/4b-ecs-efs.md`](../design/4b-ecs-efs.md) (4b.1, always on). With `ContainerRuntime=ecs` on the control-plane stack, server
-apps using SQLite are built like Lambda apps and run as one ECS Fargate task each (public subnet, ingress only from
+apps go to the container tier when they use SQLite, or are Streamlit or Gradio apps (they need WebSockets, which Lambda
+can't serve), and are built like Lambda apps and run as one ECS Fargate task each (public subnet, ingress only from
 the IAP on 8088), with `/data` on the app's own EFS access point (`/app-data/<app_id>`, uid/gid 1000, IAM + TLS). The
 task is 0.25 vCPU / 512 MiB, or 0.5 vCPU / 1 GB and 1 vCPU / 2 GB with `resources.memory = "1gb"` / `"2gb"` in
 `easier.toml`. The app gets `EASIER_DATA_DIR=/data` and `EASIER_DB_PATH=/data/app.db`, and **must listen on `$PORT`
@@ -54,6 +55,19 @@ checks once, or exits twice, while starting fails the deploy.
   ECS is also checked while an app is stopped, deleted apps included (every 1 to 10 minutes): a late or stale change
   that starts it again is undone and reported. Every phase transition and ECS write is logged at info level
   (`[container-runtime] <app>: …`) in the control plane's log group.
+
+**Which releases run here.** `deploy.ts` (`publish`) puts a server release on the container tier when it uses SQLite
+(`releaseDbEngine`), or needs WebSockets (`releaseNeedsWebSockets`, `store/releases.ts`): a Python release naming
+`streamlit` or `gradio` in `requirements.txt` or `pyproject.toml`, or importing either from a top-level `.py` file. Both
+need the container runtime and the owner on `ContainerRuntimeAllowlist`; otherwise the deploy is refused before
+anything is created (422 `persistent_storage_unavailable` for SQLite, 422 `websocket_runtime_unavailable` for
+Streamlit and Gradio). An app already on the container tier stays on it for every server release (a Lambda release
+would leave its task running; only a static deploy stops it), and a rollback from a container app to a Lambda
+release is refused (409 `cross_runtime_rollback`: redeploy it). Apps without SQLite are container apps like the
+others: `db_engine` stays `none` (so the IAP's per-app SQLite request queue doesn't apply), they get the same
+`/data` access point and environment (unused), the health check GETs `/` on `$PORT` (Streamlit answers 200), and they
+hold a capacity slot, count against the plan's `awake_containers` while awake, and sleep after 60 idle minutes like
+the rest. Streamlit must start with `--server.port $PORT --server.address 0.0.0.0` (the builder's job).
 
 **Sleep and wake (4b.2).** The control-plane parameter `ContainerSleep` sets the mode:
 - `shadow`: the control plane only records when each app would sleep;

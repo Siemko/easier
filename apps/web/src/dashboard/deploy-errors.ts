@@ -228,6 +228,7 @@ export function explainDeployError(err: unknown, sent?: "zip" | "files" | "githu
       };
     case "dynamic_runtime_unavailable":
     case "persistent_storage_unavailable":
+    case "websocket_runtime_unavailable":
     case "container_runtime_unavailable":
       return {
         title: "This kind of app can't run here yet",

@@ -46,6 +46,49 @@ export function releaseDbEngine(app: Pick<AppRecord, "db_engine">, files: Deploy
   return usesSqlite ? "sqlite" : app.db_engine;
 }
 
+/** Python frameworks whose pages talk to the browser over WebSockets (Lambda can't serve those; ECS can). */
+const WEBSOCKET_FRAMEWORKS = ["streamlit", "gradio"] as const;
+const FRAMEWORK_NAMES = WEBSOCKET_FRAMEWORKS.join("|");
+/** A requirements.txt line naming the package (`streamlit`, `streamlit==1.3`, `Gradio[oauth]>=4`), not `streamlit-aggrid`. */
+const REQUIREMENT_LINE = new RegExp(`^\\s*(?:${FRAMEWORK_NAMES})\\s*(?:$|[\\[<>=!~;@\\s])`, "i");
+/** A pyproject.toml dependency: a PEP 621 string (`"streamlit>=1.30"`) or a Poetry/PDM key (`streamlit = "^1.30"`). */
+const PYPROJECT_STRING = new RegExp(`["']\\s*(?:${FRAMEWORK_NAMES})\\s*(?:["'\\[<>=!~;@\\s])`, "i");
+const PYPROJECT_KEY = new RegExp(`^\\s*(?:${FRAMEWORK_NAMES})\\s*=`, "im");
+/** `import streamlit`, `import streamlit as st`, `import os, gradio`, `from gradio import Blocks` (not `streamlit_aggrid`). */
+const PYTHON_IMPORT = new RegExp(
+  `^\\s*(?:from\\s+(?:${FRAMEWORK_NAMES})\\b|import\\s+(?:[\\w.]+(?:\\s+as\\s+\\w+)?\\s*,\\s*)*(?:${FRAMEWORK_NAMES})\\b)`,
+  "m",
+);
+
+const withoutComments = (text: string): string => text.replace(/#.*$/gm, "");
+
+/**
+ * Whether a server release is a Python app that needs WebSockets: Streamlit or Gradio, named in `requirements.txt` or
+ * `pyproject.toml`, or imported by a top-level `.py` file. Only the container tier (ECS) serves WebSockets, so such a
+ * release runs there; the deploy is refused where it can't (`websocket_runtime_unavailable`).
+ */
+export function releaseNeedsWebSockets(files: DeployFiles): boolean {
+  if (!isDynamicRelease(files)) return false;
+  const text = (path: string): string | null => {
+    const bytes = files[path];
+    return bytes ? fileText(bytes) : null;
+  };
+  const requirements = text("requirements.txt");
+  if (requirements !== null && withoutComments(requirements).split(/\r?\n/).some((line) => REQUIREMENT_LINE.test(line))) {
+    return true;
+  }
+  const pyproject = text("pyproject.toml");
+  if (pyproject !== null) {
+    const toml = withoutComments(pyproject);
+    if (PYPROJECT_STRING.test(toml) || PYPROJECT_KEY.test(toml)) return true;
+  }
+  return Object.entries(files).some(([path, bytes]) => {
+    if (path.includes("/") || !path.endsWith(".py")) return false;
+    const source = fileText(bytes);
+    return source !== null && PYTHON_IMPORT.test(withoutComments(source));
+  });
+}
+
 /** Releases each app keeps (the live one always among them); older ones are pruned (release-pruning.ts). */
 export const KEPT_RELEASES = 10;
 /**

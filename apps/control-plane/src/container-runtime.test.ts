@@ -1934,6 +1934,72 @@ describe("ContainerRuntime", () => {
     }
   });
 
+  const STREAMLIT_FILES = {
+    "app.py": "import streamlit as st\nst.title('Hello')\n",
+    "requirements.txt": "streamlit==1.40.0\n",
+  };
+
+  test("a Streamlit app (no SQLite) runs on the container tier, and a redeploy keeps it there", async () => {
+    const h = await harness();
+    const first = await h.deploy(STREAMLIT_FILES);
+    expect(first.res.status).toBe(202);
+    expect(first.body["release"].runtime_tier).toBe("container");
+    expect(first.body["release"].db_engine).toBe("none");
+    expect((await h.service()).capacity_reserved).toBe(1);
+    h.builder.finish(first.body["release"].id, "SUCCEEDED");
+    await h.settle();
+    expect(await h.app()).toMatchObject({ runtime_tier: "container", db_engine: "none" });
+    expect((await h.route()).container_state).toBe("running");
+
+    // A second Streamlit release, and a plain Python one (the app stays on ECS: a Lambda release would leave its task
+    // running), both on the container tier.
+    for (const files of [{ ...STREAMLIT_FILES, "app.py": "import streamlit as st\nst.title('v2')\n" }, { "app.py": "print('plain')\n" }]) {
+      const release = await h.deployLive(files);
+      expect((await h.store.releases.get(h.appId, release))!.runtime_tier).toBe("container");
+      expect(await h.app()).toMatchObject({ runtime_tier: "container", db_engine: "none", active_release_id: release });
+    }
+  });
+
+  test("a Python app without Streamlit or SQLite stays a Lambda app", async () => {
+    const h = await harness();
+    const { res, body } = await h.deploy({ "app.py": "print('plain')\n", "requirements.txt": "flask\n" });
+    expect(res.status).toBe(202);
+    expect(body["release"].runtime_tier).toBe("serverless");
+    expect(await h.service().catch(() => null)).toBeNull();
+  });
+
+  test("Streamlit and Gradio apps are refused with 422 websocket_runtime_unavailable where containers aren't allowed", async () => {
+    const h = await harness({ allowlist: "bob@acme.com" });
+    const cases: Array<Record<string, string>> = [
+      STREAMLIT_FILES,
+      { "app.py": "import gradio as gr\n" },
+      { "app.py": "x = 1\n", "pyproject.toml": '[project]\ndependencies = ["gradio>=4"]\n' },
+    ];
+    for (const files of cases) {
+      const { res, body } = await h.deploy(files);
+      expect(res.status).toBe(422);
+      expect(body["error"]).toBe("websocket_runtime_unavailable");
+      expect(body["message"]).toContain("WebSockets");
+    }
+    expect(await h.store.releases.list(h.appId)).toHaveLength(0);
+    // SQLite keeps its own refusal.
+    const sqlite = await h.deploy({ "server.ts": SQLITE_SERVER });
+    expect(sqlite.body["error"]).toBe("persistent_storage_unavailable");
+  });
+
+  test("a rollback from a container Streamlit release to a Lambda one is refused", async () => {
+    const h = await harness();
+    const streamlit = await h.deployLive(STREAMLIT_FILES);
+    const lambdaRelease = await h.store.releases.create(await h.app(), await h.alice(), { "app.py": new TextEncoder().encode("print('x')\n") }, {
+      actorType: "human",
+    });
+    await h.store.db.run("UPDATE releases SET activated_at = ? WHERE id = ?", new Date().toISOString(), lambdaRelease.id);
+    const res = await h.api("POST", `/v1/apps/${h.appId}/rollback`, { release_id: lambdaRelease.id });
+    expect(res.status).toBe(409);
+    expect(((await res.json()) as Record<string, string>)["error"]).toBe("cross_runtime_rollback");
+    expect((await h.app()).active_release_id).toBe(streamlit);
+  });
+
   test("only AWS's 4xx answers (throttling included) count as definitive rejections", () => {
     const cases: Array<[unknown, boolean]> = [
       [new AwsRequestError("AccessDeniedException: no", 400, "AccessDeniedException"), true],

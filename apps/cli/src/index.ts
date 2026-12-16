@@ -479,7 +479,13 @@ async function waitForRollback(
 }
 
 /** Refusals whose server message is written for people. */
-const EXPLAINED_REFUSALS = new Set(["quota_exceeded", "upload_timed_out", "name_held_by_deleted_app", "name_held_for_review"]);
+const EXPLAINED_REFUSALS = new Set([
+  "quota_exceeded",
+  "upload_timed_out",
+  "name_held_by_deleted_app",
+  "name_held_for_review",
+  "websocket_runtime_unavailable",
+]);
 
 /** Refusals the server answers with a code alone (it says no more, so it can't be told who else has the name): our words. */
 const REFUSAL_MESSAGES: Readonly<Record<string, string>> = {

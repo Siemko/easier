@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A deploy of a Streamlit or Gradio app that can't run here (no containers for the account) shows the server's explanation (`websocket_runtime_unavailable`).
 - **`easier usage` / `easier whoami`** show the subscription next to the plan (Pro renewing or canceled on a date, a
   failed payment with the date Pro limits last until, an ended subscription) and, on Free with billing on, where to
   upgrade (`Upgrade to Pro: …`). The new `always_on_apps` limit is listed with the others.

@@ -9,6 +9,11 @@ import { ControlDocs, type ControlDocuments } from "./documents.ts";
 import type { LambdaFunctions } from "./lambda-functions.ts";
 import { parseJsonOr, type AppRecord, type UserRecord } from "./records.ts";
 
+/** The `.env.schema` lines that declare `keys` as non-sensitive config (Varlock format; `KEY=value` sets a default). */
+export function nonSensitiveSchemaSnippet(keys: readonly string[]): string {
+  return keys.map((key) => `# @sensitive=false\n${key}=`).join("\n\n");
+}
+
 export class AppConfig {
   constructor(
     private readonly db: DbAdapter,
@@ -73,18 +78,44 @@ export class AppConfig {
     const schemaByKey = new Map(parsed?.entries.map((e) => [e.key, e]) ?? []);
 
     const blockedSensitive: string[] = [];
+    // Blocked only because `.env.schema` doesn't say they're safe: no schema, or the key isn't declared in it.
+    const undeclared: string[] = [];
     for (const key of Object.keys(vars)) {
       const decl = schemaByKey.get(key);
       const isSensitive = decl ? decl.sensitive : (parsed?.defaultSensitive ?? true);
-      if (isSensitive) blockedSensitive.push(key);
+      if (!isSensitive) continue;
+      blockedSensitive.push(key);
+      if (!decl) undeclared.push(key);
     }
 
     if (blockedSensitive.length > 0) {
+      const declared = blockedSensitive.filter((key) => !undeclared.includes(key));
+      const parts: string[] = [];
+      if (undeclared.length > 0) {
+        parts.push(
+          `${undeclared.join(", ")} ${undeclared.length === 1 ? "isn't" : "aren't"} declared in the app's .env.schema, and undeclared keys count as secrets. ` +
+            `If ${undeclared.length === 1 ? "it isn't a secret" : "they aren't secrets"}, add ${undeclared.length === 1 ? "it" : "them"} to .env.schema marked non-sensitive, deploy again (wait for the build to succeed), then set ${undeclared.length === 1 ? "it" : "them"} again. Add:\n${nonSensitiveSchemaSnippet(undeclared)}`,
+        );
+      }
+      if (declared.length > 0) {
+        parts.push(
+          `${declared.join(", ")} ${declared.length === 1 ? "is" : "are"} declared @sensitive=true in .env.schema. Refused to accept @sensitive variables over the config API: humans must set secrets directly via \`easier env set\` or the Dashboard.`,
+        );
+      }
       throw new DomainError(
         "sensitive_keys_require_human_channel",
         403,
-        `Refused to accept @sensitive variables (${blockedSensitive.join(", ")}) over config API. Humans must set secrets directly via \`easier env set\` or the Dashboard.`,
-        { blocked_keys: blockedSensitive },
+        `Refused to set ${blockedSensitive.join(", ")} over the config API. ${parts.join(" ")}`,
+        {
+          blocked_keys: blockedSensitive,
+          ...(undeclared.length > 0
+            ? {
+                undeclared_keys: undeclared,
+                schema_snippet: nonSensitiveSchemaSnippet(undeclared),
+                fix: "Add schema_snippet to the app's .env.schema, deploy again, wait for the build to succeed, then call set_app_config again.",
+              }
+            : {}),
+        },
       );
     }
 

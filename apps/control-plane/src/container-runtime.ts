@@ -636,7 +636,7 @@ export class ContainerRuntime {
       throw new DomainError(
         "cross_runtime_rollback",
         409,
-        "That release needs persistent storage (ECS) and the app runs on AWS Lambda; redeploy it instead.",
+        "That release runs on Amazon ECS (persistent storage, or Streamlit or Gradio) and the app runs on AWS Lambda; redeploy it instead.",
       );
     }
     const build = await this.store.builds.get(target.id);

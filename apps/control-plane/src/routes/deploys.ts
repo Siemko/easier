@@ -142,7 +142,7 @@ export function registerDeployRoutes(router: AppRouter, ctx: AppContext): void {
           throw new DomainError(
             "cross_runtime_rollback",
             409,
-            "That release runs on AWS Lambda and the app runs with persistent storage (ECS); redeploy it instead.",
+            "That release runs on AWS Lambda and the app runs on Amazon ECS (persistent storage, or Streamlit or Gradio); redeploy it instead.",
           );
         }
         // A release the deploy-time scan flagged is checked again, like a deploy of it (refused on a public-like app).

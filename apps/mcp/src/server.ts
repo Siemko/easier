@@ -75,7 +75,9 @@ export const EASIER_MCP_TOOLS: readonly McpToolSpec[] = [
       "or pass build: true with the project's source folder. Server apps, and static sites deployed with build: " +
       "true, return build.status 'building' (HTTP 202): the release is NOT live yet (the previous one keeps " +
       "serving), so poll get_app_status until build.status is 'succeeded' or 'failed' (see build.error), every ~5 " +
-      "seconds; builds take a few minutes. A build doesn't see the app's environment variables (no VITE_* values).",
+      "seconds; builds take a few minutes. A build doesn't see the app's environment variables (no VITE_* values). " +
+      "Config the app reads (env vars) is declared in a .env.schema file in the deployed files; see set_app_config. " +
+      "Streamlit and Gradio apps run on containers (WebSockets) and may be refused where those aren't enabled.",
     // A deploy adds a release; the previous one stays and rollback_app restores it.
     destructive: false,
   },
@@ -90,7 +92,7 @@ export const EASIER_MCP_TOOLS: readonly McpToolSpec[] = [
     title: "Get app URL and status",
     description:
       "Return the app's URL, state, visibility, releases, grants, env schema status, and `build` (the latest server " +
-      "release's build: queued, building, deploying, succeeded or failed). Apps using SQLite (persistent storage) " +
+      "release's build: queued, building, deploying, succeeded or failed). Container apps (SQLite, Streamlit, Gradio) " +
       "also return `runtime`: state (running, updating, restarting, failed, asleep or waking) and last_error, and " +
       "`app.always_on` (1: the owner keeps it awake, it never sleeps). Agents can't change always on; the owner can, " +
       "in the dashboard or with `easier always-on <app> on|off`. `crons` lists the app's [[crons]] with `last_run` and " +
@@ -103,7 +105,11 @@ export const EASIER_MCP_TOOLS: readonly McpToolSpec[] = [
   {
     name: "set_app_config",
     title: "Set app config",
-    description: "Set non-sensitive (@sensitive=false) config variables; refuses secret values.",
+    description:
+      "Set non-sensitive config variables (they become env vars); refuses secrets. A key counts as a secret unless " +
+      "the app's .env.schema declares it `# @sensitive=false` on the line above `KEY=`, so for a new variable add " +
+      "that to .env.schema, deploy_app, wait for the build to succeed, then call this. A refusal lists the exact " +
+      "lines to add (schema_snippet).",
   },
   {
     name: "share_app",
@@ -372,7 +378,9 @@ export function createEasierMcpServer(client: EasierMcpClient): McpServer {
       ...toolMeta("set_app_config"),
       inputSchema: {
         app: z.string().min(1).describe("App slug or ID"),
-        vars: z.record(z.string(), z.string()).describe("Map of @sensitive=false config key/value pairs"),
+        vars: z
+          .record(z.string(), z.string())
+          .describe("Map of config key/value pairs; each key must be declared @sensitive=false in .env.schema"),
       },
     },
     async ({ app, vars }) => {
