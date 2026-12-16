@@ -23,8 +23,8 @@ var addrInUseMarkers = []string{
 	// busybox "bind: Address in use".
 	"Address in use",
 	"os error 98",
-	// Spring Boot ("Port 8080 was already in use."), Vite strictPort ("Port 5173 is already in use"): checked last, so a
-	// more specific marker is the one named.
+	// Spring Boot ("Port 8080 was already in use."), Vite strictPort ("Port 5173 is already in use"): checked last, and a
+	// specific marker seen later in the run still replaces it, so the specific one is named.
 	genericMarker,
 }
 
@@ -76,12 +76,14 @@ type markerStream struct {
 func (s *markerStream) Write(p []byte) (int, error) {
 	s.watch.mu.Lock()
 	defer s.watch.mu.Unlock()
-	if s.watch.found != "" {
-		return len(p), nil
+	if s.watch.found != "" && s.watch.found != genericMarker {
+		return len(p), nil // a specific marker is final; the generic one gives way to a specific one seen later
 	}
 	buf := append(s.carry, p...)
-	if m := addrInUse(buf); m != "" {
+	if m := addrInUse(buf); m != "" && (s.watch.found == "" || m != genericMarker) {
 		s.watch.found = m
+	}
+	if s.watch.found != "" && s.watch.found != genericMarker {
 		s.carry = nil
 		return len(p), nil
 	}

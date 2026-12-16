@@ -334,9 +334,9 @@ func runApp(argv []string, environ []string, stdin io.Reader, stdout, stderr io.
 // "Email already in use" says) only suggests it.
 func likelyCause(marker string) string {
 	if marker == genericMarker {
-		return "That may mean it tried to bind $PORT after the shim had taken it (the message isn't a bind error for certain)."
+		return "that may mean it tried to bind $PORT after the shim had taken it (the message isn't a bind error for certain)."
 	}
-	return "It probably tried to bind $PORT after the shim had taken it."
+	return "it probably tried to bind $PORT after the shim had taken it."
 }
 
 func exitCode(cmd *exec.Cmd, err error) int {

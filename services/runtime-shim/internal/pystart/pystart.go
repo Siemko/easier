@@ -77,6 +77,9 @@ const (
 	gunicornThreads = "8"
 	// maxSource bounds how much of a file is read; an entry file bigger than this is not an app file.
 	maxSource = 1 << 20
+	// maxTotalSource bounds how much source Detect reads over all candidate files (in priority order): a repo with
+	// hundreds of large top-level files can't make detection outlast Lambda's init time.
+	maxTotalSource = 4 << 20
 	// NoControlSocket is the gunicorn option that keeps it from creating a control socket under $HOME (gunicorn >= 25),
 	// which fails with "Read-only file system" on Lambda. Older versions don't have it.
 	NoControlSocket = "--no-control-socket"
@@ -97,9 +100,16 @@ func Detect(dir, port string) Plan {
 	deps := readDeps(dir)
 	files := candidates(dir)
 	srcs := make(map[string]string, len(files))
+	total := 0
 	for _, f := range files {
-		srcs[f] = readSource(filepath.Join(dir, filepath.FromSlash(f)))
+		if total >= maxTotalSource {
+			break // the rest stay unread ("")
+		}
+		src := readSource(filepath.Join(dir, filepath.FromSlash(f)))
+		srcs[f] = src
+		total += len(src)
 	}
+	imports := indexImports(srcs)
 
 	// First pass, file by file in priority order: the first one that defines the app object, or is a Streamlit page.
 	for _, f := range files {
@@ -110,7 +120,7 @@ func Detect(dir, port string) Plan {
 		if t, ok := findTarget(f, src); ok {
 			return serve(t, port)
 		}
-		if streamlitPage(f, src, srcs) {
+		if streamlitPage(f, src, imports) {
 			return streamlit(f, port, "imports streamlit")
 		}
 	}
@@ -123,7 +133,7 @@ func Detect(dir, port string) Plan {
 	var helper string
 	for _, f := range files {
 		if reStreamlitImport.MatchString(srcs[f]) {
-			if !importedByOthers(f, srcs) {
+			if !imports.importedByOthers(f) {
 				return streamlit(f, port, "imports streamlit")
 			}
 			if helper == "" {
@@ -137,7 +147,7 @@ func Detect(dir, port string) Plan {
 	if deps["streamlit"] && len(files) > 0 {
 		pick := files[0]
 		for _, f := range files {
-			if !importedByOthers(f, srcs) {
+			if !imports.importedByOthers(f) {
 				pick = f
 				break
 			}
@@ -431,17 +441,11 @@ func startsServer(line string, f serverFacts) bool {
 		return true
 	}
 	for _, m := range reDotRun.FindAllStringSubmatch(line, -1) {
-		if f.factories[m[1]] {
-			return true
-		}
-		if !f.web {
-			continue
-		}
 		recv := m[1]
 		if i := strings.LastIndexByte(recv, '.'); i >= 0 {
-			recv = recv[i+1:]
+			recv = recv[i+1:] // self.server.run( → server
 		}
-		if f.receivers[recv] {
+		if f.factories[recv] || (f.web && f.receivers[recv]) {
 			return true
 		}
 	}
@@ -601,14 +605,14 @@ func findDjango(dir string, deps map[string]bool) (target, bool) {
 // streamlitPage reports whether a file is the page to `streamlit run`: it imports streamlit and draws something when
 // run (top-level st. calls or a __main__ block), or has a conventional name and isn't a module another file imports.
 // A helper module that only defines functions for the page to call is not.
-func streamlitPage(rel, src string, srcs map[string]string) bool {
+func streamlitPage(rel, src string, imports importIndex) bool {
 	if !reStreamlitImport.MatchString(src) {
 		return false
 	}
 	if reStreamlitCall.MatchString(src) {
 		return true
 	}
-	if importedByOthers(rel, srcs) {
+	if imports.importedByOthers(rel) {
 		return false
 	}
 	switch filepath.Base(rel) {
@@ -618,16 +622,45 @@ func streamlitPage(rel, src string, srcs map[string]string) bool {
 	return reMainGuard.MatchString(src)
 }
 
+// importIndex maps a module name to the candidate files that import it: built in one pass over the sources, so asking
+// it for every file stays linear.
+type importIndex map[string]map[string]bool
+
+// reImportStmt is `import a.b.c` (group 1, the first name) or `from a.b import x` (group 2).
+var reImportStmt = regexp.MustCompile(`(?m)^\s*(?:import\s+([A-Za-z_][A-Za-z0-9_.]*)|from\s+([A-Za-z_][A-Za-z0-9_.]*)\s+import\b)`)
+
+func indexImports(srcs map[string]string) importIndex {
+	idx := importIndex{}
+	add := func(mod, file string) {
+		if idx[mod] == nil {
+			idx[mod] = map[string]bool{}
+		}
+		idx[mod][file] = true
+	}
+	for file, src := range srcs {
+		for _, m := range reImportStmt.FindAllStringSubmatch(src, -1) {
+			if m[2] != "" {
+				add(m[2], file)
+				continue
+			}
+			// `import pkg.mod` imports pkg too.
+			parts := strings.Split(m[1], ".")
+			for i := range parts {
+				add(strings.Join(parts[:i+1], "."), file)
+			}
+		}
+	}
+	return idx
+}
+
 // importedByOthers: another candidate file imports the module that rel is.
-func importedByOthers(rel string, srcs map[string]string) bool {
+func (idx importIndex) importedByOthers(rel string) bool {
 	mod := moduleOf(rel)
 	if mod == "" {
 		return false
 	}
-	q := regexp.QuoteMeta(mod)
-	re := regexp.MustCompile(`(?m)^\s*(?:import\s+` + q + `\b|from\s+` + q + `\s+import\b)`)
-	for other, s := range srcs {
-		if other != rel && re.MatchString(s) {
+	for file := range idx[mod] {
+		if file != rel {
 			return true
 		}
 	}

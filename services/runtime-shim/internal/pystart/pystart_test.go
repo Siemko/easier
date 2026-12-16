@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -713,6 +714,9 @@ func TestReadDepsFollowsIncludesOneLevel(t *testing.T) {
 
 // Detection must stay linear in a file's size: whole-file checks once per file, not once per line.
 func TestServerStartsIsFastOnLargeFiles(t *testing.T) {
+	if raceEnabled {
+		t.Skip("timing is meaningless under the race detector")
+	}
 	var b strings.Builder
 	b.WriteString("from flask import Flask\nimport json\n")
 	for b.Len() < 256<<10 { // the old per-line whole-file checks took over a minute on half this
@@ -725,5 +729,33 @@ func TestServerStartsIsFastOnLargeFiles(t *testing.T) {
 	}
 	if took := time.Since(start); took > 2*time.Second {
 		t.Fatalf("serverStarts on %d bytes took %s", len(src), took)
+	}
+}
+
+func TestSelfFactoryReceiverStartsAServer(t *testing.T) {
+	src := "from myapp import create_app\n\nclass Runner:\n    def go(self):\n        self.server = create_app()\n        self.server.run(port=5000)\n"
+	if !serverStarts(src) {
+		t.Fatal("self.server.run() on a factory's result starts a server")
+	}
+}
+
+// Many large helper modules importing streamlit: the import lookup must not be quadratic in the number of files.
+func TestDetectIsFastWithManyLargeFiles(t *testing.T) {
+	if raceEnabled {
+		t.Skip("timing is meaningless under the race detector")
+	}
+	dir := t.TempDir()
+	body := strings.Repeat("x = 1\n", 100<<10/6)
+	for i := 0; i < 100; i++ {
+		name := filepath.Join(dir, "helper"+strconv.Itoa(i)+".py")
+		next := "helper" + strconv.Itoa((i+1)%100)
+		if err := os.WriteFile(name, []byte("import streamlit as st\nimport "+next+"\n"+body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	start := time.Now()
+	_ = Detect(dir, "8080")
+	if took := time.Since(start); took > 5*time.Second {
+		t.Fatalf("Detect over 100 files of 100 KiB took %s", took)
 	}
 }

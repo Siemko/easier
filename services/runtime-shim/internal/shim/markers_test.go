@@ -54,3 +54,25 @@ func TestGenericAlreadyInUseIsAMarker(t *testing.T) {
 		t.Fatalf("marker = %q, want already in use", got)
 	}
 }
+
+func TestASpecificMarkerSeenLaterReplacesTheGenericOne(t *testing.T) {
+	w := &markerWatch{}
+	stdout, stderr := w.stream(), w.stream()
+	_, _ = stdout.Write([]byte("seed: Email already in use, skipping\n"))
+	if got := w.marker(); got != genericMarker {
+		t.Fatalf("marker = %q, want the generic one so far", got)
+	}
+	_, _ = stderr.Write([]byte("OSError: [Errno 98] Address already in use\n"))
+	if got := w.marker(); got == genericMarker || got == "" {
+		t.Fatalf("marker = %q, want a specific one", got)
+	}
+}
+
+func TestLikelyCauseWording(t *testing.T) {
+	if got := likelyCause(genericMarker); !strings.HasPrefix(got, "that may mean") {
+		t.Fatalf("generic: %q", got)
+	}
+	if got := likelyCause("EADDRINUSE"); !strings.HasPrefix(got, "it probably tried") {
+		t.Fatalf("specific: %q", got)
+	}
+}
