@@ -181,6 +181,15 @@ describe("setting config an agent can't declare as a secret", () => {
     expect(["Api_Key", "TOKEN", "secret", "PASSWORD", "DATABASE_URL", "mongo_uri", "SENTRY_DSN"].map(looksLikeSecret)).toEqual(
       Array(7).fill(true),
     );
+    const secrets = [
+      "SMTP_PASS", "DB_PASS", "POSTGRES_URL", "MYSQL_URL", "AMQP_URL", "CELERY_BROKER_URL", "DATABASE_URL_UNPOOLED",
+      "DB_CONNECTION_STRING", "SESSION_SALT", "STRIPE_SK", "JWT", "CERT_PEM", "OPENAI_APIKEY", "GITHUBTOKEN",
+      "REDIS_URL", "MONGODB_URI", "SUPABASE_URL",
+    ];
+    expect(secrets.filter((k) => !looksLikeSecret(k))).toEqual([]);
+    // Words that merely contain a secret-ish fragment aren't secrets.
+    const plain = ["AUTHOR_NAME", "KEYWORDS", "OAUTH_REDIRECT_URL", "MONKEY_COUNT", "PASSAGE_TITLE", "SITE_URL", "API_BASE_URL"];
+    expect(plain.filter(looksLikeSecret)).toEqual([]);
   });
 
   test("nonSensitiveSchemaSnippet lists one declaration per key", () => {

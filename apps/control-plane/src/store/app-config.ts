@@ -14,13 +14,27 @@ export function nonSensitiveSchemaSnippet(keys: readonly string[]): string {
   return keys.map((key) => `# @sensitive=false\n${key}=`).join("\n\n");
 }
 
-/** Names that hold secrets: credentials by their name, and connection strings, which usually embed a password. */
-const SECRET_NAME = /KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL|PRIVATE|AUTH|DSN/i;
-const CONNECTION_STRING_NAME = /^(?:DATABASE_URL|REDIS_URL|MONGO\w*_URI)$/i;
+/** Words (between `_`, `-` or `.`) that name a credential: `SMTP_PASS`, `JWT`, `SORT_KEY` (erring towards secret). */
+const SECRET_WORD = new Set([
+  "KEY", "KEYS", "TOKEN", "TOKENS", "SECRET", "SECRETS", "PASSWORD", "PASSWD", "PASS", "PWD", "CREDENTIAL",
+  "CREDENTIALS", "CREDS", "PRIVATE", "AUTH", "DSN", "SALT", "CERT", "PEM", "JWT", "SK", "SIGNING", "COOKIE",
+]);
+/** The same inside a joined word: `APIKEY`, `GITHUBTOKEN`, `DBPASSWORD`. */
+const SECRET_INFIX = /(?:API|ACCESS|SECRET|PRIVATE|SIGNING|MASTER|ENCRYPTION)KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL/;
+/** A connection string usually embeds a password: `DATABASE_URL`, `POSTGRES_URL`, `CELERY_BROKER_URL`, `MONGO_URI`. */
+const SERVICE_WORD = new Set([
+  "DATABASE", "DB", "POSTGRES", "POSTGRESQL", "PG", "MYSQL", "MARIADB", "REDIS", "MONGO", "MONGODB", "AMQP",
+  "RABBITMQ", "BROKER", "CELERY", "SMTP", "KAFKA", "NATS", "ELASTICSEARCH", "SUPABASE",
+]);
+const LOCATOR_WORD = new Set(["URL", "URI", "URLS", "DSN"]);
 
 /** Whether a config key's name suggests a secret, so nobody is told to declare it non-sensitive. */
 export function looksLikeSecret(key: string): boolean {
-  return SECRET_NAME.test(key) || CONNECTION_STRING_NAME.test(key);
+  const upper = key.toUpperCase();
+  const words = upper.split(/[_.\-]+/).filter(Boolean);
+  if (words.some((w) => SECRET_WORD.has(w)) || words.some((w) => SECRET_INFIX.test(w))) return true;
+  if (upper.includes("CONNECTION_STRING") || upper.includes("CONNECTIONSTRING")) return true;
+  return words.some((w) => LOCATOR_WORD.has(w)) && words.some((w) => SERVICE_WORD.has(w));
 }
 
 const list = (keys: readonly string[]): string => keys.join(", ");

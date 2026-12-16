@@ -2056,9 +2056,9 @@ describe("ContainerRuntime", () => {
     expect(plain.res.status).toBe(422);
     expect(plain.body["error"]).toBe("container_runtime_unavailable");
     expect(plain.body["message"]).toContain("containers");
-    // Streamlit and SQLite keep their own refusals.
-    expect((await h.deploy(STREAMLIT_FILES, appId)).body["error"]).toBe("websocket_runtime_unavailable");
-    expect((await h.deploy({ "server.ts": SQLITE_SERVER }, appId)).body["error"]).toBe("persistent_storage_unavailable");
+    // Streamlit and SQLite releases get the same, accurate reason: the app is on containers and can't use them now.
+    expect((await h.deploy(STREAMLIT_FILES, appId)).body["error"]).toBe("container_runtime_unavailable");
+    expect((await h.deploy({ "server.ts": SQLITE_SERVER }, appId)).body["error"]).toBe("container_runtime_unavailable");
     expect(await h.app(appId)).toMatchObject({ runtime_tier: "container", active_release_id: live });
     expect(await h.store.releases.list(appId)).toHaveLength(1);
     expect((await h.route(appId)).container_state).toBe("running");
