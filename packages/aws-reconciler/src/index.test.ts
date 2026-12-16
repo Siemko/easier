@@ -357,6 +357,12 @@ describe("buildEnvironmentOverrides", () => {
     });
   });
 
+  test("the control plane's language decision rides along as EASIER_APP_LANG, and is absent when there is none", () => {
+    expect(asMap({ ...base, appLang: "python" })["EASIER_APP_LANG"]).toBe("python");
+    expect(asMap({ ...base, appLang: "next" })["EASIER_APP_LANG"]).toBe("next");
+    expect("EASIER_APP_LANG" in asMap(base)).toBe(false);
+  });
+
   test("a static build gets its presigned URLs next to the keys (still set for the buildspec's fallback)", () => {
     const vars = asMap({
       ...base,

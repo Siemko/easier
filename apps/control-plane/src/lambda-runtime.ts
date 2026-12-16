@@ -19,6 +19,7 @@ import {
 import { createZip, extractZip } from "./zip.ts";
 import { STALE_FENCE_MESSAGE, type TxGuard } from "./store/deploy-fence.ts";
 import { ORPHAN_DEADLINE_MS } from "./store/quotas.ts";
+import { serverImageLang, type ServerImageLang } from "./store/server-release.ts";
 
 /** The activation found the deploy's fence stale (store/deploy-fence.ts). */
 const STALE_FENCE = Symbol("stale-fence");
@@ -129,6 +130,8 @@ export interface RuntimeAws {
     readonly releaseId: string;
     readonly sourceS3Key: string;
     readonly shimImage?: string;
+    /** What the control plane decided to build (`serverImageLang`); the builder's `EASIER_APP_LANG`. */
+    readonly appLang?: ServerImageLang;
   }): Promise<{
     readonly buildId: string;
   }>;
@@ -391,6 +394,8 @@ export class LambdaRuntime {
       shimVersion && this.config.runtimeShimRepositoryUri
         ? `${this.config.runtimeShimRepositoryUri}:runtime-shim-${shimVersion}`
         : undefined;
+    // The same decision that made this a server release also picks the image, so the builder doesn't guess again.
+    const appLang = serverImageLang(files);
     await this.store.builds.create(app.id, release.id, shimImage ? shimVersion : "");
     let marked: { readonly started: boolean; readonly superseded: readonly string[] };
     let buildId: string;
@@ -402,6 +407,7 @@ export class LambdaRuntime {
           releaseId: release.id,
           sourceS3Key,
           ...(shimImage ? { shimImage } : {}),
+          ...(appLang ? { appLang } : {}),
         })
       ).buildId;
       marked = await this.store.builds.markBuilding(release, buildId);

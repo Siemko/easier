@@ -20,11 +20,15 @@ the session.
 1. **Build first** if the project has a build step (`npm run build`, `vite build`, …). Deploy the build output
    (`dist/`, `build/`, `out/`), not the source. A single `.html` file can be deployed directly.
 2. **Server apps** deploy from the project folder. Easier builds them in the cloud. A folder is a server app when it has
-   a root `server.ts`, `index.ts`, `server.js`, `index.js` or `app.py`; or a `package.json` that lists a server
-   framework in `dependencies` (express, hono, fastify, koa, next, …) and has a `start` script or a `main` file (so
-   `src/index.js` works); or a top-level `.py` file that imports flask, fastapi, streamlit, gradio, … . A Vite or CRA
-   project (a `build` script, no server dependency) is a static build, not a server. If `deploy_app` answers with a
-   `warning`, the release went out as static files: fix what it says and deploy again. The server must listen on the port in the `PORT` environment variable. An app that keeps
+   a root `server.ts`, `index.ts`, `server.js`, `index.js` or `app.py`; or a `package.json` with **no `build` script**
+   whose `start` script is `node <file>` (also `bun`, `tsx`, `ts-node`) for a file in the folder, or that lists a server
+   framework in `dependencies` (express, hono, fastify, koa, …) and has a `start` script or a `main` file (so
+   `src/index.js` works); or Next.js in server mode (`next` in `dependencies`, no `output: "export"`); or a top-level
+   `.py` file that imports flask, fastapi, streamlit, gradio, … (with a `requirements.txt`, or named `main.py`,
+   `app.py`, `server.py`, `api.py`, …). A project with a `build` script (Vite, CRA, `tsc`, a Next export) is a static
+   build, not a server. If `deploy_app` answers with a `warning`, the release went out as static files: if the project is
+   meant to run as a server, do what the warning says and deploy again; if it is a static site, ignore it. The server
+   must listen on the port in the `PORT` environment variable. An app that keeps
    data in SQLite opens the database at `EASIER_DB_PATH` (under `/data`, which persists and is backed up daily).
 3. **No secrets in files.** Deploys are scanned and refused with `secret_leak_detected` if a key or token is
    hardcoded. Read secrets from environment variables and declare them in `.env.schema`. Only a human can set secret

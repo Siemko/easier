@@ -66,21 +66,49 @@ update the data-plane stack, publish the shim image, then update the control-pla
 ### Which releases are server apps
 
 `isDynamicRelease` (`apps/control-plane/src/store/server-release.ts`) decides, from the deployed files, between static
-hosting and the server runtime. A release is a **server app** when any of these holds:
+hosting (or a static build) and the server runtime. The rule: **a release is a server release only when the builder
+will actually build and start it**; anything else keeps today's behaviour. The control plane and the builder make the
+same decision (below). A release is a **server app** when any of these holds:
 
 - it has a root `server.ts`, `index.ts`, `server.js`, `index.js` or `app.py` (with a root `index.html`, `index.js` and
   `index.ts` are browser scripts and don't count);
-- its `package.json` lists a server framework in `dependencies` (`express`, `hono`, `@hono/node-server`, `fastify`,
-  `koa`, `next`, `@nestjs/core`, `h3`, `polka`, `restify`, `socket.io`, `ws`, `elysia`) and has a `start` script, or a
-  `main` that names a file in the release (`src/index.js`). The generated Node image runs `bun run start`, else a root
-  `server.ts`/`index.ts`/`server.js`/`index.js`, else `bun run <main>`;
-- a top-level `.py` file (not a test or `setup.py`) imports `flask`, `fastapi`, `starlette`, `quart`, `django`, `bottle`,
-  `streamlit`, `gradio` or `dash`. `start-python` then picks the entry (below).
+- **Node**, with **no `build` script** (the server image runs `bun install`, never `build`; a project with a `build`
+  script is a static build: Vite, Create React App, `tsc` + `node dist/index.js`, Next's `output: "export"`):
+  - its `package.json` lists a server framework in `dependencies` (`express`, `hono`, `@hono/node-server`, `fastify`,
+    `koa`, `@nestjs/core`, `h3`, `polka`, `restify`, `socket.io`, `elysia`; not `ws`, which is mostly a client library)
+    and has a `start` script, or a `main` that names a file in the release (`src/index.js`); or
+  - its `start` script is `node|bun|tsx|ts-node <file>` and that file is in the release (a plain `node:http` server with
+    no framework). Deno isn't in the Node image, so `deno run` is not enough;
+  - a `start` script that is a static file server (`serve`, `npx serve`, `http-server`, `live-server`, `vite`,
+    `vite preview`, `astro preview`, `next export`, …) is never a server signal;
+  - **Next.js in server mode**: `next` in `dependencies`, a `start` script and no `output: "export"` in `next.config.*`.
+    It has a `build` script, which the Next image runs itself (`npm ci` or `npm install`, then `npm run build`);
+- **Python**: a top-level `.py` file (not a test or `setup.py`) imports `flask`, `fastapi`, `starlette`, `quart`,
+  `litestar`, `django`, `bottle`, `streamlit`, `gradio` or `dash`, and the release has a `requirements.txt` or
+  `pyproject.toml`, **or** that file is named like an entry (`main.py`, `app.py`, `server.py`, `api.py`, `wsgi.py`,
+  `asgi.py`, `application.py`, `streamlit_app.py`, `Home.py`). With no dependency file the builder installs the imported
+  frameworks itself (unpinned; the launcher's uvicorn, waitress and gunicorn stay pinned). A release with a root
+  `index.html` and no Python dependency file is a static site with a dev script: the Python rule is skipped.
 
-Everything else is static: a site with a `package.json` but no server dependency, a Vite or Create React App project (a
-`build` script, the framework in `devDependencies`), a `.py` file that imports no web framework. When such a static
-release has a `package.json` with a `start` script (and no `build` script) or top-level `.py` files, the deploy response
-carries a `warning` saying it was published as static files and why (shown by the CLI, returned by MCP `deploy_app`).
+Everything else is static: a site with a `package.json` but no server dependency, a project with a `build` script, a
+`.py` file that imports no web framework. A server app with a `build` script has to ship what it needs (or bring a
+`Dockerfile`): the generated Node image never runs `build`, for uploads and for GitHub deploys alike (a server release
+from GitHub is published as it is, never built in the control plane, so it isn't refused with `build_failed`).
+
+When such a static release has a `package.json` with a `start` script (no `build` script, not a static file server)
+that runs no file of the release, or an entry-named `.py` file (or a Python dependency file naming a framework) with no
+framework import, the deploy response carries a `warning` ("if this is meant to run as a server, …"; shown by the CLI,
+returned by MCP `deploy_app`). `conf.py`, build scripts and static-server start scripts get none.
+
+**The builder follows the control plane.** `LambdaRuntime.startBuild` passes its decision to CodeBuild as the build
+variable `EASIER_APP_LANG` (`go`, `python`, `node` or `next`; none when the files have their own `Dockerfile`), and the
+buildspec generates that image. A build without it (a control plane from before this variable) sniffs the files as it
+always did: `go.mod`, then Python files, then Next, then Node. That is why a `main.py` beside a Tailwind `package.json`
+needs the control plane to be updated too. Rollout order: **update the data-plane stack first** (it ignores a variable
+it doesn't know, and sniffs when it is absent), then deploy the control plane. Customer data planes (BYOC stacks) update
+on their own schedule, so until one does, the old buildspec sniffs and these cases can differ: Next found only by
+`next` in `package.json`, a lone `.py` file with the frameworks it imports installed, a `main` entry, dev dependencies
+for a `tsx` start script.
 
 ### How Python apps start
 

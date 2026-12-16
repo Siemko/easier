@@ -680,7 +680,21 @@ Resources:
                 - cd /tmp/app
                 - |
                   if [ ! -f Dockerfile ]; then
-                    if [ -f go.mod ]; then
+                    # The control plane says what it decided to build (EASIER_APP_LANG: go, python, node or next), so the
+                    # image is the one for its decision. Unset (a control plane from before this) or unknown: sniff the files.
+                    APP_LANG="${EASIER_APP_LANG:-}"
+                    case "$APP_LANG" in
+                      go|python|node|next) ;;
+                      *)
+                        if [ -f go.mod ]; then APP_LANG=go
+                        elif [ -f requirements.txt ] || [ -f pyproject.toml ] || [ -f app.py ] || { [ ! -f package.json ] && ls ./*.py >/dev/null 2>&1; }; then APP_LANG=python
+                        elif ls next.config.* >/dev/null 2>&1 || jq -e '.dependencies.next' package.json >/dev/null 2>&1; then APP_LANG=next
+                        else APP_LANG=node
+                        fi
+                        ;;
+                    esac
+                    echo "Building the app as: $APP_LANG"
+                    if [ "$APP_LANG" = go ]; then
                       cat <<'EOF' > Dockerfile
                   FROM public.ecr.aws/docker/library/golang:1.24-alpine AS builder
                   WORKDIR /src
@@ -693,19 +707,28 @@ Resources:
                   EXPOSE 8080
                   ENTRYPOINT ["/app"]
                   EOF
-                    elif [ -f requirements.txt ] || [ -f pyproject.toml ] || [ -f app.py ] || { [ ! -f package.json ] && ls ./*.py >/dev/null 2>&1; }; then
+                    elif [ "$APP_LANG" = python ]; then
                       cat <<'EOF' > Dockerfile
                   FROM public.ecr.aws/docker/library/python:3.12-slim
                   COPY --from=public.ecr.aws/awsguru/aws-lambda-adapter:0.8.4 /lambda-adapter /opt/extensions/lambda-adapter
                   WORKDIR /app
                   COPY . .
                   RUN if [ -f requirements.txt ]; then pip install --no-cache-dir -r requirements.txt; fi
+                  # With no requirements.txt or pyproject.toml (a lone streamlit_app.py or main.py), install the web frameworks
+                  # the top-level .py files import (unpinned: there is no version to follow), so the app can start.
+                  RUN if [ ! -f requirements.txt ] && [ ! -f pyproject.toml ]; then \
+                        : > /tmp/detected-requirements.txt; \
+                        for m in flask fastapi starlette quart litestar django bottle streamlit gradio dash; do \
+                          if grep -qsE "^[[:space:]]*(from[[:space:]]+$m|import[[:space:]]+([A-Za-z0-9_., ]*,[[:space:]]*)?$m)([^A-Za-z0-9_]|\$)" ./*.py; then echo "$m" >> /tmp/detected-requirements.txt; fi; \
+                        done; \
+                        if [ -s /tmp/detected-requirements.txt ]; then pip install --no-cache-dir -r /tmp/detected-requirements.txt; fi; \
+                      fi
                   # runtime-shim start-python (the CMD below) serves the app with uvicorn (ASGI), waitress (WSGI, for apps that start
                   # their own server in __main__) or gunicorn (WSGI modules without start-up code). Add what the app needs and doesn't
                   # list, with pinned versions (uvicorn with its "standard" extras, so WebSocket routes work). A package name matches
                   # as a whole word ("dash" is not "dashboard"), and `-r` includes of requirements.txt are read one level deep.
                   # If this guess is wrong, start-python falls back to what is installed.
-                  RUN reqs="requirements.txt pyproject.toml"; \
+                  RUN reqs="requirements.txt pyproject.toml /tmp/detected-requirements.txt"; \
                       for inc in $(sed -n -E 's/^[[:space:]]*(-r|--requirement)[[:space:]=]*([^[:space:]#]+).*/\2/p' requirements.txt 2>/dev/null); do reqs="$reqs $inc"; done; \
                       has() { cat $reqs 2>/dev/null | grep -qiE "(^|[^A-Za-z0-9_.-])($1)([^A-Za-z0-9_.-]|\$)"; }; \
                       PKGS=""; \
@@ -713,7 +736,8 @@ Resources:
                       if has 'fastapi|starlette|quart|litestar'; then need uvicorn "uvicorn[standard]==0.57.0"; if python -c "import uvicorn" 2>/dev/null && ! python -c "import websockets" 2>/dev/null && ! python -c "import wsproto" 2>/dev/null; then PKGS="$PKGS websockets==15.0.1"; fi; fi; \
                       if has 'flask|django|bottle|werkzeug'; then need waitress waitress==3.0.2; need gunicorn gunicorn==27.0.1; fi; \
                       if has 'dash'; then need waitress waitress==3.0.2; if grep -qsE '^[A-Za-z_][A-Za-z0-9_]*[[:space:]]*=[[:space:]]*[A-Za-z_][A-Za-z0-9_]*\.server([^A-Za-z0-9_]|$)' *.py; then need gunicorn gunicorn==27.0.1; fi; fi; \
-                      if [ -n "$PKGS" ]; then set -f; pip install --no-cache-dir $PKGS; fi
+                      if [ -n "$PKGS" ]; then set -f; pip install --no-cache-dir $PKGS; fi; \
+                      rm -f /tmp/detected-requirements.txt
                   ENV PORT=8080 PYTHONUNBUFFERED=1
                   EXPOSE 8080
                   # The wrap step below copies the shim to /opt/easier/runtime-shim; `start-python` looks at /app (app.py,
@@ -722,13 +746,13 @@ Resources:
                   # replaces this CMD when the shim it wraps with is older than 0.3.0.
                   CMD ["/opt/easier/runtime-shim", "start-python"]
                   EOF
-                    elif ls next.config.* >/dev/null 2>&1; then
+                    elif [ "$APP_LANG" = next ]; then
                       cat <<'EOF' > Dockerfile
                   FROM public.ecr.aws/docker/library/node:22-alpine
                   COPY --from=public.ecr.aws/awsguru/aws-lambda-adapter:0.8.4 /lambda-adapter /opt/extensions/lambda-adapter
                   WORKDIR /app
                   COPY . .
-                  RUN npm ci && npm run build
+                  RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi && npm run build
                   ENV PORT=8080
                   EXPOSE 8080
                   CMD ["npm", "run", "start", "--", "-p", "8080"]
@@ -740,7 +764,10 @@ Resources:
                   COPY --from=public.ecr.aws/awsguru/aws-lambda-adapter:0.8.4 /lambda-adapter /opt/extensions/lambda-adapter
                   WORKDIR /app
                   COPY . .
-                  RUN if [ -f package.json ]; then bun install --production; fi
+                  # Dev dependencies are installed too when the start script runs one (tsx, ts-node, nodemon, cross-env: `tsx src/server.ts`).
+                  RUN if [ -f package.json ]; then \
+                        if node -e 'const p=require("./package.json");const s=" "+((p.scripts||{}).start||"")+" ";process.exit(Object.keys(p.devDependencies||{}).some(n=>s.includes(" "+n+" "))?0:1)'; then bun install; else bun install --production; fi; \
+                      fi
                   ENV PORT=8080
                   EXPOSE 8080
                   # `start` script, else a root server/index file, else package.json's `main` (an entry such as src/index.js).

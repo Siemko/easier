@@ -147,16 +147,18 @@ export function wantsBuild(files: DeployFiles, choice: BuildChoice = {}): boolea
 }
 
 /**
- * What a repository's files need before `publish`: `publish` when they have no build script or easier.toml says
- * `build = false` (published as they are), `codebuild` when `publish` builds them in isolated CodeBuild, and `local`
- * otherwise (`buildProjectIfNeeded`: built in this process in development, refused in production).
+ * What a repository's files need before `publish`: `publish` when they have no build script, easier.toml says
+ * `build = false`, or they are a server release (published as they are: the container builder builds the image from
+ * the source, and never runs a `build` script, so a `build_failed` from building it here would be wrong), `codebuild`
+ * when `publish` builds them in isolated CodeBuild, and `local` otherwise (`buildProjectIfNeeded`: built in this
+ * process in development, refused in production).
  */
 export function gitBuildMode(
   deploys: Pick<DeployPipeline, "needsBuild">,
   app: Pick<AppRecord, "env_id" | "owner_email">,
   files: DeployFiles,
 ): "publish" | "codebuild" | "local" {
-  if (!hasBuildScript(files) || manifestOrNone(files)?.build === false) return "publish";
+  if (!hasBuildScript(files) || isDynamicRelease(files) || manifestOrNone(files)?.build === false) return "publish";
   return deploys.needsBuild(app, files, { source: "git" }) ? "codebuild" : "local";
 }
 
@@ -529,7 +531,7 @@ export function createDeployPipeline(
         throw new DomainError(
           "dynamic_runtime_unavailable",
           422,
-          "This environment only serves static releases (no server runtime is configured). Remove what makes this a server app (a root server.ts, index.ts, server.js, index.js or app.py; a package.json that lists a server framework such as express or hono in dependencies and has a start script or a main file; a top-level .py file that imports flask, fastapi, streamlit or another web framework) or deploy prebuilt static files.",
+          "This environment only serves static releases (no server runtime is configured). Remove what makes this a server app (a root server.ts, index.ts, server.js, index.js or app.py; a package.json with no build script that lists a server framework such as express or hono in dependencies and has a start script or a main file, or whose start script is node <file>; Next.js in server mode; a top-level .py file that imports flask, fastapi, streamlit or another web framework) or deploy prebuilt static files.",
         );
       }
       const envSchemaFile = files[".env.schema"];

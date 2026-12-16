@@ -28,9 +28,11 @@ easier share my-dashboard colleague@example.com
 No app yet? Start from a template: `easier init` lists them, and `easier init prototype --deploy` writes a working
 one-page app into `./prototype` and deploys it, private to you.
 
-`deploy` scans the files for secrets before uploading. Server apps (a `server.ts`, `index.js`, `app.py`, a Node `package.json` with a server dependency such as express or
-hono, a Python file importing flask, fastapi or streamlit, …) are built in the cloud; a release that looks like a server
-app but went out as static files prints a warning; `deploy` waits for the build and prints its log tail if it fails.
+`deploy` scans the files for secrets before uploading. Server apps (a `server.ts`, `index.js`, `app.py`; a Node
+`package.json` with no `build` script whose `start` script is `node <file>`, or that lists a server framework such as
+express or hono and has a `start` script or `main` file; Next.js in server mode; a Python file importing flask, fastapi
+or streamlit) are built in the cloud; a release that may have been meant as a server but went out as static files
+prints a warning; `deploy` waits for the build and prints its log tail if it fails.
 
 ## Commands
 

@@ -46,7 +46,11 @@ class FakeAws implements RuntimeAws {
     this.uploads.set(key, body);
   }
 
-  async startBuild(input: { readonly releaseId: string }): Promise<{ readonly buildId: string }> {
+  /** What each StartBuild was given, in order. */
+  readonly startInputs: Array<{ readonly releaseId: string; readonly appLang?: string }> = [];
+
+  async startBuild(input: { readonly releaseId: string; readonly appLang?: string }): Promise<{ readonly buildId: string }> {
+    this.startInputs.push(input);
     if (this.failStart) throw new Error("AccessDeniedException: not allowed");
     const id = this.buildId(input.releaseId);
     this.builds.set(id, { id, status: "IN_PROGRESS" });
@@ -242,6 +246,25 @@ describe("LambdaRuntime", () => {
 
     await h.reconcile();
     expect(h.aws.deploys).toHaveLength(1);
+  });
+
+  test("StartBuild carries the control plane's language decision, so the builder doesn't guess it again from the files", async () => {
+    const h = await harness();
+    await h.deploy({ "server.ts": SERVER_TS });
+    // A Tailwind package.json next to main.py would send a file-sniffing builder to the Node image.
+    await h.deploy({
+      "main.py": "from fastapi import FastAPI\napp = FastAPI()\n",
+      "package.json": JSON.stringify({ scripts: { css: "tailwindcss -o out.css" }, devDependencies: { tailwindcss: "3" } }),
+    });
+    await h.deploy({
+      "package.json": JSON.stringify({ scripts: { start: "node src/server.js" } }),
+      "src/server.js": "require('node:http').createServer(() => {}).listen(process.env.PORT)",
+    });
+    const langs = h.aws.startInputs.map((input) => input.appLang);
+    expect(langs[0]).toBe("node");
+    expect(langs[1]).toBe("python");
+    expect(langs.at(-1)).toBe("node");
+    expect(langs).toHaveLength(3);
   });
 
   test("activation events go to the outbox in the activation transaction, not through broadcast()", async () => {

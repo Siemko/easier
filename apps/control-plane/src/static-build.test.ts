@@ -593,6 +593,29 @@ describe("which deploys build", () => {
     expect(gitBuildMode(h.pipeline, h.app, source())).toBe("codebuild");
     expect(gitBuildMode(h.pipeline, h.app, optOut)).toBe("publish");
     expect(gitBuildMode(h.pipeline, h.app, { "index.html": text("x") })).toBe("publish");
+    // A server release is published as it is (the container builder builds it): never "local", which production refuses
+    // as build_failed. A root server.ts with a build script, Next.js in server mode and a plain `node src/server.js`
+    // app are all server releases; Next's static export and a Vite + Express project stay static builds.
+    const json = (value: unknown) => text(JSON.stringify(value));
+    expect(gitBuildMode(h.pipeline, h.app, { "server.ts": text("Bun.serve({})"), "package.json": json({ scripts: { build: "tsc" } }) })).toBe("publish");
+    const next = { scripts: { build: "next build", start: "next start" }, dependencies: { next: "15" } };
+    expect(gitBuildMode(h.pipeline, h.app, { "package.json": json(next), "app/page.tsx": text("x") })).toBe("publish");
+    expect(
+      gitBuildMode(h.pipeline, h.app, {
+        "package.json": json({ scripts: { start: "node src/server.js" } }),
+        "src/server.js": text("require('node:http')"),
+      }),
+    ).toBe("publish");
+    expect(
+      gitBuildMode(h.pipeline, h.app, { "package.json": json(next), "next.config.mjs": text("export default { output: 'export' }") }),
+    ).toBe("codebuild");
+    expect(
+      gitBuildMode(h.pipeline, h.app, {
+        "package.json": json({ scripts: { build: "vite build", start: "node server/index.js" }, dependencies: { express: "4" } }),
+        "index.html": text("x"),
+        "server/index.js": text("1"),
+      }),
+    ).toBe("codebuild");
     const published = await h.pipeline.publish(h.app, h.owner, "git", optOut, { source: "git" });
     expect(published.build).toBeUndefined();
     expect((await h.fresh()).active_release_id).toBe(published.release.id);
