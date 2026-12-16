@@ -257,11 +257,23 @@ export function startScriptFile(command: string, files: DeployFiles): string | n
   return parsed !== null && SCRIPT_FILE.test(parsed.target) && parsed.target in files ? parsed.target : null;
 }
 
+/** Whether a `/` after `code` starts a regular expression (after an operator, `(`, `,`, `=`, a keyword, …) rather than dividing. */
+function regexMayStartAfter(code: string): boolean {
+  let end = code.length;
+  while (end > 0 && /\s/.test(code[end - 1] as string)) end--;
+  if (end === 0) return true;
+  if ("(,=:[!&|?{};+-*%<>~^".includes(code[end - 1] as string)) return true;
+  return /(?:^|[^\w$.])(?:return|typeof|case|in|of|delete|void|throw|new|else|do|yield|await)$/.test(code.slice(Math.max(0, end - 10), end));
+}
+
 /**
- * JavaScript or TypeScript source with its comments removed (`// …`, `/* … *\/`); strings are kept as they are, so a
- * `"//"` in a URL isn't taken for a comment.
+ * JavaScript or TypeScript source reduced to its code: comments (`// …`, `/* … *\/`) removed, every string and template
+ * literal replaced by `""` (unless its text is one of `keep`, which stays as written) and every regular expression literal
+ * by `0`, so config-looking text inside a string (`"output: 'export'"`) or a `//` inside a regex (`/[//]/`) can't be
+ * mistaken for code or for the start of a comment. A regex literal is recognised by what comes before the `/` (after
+ * `)`, an identifier or a number a `/` divides). Template literals are not parsed for their `${…}` code.
  */
-export function jsCodeOnly(source: string): string {
+export function jsCodeOnly(source: string, keep: readonly string[] = []): string {
   let out = "";
   let i = 0;
   while (i < source.length) {
@@ -273,7 +285,8 @@ export function jsCodeOnly(source: string): string {
         else if (source[j] === "\n" && c !== "`") break; // an unterminated one-line string ends with its line
         j++;
       }
-      out += source.slice(i, j + 1);
+      const text = source.slice(i + 1, j);
+      out += keep.includes(text) && source[j] === c ? c + text + c : '""';
       i = j + 1;
     } else if (c === "/" && source[i + 1] === "/") {
       while (i < source.length && source[i] !== "\n") i++;
@@ -281,6 +294,24 @@ export function jsCodeOnly(source: string): string {
       const end = source.indexOf("*/", i + 2);
       out += " ";
       i = end === -1 ? source.length : end + 2;
+    } else if (c === "/" && regexMayStartAfter(out)) {
+      let j = i + 1;
+      let inClass = false;
+      while (j < source.length && source[j] !== "\n" && (inClass || source[j] !== "/")) {
+        if (source[j] === "\\") j++;
+        else if (source[j] === "[") inClass = true;
+        else if (source[j] === "]") inClass = false;
+        j++;
+      }
+      if (source[j] === "/") {
+        j++;
+        while (/[a-z]/i.test(source[j] ?? "")) j++;
+        out += "0";
+        i = j;
+      } else {
+        out += c; // no closing `/` on the line: not a regex after all
+        i++;
+      }
     } else {
       out += c;
       i++;
@@ -290,7 +321,7 @@ export function jsCodeOnly(source: string): string {
 }
 
 /**
- * `output: "export"` as written in a config: also quoted keys (`"output": "export"`, `'output': 'export'`) and an
+ * `output: "export"` as written in a config (in code, not inside a string or a comment): also quoted keys (`"output": "export"`, `'output': 'export'`) and an
  * assignment (`nextConfig.output = "export"`). A conditional or computed `output` (`process.env.X ? "export" : undefined`)
  * doesn't match: it is a server (documented in lambda.md), which is what the build does when the condition is false.
  */
@@ -301,14 +332,19 @@ function nextExports(files: DeployFiles): boolean {
   return Object.keys(files).some((path) => {
     if (!/^next\.config\.(?:js|mjs|cjs|ts|mts|cts)$/.test(path)) return false;
     const text = fileText(files[path] as Uint8Array);
-    return text !== null && NEXT_OUTPUT_EXPORT.test(jsCodeOnly(text));
+    return text !== null && NEXT_OUTPUT_EXPORT.test(jsCodeOnly(text, ["output", "export"]));
   });
 }
 
-/** Next.js in server mode: `next` in `dependencies`, a `start` script, and no static export. The Next image builds it itself. */
+/**
+ * Next.js in server mode: `next` in `dependencies`, a `start` script that isn't a static file server (`serve out` serves a
+ * static export: the image's `npm run start -- -p 8080` would not be `next start`), and no static export in the config.
+ * The Next image builds it itself.
+ */
 function isNextServer(pkg: PackageJson, files: DeployFiles): boolean {
   const dependencies = pkg.dependencies && typeof pkg.dependencies === "object" ? pkg.dependencies : {};
-  return "next" in dependencies && script(pkg, "start") !== null && !nextExports(files);
+  const start = effectiveStart(pkg);
+  return "next" in dependencies && start !== null && !isStaticServerScript(start) && !nextExports(files);
 }
 
 /** Rule 2: a Node server app whose entry isn't necessarily at the root. */
@@ -387,6 +423,23 @@ export function serverImageLang(files: DeployFiles): ServerImageLang | null {
   return pkg && isNextServer(pkg, files) ? "next" : "node";
 }
 
+/** Folders that hold other people's code or tests, not the app. */
+const NON_APP_FOLDER = /(?:^|\/)(?:node_modules|\.venv|venv|env|site-packages|tests?|docs?|examples?|scripts)\//;
+
+/**
+ * `.py` files in a folder (`backend/main.py`, `src/main.py`, `server/app.py`) with an entry name that import a web
+ * framework: where an app often is, but not where the launcher looks (top-level files and `app/main.py`).
+ */
+function nestedPythonEntries(files: DeployFiles): string[] {
+  return Object.keys(files).filter((path) => {
+    if (!path.includes("/") || path === "app/main.py" || NON_APP_FOLDER.test(path)) return false;
+    const name = path.slice(path.lastIndexOf("/") + 1);
+    if (!PYTHON_ENTRY_NAMES.has(name) || isHelperScript(name)) return false;
+    const source = fileText(files[path] as Uint8Array);
+    return source !== null && WEB_FRAMEWORK_IMPORT.test(pythonCodeOnly(source));
+  });
+}
+
 const quoted = (names: Iterable<string>): string => [...names].join(", ");
 
 /**
@@ -426,18 +479,26 @@ export function staticReleaseWarning(files: DeployFiles): string | null {
         `its package.json has a build script and ${signs.join(" and ")}, but the server image never runs a build script (only Next.js is built there), so a server that needs the build's output (NestJS, \`tsc\` and \`node dist/index.js\`, SvelteKit's adapter-node and \`node build\`) has nothing to start`,
       );
       fixes.push(
-        "ship the built output in the deploy (build it first, include dist/ or build/, and start it with `node <file>`), or drop the build script and start the source with `bun src/index.ts`, or bring a Dockerfile",
+        "ship the built output in the deploy (build it first, include dist/ or build/, start it with `node <file>`) and remove the `build` script from package.json (any build script keeps the release a static build), or remove the build script and start the source with `bun src/index.ts`, or bring a Dockerfile",
       );
     }
   }
   const pythonNames = Object.keys(files).filter((path) => PYTHON_ENTRY_NAMES.has(path));
+  const nestedEntries = nestedPythonEntries(files);
   const dependencyFileNamesFramework = ["requirements.txt", "pyproject.toml"].some((path) => {
     const text = files[path] ? fileText(files[path] as Uint8Array) : null;
     return text !== null && PYTHON_DEPENDENCY_MENTION.test(text);
   });
   // Not for a static site with a dev script (a root index.html and no dependency file), nor for conf.py or a build script.
   const python = !("index.html" in files) || hasPythonDependencyFile(files);
-  if (python && (pythonNames.length > 0 || dependencyFileNamesFramework)) {
+  if (python && nestedEntries.length > 0) {
+    // The launcher only looks at top-level .py files and app/main.py: an app in backend/, src/ or server/ is never started.
+    reasons.push(
+      `${nestedEntries.slice(0, 3).join(", ")} imports a web framework, but only top-level .py files and app/main.py are started (not files in other folders)`,
+    );
+    fixes.push("move the entry to the root as `main.py` (or to `app/main.py`)");
+  }
+  if (python && (pythonNames.length > 0 || (dependencyFileNamesFramework && nestedEntries.length === 0))) {
     reasons.push(
       pythonNames.length > 0
         ? `the entry-looking file ${pythonNames.slice(0, 3).join(", ")} doesn't import any of ${quoted(PYTHON_WEB_FRAMEWORKS)} at the top level`

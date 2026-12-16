@@ -86,10 +86,12 @@ same decision (below). A release is a **server app** when any of these holds:
     script, one level deep: it is what the image's `bun run start` ends up running;
   - a `start` script that is a static file server (`serve`, `npx serve`, `http-server`, `live-server`, `vite`,
     `vite preview`, `astro preview`, `next export`, …) is never a server signal;
-  - **Next.js in server mode**: `next` in `dependencies`, a `start` script and no `output: "export"` in `next.config.*`.
+  - **Next.js in server mode**: `next` in `dependencies`, a `start` script that isn't a static file server (`serve out` serves
+    a static export) and no `output: "export"` in `next.config.*`.
     It has a `build` script, which the Next image runs itself (`npm ci` or `npm install`, then `npm run build`).
     `output: "export"` is read as written (quoted keys such as `"output": "export"` and `nextConfig.output = "export"`
-    count); commented-out lines and blocks don't. A conditional or computed `output` (`output: process.env.X ? "export" :
+    count); commented-out lines and blocks don't, and neither does text inside a string or template literal
+    (`description: 'set output: "export"'`). A `//` inside a regex literal is not a comment. A conditional or computed `output` (`output: process.env.X ? "export" :
     undefined`, `output: mode`) is treated as a **server**: the config isn't evaluated, and the condition may be false;
 - **Python**: a top-level `.py` file (not a test or `setup.py`), or `app/main.py` (the FastAPI tutorial layout; the
   launcher looks there too, and nowhere else below the root), imports `flask`, `fastapi`, `starlette`, `quart`,
@@ -99,8 +101,18 @@ same decision (below). A release is a **server app** when any of these holds:
   Python dependency file is a static site with a dev script: the Python rule is skipped. What the image installs:
   - `requirements.txt`: as it is;
   - no `requirements.txt` but a `pyproject.toml` (uv, Poetry): its `[project].dependencies` and Poetry's
-    `[tool.poetry.dependencies]` (minus `python`; `^`/`~` constraints turned into pip's, path/git entries skipped), read
-    with Python 3.12's `tomllib`. A `pyproject.toml` that can't be read installs nothing;
+    `[tool.poetry.dependencies]` (minus `python`), read with Python 3.12's `tomllib` by a helper that travels inside the
+    `RUN` line (not as a file of the build context, so a `.dockerignore` with `.*` can't drop it). A failed `pip install`
+    fails the build. Poetry constraints become pip's: `^`, `~`, `~=`, wildcards; with `||` the **last** alternative is
+    installed (pip can't OR specifiers, and projects list them ascending: `^2.3 || ^3.0` installs `>=3.0,<4`); in a list
+    of constraints the first entry whose `python` selector matches 3.12 is used, and a `python` key in a table is
+    evaluated against 3.12 (on major.minor) instead of becoming a marker; `optional` dependencies are left out. **Packages
+    declared as local or VCS sources are never fetched from PyPI by name**: `[tool.uv.sources]` entries with `path`,
+    `workspace`, `git`, `url` or `index`, and Poetry entries with `path`, `git`, `url`, `develop` or `source` (also
+    when listed in `[project].dependencies`) are skipped with a log line (`easier: skipping "x": …`); a skipped package the
+    app imports then fails at start, which is the honest outcome. A `pyproject.toml` that can't be read gives no
+    dependencies, and so does one with only tool settings (`[tool.ruff]`): then the frameworks list below applies, as if
+    there were no `pyproject.toml`;
   - neither: the frameworks the control plane found imported (`EASIER_PY_FRAMEWORKS`, below; unpinned), so
     `import os; import streamlit as st` is installed too. A builder that gets no list greps the `.py` files instead.
   The launcher's uvicorn, waitress and gunicorn stay pinned in every case.
@@ -117,8 +129,13 @@ framework import, the deploy response carries a `warning` ("if this is meant to 
 returned by MCP `deploy_app`). A project with a `build` script that lists a server framework in `dependencies`, or whose
 `start` runs `node`/`bun` on a file (NestJS, `tsc` + `node dist/index.js`, SvelteKit's adapter-node and `node build`),
 gets one too: it says the server image never runs `build` (only Next is built there) and what to do (ship the built
-output, drop the build script and start the source with `bun src/index.ts`, or bring a `Dockerfile`). `conf.py`, build
-scripts and static-server start scripts (also behind `npm run dev`) get none.
+output **and remove the `build` script** (any build script keeps the release a static build), or remove the build script
+and start the source with `bun src/index.ts`, or bring a `Dockerfile`). The detection stays strict about build scripts on
+purpose: a Vite + Express app whose `start` is `node server.js` would otherwise be a server release without the `dist/`
+it serves, because the built file isn't shipped. An entry-named `.py` file in a subfolder (`backend/main.py`,
+`src/main.py`, `server/app.py`) that imports a web framework gets a warning to move it to the root as `main.py` or to
+`app/main.py` (the only places the launcher looks). `conf.py`, build scripts and static-server start scripts (also behind
+`npm run dev`) get none.
 
 **The builder follows the control plane.** `LambdaRuntime.startBuild` passes its decision to CodeBuild as the build
 variable `EASIER_APP_LANG` (`go`, `python`, `node` or `next`; none when the files have their own `Dockerfile`), and the

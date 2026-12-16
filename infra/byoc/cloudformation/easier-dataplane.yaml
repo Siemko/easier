@@ -718,78 +718,183 @@ Resources:
                       PY_FW=$(echo $PY_FW)
                       PY_FW="${PY_FW:-auto}"
                       # A pyproject.toml without a requirements.txt (a uv or Poetry project): the image installs its dependencies with this
-                      # helper, which reads [project].dependencies and [tool.poetry.dependencies] (minus python) with Python 3.12's tomllib.
-                      if [ -f pyproject.toml ] && [ ! -f requirements.txt ]; then
-                        cat <<'PYDEPS' > .easier-pydeps.py
+                      # helper, which reads [project].dependencies and [tool.poetry.dependencies] (minus python) with Python 3.12's tomllib and
+                      # skips packages declared as local or VCS sources. It goes into the RUN line itself (base64), not into the build context,
+                      # so an app's own .dockerignore (`.*`) can't drop it.
+                      PYDEPS_FILE=$(mktemp)
+                      cat <<'PYDEPS' > "$PYDEPS_FILE"
                   import re, sys, tomllib
 
+                  # The image is python:3.12-slim: a Poetry "python" selector is evaluated against this, on major.minor.
+                  PY = (3, 12)
+                  UV_SOURCE_KEYS = ("path", "workspace", "git", "url", "index")
+                  POETRY_SOURCE_KEYS = ("path", "git", "url", "develop", "source")
+                  OPERATORS = r"\^|~=|~|>=|<=|===|==|!=|>|<"
+                  COMPARATOR = re.compile(r"(%s)?\s*(\*|[0-9][0-9A-Za-z.*+!-]*)" % OPERATORS)
 
-                  def pip_spec(version):
-                      # A Poetry constraint as pip writes it: ^1.2 -> >=1.2,<2; ~1.2.3 -> >=1.2.3,<1.3; 1.2.3 -> ==1.2.3; * -> nothing.
+
+                  def say(message):
+                      print("easier: " + message, flush=True)
+
+
+                  def table(value, *keys):
+                      for key in keys:
+                          value = value.get(key) if isinstance(value, dict) else None
+                      return value if isinstance(value, dict) else {}
+
+
+                  def norm(name):
+                      return re.sub(r"[-_.]+", "-", name).lower()
+
+
+                  def bump(nums, i):
+                      return ".".join(str(n) for n in nums[:i] + [nums[i] + 1])
+
+
+                  def specifiers(constraint):
+                      # One Poetry constraint without "||" as pip specifiers (comma or space separated, all must hold):
+                      # ^1.2 -> >=1.2,<2; ~1.2.3 -> >=1.2.3,<1.3; ~=1.2 -> >=1.2,<2; 1.2.3 -> ==1.2.3; 1.2.* -> ==1.2.*; * -> nothing.
                       out = []
-                      for part in version.split(","):
-                          part = part.strip()
-                          m = re.fullmatch(r"([\^~])\s*(\d+(?:\.\d+)*)", part)
-                          if m:
-                              nums = [int(n) for n in m.group(2).split(".")]
-                              if m.group(1) == "^":
-                                  i = next((k for k, n in enumerate(nums) if n), len(nums) - 1)
-                              else:
-                                  i = 1 if len(nums) > 1 else 0
-                              out += [">=" + m.group(2), "<" + ".".join(str(n) for n in nums[:i] + [nums[i] + 1])]
-                          elif part in ("", "*"):
+                      for op, ver in COMPARATOR.findall(constraint):
+                          if ver == "*":
                               continue
-                          elif part[0].isdigit():
-                              out.append("==" + part)
+                          if not re.fullmatch(r"\d+(?:\.\d+)*", ver):
+                              out.append(("==" if op == "" else ">=" if op in ("^", "~", "~=") else op) + ver)
+                          elif op in ("^", "~", "~="):
+                              nums = [int(n) for n in ver.split(".")]
+                              if op == "^":
+                                  i = next((k for k, n in enumerate(nums) if n), len(nums) - 1)
+                              elif op == "~":
+                                  i = 1 if len(nums) > 1 else 0
+                              else:
+                                  i = max(len(nums) - 2, 0)
+                              out += [">=" + ver, "<" + bump(nums, i)]
                           else:
-                              out.append(part.replace(" ", ""))
-                      return ",".join(out)
+                              out.append(("==" if op == "" else op) + ver)
+                      return out
+
+
+                  def pip_spec(name, constraint):
+                      # pip can't OR specifiers, so with "||" the LAST alternative is installed (Poetry projects list them ascending, and the
+                      # last is the newest line: "^2.3 || ^3.0" -> >=3.0,<4).
+                      alternatives = [a for a in constraint.split("||") if a.strip()]
+                      if not alternatives:
+                          return ""
+                      if len(alternatives) > 1:
+                          say('%s: "%s" has several alternatives; installing the last one (%s)' % (name, constraint.strip(), alternatives[-1].strip()))
+                      return ",".join(specifiers(alternatives[-1]))
+
+
+                  def holds(spec):
+                      m = re.fullmatch(r"(>=|<=|===|==|!=|>|<)(\d+(?:\.\d+)*)(?:\.\*)?", spec)
+                      if not m:
+                          return True
+                      op, ver = m.group(1), tuple(int(n) for n in m.group(2).split("."))
+                      if op in ("==", "===", "!="):
+                          same = PY[: len(ver)] == ver[:2]
+                          return same if op != "!=" else not same
+                      ver = (ver + (0, 0))[:2]
+                      return {">=": PY >= ver, "<=": PY <= ver, ">": PY > ver, "<": PY < ver}[op]
+
+
+                  def python_matches(constraint):
+                      # Whether the image's Python satisfies a Poetry "python" selector ("^3.9", ">=3.8,<3.12", "~3.10 || ^3.12").
+                      return any(all(holds(s) for s in specifiers(alt)) for alt in constraint.split("||"))
+
+
+                  def chosen(entry):
+                      # A Poetry multiple-constraint list: the first entry whose "python" selector holds for the image's Python.
+                      for candidate in entry if isinstance(entry, list) else [entry]:
+                          if isinstance(candidate, dict) and candidate.get("python") and not python_matches(str(candidate["python"])):
+                              continue
+                          return candidate
+                      return None
+
+
+                  def source_keys(entry, keys):
+                      entries = entry if isinstance(entry, list) else [entry]
+                      return sorted({k for e in entries if isinstance(e, dict) for k in keys if k in e})
 
 
                   reqs = []
                   try:
                       with open("pyproject.toml", "rb") as f:
                           data = tomllib.load(f)
-                      reqs = [r for r in (data.get("project", {}).get("dependencies") or []) if isinstance(r, str)]
-                      for name, spec in (data.get("tool", {}).get("poetry", {}).get("dependencies") or {}).items():
-                          if name.lower() == "python":
+                  except (tomllib.TOMLDecodeError, OSError) as e:
+                      data = {}
+                      say("pyproject.toml: could not read its dependencies: %s" % e)
+
+                  # Packages declared as a local path, a workspace member, a VCS or URL source, or pinned to a private index are never
+                  # fetched from PyPI by name: a package of that name on PyPI is not the one the project means (dependency confusion).
+                  local = {}
+                  for name, entry in table(data, "tool", "uv", "sources").items():
+                      found = source_keys(entry, UV_SOURCE_KEYS)
+                      if found:
+                          local[norm(name)] = "[tool.uv.sources] (%s)" % ", ".join(found)
+                  poetry = table(data, "tool", "poetry", "dependencies")
+                  for name, entry in poetry.items():
+                      found = source_keys(chosen(entry), POETRY_SOURCE_KEYS)
+                      if found and name.lower() != "python":
+                          local.setdefault(norm(name), "[tool.poetry.dependencies] (%s)" % ", ".join(found))
+
+                  project = data.get("project")
+                  project = project.get("dependencies") if isinstance(project, dict) else None
+                  for req in project if isinstance(project, list) else []:
+                      if not isinstance(req, str):
+                          continue
+                      m = re.match(r"\s*([A-Za-z0-9][A-Za-z0-9._-]*)", req)
+                      if m and norm(m.group(1)) in local:
+                          say('skipping "%s": declared in %s, so it is not installed from PyPI by name' % (m.group(1), local[norm(m.group(1))]))
+                          continue
+                      reqs.append(req)
+
+                  for name, entry in poetry.items():
+                      if name.lower() == "python":
+                          continue
+                      spec = chosen(entry)
+                      if spec is None:
+                          say('skipping "%s": no constraint of it matches Python %d.%d' % (name, PY[0], PY[1]))
+                          continue
+                      if norm(name) in local:
+                          say('skipping "%s": declared in %s, so it is not installed from PyPI by name' % (name, local[norm(name)]))
+                          continue
+                      extras, marker = "", ""
+                      if isinstance(spec, dict):
+                          if spec.get("optional"):
+                              say('skipping "%s": an optional dependency (installed only through an extra)' % name)
                               continue
-                          extras, marker = "", ""
-                          if isinstance(spec, list):
-                              spec = spec[0] if spec else "*"
-                          if isinstance(spec, dict):
-                              if any(k in spec for k in ("path", "git", "url")):
-                                  continue
-                              if spec.get("extras"):
-                                  extras = "[" + ",".join(spec["extras"]) + "]"
-                              if spec.get("markers"):
-                                  marker = "; " + spec["markers"]
-                              spec = spec.get("version", "*")
-                          reqs.append(name + extras + pip_spec(str(spec)) + marker)
-                  except Exception as e:
-                      print("pyproject.toml: could not read its dependencies: %s" % e, file=sys.stderr)
+                          if spec.get("extras"):
+                              extras = "[" + ",".join(str(x) for x in spec["extras"]) + "]"
+                          if spec.get("markers"):
+                              marker = "; " + str(spec["markers"])
+                          spec = spec.get("version", "*")
+                      reqs.append(name + extras + pip_spec(name, str(spec)) + marker)
+
                   with open("/tmp/pyproject-requirements.txt", "w") as f:
                       f.write("\n".join(reqs) + "\n" if reqs else "")
                   PYDEPS
-                      fi
+                      PYDEPS_B64=$(base64 < "$PYDEPS_FILE" | tr -d '\n')
+                      rm -f "$PYDEPS_FILE"
                       cat <<'EOF' > Dockerfile
                   FROM public.ecr.aws/docker/library/python:3.12-slim
                   COPY --from=public.ecr.aws/awsguru/aws-lambda-adapter:0.8.4 /lambda-adapter /opt/extensions/lambda-adapter
                   WORKDIR /app
                   COPY . .
                   RUN if [ -f requirements.txt ]; then pip install --no-cache-dir -r requirements.txt; fi
-                  # With no requirements.txt, install a pyproject.toml's dependencies ([project].dependencies, and Poetry's minus python):
-                  # the helper above wrote them to /tmp/pyproject-requirements.txt (uv and Poetry projects have no requirements.txt).
+                  # With no requirements.txt, install a pyproject.toml's dependencies ([project].dependencies, and Poetry's minus python;
+                  # packages declared as local or VCS sources are skipped, with a log line). The helper (base64) is decoded and run from
+                  # this line, so a .dockerignore can't drop it. The step's exit status is the helper's, then pip's: a failed install
+                  # fails the build instead of leaving an app that dies at start.
                   RUN if [ ! -f requirements.txt ] && [ -f pyproject.toml ]; then \
-                        python .easier-pydeps.py; \
+                        PYDEPS=$(echo "@PYDEPS_B64@" | base64 -d) && python -c "$PYDEPS" && \
                         if [ -s /tmp/pyproject-requirements.txt ]; then pip install --no-cache-dir -r /tmp/pyproject-requirements.txt; fi; \
-                      fi; \
-                      rm -f .easier-pydeps.py
-                  # With neither (a lone streamlit_app.py or main.py), install the web frameworks the .py files import (unpinned: there is
-                  # no version to follow), so the app can start. The list is the control plane's (EASIER_PY_FRAMEWORKS, filled in below);
+                      fi
+                  # With no requirements.txt and no dependencies from the pyproject.toml (none, or a pyproject.toml with only tool settings, or
+                  # only local sources), install the web frameworks the .py files import (unpinned: there is no version to follow), so the app
+                  # can start. The list is the control plane's (EASIER_PY_FRAMEWORKS, filled in below);
                   # "auto" (a control plane that doesn't send it) greps the top-level .py files and app/main.py for them instead.
                   RUN FW="@PY_FRAMEWORKS@"; \
-                      if [ ! -f requirements.txt ] && [ ! -f pyproject.toml ]; then \
+                      if [ ! -f requirements.txt ] && [ ! -s /tmp/pyproject-requirements.txt ]; then \
                         if [ "$FW" = auto ]; then \
                           FW=""; \
                           for m in flask fastapi starlette quart litestar django bottle streamlit gradio dash; do \
@@ -814,7 +919,7 @@ Resources:
                       if has 'flask|django|bottle|werkzeug'; then need waitress waitress==3.0.2; need gunicorn gunicorn==27.0.1; fi; \
                       if has 'dash'; then need waitress waitress==3.0.2; if grep -qsE '^[A-Za-z_][A-Za-z0-9_]*[[:space:]]*=[[:space:]]*[A-Za-z_][A-Za-z0-9_]*\.server([^A-Za-z0-9_]|$)' *.py; then need gunicorn gunicorn==27.0.1; fi; fi; \
                       if [ -n "$PKGS" ]; then set -f; pip install --no-cache-dir $PKGS; fi; \
-                      rm -f /tmp/detected-requirements.txt
+                      rm -f /tmp/detected-requirements.txt /tmp/pyproject-requirements.txt
                   ENV PORT=8080 PYTHONUNBUFFERED=1
                   EXPOSE 8080
                   # The wrap step below copies the shim to /opt/easier/runtime-shim; `start-python` looks at /app (app.py,
@@ -823,7 +928,7 @@ Resources:
                   # replaces this CMD when the shim it wraps with is older than 0.3.0.
                   CMD ["/opt/easier/runtime-shim", "start-python"]
                   EOF
-                      sed "s|@PY_FRAMEWORKS@|$PY_FW|" Dockerfile > Dockerfile.tmp && mv Dockerfile.tmp Dockerfile
+                      sed -e "s|@PY_FRAMEWORKS@|$PY_FW|" -e "s|@PYDEPS_B64@|$PYDEPS_B64|" Dockerfile > Dockerfile.tmp && mv Dockerfile.tmp Dockerfile
                     elif [ "$APP_LANG" = next ]; then
                       cat <<'EOF' > Dockerfile
                   FROM public.ecr.aws/docker/library/node:22-alpine

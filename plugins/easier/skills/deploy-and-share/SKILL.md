@@ -28,7 +28,7 @@ the session.
    `pyproject.toml`, or named `main.py`, `app.py`, `server.py`, `api.py`, …). A project with a `build` script (Vite,
    CRA, `tsc`, a Next export) is a static build, not a server: the server image never runs a `build` script (Next.js in
    server mode excepted), so a server that needs one (NestJS, `tsc` + `node dist/index.js`, SvelteKit's adapter-node)
-   has to ship its built output, start the source with `bun src/index.ts` and no build script, or bring a `Dockerfile`. If `deploy_app` answers with a `warning`, the release went out as static files: if the project is
+   has to ship its built output **and remove the `build` script** (any build script keeps it a static build), or remove the build script and start the source with `bun src/index.ts`, or bring a `Dockerfile`. A Python entry in a subfolder (`backend/main.py`, `src/main.py`, `server/app.py`) isn't started: put it at the root as `main.py` or at `app/main.py`. Next.js with a static-server `start` (`serve out`) is a static export, not Next server mode. If `deploy_app` answers with a `warning`, the release went out as static files: if the project is
    meant to run as a server, do what the warning says and deploy again; if it is a static site, ignore it. The server
    must listen on the port in the `PORT` environment variable. An app that keeps
    data in SQLite opens the database at `EASIER_DB_PATH` (under `/data`, which persists and is backed up daily).

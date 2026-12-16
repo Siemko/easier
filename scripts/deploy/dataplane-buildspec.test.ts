@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -61,7 +61,7 @@ const runSteps = (dockerfile: string): string[] =>
     .map((line) => line.slice(4));
 
 /** A scratch folder holding a fake `pip` that logs what it is asked to install (the contents of each `-r` file, or the packages). */
-function fakePip(): { bin: string; log: string } {
+function fakePip(exitCode = 0): { bin: string; log: string } {
   const root = mkdtempSync(join(tmpdir(), "easier-fakepip-"));
   scratch.push(root);
   const bin = join(root, "bin");
@@ -69,7 +69,7 @@ function fakePip(): { bin: string; log: string } {
   const log = join(root, "pip.log");
   writeFileSync(
     join(bin, "pip"),
-    `#!/bin/sh\nwhile [ $# -gt 0 ]; do case "$1" in -r) cat "$2" >> ${log}; shift;; install|--no-cache-dir) ;; *) echo "$1" >> ${log};; esac; shift; done\n`,
+    `#!/bin/sh\nwhile [ $# -gt 0 ]; do case "$1" in -r) cat "$2" >> ${log}; shift;; install|--no-cache-dir) ;; *) echo "$1" >> ${log};; esac; shift; done\nexit ${exitCode}\n`,
     { mode: 0o755 },
   );
   // The image's `python` is Python 3.12; here it is whatever python3 is.
@@ -246,6 +246,10 @@ describe("the builder's buildspec", () => {
 
   describe("the Python image's dependencies", () => {
     const python = (tree: Record<string, string>, env: Record<string, string> = {}) => dockerfileFor(tree, "python", env);
+    // The image keeps the pyproject step's result at a fixed path; a leftover from another step would change what the next one does.
+    const REQS = "/tmp/pyproject-requirements.txt";
+    beforeEach(() => rmSync(REQS, { force: true }));
+    afterAll(() => rmSync(REQS, { force: true }));
     const frameworkStep = (dockerfile: string) => runSteps(dockerfile).find((step) => step.includes("@PY") || step.startsWith("FW="))!;
 
     test("the frameworks the control plane found are baked in; unset, unknown or hostile values leave the grep fallback ('auto')", async () => {
@@ -285,25 +289,63 @@ describe("the builder's buildspec", () => {
       expect(existsSync(filePip.log)).toBe(false);
     });
 
-    test("the pyproject.toml helper is only written (and run) when there is a pyproject.toml and no requirements.txt", async () => {
-      expect(existsSync(join((await python({ "pyproject.toml": "[project]\n", "main.py": "1" })).dir, ".easier-pydeps.py"))).toBe(true);
-      expect(existsSync(join((await python({ "requirements.txt": "x\n", "pyproject.toml": "[project]\n" })).dir, ".easier-pydeps.py"))).toBe(false);
-      expect(existsSync(join((await python({ "main.py": "1" })).dir, ".easier-pydeps.py"))).toBe(false);
-      const { dockerfile } = await python({ "pyproject.toml": "[project]\n" });
-      expect(dockerfile).toContain("if [ ! -f requirements.txt ] && [ -f pyproject.toml ]; then");
-      expect(dockerfile).toContain("python .easier-pydeps.py");
-      expect(dockerfile).toContain("rm -f .easier-pydeps.py");
+    const pyprojectStep = (dockerfile: string) => runSteps(dockerfile).find((step) => step.includes("base64 -d"))!;
+    const lines = (path: string) => (existsSync(path) ? readFileSync(path, "utf8").split("\n").filter((l) => l !== "") : []);
+
+    test("the pyproject.toml step is in the RUN line (not a file of the build context) and runs only with a pyproject.toml and no requirements.txt", async () => {
+      const withToml = await python({ "pyproject.toml": "[project]\n", "main.py": "1" });
+      expect(existsSync(join(withToml.dir, ".easier-pydeps.py"))).toBe(false);
+      expect(withToml.dockerfile).not.toContain(".easier-pydeps");
+      expect(withToml.dockerfile).toContain("if [ ! -f requirements.txt ] && [ -f pyproject.toml ]; then");
+      expect(withToml.dockerfile).toContain('python -c "$PYDEPS"');
+      expect(withToml.dockerfile).not.toContain("@PYDEPS_B64@");
+      expect(runSteps(withToml.dockerfile!).every((step) => !step.includes("\n"))).toBe(true);
+      // Without one, or with a requirements.txt, nothing is installed from it.
+      for (const tree of [{ "requirements.txt": "x\n", "pyproject.toml": "[project]\n" }, { "main.py": "1" }]) {
+        const { dockerfile, dir } = await python(tree);
+        rmSync(REQS, { force: true });
+        const pip = fakePip();
+        expect((await sh(pyprojectStep(dockerfile!), dir, pip.bin)).code).toBe(0);
+        expect(existsSync(pip.log)).toBe(false);
+      }
     });
 
-    // The helper is what the image runs (python 3.12 there); here with whatever python3 has tomllib.
-    const depsOf = async (pyproject: string): Promise<string[]> => {
-      const { dir } = await python({ "pyproject.toml": pyproject });
-      rmSync("/tmp/pyproject-requirements.txt", { force: true });
-      const { code, out } = await sh("python3 .easier-pydeps.py", dir);
-      expect({ code, out }.code).toBe(0);
-      const file = readFileSync("/tmp/pyproject-requirements.txt", "utf8");
-      return file.split("\n").filter((l) => l !== "");
+    // The helper is what the image runs (python 3.12 there); here with whatever python3 has tomllib. The whole RUN step runs,
+    // with a fake pip that logs the requirements it is asked to install.
+    const resolve = async (pyproject: string, pipExit = 0) => {
+      const { dockerfile, dir } = await python({ "pyproject.toml": pyproject, "main.py": "1" });
+      rmSync(REQS, { force: true });
+      const pip = fakePip(pipExit);
+      const { code, out } = await sh(pyprojectStep(dockerfile!), dir, pip.bin);
+      return { code, out, deps: lines(pip.log) };
     };
+    const depsOf = async (pyproject: string): Promise<string[]> => {
+      const { code, deps } = await resolve(pyproject);
+      expect(code).toBe(0);
+      return deps;
+    };
+
+    test.skipIf(!hasTomllib)("the step's exit status follows pip's: a failed install fails the build", async () => {
+      const toml = '[project]\ndependencies = ["fastapi"]\n';
+      expect((await resolve(toml, 0)).code).toBe(0);
+      const failed = await resolve(toml, 1);
+      expect(failed.code).not.toBe(0);
+      expect(failed.deps).toEqual(["fastapi"]);
+      expect((await resolve(toml, 23)).code).toBe(23);
+      // No dependencies: pip isn't run, the step passes (the frameworks step takes over).
+      expect((await resolve('[tool.ruff]\nline-length = 100\n', 1)).code).toBe(0);
+    });
+
+    test.skipIf(!hasTomllib)("a helper that fails fails the build too (it isn't a silent skip)", async () => {
+      const { dockerfile, dir } = await python({ "pyproject.toml": '[project]\ndependencies = ["x"]\n' });
+      rmSync(REQS, { force: true });
+      const bin = join(fakePip().bin, "..", "badpy");
+      mkdirSync(bin);
+      writeFileSync(join(bin, "python"), "#!/bin/sh\nexit 7\n", { mode: 0o755 });
+      const pip = fakePip();
+      expect((await sh(pyprojectStep(dockerfile!), dir, `${bin}:${pip.bin}`)).code).toBe(7);
+      expect(existsSync(pip.log)).toBe(false);
+    });
 
     test.skipIf(!hasTomllib)("uv / PEP 621: [project].dependencies are installed as written", async () => {
       expect(await depsOf('[project]\nname = "x"\nversion = "0.1"\ndependencies = ["fastapi[standard]>=0.115", "httpx"]\n')).toEqual([
@@ -340,20 +382,140 @@ describe("the builder's buildspec", () => {
       ]);
     });
 
+    test.skipIf(!hasTomllib)("Poetry constraints: `||` installs the last alternative, `~=`, wildcards, spaces; unparsable text is left out", async () => {
+      const { code, out, deps } = await resolve(
+        [
+          "[tool.poetry.dependencies]",
+          'flask = "^2.3 || ^3.0"',
+          'django = ">=4.2,<5 || >=5.1,<5.3"',
+          'tilde = "~=1.4.2"',
+          'tildeminor = "~=1.4"',
+          'tilde1 = "~1"',
+          'caret0 = "^0.0.3"',
+          'wild = "1.2.*"',
+          'spaced = ">=1.0 <2.0"',
+          'latest = "latest"',
+          "",
+        ].join("\n"),
+      );
+      expect(code).toBe(0);
+      expect(deps).toEqual([
+        "flask>=3.0,<4",
+        "django>=5.1,<5.3",
+        "tilde>=1.4.2,<1.5",
+        "tildeminor>=1.4,<2",
+        "tilde1>=1,<2",
+        "caret0>=0.0.3,<0.0.4",
+        "wild==1.2.*",
+        "spaced>=1.0,<2.0",
+        "latest",
+      ]);
+      expect(out).toContain('flask: "^2.3 || ^3.0" has several alternatives; installing the last one (^3.0)');
+    });
+
+    test.skipIf(!hasTomllib)("Poetry: a list of constraints picks the entry whose python selector matches 3.12; a python key in a table is evaluated against it", async () => {
+      const { deps, out } = await resolve(
+        [
+          "[tool.poetry.dependencies]",
+          'numpy = [{ version = "^1.21", python = "<3.10" }, { version = "^1.26", python = ">=3.10,<3.13" }, { version = "^2.1", python = ">=3.13" }]',
+          'noselector = [{ version = "^3.1" }]',
+          'old = { version = "^1.0", python = "<3.9" }',
+          'old2 = { version = "^1.0", python = "~3.8" }',
+          'new = { version = "^2.0", python = ">=3.9" }',
+          'caret = { version = "^2.0", python = "^3.10" }',
+          'either = { version = "^2.0", python = "~3.8 || ^3.12" }',
+          'exact = { version = "^2.0", python = "3.12.*" }',
+          'notexact = { version = "^2.0", python = "!=3.12.*" }',
+          'tooold = { version = "^2.0", python = "<=3.11" }',
+          'nomatch = [{ version = "^1", python = "<3.9" }]',
+          "",
+        ].join("\n"),
+      );
+      expect(deps).toEqual([
+        "numpy>=1.26,<2",
+        "noselector>=3.1,<4",
+        "new>=2.0,<3",
+        "caret>=2.0,<3",
+        "either>=2.0,<3",
+        "exact>=2.0,<3",
+      ]);
+      expect(out).toContain('skipping "nomatch"');
+    });
+
+    test.skipIf(!hasTomllib)("local and VCS sources are never installed from PyPI by name, with a log line each", async () => {
+      const { code, out, deps } = await resolve(
+        [
+          "[project]",
+          'dependencies = ["fastapi", "My_Lib>=1.0", "other-lib", "wsmember", "gitlib @ git+https://example.com/x.git", "internal"]',
+          "[tool.uv.sources]",
+          'my-lib = { path = "../my-lib", editable = true }',
+          "other-lib = { git = \"https://example.com/other.git\" }",
+          "wsmember = { workspace = true }",
+          'internal = { index = "private" }',
+          "[tool.poetry.dependencies]",
+          'python = "^3.12"',
+          'pathdep = { path = "../p", develop = true }',
+          'gitdep = { git = "https://example.com/g.git", branch = "main" }',
+          'urldep = { url = "https://example.com/u.whl" }',
+          'devdep = { version = "^1", develop = true }',
+          'privdep = { version = "^1", source = "corp" }',
+          'real = "^1.0"',
+          "",
+        ].join("\n"),
+      );
+      expect(code).toBe(0);
+      expect(deps).toEqual(["fastapi", "gitlib @ git+https://example.com/x.git", "real>=1.0,<2"]);
+      for (const name of ["My_Lib", "other-lib", "wsmember", "internal", "pathdep", "gitdep", "urldep", "devdep", "privdep"]) {
+        expect(out).toContain(`skipping "${name}"`);
+      }
+      expect(out).toContain("not installed from PyPI by name");
+      expect(out).toContain("[tool.uv.sources] (path)");
+    });
+
     test.skipIf(!hasTomllib)("both tables are read, and a broken pyproject.toml gives no dependencies instead of failing", async () => {
       expect(await depsOf('[project]\ndependencies = ["a"]\n[tool.poetry.dependencies]\nb = "^1"\n')).toEqual(["a", "b>=1,<2"]);
       expect(await depsOf("[project\nnot toml")).toEqual([]);
       expect(await depsOf('[project]\nname = "x"\n')).toEqual([]);
+      expect(await depsOf('project = 1\n[tool]\nuv = 3\n')).toEqual([]);
     });
 
-    test.skipIf(!hasTomllib)("the pyproject step installs /tmp/pyproject-requirements.txt only when it has content, and the later step still reads pyproject.toml for uvicorn and friends", async () => {
-      const { dockerfile } = await python({ "pyproject.toml": "[project]\n" });
-      const step = runSteps(dockerfile!).find((s) => s.includes(".easier-pydeps.py;"))!;
-      const { dir } = await python({ "pyproject.toml": "[project]\n" });
+    test.skipIf(!hasTomllib)("with no dependencies from the pyproject.toml the frameworks step installs the control plane's list (a pyproject with only [tool.ruff])", async () => {
+      const toml = "[tool.ruff]\nline-length = 100\n";
+      const { dockerfile, dir } = await python({ "pyproject.toml": toml, "app.py": "import flask\n" }, { EASIER_PY_FRAMEWORKS: "flask" });
+      rmSync(REQS, { force: true });
       const pip = fakePip();
-      writeFileSync(join(dir, "pyproject.toml"), '[project]\ndependencies = ["fastapi[standard]>=0.115"]\n');
-      expect((await sh(step, dir, pip.bin)).code).toBe(0);
-      expect(readFileSync(pip.log, "utf8").trim()).toBe("fastapi[standard]>=0.115");
+      expect((await sh(pyprojectStep(dockerfile!), dir, pip.bin)).code).toBe(0);
+      expect((await sh(frameworkStep(dockerfile!), dir, pip.bin)).code).toBe(0);
+      expect(lines(pip.log)).toEqual(["flask"]);
+      // With dependencies from the pyproject.toml, the frameworks step installs nothing.
+      writeFileSync(join(dir, "pyproject.toml"), '[project]\ndependencies = ["flask>=3"]\n');
+      rmSync(REQS, { force: true });
+      const pip2 = fakePip();
+      expect((await sh(pyprojectStep(dockerfile!), dir, pip2.bin)).code).toBe(0);
+      expect((await sh(frameworkStep(dockerfile!), dir, pip2.bin)).code).toBe(0);
+      expect(lines(pip2.log)).toEqual(["flask>=3"]);
+      // Only local sources: nothing to install from the file either, so the list is the fallback.
+      writeFileSync(join(dir, "pyproject.toml"), '[project]\ndependencies = ["mylib"]\n[tool.uv.sources]\nmylib = { path = "../mylib" }\n');
+      rmSync(REQS, { force: true });
+      const pip3 = fakePip();
+      expect((await sh(pyprojectStep(dockerfile!), dir, pip3.bin)).code).toBe(0);
+      expect((await sh(frameworkStep(dockerfile!), dir, pip3.bin)).code).toBe(0);
+      expect(lines(pip3.log)).toEqual(["flask"]);
+      rmSync(REQS, { force: true });
+    });
+
+    test.skipIf(!hasTomllib)("the grep fallback applies to a pyproject.toml with no dependencies too (a control plane that sends no list)", async () => {
+      const { dockerfile, dir } = await python({ "pyproject.toml": "[tool.ruff]\n", "app.py": "import flask\n" });
+      rmSync(REQS, { force: true });
+      const pip = fakePip();
+      expect((await sh(pyprojectStep(dockerfile!), dir, pip.bin)).code).toBe(0);
+      expect((await sh(frameworkStep(dockerfile!), dir, pip.bin)).code).toBe(0);
+      expect(lines(pip.log)).toEqual(["flask"]);
+      rmSync(REQS, { force: true });
+    });
+
+    test("the generated Dockerfile still reads pyproject.toml for uvicorn and friends", async () => {
+      const { dockerfile } = await python({ "pyproject.toml": "[project]\n" });
       expect(dockerfile).toContain('reqs="requirements.txt pyproject.toml /tmp/detected-requirements.txt"');
     });
   });

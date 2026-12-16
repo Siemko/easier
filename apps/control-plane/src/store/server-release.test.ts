@@ -202,7 +202,71 @@ describe("isDynamicRelease: Node", () => {
     }
     // A comment marker inside a string is not a comment.
     expect(isDynamicRelease(nextApp('export default { env: { A: "http://x//y" }, output: "export" }'))).toBe(false);
-    expect(jsCodeOnly('a = "//x"; // gone\nb = 1 /* gone */ + 2')).toBe('a = "//x"; \nb = 1   + 2');
+    expect(jsCodeOnly('a = "//x"; // gone\nb = 1 /* gone */ + 2')).toBe('a = ""; \nb = 1   + 2');
+    // Strings stay only when their text is one of the words asked for.
+    expect(jsCodeOnly('a = "output"; b = \'export\'; c = `other`', ["output", "export"])).toBe('a = "output"; b = \'export\'; c = ""');
+  });
+
+  test('`output: "export"` inside a string or template literal is data, not the config', () => {
+    const nextApp = (config: string) =>
+      files({
+        "package.json": pkg({ scripts: { build: "next build", start: "next start" }, dependencies: { next: "15" } }),
+        "next.config.mjs": config,
+      });
+    for (const config of [
+      'export default { description: \'set output: "export" for a static site\' }',
+      'export default { description: "output: \'export\'" }',
+      'const doc = `\n  output: "export"\n`;\nexport default {}',
+      'export default { note: "a // b", other: "output = \\"export\\"" }',
+      'const sample = "{ output: \\"export\\" }";\nexport default { reactStrictMode: true }',
+    ]) {
+      expect(isDynamicRelease(nextApp(config))).toBe(true);
+      expect(serverImageLang(nextApp(config))).toBe("next");
+    }
+    // The real setting after such strings still counts.
+    expect(isDynamicRelease(nextApp('const doc = "output: \'standalone\'";\nexport default { output: "export" }'))).toBe(false);
+    expect(isDynamicRelease(nextApp("export default { output: `export` }"))).toBe(false);
+  });
+
+  test("a `//` or `/*` inside a regex literal doesn't start a comment; a division doesn't start a regex", () => {
+    const nextApp = (config: string) =>
+      files({
+        "package.json": pkg({ scripts: { build: "next build", start: "next start" }, dependencies: { next: "15" } }),
+        "next.config.mjs": config,
+      });
+    for (const config of [
+      'export default { re: /[//]/, output: "export" }',
+      'export default { re: /[/*]/g, output: "export" }',
+      'const re = /https?:[/][/]/i; export default { output: "export" }',
+      'export default { test: /^\\/\\/x/, output: "export" }',
+      'export default { half: 4 / 2, output: "export" } // trailing',
+      'const w = 10; const h = w / 2; // a // b\nexport default { output: "export" }',
+      'const a = (1 + 2) / 3, b = a / 4; export default { output: "export" }',
+    ]) {
+      expect(isDynamicRelease(nextApp(config))).toBe(false);
+    }
+    // A comment after a division, and a regex after `return`.
+    expect(isDynamicRelease(nextApp('const q = 8 / 2; // output: "export"\nexport default {}'))).toBe(true);
+    expect(jsCodeOnly("const f = () => { return /a\\/\\/b/.test(x) }")).toBe("const f = () => { return 0.test(x) }");
+    expect(jsCodeOnly("x = a / b / c // d")).toBe("x = a / b / c ");
+  });
+
+  test("Next.js with a static file server as its start script (`serve out`) is a static export, not Next server mode", () => {
+    const nextApp = (start: string, extra: Record<string, unknown> = {}) =>
+      files({
+        "package.json": pkg({ scripts: { build: "next build", start, ...extra }, dependencies: { next: "15" } }),
+        "next.config.mjs": "export default { reactStrictMode: true }",
+      });
+    for (const start of ["serve out", "npx serve out", "serve -s out", "http-server out", "npx http-server out -p 3000"]) {
+      expect(isDynamicRelease(nextApp(start))).toBe(false);
+      expect(serverImageLang(nextApp(start))).toBeNull();
+    }
+    // Behind one `npm run`, too.
+    expect(isDynamicRelease(nextApp("npm run serve", { serve: "serve out" }))).toBe(false);
+    // `next start` is still the server.
+    expect(isDynamicRelease(nextApp("next start"))).toBe(true);
+    expect(serverImageLang(nextApp("next start"))).toBe("next");
+    expect(staticReleaseWarning(nextApp("serve out"))).toBeNull();
   });
 
   test("Next.js listed only in devDependencies, or with no start script, is not a Next server", () => {
@@ -473,6 +537,24 @@ describe("staticReleaseWarning", () => {
     expect(staticReleaseWarning(files({ "app/main.py": "print(1)\n", "README.md": "x" }))).toContain("app/main.py");
   });
 
+  test("a Python entry in a subfolder (backend/main.py, src/main.py, server/app.py) says to move it to the root main.py or app/main.py", () => {
+    for (const path of ["backend/main.py", "src/main.py", "server/app.py", "api/api.py"]) {
+      const warning = staticReleaseWarning(files({ [path]: "from fastapi import FastAPI\napp = FastAPI()\n", "requirements.txt": "fastapi\n" }))!;
+      expect(warning).toContain(`${path} imports a web framework, but only top-level .py files and app/main.py are started`);
+      expect(warning).toContain("move the entry to the root as `main.py` (or to `app/main.py`)");
+      // Not the generic advice, which would send the author the wrong way.
+      expect(warning).not.toContain("make the entry .py file import its web framework");
+    }
+    // Without a dependency file and with a static site's index.html: not an app.
+    expect(staticReleaseWarning(files({ "index.html": "x", "tools/app.py": "import flask\n" }))).toBeNull();
+    // Tests, vendored code and non-entry names are not entries.
+    expect(staticReleaseWarning(files({ "tests/app.py": "import flask\n", "README.md": "x" }))).toBeNull();
+    expect(staticReleaseWarning(files({ ".venv/lib/site-packages/x/main.py": "import flask\n", "README.md": "x" }))).toBeNull();
+    expect(staticReleaseWarning(files({ "backend/helpers.py": "import flask\n", "README.md": "x" }))).toBeNull();
+    // A root entry makes it a server release: no warning is asked for.
+    expect(isDynamicRelease(files({ "main.py": "import flask\n", "backend/main.py": "import flask\n" }))).toBe(true);
+  });
+
   test("TypeScript advice names bun, not node", () => {
     const warning = staticReleaseWarning(files({ "index.html": "x", "package.json": pkg({ scripts: { start: "npm run dev" } }) }))!;
     expect(warning).toContain("`bun <your server file>` for TypeScript");
@@ -494,6 +576,9 @@ describe("staticReleaseWarning", () => {
       expect(warning).toContain("If this is meant to run as a server, ship the built output");
       expect(warning).toContain("`bun src/index.ts`");
       expect(warning).toContain("bring a Dockerfile");
+      // Shipping the built output isn't enough: the build script itself keeps it a static build.
+      expect(warning).toContain("start it with `node <file>`) and remove the `build` script from package.json (any build script keeps the release a static build)");
+      expect(warning).toContain("or remove the build script and start the source with `bun src/index.ts`");
       expect(warning).toContain("If it is a static site, ignore this");
     });
 
