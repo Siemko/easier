@@ -648,6 +648,11 @@ describe("@easier/cli", () => {
         error: "sensitive_keys_require_human_channel",
         message: "Refused to set API_KEY over the config API. A human sets it with `easier env set`.",
       },
+      {
+        status: 422,
+        error: "unsupported_python_dependency",
+        message: '[tool.uv.sources] installs "helpers" from a path that isn\'t in the deploy. Include that folder in the deploy.',
+      },
     ];
     try {
       for (const { status, ...refusal } of refusals) {

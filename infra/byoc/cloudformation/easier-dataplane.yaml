@@ -725,8 +725,14 @@ Resources:
                   RUN if [ -f requirements.txt ]; then pip install --no-cache-dir -r requirements.txt; fi
                   # With no requirements.txt, install what the control plane worked out from a pyproject.toml (uv or Poetry: it translates
                   # the dependencies, local, git and index sources included, and refuses at deploy time what can't be installed): its
-                  # generated .easier-requirements.txt, which only the build's archive has. A failed install fails the build.
-                  RUN if [ ! -f requirements.txt ] && [ -s .easier-requirements.txt ]; then cat .easier-requirements.txt && pip install --no-cache-dir -r .easier-requirements.txt; fi
+                  # generated .easier-requirements.txt, which only the build's archive has. A failed install fails the build. The build
+                  # log gets the file's notes (what was skipped and why), not the file: pip names each package it installs. python:3.12-slim has
+                  # no git, so it is installed only when a requirement is a git+ reference (a uv `git` source, `name @ git+https://…`).
+                  RUN if [ ! -f requirements.txt ] && [ -s .easier-requirements.txt ]; then \
+                        { grep '^# easier:' .easier-requirements.txt || true; }; \
+                        { ! grep -qE '^[^#]*git\+' .easier-requirements.txt || { apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*; }; } && \
+                        pip install --no-cache-dir -r .easier-requirements.txt; \
+                      fi
                   # With no requirements.txt and no generated requirements (a pyproject.toml with no dependencies, or none at all), install
                   # the web frameworks the .py files import (unpinned: there is no version to follow), so the app
                   # can start. The list is the control plane's (EASIER_PY_FRAMEWORKS, filled in below);

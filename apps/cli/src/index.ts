@@ -488,6 +488,7 @@ const EXPLAINED_REFUSALS = new Set([
   "websocket_runtime_unavailable",
   "container_runtime_unavailable",
   "sensitive_keys_require_human_channel",
+  "unsupported_python_dependency",
 ]);
 
 /** Refusals the server answers with a code alone (it says no more, so it can't be told who else has the name): our words. */

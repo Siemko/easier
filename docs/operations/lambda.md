@@ -101,8 +101,10 @@ same decision (below). A release is a **server app** when any of these holds:
     one winning, directly or through a `const` it refers to, a `...spread`, a wrapper call (`withBundleAnalyzer(config)`,
     `withSentryConfig(config, {…})`: its arguments are read) or a function returning it (`() => ({…})`), or when
     `nextConfig.output = "export"` is a top-level statement. Anything **dynamic is a server**: a conditional or computed
-    value (`output: process.env.X ? "export" : undefined`, `output: mode`), an assignment inside `if`, a config built by a
-    function call. A config that can't be parsed is treated as a server too, and logged (`could not parse next.config.mjs`);
+    value (`output: process.env.X ? "export" : undefined`, `output: mode`), an assignment inside `if`, a loop or `try`
+    (`if (process.env.X) config.output = "export"`), a function with several `return`s that disagree, a config built by a
+    function call. The analysis is **bounded** (it runs on the request thread): each declaration is evaluated once, a
+    config that takes more than 10,000 syntax-node visits or is larger than 256 KB counts as a server (logged). A config that can't be parsed is treated as a server too, and logged (`could not parse next.config.mjs`);
 - **Python**: a top-level `.py` file (not a test or `setup.py`), or `app/main.py` (the FastAPI tutorial layout; the
   launcher looks there too, and nowhere else below the root), imports `flask`, `fastapi`, `starlette`, `quart`,
   `litestar`, `django`, `bottle`, `streamlit`, `gradio` or `dash`, and the release has a `requirements.txt` or
@@ -117,8 +119,15 @@ same decision (below). A release is a **server app** when any of these holds:
     That file exists only in the staged build archive, never in the release's stored or served files; a file of that name in
     an upload is dropped, so the builder only reads the generated one, and an app's own `.dockerignore` gets a
     `!.easier-requirements.txt` line so a `.*` pattern can't remove it. The Dockerfile runs `pip install -r
-    .easier-requirements.txt` when it is there and there is no `requirements.txt`; the file is printed to the build log
-    first (with `# easier:` lines saying what was skipped or chosen), and a failed install **fails the build**. What is
+    .easier-requirements.txt` when it is there and there is no `requirements.txt`; the build log gets the file's
+    `# easier:` lines (what was skipped or chosen), not the file (pip names each package it installs), and a failed install
+    **fails the build**. `git` is installed into the image (`apt-get`, python:3.12-slim has none) only when a line is a
+    `git+` reference. **Every line written is validated**: a PEP 508 requirement (name, extras, version specifiers, an
+    optional `@ URL`, an optional marker), a `./path`, one of the two index options built from a validated URL, or a
+    one-line ASCII note; nothing else can reach the file, so an option smuggled into a dependency (`foo>=1 --extra-index-url
+    …`) or a line break in a `python`/`platform`/marker value refuses the deploy (422, naming the dependency, never echoing the
+    entry). Poetry `python` selectors are evaluated against Python 3.12.16 (the newest 3.12 patch when this was written: the
+    tag floats; `>3.12` holds, `<3.12.5` doesn't). What is
     read: `[project].dependencies` and Poetry's `[tool.poetry.dependencies]` (minus `python`). Poetry constraints become
     pip's: `^`, `~`, `~=`, wildcards, pre-release bounds kept (`^1.2.3rc1` → `>=1.2.3rc1,<2`); with `||` or `|` the **last**
     alternative is installed (pip can't OR specifiers, and projects list them ascending: `^2.3 || ^3.0` installs
@@ -129,8 +138,11 @@ same decision (below). A release is a **server app** when any of these holds:
     - a `path` source (uv `[tool.uv.sources]`, Poetry `path`/`develop`) or a uv `workspace = true` member that is in the
       release is installed from its folder (`./libs/helpers`); one that is **not** in the upload (or points outside it)
       **refuses the deploy** with a 422 (`unsupported_python_dependency`) before any build;
-    - `git` and `url` sources are installed from the declared URL (`name @ git+https://…@rev`, `name @ https://…`); the URL
-      must be https and carry no credentials, else the deploy is refused (the message never repeats the credentials);
+    - `git` and `url` sources, and `name @ URL` direct references in `[project].dependencies`, are installed from the
+      declared URL (`name @ git+https://…@rev#egg=…`, `name @ https://…`); the URL must be https (`git+https` for a
+      repository) with no credentials in the userinfo and **no query string** (a `?token=` is a credential), a fragment
+      only as `#egg=`, `#subdirectory=` or `#sha256=`; `file:` only for a folder of the upload (it becomes `./path`). Else the
+      deploy is refused (the message never repeats the entry);
     - an `index` pin (uv `[tool.uv.sources] x = { index = "name" }` with `[[tool.uv.index]]`, Poetry `source = "name"` with
       `[[tool.poetry.source]]`) **requires a public https index URL** in the declaration: the package is installed by name and
       the URL is added as `--extra-index-url` (a uv index with `default = true` replaces PyPI for everything:

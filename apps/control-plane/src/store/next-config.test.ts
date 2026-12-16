@@ -152,3 +152,92 @@ describe("nextConfigExportsStatically: a config that can't be parsed is a server
     expect(exports('#!/usr/bin/env node\nconst x = await Promise.resolve(1);\nexport default { output: "export" }')).toBe(true);
   });
 });
+
+describe("nextConfigExportsStatically: bounded work (the analysis runs on the request thread)", () => {
+  /** `const a0 = f(a1, a1, …); const a1 = f(a2, …); …`: without memoisation each level multiplies the work by `width`. */
+  const chain = (levels: number, width: number): string => {
+    const args = (n: number) => Array.from({ length: width }, () => `a${n}`).join(", ");
+    const decls = Array.from({ length: levels }, (_, i) => `const a${i} = f(${args(i + 1)});`).join("\n");
+    return `${decls}\nconst a${levels} = { output: "export" };\nexport default a0;`;
+  };
+
+  test("a ~2 KB config whose declarations refer to each other many times over finishes at once (it took minutes)", () => {
+    const source = chain(8, 60);
+    expect(source.length).toBeLessThan(3_000);
+    const started = performance.now();
+    expect(exports(source)).toBe(true);
+    expect(performance.now() - started).toBeLessThan(100);
+  });
+
+  test("the same with a conflicting value deep in the chain is still answered at once", () => {
+    const started = performance.now();
+    expect(exports(chain(30, 60).replace('output: "export"', "output: undefined"))).toBe(false);
+    expect(performance.now() - started).toBeLessThan(100);
+  });
+
+  test("a cycle between declarations is dynamic, not a hang", () => {
+    expect(exports("const a = b; const b = a; export default a;")).toBe(false);
+  });
+
+  test("past the visit budget the config is a server app, and that is logged", () => {
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const many = Array.from({ length: 12_000 }, () => "...{}").join(", ");
+      const started = performance.now();
+      expect(exports(`export default { output: "export", ${many} }`)).toBe(false);
+      expect(performance.now() - started).toBeLessThan(500);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(String(warn.mock.calls[0]?.[0])).toContain("could not analyse next.config.mjs");
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  test("a config larger than 256 KB is a server app and isn't parsed", () => {
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const padding = `// ${"x".repeat(256 * 1024)}\n`;
+      expect(exports(`${padding}export default { output: "export" }`)).toBe(false);
+      expect(String(warn.mock.calls[0]?.[0])).toContain("larger than");
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  test("deeply nested source doesn't crash the analysis", () => {
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect(exports(`export default { output: "export", x: ${"[".repeat(20_000)}${"]".repeat(20_000)} }`)).toBe(false);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+});
+
+describe("nextConfigExportsStatically: conditional mutations and functions with several returns", () => {
+  test("an assignment inside an if, a loop, try or a nested block makes the config dynamic", () => {
+    expect(exports('const c = { output: "export" };\nif (process.env.SERVER) { c.output = "standalone"; }\nexport default c;')).toBe(false);
+    expect(exports('const c = {};\nif (process.env.STATIC) c.output = "export";\nexport default c;')).toBe(false);
+    expect(exports('const c = { output: "export" };\ntry { c.output = undefined } catch {}\nexport default c;')).toBe(false);
+    expect(exports('const c = { output: "export" };\nfor (const x of [1]) { c["output"] = x }\nexport default c;')).toBe(false);
+    expect(exports('const c = { output: "export" };\nprocess.env.X && (c.output = "standalone");\nexport default c;')).toBe(false);
+    expect(exports('const c = { output: "export" };\nc.output ||= "standalone";\nexport default c;')).toBe(false);
+    expect(exports('module.exports = { output: "export" };\nif (process.env.X) module.exports.output = "standalone";', "next.config.js")).toBe(false);
+  });
+
+  test("an unconditional top-level assignment still counts, and so does one to webpack's own config", () => {
+    expect(exports('const c = {};\nc.output = "export";\nexport default c;')).toBe(true);
+    expect(exports('export default { output: "export", webpack(config) { if (config.output) { config.output = {}; } return config; } }')).toBe(true);
+  });
+
+  test("a function with several returns that disagree is dynamic; ones that agree are not", () => {
+    expect(exports('export default function config() { if (process.env.X) return { output: "export" }; return {}; }')).toBe(false);
+    expect(exports('export default () => { if (process.env.X) { return { output: "export" }; } return { output: "standalone" }; }')).toBe(false);
+    expect(exports('export default () => { if (process.env.X) { return { output: "export", a: 1 }; } return { output: "export" }; }')).toBe(true);
+    expect(exports('export default () => { return { output: "export" }; }')).toBe(true);
+    // A return inside a nested function isn't the config's.
+    expect(exports('export default () => { const f = () => ({ output: "standalone" }); return { output: "export", f }; }')).toBe(true);
+    // A bare return somewhere: the config isn't always the object.
+    expect(exports('export default () => { if (process.env.X) return; return { output: "export" }; }')).toBe(false);
+  });
+});

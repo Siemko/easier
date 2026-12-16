@@ -20,6 +20,11 @@ import { parse } from "acorn";
  * config built by a function call. A config that can't be parsed counts as a server too, and is logged.
  */
 export function nextConfigExportsStatically(fileName: string, source: string): boolean {
+  // The analysis runs on the request thread: a bound on the size of what is parsed, and (below) on the work done on it.
+  if (source.length > MAX_SOURCE_LENGTH) {
+    console.warn(`[server-release] ${fileName} is larger than ${MAX_SOURCE_LENGTH} characters, treating Next.js as a server app`);
+    return false;
+  }
   let program: Ast;
   try {
     program = parseProgram(fileName, source);
@@ -27,7 +32,31 @@ export function nextConfigExportsStatically(fileName: string, source: string): b
     console.warn(`[server-release] could not parse ${fileName}, treating Next.js as a server app: ${err instanceof Error ? err.message : String(err)}`);
     return false;
   }
-  return configOutput(program) === "export";
+  try {
+    // One pass over the whole tree (linear, so its own, larger budget), then the evaluation of the exported config.
+    if (hasConditionalOutputAssignment(program, { budget: MAX_WALK, memo: new Map() })) return false;
+    return configOutput(program, { budget: MAX_VISITS, memo: new Map() }) === "export";
+  } catch (err) {
+    console.warn(`[server-release] could not analyse ${fileName}, treating Next.js as a server app: ${err instanceof Error ? err.message : String(err)}`);
+    return false;
+  }
+}
+
+/** The largest next.config that is read: anything larger is treated as a server app without being parsed. */
+const MAX_SOURCE_LENGTH = 256 * 1024;
+/** The most syntax nodes one analysis visits; past it the config counts as a server app (logged). */
+const MAX_VISITS = 10_000;
+/** The most syntax nodes the one linear pass over the whole file visits (a 256 KB file has fewer). */
+const MAX_WALK = 300_000;
+
+/** What one analysis shares: the work left, and each declaration's result (a declaration is evaluated once, however often it is referenced). */
+interface Context {
+  budget: number;
+  readonly memo: Map<Ast, Output | "pending">;
+}
+
+function spend(ctx: Context): void {
+  if (--ctx.budget < 0) throw new Error("the analysis went over its budget of syntax nodes");
 }
 
 /** Loosely typed syntax tree node (ESTree); only the shapes this file looks at are read. */
@@ -114,16 +143,18 @@ function withAssignments(base: Output, scope: Scope, target: string): Output {
   return output;
 }
 
-const MAX_DEPTH = 12;
+const MAX_DEPTH = 100;
 
-function outputOf(node: Ast, scope: Scope, depth: number): Output {
+function outputOf(node: Ast, scope: Scope, depth: number, ctx: Context): Output {
   if (depth > MAX_DEPTH) return "other";
+  spend(ctx);
   switch (node.type) {
     case "ObjectExpression": {
       let output: Output = "unset";
       for (const prop of node.properties as Ast[]) {
+        spend(ctx);
         if (prop.type === "SpreadElement") {
-          const spread = outputOf(prop.argument as Ast, scope, depth + 1);
+          const spread = outputOf(prop.argument as Ast, scope, depth + 1, ctx);
           if (spread !== "unset") output = spread;
         } else if (prop.type === "Property" && prop.kind === "init") {
           const key = prop.computed ? (isStringLiteral(prop.key as Ast, "output") ? "output" : null) : (prop.key.name ?? prop.key.value);
@@ -135,28 +166,44 @@ function outputOf(node: Ast, scope: Scope, depth: number): Output {
     case "Identifier": {
       const found = lookup(scope, node.name as string);
       if (!found) return "unset";
-      return withAssignments(outputOf(found.init, found.scope, depth + 1), found.scope, node.name as string);
+      // A declaration is evaluated once: a config whose declarations refer to each other many times over would otherwise
+      // take exponential time. A reference met while its declaration is being evaluated is a cycle: dynamic.
+      const seen = ctx.memo.get(found.init);
+      if (seen === "pending") return "other";
+      if (seen !== undefined) return withAssignments(seen, found.scope, node.name as string);
+      ctx.memo.set(found.init, "pending");
+      const declared = outputOf(found.init, found.scope, depth + 1, ctx);
+      ctx.memo.set(found.init, declared);
+      return withAssignments(declared, found.scope, node.name as string);
     }
     case "CallExpression": {
       // A wrapper (`withBundleAnalyzer(config)`, `withSentryConfig(config, { silent: true })`): the config is among its arguments.
       let output: Output = "unset";
       for (const arg of node.arguments as Ast[]) {
-        const argument = outputOf(arg, scope, depth + 1);
+        const argument = outputOf(arg, scope, depth + 1, ctx);
         if (argument !== "unset") output = argument;
       }
       return output;
     }
     case "AwaitExpression":
-      return outputOf(node.argument as Ast, scope, depth + 1);
+      return outputOf(node.argument as Ast, scope, depth + 1, ctx);
     case "ArrowFunctionExpression":
     case "FunctionExpression":
     case "FunctionDeclaration": {
       const body = node.body as Ast;
-      if (body.type !== "BlockStatement") return outputOf(body, scope, depth + 1);
-      const statements = body.body as Ast[];
-      const inner = scopeOf(statements, scope);
-      const returned = [...statements].reverse().find((s) => s.type === "ReturnStatement" && s.argument);
-      return returned ? outputOf(returned.argument as Ast, inner, depth + 1) : "other";
+      if (body.type !== "BlockStatement") return outputOf(body, scope, depth + 1, ctx);
+      const inner = scopeOf(body.body as Ast[], scope);
+      // Every `return` of the function (not those of functions inside it) must give the same answer; if they disagree
+      // the result depends on a condition, which is dynamic.
+      const returns = returnArguments(body, ctx);
+      if (returns === null || returns.length === 0) return "other";
+      let result: Output | null = null;
+      for (const argument of returns) {
+        const output = outputOf(argument, inner, depth + 1, ctx);
+        if (result !== null && result !== output) return "other";
+        result = output;
+      }
+      return result ?? "other";
     }
     default:
       // A conditional, a computed value, a member access, …: dynamic.
@@ -164,18 +211,75 @@ function outputOf(node: Ast, scope: Scope, depth: number): Output {
   }
 }
 
+const isFunction = (node: Ast): boolean => node.type === "ArrowFunctionExpression" || node.type === "FunctionExpression" || node.type === "FunctionDeclaration";
+
+/** The child nodes of a syntax node. */
+function* children(node: Ast): Generator<Ast> {
+  for (const key in node) {
+    if (key === "type" || key === "start" || key === "end" || key === "loc") continue;
+    const value = node[key];
+    if (Array.isArray(value)) {
+      for (const item of value) if (item !== null && typeof item === "object" && typeof item.type === "string") yield item as Ast;
+    } else if (value !== null && typeof value === "object" && typeof value.type === "string") yield value as Ast;
+  }
+}
+
+/** The values of the `return` statements of a function body (none of the functions nested in it), or null when one returns nothing. */
+function returnArguments(body: Ast, ctx: Context): Ast[] | null {
+  const found: Ast[] = [];
+  let bare = false;
+  const visit = (node: Ast): void => {
+    spend(ctx);
+    if (node.type === "ReturnStatement") {
+      if (node.argument) found.push(node.argument as Ast);
+      else bare = true;
+    }
+    for (const child of children(node)) if (!isFunction(child)) visit(child);
+  };
+  visit(body);
+  return bare ? null : found;
+}
+
+/**
+ * Whether the file sets `output` on something that is declared in it (or on `module.exports`) anywhere but directly in the
+ * body of the program or of a function: inside an `if`, a loop, `try`, … (`if (process.env.X) config.output = "export"`).
+ * Whether it runs depends on a condition, so the config is dynamic. Assignments to a function's parameter
+ * (`webpack(config) { config.output = … }`, which is webpack's) are not this.
+ */
+function hasConditionalOutputAssignment(program: Ast, ctx: Context): boolean {
+  const direct = new Set<Ast>();
+  const declared = new Set<string>();
+  const assignments: Array<{ readonly target: string; readonly node: Ast }> = [];
+  const markDirect = (statements: readonly Ast[]): void => {
+    for (const s of statements) if (s.type === "ExpressionStatement" && s.expression.type === "AssignmentExpression") direct.add(s.expression as Ast);
+  };
+  markDirect(program.body as Ast[]);
+  const visit = (node: Ast): void => {
+    spend(ctx);
+    if (isFunction(node) && (node.body as Ast).type === "BlockStatement") markDirect((node.body as Ast).body as Ast[]);
+    if (node.type === "VariableDeclarator" && node.id.type === "Identifier") declared.add(node.id.name as string);
+    if (node.type === "AssignmentExpression") {
+      const target = outputTarget(node.left as Ast);
+      if (target !== null) assignments.push({ target, node });
+    }
+    for (const child of children(node)) visit(child);
+  };
+  visit(program);
+  return assignments.some((a) => (!direct.has(a.node) || (a.node as Ast).operator !== "=") && (a.target === "module.exports" || declared.has(a.target)));
+}
+
 /** The `output` of the exported config, "unset" when the file exports none this can follow. */
-function configOutput(program: Ast): Output {
+function configOutput(program: Ast, ctx: Context): Output {
   const body = program.body as Ast[];
   const scope = scopeOf(body, null);
   let result: Output = "unset";
   for (const statement of body) {
     if (statement.type === "ExportDefaultDeclaration") {
-      result = outputOf(statement.declaration as Ast, scope, 0);
+      result = outputOf(statement.declaration as Ast, scope, 0, ctx);
     } else if (statement.type === "ExportNamedDeclaration" && !statement.source) {
       for (const specifier of statement.specifiers as Ast[]) {
         if ((specifier.exported.name ?? specifier.exported.value) === "default") {
-          result = outputOf({ type: "Identifier", name: specifier.local.name } as Ast, scope, 0);
+          result = outputOf({ type: "Identifier", name: specifier.local.name } as Ast, scope, 0, ctx);
         }
       }
     } else if (statement.type === "ExpressionStatement" && statement.expression.type === "AssignmentExpression") {
@@ -183,7 +287,7 @@ function configOutput(program: Ast): Output {
       const left = e.left as Ast;
       const exportsDefault = left.type === "MemberExpression" && !left.computed && left.property.name === "default" && left.object.type === "Identifier" && left.object.name === "exports";
       if (e.operator === "=" && (isModuleExports(left) || exportsDefault)) {
-        const output = outputOf(e.right as Ast, scope, 0);
+        const output = outputOf(e.right as Ast, scope, 0, ctx);
         result = isModuleExports(left) ? withAssignments(output, scope, "module.exports") : output;
       }
     }

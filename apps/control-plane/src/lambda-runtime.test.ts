@@ -320,7 +320,7 @@ describe("LambdaRuntime", () => {
       "pyproject.toml": '[project]\ndependencies = ["helpers"]\n[tool.uv.sources]\nhelpers = { path = "libs/helpers" }\n',
     });
     expect(res.status).toBe(422);
-    expect(JSON.stringify(body)).toContain("libs/helpers");
+    expect(JSON.stringify(body)).toContain("isn't in the deploy");
     expect(JSON.stringify(body)).toContain("requirements.txt");
     expect(h.aws.startInputs).toHaveLength(before);
     expect(h.aws.uploads.size).toBe(0);
