@@ -28,6 +28,8 @@ import {
   type ReleaseRecord,
   type UserRecord,
 } from "./store/index.ts";
+import { pythonRequirements } from "./store/python-requirements.ts";
+import { serverImageLang } from "./store/server-release.ts";
 
 const CLONE_TIMEOUT_MS = 60_000;
 /** A release's whole upload to the bucket, and each file's request. */
@@ -534,6 +536,9 @@ export function createDeployPipeline(
           "This environment only serves static releases (no server runtime is configured). Remove what makes this a server app (a root server.ts, index.ts, server.js, index.js or app.py; a package.json with no build script that lists a server framework such as express or hono in dependencies and has a start script or a main file, or whose start script is node <file>; Next.js in server mode; a top-level .py file that imports flask, fastapi, streamlit or another web framework) or deploy prebuilt static files.",
         );
       }
+      // A Python project's pyproject.toml is turned into pip requirements for the build (store/python-requirements.ts);
+      // one that pins a dependency where the builder can't install it from is refused now (422), before any build.
+      if (dynamic && lambdaRuntime && serverImageLang(files) === "python") pythonRequirements(files);
       const envSchemaFile = files[".env.schema"];
       const envSchemaText = envSchemaFile ? fileText(envSchemaFile) : null;
       const parsedEnvSchema = envSchemaText ? parseEnvSchema(envSchemaText) : undefined;

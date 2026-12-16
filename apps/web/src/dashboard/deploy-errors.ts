@@ -234,6 +234,11 @@ export function explainDeployError(err: unknown, sent?: "zip" | "files" | "githu
         title: "This kind of app can't run here yet",
         fix: said ?? "Deploy a website (HTML, CSS and JavaScript files) instead.",
       };
+    case "unsupported_python_dependency":
+      return {
+        title: "A Python dependency can't be installed from here",
+        fix: said ?? "Add a requirements.txt that lists what to install (with its --extra-index-url line for a package index), or bring a Dockerfile.",
+      };
     case "upload_timed_out":
       return { title: "The upload took too long", fix: said ?? "Try again, or deploy fewer or smaller files." };
     case "app_not_active":

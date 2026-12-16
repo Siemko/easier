@@ -1,0 +1,154 @@
+import { describe, expect, spyOn, test } from "bun:test";
+import { nextConfigExportsStatically } from "./next-config.ts";
+
+const exports = (source: string, file = "next.config.mjs"): boolean => nextConfigExportsStatically(file, source);
+
+describe("nextConfigExportsStatically: what counts as output: \"export\"", () => {
+  test("an object literal, however it is exported or quoted", () => {
+    for (const [file, source] of [
+      ["next.config.js", "module.exports = { output: 'export' }"],
+      ["next.config.js", 'module.exports = { "output": "export" }'],
+      ["next.config.mjs", 'export default { output: "export", images: { unoptimized: true } }'],
+      ["next.config.mjs", "export default { 'output': 'export' }"],
+      ["next.config.mjs", "export default { ['output']: 'export' }"],
+      ["next.config.mjs", "export default { output: `export` }"],
+      ["next.config.js", "exports.default = { output: 'export' }"],
+      ["next.config.mjs", 'export default { output: "export" } // trailing'],
+    ] as const) {
+      expect([file, source, exports(source, file)]).toEqual([file, source, true]);
+    }
+  });
+
+  test("a const the default export refers to, in TypeScript with types, satisfies and as", () => {
+    expect(exports('import type { NextConfig } from "next";\nconst nextConfig: NextConfig = {\n  output: "export",\n};\nexport default nextConfig;', "next.config.ts")).toBe(true);
+    expect(exports('const config = { output: "export" } satisfies NextConfig;\nexport default config;', "next.config.ts")).toBe(true);
+    expect(exports('const config = { output: "export" as const };\nexport default config;', "next.config.mts")).toBe(true);
+    expect(exports('const config = { output: "export" };\nmodule.exports = config;', "next.config.cjs")).toBe(true);
+    expect(exports('const config = { output: "export" };\nexport { config as default };')).toBe(true);
+    // Two levels of reference.
+    expect(exports('const base = { output: "export" };\nconst config = base;\nexport default config;')).toBe(true);
+  });
+
+  test("an assignment to the config object", () => {
+    expect(exports('const nextConfig = {};\nnextConfig.output = "export";\nexport default nextConfig;')).toBe(true);
+    expect(exports('const c = {};\nc["output"] = \'export\';\nmodule.exports = c;', "next.config.js")).toBe(true);
+    expect(exports('module.exports = { reactStrictMode: true };\nmodule.exports.output = "export";', "next.config.js")).toBe(true);
+    // The assignment sets another value, or sits inside a condition: dynamic, so a server.
+    expect(exports('const c = { output: "export" };\nc.output = "standalone";\nexport default c;')).toBe(false);
+    expect(exports('const c = {};\nif (process.env.STATIC) { c.output = "export"; }\nexport default c;')).toBe(false);
+    // Another object's `output` isn't the config's.
+    expect(exports('const other = {};\nother.output = "export";\nexport default {};')).toBe(false);
+  });
+
+  test("a wrapper call's arguments, a spread, a function returning the config", () => {
+    // The curried form (`withBundleAnalyzer({ enabled })(nextConfig)`) too.
+    expect(exports('import withBundleAnalyzer from "@next/bundle-analyzer";\nconst nextConfig = { output: "export" };\nexport default withBundleAnalyzer({ enabled: true })(nextConfig);')).toBe(true);
+    expect(exports('const nextConfig = { output: "export" };\nexport default withSentryConfig(nextConfig, { silent: true });')).toBe(true);
+    expect(exports('export default withBundleAnalyzer({ output: "export" });')).toBe(true);
+    expect(exports('const base = { output: "export" };\nexport default { ...base, reactStrictMode: true };')).toBe(true);
+    expect(exports('const base = { output: "export" };\nexport default { ...base, output: "standalone" };')).toBe(false);
+    expect(exports('export default { output: "standalone", ...{ output: "export" } };')).toBe(true);
+    expect(exports('export default () => ({ output: "export" });')).toBe(true);
+    expect(exports('export default async function config() {\n  const c = { output: "export" };\n  return c;\n}')).toBe(true);
+  });
+
+  test("the last `output` wins", () => {
+    expect(exports('export default { output: "export", output: "standalone" }')).toBe(false);
+    expect(exports('export default { output: "standalone", output: "export" }')).toBe(true);
+  });
+});
+
+describe("nextConfigExportsStatically: dynamic or absent means a server (documented)", () => {
+  test("another mode, a conditional, a computed value, a variable, a call", () => {
+    for (const source of [
+      "export default { output: 'standalone' }",
+      "export default {}",
+      'export default { output: process.env.EXPORT ? "export" : undefined }',
+      'export default { output: process.env.EXPORT && "export" }',
+      'const mode = "export";\nexport default { output: mode }',
+      'export default { output: ["export"][0] }',
+      'export default { output: "exp" + "ort" }',
+      'export default { output: `${"export"}` }',
+      'export default { [key]: "export" }',
+      'export default makeConfig()',
+      'export default (phase) => phase === "build" ? { output: "export" } : {}',
+      "export default { output: undefined }",
+      'const config = { output: "export" };\nexport default other;',
+    ]) {
+      expect([source, exports(source)]).toEqual([source, false]);
+    }
+  });
+
+  test("a config that isn't exported is not the config", () => {
+    expect(exports('const unused = { output: "export" };')).toBe(false);
+    expect(exports('console.log({ output: "export" });')).toBe(false);
+  });
+});
+
+describe("nextConfigExportsStatically: text that only looks like the setting", () => {
+  test("comments, strings, templates and regular expressions", () => {
+    for (const source of [
+      'export default {\n  // output: "export",\n}',
+      "export default {\n  /* output: 'export', */\n}",
+      'export default {\n  /*\n   output: "export"\n  */\n  reactStrictMode: true,\n}',
+      '// output: "export"\nexport default {}',
+      'export default { reactStrictMode: true } // output: "export"',
+      'export default { description: \'set output: "export" for a static site\' }',
+      'export default { description: "output: \'export\'" }',
+      'const doc = `\n  output: "export"\n`;\nexport default {}',
+      'export default { note: "a // b", other: "output = \\"export\\"" }',
+      'const sample = "{ output: \\"export\\" }";\nexport default { reactStrictMode: true }',
+      'export default { re: /output: "export"/ }',
+    ]) {
+      expect([source, exports(source)]).toEqual([source, false]);
+    }
+  });
+
+  test("the real setting after such text still counts", () => {
+    for (const source of [
+      'export default { env: { A: "http://x//y" }, output: "export" }',
+      'const doc = "output: \'standalone\'";\nexport default { output: "export" }',
+      'export default { re: /[//]/, output: "export" }',
+      'export default { re: /[/*]/g, output: "export" }',
+      'const re = /https?:[/][/]/i; export default { output: "export" }',
+      'export default { half: 4 / 2, output: "export" } // trailing',
+      'const w = 10; const h = w / 2; // a // b\nexport default { output: "export" }',
+      'const a = (1 + 2) / 3, b = a / 4; export default { output: "export" }',
+    ]) {
+      expect([source, exports(source)]).toEqual([source, true]);
+    }
+  });
+
+  test("Sol's round-3 fixtures: nested template literals, and a regex right after `if (…)`", () => {
+    // Nested template literals whose `${…}` hold quotes, braces and comment markers.
+    expect(exports('const t = `a ${`b ${"}"} /* ${1}`} c // d`;\nexport default { output: "export" }')).toBe(true);
+    expect(exports('const t = `x ${`y`} // output: "export"`;\nexport default {}')).toBe(false);
+    expect(exports('const t = `${`${`output: "export"`}`}`;\nexport default {}')).toBe(false);
+    // A regex literal after `if (…)` (a scanner reads that `/` as a division and then sees a comment).
+    expect(exports('if (process.env.X) /[//]/.test(y);\nexport default { output: "export" }')).toBe(true);
+    expect(exports('if (process.env.X) /output: "export"/.test(y);\nexport default {}')).toBe(false);
+  });
+});
+
+describe("nextConfigExportsStatically: a config that can't be parsed is a server, and is logged", () => {
+  test("a syntax error", () => {
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect(exports('export default { output: "export" ')).toBe(false);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(String(warn.mock.calls[0]?.[0])).toContain("could not parse next.config.mjs");
+      expect(exports("export default { output: \"export\" }\n}}}", "next.config.ts")).toBe(false);
+      expect(warn).toHaveBeenCalledTimes(2);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  test("CommonJS that is only valid as a script (sloppy mode) still parses", () => {
+    expect(exports('with (Math) {}\nmodule.exports = { output: "export" }', "next.config.js")).toBe(true);
+  });
+
+  test("a hashbang and top-level await are fine", () => {
+    expect(exports('#!/usr/bin/env node\nconst x = await Promise.resolve(1);\nexport default { output: "export" }')).toBe(true);
+  });
+});

@@ -4,7 +4,6 @@ import { releaseNeedsWebSockets } from "./releases.ts";
 import {
   isDynamicRelease,
   isStaticServerScript,
-  jsCodeOnly,
   pythonFrameworks,
   serverImageLang,
   staticReleaseWarning,
@@ -202,9 +201,6 @@ describe("isDynamicRelease: Node", () => {
     }
     // A comment marker inside a string is not a comment.
     expect(isDynamicRelease(nextApp('export default { env: { A: "http://x//y" }, output: "export" }'))).toBe(false);
-    expect(jsCodeOnly('a = "//x"; // gone\nb = 1 /* gone */ + 2')).toBe('a = ""; \nb = 1   + 2');
-    // Strings stay only when their text is one of the words asked for.
-    expect(jsCodeOnly('a = "output"; b = \'export\'; c = `other`', ["output", "export"])).toBe('a = "output"; b = \'export\'; c = ""');
   });
 
   test('`output: "export"` inside a string or template literal is data, not the config', () => {
@@ -247,8 +243,39 @@ describe("isDynamicRelease: Node", () => {
     }
     // A comment after a division, and a regex after `return`.
     expect(isDynamicRelease(nextApp('const q = 8 / 2; // output: "export"\nexport default {}'))).toBe(true);
-    expect(jsCodeOnly("const f = () => { return /a\\/\\/b/.test(x) }")).toBe("const f = () => { return 0.test(x) }");
-    expect(jsCodeOnly("x = a / b / c // d")).toBe("x = a / b / c ");
+    // Sol's round-3 regex fixtures: a regex right after `if (…)` (a scanner takes the `/` for a division), a template
+    // literal nested in a template's `${…}` whose braces and quotes confuse a scanner.
+    expect(isDynamicRelease(nextApp('if (process.env.X) /output: "export"/.test(y);\nexport default {}'))).toBe(true);
+    expect(isDynamicRelease(nextApp('if (a) /[//]/.test(s);\nexport default { output: "export" }'))).toBe(false);
+    expect(isDynamicRelease(nextApp('const t = `a ${`b ${"}"} /* ${1}`} c // d`;\nexport default { output: "export" }'))).toBe(false);
+    expect(isDynamicRelease(nextApp('const t = `x ${`y`} // output: "export"`;\nexport default {}'))).toBe(true);
+  });
+
+  test("`npx serve@latest out` (a version-pinned static server) is never a server signal", () => {
+    const release = (start: string) =>
+      files({ "package.json": pkg({ scripts: { start }, dependencies: { express: "4" } }), "x.js": "1" });
+    for (const start of ["npx serve@latest out", "npx serve@14 out", "npx http-server@14.1.1 out", "serve@latest out", "npx -y serve@^14 -s dist"]) {
+      expect([start, isDynamicRelease(release(start))]).toEqual([start, false]);
+      expect(staticReleaseWarning(release(start))).toBeNull();
+    }
+    expect(isDynamicRelease(release("node server.js"))).toBe(true);
+  });
+
+  test("the last command of an `a && b` chain decides: a build step then a static server is static, a migration then a server is a server", () => {
+    const withStart = (start: string, extra: Record<string, string> = {}) =>
+      files({ "package.json": pkg({ scripts: { start } }), "src/index.js": "1", ...extra });
+    expect(isDynamicRelease(withStart("npm run build:css && serve out"))).toBe(false);
+    expect(isDynamicRelease(withStart("echo hi; npx serve@latest out"))).toBe(false);
+    expect(staticReleaseWarning(withStart("npm run build:css && serve out"))).toBeNull();
+    expect(isDynamicRelease(withStart("prisma migrate deploy && node src/index.js"))).toBe(true);
+    expect(isDynamicRelease(withStart("node scripts/prepare.js && serve public"))).toBe(false);
+    // Behind one `npm run`, the chain of the script it runs counts too.
+    const indirect = files({ "package.json": pkg({ scripts: { start: "npm run go", go: "npm run css && vite preview" } }), "src/index.js": "1" });
+    expect(isDynamicRelease(indirect)).toBe(false);
+    // Next.js: `next build && next start` is still the server, `next build && serve out` the static export.
+    const next = (start: string) => files({ "package.json": pkg({ scripts: { build: "next build", start }, dependencies: { next: "15" } }) });
+    expect(isDynamicRelease(next("next build && next start"))).toBe(true);
+    expect(isDynamicRelease(next("next build && serve out"))).toBe(false);
   });
 
   test("Next.js with a static file server as its start script (`serve out`) is a static export, not Next server mode", () => {

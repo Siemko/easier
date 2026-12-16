@@ -19,6 +19,7 @@ import {
 import { createZip, extractZip } from "./zip.ts";
 import { STALE_FENCE_MESSAGE, type TxGuard } from "./store/deploy-fence.ts";
 import { ORPHAN_DEADLINE_MS } from "./store/quotas.ts";
+import { withGeneratedRequirements } from "./store/python-requirements.ts";
 import { pythonFrameworks, serverImageLang, type ServerImageLang } from "./store/server-release.ts";
 
 /** The activation found the deploy's fence stale (store/deploy-fence.ts). */
@@ -399,11 +400,15 @@ export class LambdaRuntime {
     // The same decision that made this a server release also picks the image, so the builder doesn't guess again.
     const appLang = serverImageLang(files);
     const appFrameworks = appLang === "python" ? pythonFrameworks(files) : [];
+    // A Python project with a pyproject.toml and no requirements.txt gets its pip requirements as a generated file in the
+    // build's archive only (store/python-requirements.ts); a refusal (a dependency the builder can't install) is raised
+    // here, before the release's build row exists (the deploy checks it earlier still).
+    const buildFiles = appLang === "python" ? withGeneratedRequirements(files) : files;
     await this.store.builds.create(app.id, release.id, shimImage ? shimVersion : "");
     let marked: { readonly started: boolean; readonly superseded: readonly string[] };
     let buildId: string;
     try {
-      await this.aws.uploadBuildSource(sourceS3Key, createZip(files));
+      await this.aws.uploadBuildSource(sourceS3Key, createZip(buildFiles));
       buildId = (
         await this.aws.startBuild({
           appId: app.id,

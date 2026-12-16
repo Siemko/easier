@@ -1,4 +1,5 @@
 import { fileText, type DeployFiles } from "../files.ts";
+import { nextConfigExportsStatically } from "./next-config.ts";
 
 /**
  * What makes a release a server app (built in the cloud and run on Lambda or ECS) instead of static files. The rule: a
@@ -181,22 +182,32 @@ const serverDependencies = (pkg: PackageJson): string[] =>
  * (Bun's static dev server), … Never a server signal.
  */
 const STATIC_SERVER_SCRIPT =
-  /(?:^|[\s;&|(]|\.bin\/)(?:serve|http-server|live-server|lite-server|sirv|sirv-cli|browser-sync|vite|astro|parcel|webpack-dev-server|webpack\s+serve|next\s+export|python3?\s+-m\s+http\.server)(?=\s|$)|(?:^|[\s;&|(])bun\s+(?:run\s+)?(?:-\S+\s+)*[^\s;&|]+\.html?(?=\s|$)/;
+  /(?:^|[\s;&|(]|\.bin\/)(?:serve|http-server|live-server|lite-server|sirv|sirv-cli|browser-sync|vite|astro|parcel|webpack-dev-server|webpack\s+serve|next\s+export|python3?\s+-m\s+http\.server)(?:@[^\s;&|()]+)?(?=\s|$)|(?:^|[\s;&|(])bun\s+(?:run\s+)?(?:-\S+\s+)*[^\s;&|]+\.html?(?=\s|$)/;
 export const isStaticServerScript = (command: string): boolean => STATIC_SERVER_SCRIPT.test(command);
 
 /** `npm run X`, `npm run-script X`, `bun run X`, `pnpm [run] X`, `yarn [run] X`: a script that hands over to another script. */
 const RUNS_ANOTHER_SCRIPT = /^(?:npm\s+run(?:-script)?|bun\s+run|pnpm\s+run|yarn\s+run)\s+([A-Za-z0-9:_.-]+)(?=\s|$)/;
 
+/** The last command of an `a && b; c` chain: what the chain ends up running (`npm run build && serve out` → `serve out`). */
+const lastCommand = (command: string): string =>
+  command
+    .split(/&&|;/)
+    .map((part) => part.trim())
+    .filter((part) => part !== "")
+    .pop() ?? command.trim();
+
 /**
- * The `start` script, and when it only runs another script of the package (`npm run dev`, `bun run serve`) that script's
- * command instead, one level deep (what the server image's `bun run start` ends up running). Null without a start script.
+ * The command the `start` script ends up running (what the server image's `bun run start` ends up running): the last
+ * command of an `a && b` chain, and when that only runs another script of the package (`npm run dev`, `bun run serve`)
+ * that script's last command instead, one level deep. Null without a start script.
  */
 function effectiveStart(pkg: PackageJson): string | null {
   const start = script(pkg, "start");
   if (start === null) return null;
-  const delegate = RUNS_ANOTHER_SCRIPT.exec(start)?.[1];
+  const last = lastCommand(start);
+  const delegate = RUNS_ANOTHER_SCRIPT.exec(last)?.[1];
   const target = delegate !== undefined && delegate !== "start" ? script(pkg, delegate) : null;
-  return target ?? start;
+  return target !== null ? lastCommand(target) : last;
 }
 
 /** Options of `node` and friends that take their value as the next word (`--require ./x.js`). */
@@ -257,82 +268,12 @@ export function startScriptFile(command: string, files: DeployFiles): string | n
   return parsed !== null && SCRIPT_FILE.test(parsed.target) && parsed.target in files ? parsed.target : null;
 }
 
-/** Whether a `/` after `code` starts a regular expression (after an operator, `(`, `,`, `=`, a keyword, …) rather than dividing. */
-function regexMayStartAfter(code: string): boolean {
-  let end = code.length;
-  while (end > 0 && /\s/.test(code[end - 1] as string)) end--;
-  if (end === 0) return true;
-  if ("(,=:[!&|?{};+-*%<>~^".includes(code[end - 1] as string)) return true;
-  return /(?:^|[^\w$.])(?:return|typeof|case|in|of|delete|void|throw|new|else|do|yield|await)$/.test(code.slice(Math.max(0, end - 10), end));
-}
-
-/**
- * JavaScript or TypeScript source reduced to its code: comments (`// …`, `/* … *\/`) removed, every string and template
- * literal replaced by `""` (unless its text is one of `keep`, which stays as written) and every regular expression literal
- * by `0`, so config-looking text inside a string (`"output: 'export'"`) or a `//` inside a regex (`/[//]/`) can't be
- * mistaken for code or for the start of a comment. A regex literal is recognised by what comes before the `/` (after
- * `)`, an identifier or a number a `/` divides). Template literals are not parsed for their `${…}` code.
- */
-export function jsCodeOnly(source: string, keep: readonly string[] = []): string {
-  let out = "";
-  let i = 0;
-  while (i < source.length) {
-    const c = source[i] as string;
-    if (c === '"' || c === "'" || c === "`") {
-      let j = i + 1;
-      while (j < source.length && source[j] !== c) {
-        if (source[j] === "\\") j++;
-        else if (source[j] === "\n" && c !== "`") break; // an unterminated one-line string ends with its line
-        j++;
-      }
-      const text = source.slice(i + 1, j);
-      out += keep.includes(text) && source[j] === c ? c + text + c : '""';
-      i = j + 1;
-    } else if (c === "/" && source[i + 1] === "/") {
-      while (i < source.length && source[i] !== "\n") i++;
-    } else if (c === "/" && source[i + 1] === "*") {
-      const end = source.indexOf("*/", i + 2);
-      out += " ";
-      i = end === -1 ? source.length : end + 2;
-    } else if (c === "/" && regexMayStartAfter(out)) {
-      let j = i + 1;
-      let inClass = false;
-      while (j < source.length && source[j] !== "\n" && (inClass || source[j] !== "/")) {
-        if (source[j] === "\\") j++;
-        else if (source[j] === "[") inClass = true;
-        else if (source[j] === "]") inClass = false;
-        j++;
-      }
-      if (source[j] === "/") {
-        j++;
-        while (/[a-z]/i.test(source[j] ?? "")) j++;
-        out += "0";
-        i = j;
-      } else {
-        out += c; // no closing `/` on the line: not a regex after all
-        i++;
-      }
-    } else {
-      out += c;
-      i++;
-    }
-  }
-  return out;
-}
-
-/**
- * `output: "export"` as written in a config (in code, not inside a string or a comment): also quoted keys (`"output": "export"`, `'output': 'export'`) and an
- * assignment (`nextConfig.output = "export"`). A conditional or computed `output` (`process.env.X ? "export" : undefined`)
- * doesn't match: it is a server (documented in lambda.md), which is what the build does when the condition is false.
- */
-const NEXT_OUTPUT_EXPORT = /(?:\boutput|["'`]output["'`])\s*[:=]\s*["'`]export["'`]/;
-
-/** next.config.* with `output: "export"` (a static export, built into `out/`): Next.js as a static build, not a server. */
+/** next.config.* with `output: "export"` (a static export, built into `out/`): Next.js as a static build, not a server. Parsed, see next-config.ts. */
 function nextExports(files: DeployFiles): boolean {
   return Object.keys(files).some((path) => {
     if (!/^next\.config\.(?:js|mjs|cjs|ts|mts|cts)$/.test(path)) return false;
     const text = fileText(files[path] as Uint8Array);
-    return text !== null && NEXT_OUTPUT_EXPORT.test(jsCodeOnly(text, ["output", "export"]));
+    return text !== null && nextConfigExportsStatically(path, text);
   });
 }
 
