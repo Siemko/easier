@@ -419,6 +419,7 @@ function segmentMatches(pattern: string, text: string, budget: StepBudget): bool
 function globMatches(pattern: readonly string[], path: readonly string[], budget: StepBudget): boolean {
   const memo = new Map<number, boolean>();
   const go = (pi: number, ti: number): boolean => {
+    budget.spend(1); // every state counts, `**` ones too
     const key = pi * (path.length + 1) + ti;
     const known = memo.get(key);
     if (known !== undefined) return known;
@@ -603,7 +604,13 @@ function directLine(ctx: Context, dep: Requirement): string {
   if (m[1]) {
     // A revision after the repository path (`…/repo.git@v1`) follows the same rule as a [tool.uv.sources] git rev.
     const at = url.pathname.lastIndexOf("@");
-    if (at !== -1 && !REV.test(decodeURIComponent(url.pathname.slice(at + 1)))) {
+    let rev = "";
+    try {
+      rev = at === -1 ? "" : decodeURIComponent(url.pathname.slice(at + 1));
+    } catch {
+      rev = "%"; // a malformed escape: not a plain name
+    }
+    if (at !== -1 && !REV.test(rev)) {
       refuse(`${where} installs "${shown(dep.name)}" from a git revision that isn't a plain branch, tag or commit name.`);
     }
   }

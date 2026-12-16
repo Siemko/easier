@@ -276,26 +276,34 @@ function hasConditionalOutputAssignment(program: Ast, ctx: Context): boolean {
       }
     }
   }
-  /** The names a function makes its own: parameters (plain, defaulted, rest, destructured) and the variables its body declares. */
-  const ownNames = (fn: Ast): Set<string> => {
-    const names = new Set<string>();
-    const bind = (pattern: Ast | null | undefined): void => {
-      if (!pattern) return;
-      spend(ctx);
-      if (pattern.type === "Identifier") names.add(pattern.name as string);
-      else if (pattern.type === "AssignmentPattern") bind(pattern.left as Ast);
-      else if (pattern.type === "RestElement") bind(pattern.argument as Ast);
-      else if (pattern.type === "ObjectPattern") for (const p of pattern.properties as Ast[]) bind((p.type === "RestElement" ? p.argument : p.value) as Ast);
-      else if (pattern.type === "ArrayPattern") for (const e of pattern.elements as Array<Ast | null>) bind(e);
-    };
-    for (const param of (fn.params as Ast[]) ?? []) bind(param);
+  /** The names a pattern binds (plain, defaulted, rest, destructured). */
+  const bindNames = (pattern: Ast | null | undefined, names: Set<string>): void => {
+    if (!pattern) return;
+    spend(ctx);
+    if (pattern.type === "Identifier") names.add(pattern.name as string);
+    else if (pattern.type === "AssignmentPattern") bindNames(pattern.left as Ast, names);
+    else if (pattern.type === "RestElement") bindNames(pattern.argument as Ast, names);
+    else if (pattern.type === "ObjectPattern") for (const p of pattern.properties as Ast[]) bindNames((p.type === "RestElement" ? p.argument : p.value) as Ast, names);
+    else if (pattern.type === "ArrayPattern") for (const e of pattern.elements as Array<Ast | null>) bindNames(e, names);
+  };
+  /**
+   * A function's own names: its parameters (webpack's `config`: not a config this analysis follows) and the variables its
+   * body declares, with the assignments made directly in that body. A function config (`(phase) => { const c = {…};
+   * if (x) c.output = …; return c; }`) builds its config in such a variable, and the same rule as at the top applies to it.
+   */
+  const ownNames = (fn: Ast): { params: Set<string>; locals: Set<string>; direct: Set<Ast> } => {
+    const params = new Set<string>();
+    const locals = new Set<string>();
+    const directHere = new Set<Ast>();
+    for (const param of (fn.params as Ast[]) ?? []) bindNames(param, params);
     const fnBody = fn.body as Ast;
     if (fnBody.type === "BlockStatement") {
       for (const s of fnBody.body as Ast[]) {
-        if (s.type === "VariableDeclaration") for (const d of s.declarations as Ast[]) bind(d.id as Ast);
+        if (s.type === "VariableDeclaration") for (const d of s.declarations as Ast[]) bindNames(d.id as Ast, locals);
+        if (s.type === "ExpressionStatement" && s.expression.type === "AssignmentExpression") directHere.add(s.expression as Ast);
       }
     }
-    return names;
+    return { params, locals, direct: directHere };
   };
   let found = false;
   /** Whether `id`, a reference to a top-level binding, lets something else change the config behind this analysis' back. */
@@ -324,7 +332,9 @@ function hasConditionalOutputAssignment(program: Ast, ctx: Context): boolean {
     }
     return false;
   };
-  const visit = (node: Ast, shadowed: ReadonlySet<string>, parent: Ast | null = null, grandparent: Ast | null = null): void => {
+  /** Names a function declares in its body, with the assignments made directly there (the nearest declaration wins). */
+  type Owners = ReadonlyMap<string, ReadonlySet<Ast>>;
+  const visit = (node: Ast, shadowed: ReadonlySet<string>, parent: Ast | null = null, grandparent: Ast | null = null, owners: Owners = new Map()): void => {
     if (found) return;
     spend(ctx);
     if (node.type === "Identifier" && objects.has(node.name as string) && !shadowed.has(node.name as string) && escapes(node, parent, grandparent)) {
@@ -332,16 +342,26 @@ function hasConditionalOutputAssignment(program: Ast, ctx: Context): boolean {
       return;
     }
     let inner = shadowed;
-    if (isFunction(node)) inner = new Set([...shadowed, ...ownNames(node)]);
+    let innerOwners = owners;
+    if (isFunction(node)) {
+      const own = ownNames(node);
+      inner = new Set([...shadowed, ...own.params, ...own.locals]);
+      const next = new Map(owners);
+      for (const name of own.params) next.delete(name);
+      for (const name of own.locals) next.set(name, own.direct);
+      innerOwners = next;
+    }
     if (node.type === "AssignmentExpression") {
       const target = outputTarget(node.left as Ast);
       const config = target === "module.exports" || (target !== null && topLevel.has(target) && !shadowed.has(target));
-      if (config && (!direct.has(node) || node.operator !== "=")) {
+      const localDirect = target !== null ? owners.get(target) : undefined;
+      const local = localDirect !== undefined && (!localDirect.has(node) || node.operator !== "=");
+      if ((config && (!direct.has(node) || node.operator !== "=")) || local) {
         found = true;
         return;
       }
     }
-    for (const child of children(node)) visit(child, inner, node, parent);
+    for (const child of children(node)) visit(child, inner, node, parent, innerOwners);
   };
   visit(program, new Set());
   return found;

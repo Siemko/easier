@@ -755,5 +755,7 @@ describe("a direct git reference's revision follows the git-source rule", () => 
       "six @ git+https://github.com/benjaminp/six.git@1.16.0",
     ]);
     expect(refusal('[project]\nname = "app"\ndependencies = ["foo @ git+https://github.com/o/r.git@--upload-pack=x"]\n')?.status).toBe(422);
+    // A malformed escape is a refusal, not a crash.
+    expect(refusal('[project]\nname = "app"\ndependencies = ["foo @ git+https://github.com/o/r.git@%zz"]\n')?.status).toBe(422);
   });
 });

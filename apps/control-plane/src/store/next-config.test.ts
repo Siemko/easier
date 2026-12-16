@@ -280,3 +280,16 @@ describe("nextConfigExportsStatically: changes made behind the analysis' back ar
     expect(exports('const nextConfig = { output: "export" };\nexport { nextConfig as default };')).toBe(true);
   });
 });
+
+describe("nextConfigExportsStatically: a function config's own variable follows the same rule", () => {
+  test("changed inside an if, try or loop in the function → server", () => {
+    expect(exports('module.exports = (phase) => { const nextConfig = { output: "export" };\n  if (process.env.SERVER) { nextConfig.output = undefined; } return nextConfig; };', "next.config.js")).toBe(false);
+    expect(exports('module.exports = () => { const c = { output: "export" }; if (process.env.SERVER) c.output = "standalone"; return c; };', "next.config.js")).toBe(false);
+    expect(exports('export default async () => { let c = { output: "export" }; try { c.output = await x(); } catch {} return c; };')).toBe(false);
+  });
+
+  test("set directly in the function body → still static", () => {
+    expect(exports('module.exports = (phase) => { const nextConfig = {}; nextConfig.output = "export"; return nextConfig; };', "next.config.js")).toBe(true);
+    expect(exports('export default (phase, { defaultConfig }) => { const nextConfig = { output: "export" }; return nextConfig; };')).toBe(true);
+  });
+});
