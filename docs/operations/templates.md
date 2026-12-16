@@ -36,12 +36,14 @@ Easier. Both server templates refuse cross-site posts (a
 takes at most 32 KB per post, prefixes CSV cells starting with `=`, `+`, `-`, `@`, a tab or a CR with `'` (so a
 spreadsheet doesn't run them as formulas), and streams the CSV 500 rows at a time.
 
-**Streamlit is not a template yet.** The start command is done: the Python image's launcher (`runtime-shim
-start-python`, [Server apps on AWS Lambda](lambda.md#how-python-apps-start)) runs a Streamlit app with
-`streamlit run <file> --server.port $PORT --server.address 0.0.0.0 --server.headless true`. What is missing is the tier:
-Streamlit needs WebSockets, which only the container tier serves, and the control plane puts an app on that tier only
-when it uses SQLite. It needs `runtime = "container"` in `easier.toml` choosing the container tier (today the
-manifest's `runtime` doesn't).
+**Streamlit is not a template yet**, but a Streamlit app deploys. The control plane puts a Python release on the
+container tier (Streamlit needs WebSockets, which only that tier serves) when it lists `streamlit` or `gradio` as a
+dependency in `requirements.txt` or `pyproject.toml`, or a top-level `.py` file imports one (`releaseNeedsWebSockets`;
+see [containers.md](containers.md)), and refuses it with 422 `websocket_runtime_unavailable` where containers aren't
+enabled for the owner (`RuntimeSupport.websockets`). An app already on containers is never moved back to Lambda by a
+server release: that deploy is refused (422 `container_runtime_unavailable`) if containers are no longer available
+for it. The Python image's launcher (`runtime-shim start-python`, [Server apps on AWS Lambda](lambda.md#how-python-apps-start))
+runs it with `streamlit run <file> --server.port $PORT --server.address 0.0.0.0 --server.headless true`.
 
 ## Where they live and who uses them
 

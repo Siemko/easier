@@ -66,7 +66,7 @@ export {
 } from "./iap-activity.ts";
 export { ControlDocs, type ControlDocument, type ControlDocuments } from "./documents.ts";
 export type { LambdaFunctionRecord } from "./lambda-functions.ts";
-export { DYNAMIC_ENTRYPOINTS, isDynamicRelease, releaseDbEngine } from "./releases.ts";
+export { DYNAMIC_ENTRYPOINTS, isDynamicRelease, releaseDbEngine, releaseNeedsWebSockets } from "./releases.ts";
 export {
   makeId,
   slugify,

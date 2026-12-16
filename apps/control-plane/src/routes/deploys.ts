@@ -136,13 +136,13 @@ export function registerDeployRoutes(router: AppRouter, ctx: AppContext): void {
     const rolled = await store.releases.rollback(app, session.user, session.actorType, releaseId, {
       beforeActivate: async (target) => {
         if (target.runtime_tier === "container" && !containers) {
-          throw new DomainError("container_runtime_unavailable", 409, "Apps with persistent storage can't run here.");
+          throw new DomainError("container_runtime_unavailable", 409, "Container apps (a database, Streamlit or Gradio) can't run here.");
         }
         if (target.runtime_tier === "serverless" && app.runtime_tier === "container") {
           throw new DomainError(
             "cross_runtime_rollback",
             409,
-            "That release runs on AWS Lambda and the app runs with persistent storage (ECS); redeploy it instead.",
+            "That release runs on AWS Lambda and the app runs on Amazon ECS (persistent storage, or Streamlit or Gradio); redeploy it instead.",
           );
         }
         // A release the deploy-time scan flagged is checked again, like a deploy of it (refused on a public-like app).

@@ -24,7 +24,9 @@ the session.
    data in SQLite opens the database at `EASIER_DB_PATH` (under `/data`, which persists and is backed up daily).
 3. **No secrets in files.** Deploys are scanned and refused with `secret_leak_detected` if a key or token is
    hardcoded. Read secrets from environment variables and declare them in `.env.schema`. Only a human can set secret
-   values (dashboard or `easier env set <app> KEY=value`), so tell the user which ones to set.
+   values (dashboard or `easier env set <app> KEY=value`), so tell the user which ones to set. Non-secret config
+   (a greeting, a feature flag) you can set with `set_app_config`, once `.env.schema` declares the key with
+   `# @sensitive=false` on the line above `KEY=` and that release has deployed: undeclared keys count as secrets.
 4. Call `deploy_app` with `dir` (the folder or `.html` file) and a short `name` (lowercase, dashes). The same name
    again ships a new release of that app, with its sharing unchanged.
 5. A static app is live when `deploy_app` returns. A server app answers `build.status: "building"`. Poll

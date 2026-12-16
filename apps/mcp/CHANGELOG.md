@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **`set_app_config`**: a key that isn't declared in the app's `.env.schema` counts as a secret, and the tool's description now says so (declare it `# @sensitive=false` above `KEY=`, deploy, then set it). The refusal for such a key lists the lines to add (`undeclared_keys`, `schema_snippet`) instead of only pointing at the human channel. Names that look like secrets (KEY, TOKEN, PASSWORD, DATABASE_URL…) get no snippet, only the human channel (`easier env set` or the Dashboard, `secrets_url`); the refusal also says a server app's new schema applies only once its build succeeded.
+- **`deploy_app`**: Streamlit and Gradio apps run on containers (they need WebSockets) and are refused with `websocket_runtime_unavailable` where those aren't enabled.
 - **`get_usage`** reports the subscription when billing is on (`billing`: active, past due with its grace period,
   ended; the period's end and whether it cancels) and the new `always_on_apps` limit. Refusals on the Free plan carry
   `upgrade_plan: "pro"` with `upgrade_url` pointing at the dashboard's upgrade.

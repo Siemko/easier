@@ -239,9 +239,9 @@ describe("templates (issue #14)", () => {
   });
 
   test("unavailableReason", () => {
-    expect(unavailableReason({ runtime: "static" }, { server: false, sqlite: false })).toBeNull();
-    expect(unavailableReason({ runtime: "server" }, { server: true, sqlite: false })).toBeNull();
-    expect(unavailableReason({ runtime: "server" }, { server: false, sqlite: false })).toContain("Server apps");
-    expect(unavailableReason({ runtime: "sqlite" }, { server: true, sqlite: false })).toContain("database");
+    expect(unavailableReason({ runtime: "static" }, { server: false, sqlite: false, websockets: false })).toBeNull();
+    expect(unavailableReason({ runtime: "server" }, { server: true, sqlite: false, websockets: false })).toBeNull();
+    expect(unavailableReason({ runtime: "server" }, { server: false, sqlite: false, websockets: false })).toContain("Server apps");
+    expect(unavailableReason({ runtime: "sqlite" }, { server: true, sqlite: false, websockets: false })).toContain("database");
   });
 });

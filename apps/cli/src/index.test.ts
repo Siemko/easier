@@ -609,6 +609,42 @@ describe("@easier/cli", () => {
     }
   });
 
+  test("refusals that explain a container app can't run here print the server's words, not raw JSON", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "easier-cli-container-refusals-"));
+    writeFileSync(join(dir, "index.html"), "<h1>hi</h1>");
+    const refusals = [
+      { status: 422, error: "persistent_storage_unavailable", message: "This app uses SQLite, which needs persistent storage." },
+      { status: 422, error: "websocket_runtime_unavailable", message: "This app uses Streamlit or Gradio, which need WebSockets." },
+      { status: 422, error: "container_runtime_unavailable", message: "This app runs on Amazon ECS and containers aren't available for it right now." },
+      {
+        status: 403,
+        error: "sensitive_keys_require_human_channel",
+        message: "Refused to set API_KEY over the config API. A human sets it with `easier env set`.",
+      },
+    ];
+    try {
+      for (const { status, ...refusal } of refusals) {
+        const cfg = {
+          apiUrl: "https://cp.example.test",
+          configDir: join(dir, "cfg"),
+          fetchImpl: (async (input: string | URL | Request) => {
+            const url = String(input);
+            if (url.endsWith("/v1/me")) return Response.json({ user: { email: "alice@acme.com" }, actor_type: "human" });
+            if (url.endsWith("/v1/apps")) return Response.json(refusal, { status });
+            throw new Error(`Unexpected network call: ${url}`);
+          }) as typeof fetch,
+        };
+        expect((await runCli(["login", "--token", "eas_cli"], cfg)).exitCode).toBe(0);
+        expect(await runCli(["deploy", join(dir, "index.html"), "--name", "site"], cfg)).toEqual({
+          exitCode: 1,
+          output: `Failed to register app (${status}): ${refusal.message}`,
+        });
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("a taken name (the server's bare 403) prints a plain sentence, not raw JSON", async () => {
     const dir = mkdtempSync(join(tmpdir(), "easier-cli-taken-name-"));
     writeFileSync(join(dir, "index.html"), "<h1>hi</h1>");

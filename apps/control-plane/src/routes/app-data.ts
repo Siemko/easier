@@ -30,7 +30,11 @@ export function registerAppDataRoutes(router: AppRouter, ctx: AppContext): void 
       sse.broadcast({ type: "app.secrets", app_id: app.id }, app.env_id);
       ctx.lambdaRuntime?.kick();
       ctx.containerRuntime?.kick();
-      return jsonResponse({ ok: true, updated_keys: result.updatedKeys });
+      return jsonResponse({
+        ok: true,
+        updated_keys: result.updatedKeys,
+        note: "No deploy needed: a running server app picks the values up within moments (on Lambda, once get_app_status shows runtime_sync.pending false).",
+      });
     } catch (err) {
       if (err instanceof DomainError && err.code === "sensitive_keys_require_human_channel") {
         return jsonResponse(

@@ -28,6 +28,19 @@ describe("deploy errors in plain words", () => {
     expect(p.fix).toContain("still reviewing");
   });
 
+  test("apps that need a runtime this environment doesn't offer share one plain explanation, keeping the server's words", () => {
+    for (const error of [
+      "dynamic_runtime_unavailable",
+      "persistent_storage_unavailable",
+      "websocket_runtime_unavailable",
+      "container_runtime_unavailable",
+    ]) {
+      const message = `The server's reason for ${error}.`;
+      expect(explainDeployError(apiError(422, { error, message }))).toEqual({ title: "This kind of app can't run here yet", fix: message });
+      expect(explainDeployError(apiError(422, { error })).fix).toContain("Deploy a website");
+    }
+  });
+
   test("a secret names the file and line, and says where secrets go instead", () => {
     const p = explainDeployError(
       apiError(422, {
