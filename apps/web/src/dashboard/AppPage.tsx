@@ -8,6 +8,7 @@ import Pause from "lucide-solid/icons/pause";
 import Play from "lucide-solid/icons/play";
 import RotateCcw from "lucide-solid/icons/rotate-ccw";
 import SearchX from "lucide-solid/icons/search-x";
+import Upload from "lucide-solid/icons/upload";
 import UserPlus from "lucide-solid/icons/user-plus";
 import { batch, createEffect, createMemo, createSignal, For, Index, on, onCleanup, Show } from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
@@ -31,6 +32,7 @@ import {
   runtimeLabel,
   slugify,
 } from "./model.ts";
+import { PageDrop } from "./PageDrop.tsx";
 import { useStore } from "./store.ts";
 import {
   Badge,
@@ -210,6 +212,8 @@ function AppWorkspace(props: { readonly app: AppSummary }) {
   const ui = useUi();
   const [search, setSearch] = useSearchParams<{ tab?: string }>();
   const manage = () => canManage(props.app);
+  /** A new version can be uploaded here: by its owner or an editor, and not to a PR's preview (pushes deploy those). */
+  const canUpload = () => manage() && !props.app.is_preview;
   const tab = () => (manage() ? parseAppTab(search.tab) : "overview");
   // Reconciled like the store's apps: a refresh keeps rows (releases, logs, tables) and their focus in place. `ws()` is
   // null until the first load.
@@ -358,6 +362,11 @@ function AppWorkspace(props: { readonly app: AppSummary }) {
               Open <ExternalLink size={14} aria-hidden="true" />
               <span class="ui-sr-only"> {props.app.slug} in a new tab</span>
             </a>
+            <Show when={canUpload()}>
+              <Button onClick={(e) => ui.openNewVersion(props.app, e)}>
+                <Upload size={16} aria-hidden="true" /> Deploy new version
+              </Button>
+            </Show>
             <Show when={manage()}>
               <Button variant="primary" onClick={(e) => ui.openShare(props.app, e)}>
                 <UserPlus size={16} aria-hidden="true" /> Share
@@ -366,6 +375,14 @@ function AppWorkspace(props: { readonly app: AppSummary }) {
           </>
         }
       />
+
+      <Show when={canUpload()}>
+        <PageDrop
+          title={`Drop to update ${props.app.slug}`}
+          help="A folder, a .zip or an .html file. It goes live in place of the current version; sharing and data stay."
+          onDropped={(dropped) => ui.openNewVersion(props.app, undefined, dropped)}
+        />
+      </Show>
 
       <AppBanners ws={ws()} />
 
@@ -510,6 +527,11 @@ function OverviewTab(props: {
 }) {
   const ui = useUi();
   const missing = () => props.ws.env.filter((e) => e.required && !e.is_set);
+  /** Its first release is being built: the header says so, and it isn't "nothing online" for long. */
+  const firstBuildRunning = () => {
+    const status = props.ws.build?.status;
+    return status === "queued" || status === "building" || status === "deploying";
+  };
   return (
     <div class="app-overview">
       <div class="app-overview-grid">
@@ -534,7 +556,27 @@ function OverviewTab(props: {
         />
       </div>
 
-      <GithubDeployNotice app={props.app} />
+      <GithubDeployNotice
+        app={props.app}
+        unlinked={
+          <Show when={!props.app.active_release_id && !props.app.is_preview && !firstBuildRunning()}>
+            <Callout
+              tone="pink"
+              title="Nothing is online yet"
+              actions={
+                <Button size="sm" onClick={(e) => ui.openNewVersion(props.app, e)}>
+                  <Upload size={14} aria-hidden="true" /> Deploy files
+                </Button>
+              }
+            >
+              <p>
+                {props.app.slug} has its address, but no files to serve: anyone opening it sees nothing of yours. Deploy a
+                folder, a .zip or an .html file (or drop one on this page), or deploy from your terminal or AI agent.
+              </p>
+            </Callout>
+          </Show>
+        }
+      />
 
       <Show when={missing().length > 0}>
         <Callout

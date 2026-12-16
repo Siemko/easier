@@ -74,6 +74,30 @@ describe("Apps.listForUser", () => {
     expect(createdAt).toEqual([...createdAt].sort().reverse());
   });
 
+  test("says when each app was last deployed: its newest release that went live, whatever it serves now", async () => {
+    const owner = await store.users.upsert("owner@acme.com");
+    const files = { "index.html": new TextEncoder().encode("<h1>hi</h1>") };
+    const { app: fresh } = await store.apps.createOrGet(owner, "fresh");
+    const { app } = await store.apps.createOrGet(owner, "deployed");
+    const first = await store.releases.create(app, owner, files, { actorType: "human" });
+    const afterFirst = await store.releases.activate(app, first, owner, "human", "deployed");
+    const second = await store.releases.create(afterFirst, owner, files, { actorType: "human" });
+    const afterSecond = await store.releases.activate(afterFirst, second, owner, "human", "deployed");
+    // Staged and never activated (a build that failed): not a deploy that happened.
+    const failed = await store.releases.create(afterSecond, owner, files, { actorType: "human" });
+    // Distinct times (the releases above may share a millisecond): only the second's is the answer.
+    const at = (id: string, iso: string) => store.db.run("UPDATE releases SET created_at = ? WHERE id = ?", iso, id);
+    await at(first.id, "2030-01-01T00:00:00.000Z");
+    await at(second.id, "2030-01-02T00:00:00.000Z");
+    await at(failed.id, "2030-01-03T00:00:00.000Z");
+    // A rollback serves the first release again; the app was still last deployed with the second.
+    await store.releases.activate(afterSecond, first, owner, "human", "rolled_back");
+
+    const listed = await store.apps.listForUser(owner);
+    expect(listed.find((a) => a.id === fresh.id)!.last_deployed_at).toBeNull();
+    expect(listed.find((a) => a.id === app.id)!.last_deployed_at).toBe("2030-01-02T00:00:00.000Z");
+  });
+
   test("a user who sees nothing gets an empty list", async () => {
     const owner = await store.users.upsert("owner@acme.com");
     await store.apps.createOrGet(owner, "restricted");

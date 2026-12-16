@@ -11,16 +11,17 @@ import Plus from "lucide-solid/icons/plus";
 import Search from "lucide-solid/icons/search";
 import Settings2 from "lucide-solid/icons/settings-2";
 import Trash2 from "lucide-solid/icons/trash";
+import Upload from "lucide-solid/icons/upload";
 import UserPlus from "lucide-solid/icons/user-plus";
 import Users from "lucide-solid/icons/users";
-import { createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js";
+import { createMemo, createSignal, For, Show } from "solid-js";
 import { formatAppUrl, type AppSummary } from "../apps.ts";
-import { dragHasFiles, droppedFiles } from "../files.ts";
 import { useUi } from "./Dashboard.tsx";
 import { FirstRunChecklist } from "./FirstRunChecklist.tsx";
+import { PageDrop } from "./PageDrop.tsx";
 import { accessLabel, appStatus, canManage, filterApps, runtimeLabel, type StatusFilter } from "./model.ts";
 import { describeApproval, useStore } from "./store.ts";
-import { Avatar, Badge, Button, Callout, CodeLine, copyToClipboard, EmptyState, PageHeader, Spinner, StatusDot } from "./ui.tsx";
+import { Avatar, Badge, Button, Callout, CodeLine, copyToClipboard, EmptyState, PageHeader, Spinner, StatusDot, Time } from "./ui.tsx";
 
 const FILTERS: readonly { readonly value: StatusFilter; readonly label: string }[] = [
   { value: "all", label: "All" },
@@ -58,7 +59,11 @@ export function AppsPage(props: { readonly scope: "mine" | "shared" }) {
       />
 
       <Show when={props.scope === "mine"}>
-        <PageDrop />
+        <PageDrop
+          title="Drop to deploy"
+          help="A folder, a .zip or an .html file. You'll name it next, and it stays private."
+          onDropped={(dropped) => ui.openNewApp(undefined, dropped)}
+        />
       </Show>
 
       <Show when={props.scope === "mine" && store.approvals().length > 0}>
@@ -204,7 +209,15 @@ function AppRow(props: { readonly app: AppSummary; readonly scope: "mine" | "sha
       </div>
       <div role="cell" class="apps-cell-meta">
         <Show when={props.scope === "mine"} fallback={<span class="apps-owner"><Avatar email={props.app.owner_email} size="sm" />{props.app.owner_email}</span>}>
-          {runtimeLabel(props.app)}
+          <span class="apps-meta-line">{runtimeLabel(props.app)}</span>
+        </Show>
+        {/* An app with nothing deployed says so in its status. */}
+        <Show when={props.app.last_deployed_at}>
+          {(at) => (
+            <span class="apps-meta-line apps-deployed">
+              Deployed <Time iso={at()} />
+            </span>
+          )}
         </Show>
       </div>
       <div role="cell" class="apps-cell-actions">
@@ -226,6 +239,11 @@ function AppRow(props: { readonly app: AppSummary; readonly scope: "mine" | "sha
               <DropdownMenu.Item class="ui-menu-item" onSelect={() => copyToClipboard(url(), "link")}>
                 <Copy size={15} aria-hidden="true" /> Copy link
               </DropdownMenu.Item>
+              <Show when={canManage(props.app) && !props.app.is_preview}>
+                <DropdownMenu.Item class="ui-menu-item" onSelect={() => ui.openNewVersion(props.app)}>
+                  <Upload size={15} aria-hidden="true" /> Deploy new version…
+                </DropdownMenu.Item>
+              </Show>
               <DropdownMenu.Item class="ui-menu-item" onSelect={() => navigate(`/apps/${props.app.id}`)}>
                 <Settings2 size={15} aria-hidden="true" /> {canManage(props.app) ? "Manage" : "Details"}
               </DropdownMenu.Item>
@@ -310,96 +328,5 @@ function AppsEmpty(props: { readonly scope: "mine" | "shared" }) {
         <CodeLine code="easier deploy" what="deploy command" />
       </EmptyState>
     </Show>
-  );
-}
-
-/**
- * Files dragged over the apps page: a full-page target says "Drop to deploy"; a drop opens the New app dialog with
- * them picked (folders walked, so their files come along). Drops a dialog handled itself are left alone, and a drop
- * anywhere else never makes the browser navigate away to the file.
- */
-function PageDrop() {
-  const ui = useUi();
-  const [over, setOver] = createSignal(false);
-  const [reading, setReading] = createSignal(false);
-  let depth = 0;
-  /** Bumped by each page drop and when the page goes away: a slow read that finds it changed is stale. */
-  let generation = 0;
-  const dialogOpen = () => !!document.querySelector('[role="dialog"], [role="alertdialog"]');
-  const end = () => {
-    depth = 0;
-    setOver(false);
-  };
-  const onEnter = (e: DragEvent) => {
-    if (!dragHasFiles(e.dataTransfer) || dialogOpen()) return;
-    depth++;
-    setOver(true);
-  };
-  const onLeave = (e: DragEvent) => {
-    if (!dragHasFiles(e.dataTransfer)) return;
-    depth = Math.max(0, depth - 1);
-    if (depth === 0) setOver(false);
-  };
-  const onOver = (e: DragEvent) => {
-    if (!dragHasFiles(e.dataTransfer)) return;
-    const handled = e.defaultPrevented;
-    e.preventDefault();
-    if (e.dataTransfer && !handled) e.dataTransfer.dropEffect = dialogOpen() ? "none" : "copy";
-  };
-  const onDrop = (e: DragEvent) => {
-    if (!dragHasFiles(e.dataTransfer)) return;
-    const handled = e.defaultPrevented;
-    e.preventDefault();
-    end();
-    if (handled || dialogOpen() || reading()) return;
-    setReading(true);
-    const gen = ++generation;
-    const openings = ui.newAppOpenings();
-    /**
-     * The read is still this page's latest, and nothing has happened in a dialog since: the page is still here (not
-     * navigated away), and New app wasn't opened (and maybe given other files) in the meantime. Else it's dropped.
-     */
-    const current = () => gen === generation && ui.newAppOpenings() === openings && !dialogOpen();
-    // Read synchronously, here: the drop's items are emptied once this handler returns.
-    droppedFiles(e.dataTransfer)
-      .then(
-        (dropped) => current() && ui.openNewApp(undefined, dropped),
-        () => current() && ui.openNewApp(undefined, { files: [], skipped: 0, truncated: false, failed: true }),
-      )
-      .finally(() => {
-        if (gen === generation) setReading(false);
-      });
-  };
-  onMount(() => {
-    document.addEventListener("dragenter", onEnter);
-    document.addEventListener("dragleave", onLeave);
-    document.addEventListener("dragover", onOver);
-    document.addEventListener("drop", onDrop);
-    document.addEventListener("dragend", end);
-  });
-  onCleanup(() => {
-    generation++;
-    document.removeEventListener("dragenter", onEnter);
-    document.removeEventListener("dragleave", onLeave);
-    document.removeEventListener("dragover", onOver);
-    document.removeEventListener("drop", onDrop);
-    document.removeEventListener("dragend", end);
-  });
-  return (
-    <>
-      <p class="ui-sr-only" role="status">
-        {reading() ? "Reading what you dropped…" : ""}
-      </p>
-      <Show when={over() || reading()}>
-        {/* Pointer-only feedback (keyboard and screen-reader users have New app); the status above speaks for it. */}
-        <div class="page-drop" aria-hidden="true">
-          <div class="page-drop-card">
-            <FolderUp size={36} />
-            <p class="page-drop-title">{reading() ? "Reading what you dropped…" : "Drop to deploy"}</p>
-            <p class="ui-help">A folder, a .zip or an .html file. You'll name it next, and it stays private.</p>
-          </div>
-        </div>
-      </Show>
-    </>
   );
 }

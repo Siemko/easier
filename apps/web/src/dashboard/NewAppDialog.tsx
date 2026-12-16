@@ -22,6 +22,7 @@ import {
 import { type DeployProblem, localProblem } from "./deploy-errors.ts";
 import { loadGithub } from "./GithubPanel.tsx";
 import {
+  canManage,
   filterRepositories,
   type GithubRepository,
   type GithubState,
@@ -32,7 +33,7 @@ import {
   slugify,
 } from "./model.ts";
 import { type DeploySource, type DeployStep, useStore } from "./store.ts";
-import { Badge, Button, CodeLine, Field, Modal, Spinner } from "./ui.tsx";
+import { Badge, Button, Callout, CodeLine, Field, Modal, Spinner } from "./ui.tsx";
 
 type Picked = File & { readonly relativePath?: string };
 type Method = "upload" | "github" | "starter" | "cli";
@@ -109,6 +110,11 @@ export function NewAppDialog(props: {
   readonly dropped?: DroppedFiles | null;
   /** A connected repository chosen elsewhere (Settings → GitHub): opens on the GitHub tab with it selected. */
   readonly repository?: GithubRepository | null;
+  /**
+   * An app to deploy a new version of (its page's "Deploy new version"): only Upload, no name to pick, and the release
+   * goes straight to that app.
+   */
+  readonly target?: AppSummary | null;
 }) {
   const store = useStore();
   const navigate = useNavigate();
@@ -148,6 +154,20 @@ export function NewAppDialog(props: {
   const connected = () => github()?.connection ?? null;
   /** Whether Deploy creates the app from a connected repository (rather than cloning a public address, or other tabs). */
   const fromRepository = () => method() === "github" && !!connected() && !byAddress();
+  /** The app this dialog deploys a new version of, or null for a new app. */
+  const updating = () => props.target ?? null;
+  /** The name Deploy uses: the one typed, or the starter's. */
+  const slugToDeploy = () =>
+    slugify(name() || (method() === "starter" ? (starter() === "static" ? "team-kpi-pulse" : "standup-notes") : ""));
+  /**
+   * One of your apps (or one you can edit) already has the name typed: deploying replaces what it serves. Said before
+   * Deploy, since a dropped folder's name is suggested and can match an app made from it before.
+   */
+  const existing = createMemo(() => {
+    if (updating() || fromRepository() || method() === "cli") return null;
+    const slug = slugToDeploy();
+    return slug.length >= 3 ? (store.apps().find((a) => a.slug === slug && canManage(a)) ?? null) : null;
+  });
   const repositories = createMemo(() =>
     filterRepositories(github()?.repositories ?? [], repoQuery(), REPO_LIST_LIMIT, selected()),
   );
@@ -235,6 +255,13 @@ export function NewAppDialog(props: {
     pickFiles({ files: pickedFrom(list), skipped: 0, truncated: false });
   };
 
+  // Opened to deploy a new version of an app: only the Upload tab applies.
+  createComputed(
+    on([() => props.open, () => props.target], ([open, target]) => {
+      if (open && target) setMethod("upload");
+    }),
+  );
+
   // Opened by a drop on the apps page: start from what was dropped.
   createComputed(
     on([() => props.open, () => props.dropped], ([open, dropped]) => {
@@ -311,9 +338,10 @@ export function NewAppDialog(props: {
     e.preventDefault();
     const m = method();
     if (m === "cli" || busy() || reading()) return;
-    const slug = slugify(name() || (m === "starter" ? (starter() === "static" ? "team-kpi-pulse" : "standup-notes") : ""));
+    const target = updating();
+    const slug = target ? target.slug : slugToDeploy();
     const errs: { name?: string; repo?: string; branch?: string } = {};
-    if (!slug || slug.length < 3) errs.name = "Use at least 3 letters, digits or dashes.";
+    if (!target && (!slug || slug.length < 3)) errs.name = "Use at least 3 letters, digits or dashes.";
     const chosen = selected();
     if (fromRepository()) {
       if (!chosen) errs.repo = "Choose the repository to deploy.";
@@ -386,7 +414,8 @@ export function NewAppDialog(props: {
         source = await readUpload(plan());
       }
       if (source) {
-        const result = await store.deploy(slug, source, (step) => setProgress({ step }));
+        const onStep = (step: DeployStep) => setProgress({ step });
+        const result = target ? await store.deployTo(target, source, onStep) : await store.deploy(slug, source, onStep);
         if (result.ok) app = result.app;
         else showProblem(result.problem, m);
       }
@@ -399,7 +428,8 @@ export function NewAppDialog(props: {
     if (app) {
       props.onOpenChange(false);
       reset();
-      navigate(`/apps/${app.id}`);
+      // A new version deployed from the app's own page stays there (on the tab it was on).
+      if (window.location.pathname !== `/apps/${app.id}`) navigate(`/apps/${app.id}`);
     }
   };
 
@@ -432,8 +462,12 @@ export function NewAppDialog(props: {
       open={props.open}
       onOpenChange={setOpen}
       size="lg"
-      title="New app"
-      description="Apps start private: only you can open them until you share them."
+      title={updating() ? `New version of ${updating()!.slug}` : "New app"}
+      description={
+        updating()
+          ? "Pick the updated folder, .zip or .html file. The current version stays live until the new one is ready, and the app's address, sharing, settings and data stay as they are."
+          : "Apps start private: only you can open them until you share them."
+      }
     >
       {/* The whole dialog takes a drop (not only the box), so a near miss doesn't open the file in the browser. */}
       <form
@@ -455,7 +489,7 @@ export function NewAppDialog(props: {
       >
         <Tabs value={method()} onChange={(v) => setMethod(v as Method)} class="ui-tabs">
           {/* Scrolls sideways on narrow screens rather than widening the dialog. */}
-          <div class="ui-tabs-scroll">
+          <div class="ui-tabs-scroll" hidden={!!updating()}>
             <Tabs.List class="ui-tabs-list" aria-label="How to deploy">
               <Tabs.Trigger value="upload" class="ui-tab">
                 <Upload size={15} aria-hidden="true" /> Upload
@@ -720,23 +754,38 @@ export function NewAppDialog(props: {
 
         <Show when={method() !== "cli"}>
           <div class="newapp-foot">
-            <Field
-              class="newapp-name"
-              label="App name"
-              placeholder={method() === "starter" ? (starter() === "static" ? "team-kpi-pulse" : "standup-notes") : "my-app"}
-              value={name()}
-              onChange={(v) => {
-                setName(v);
-                setNameTouched(true);
-              }}
-              error={errors().name}
-              description={
-                fromRepository()
-                  ? "Lowercase letters, digits and dashes; it becomes part of the app's address. Use a name you haven't used for another app."
-                  : "Lowercase letters, digits and dashes; it becomes part of the app's address. Reusing one of your app names deploys a new release to it."
-              }
-              mono
-            />
+            <Show when={!updating()}>
+              <Field
+                class="newapp-name"
+                label="App name"
+                placeholder={method() === "starter" ? (starter() === "static" ? "team-kpi-pulse" : "standup-notes") : "my-app"}
+                value={name()}
+                onChange={(v) => {
+                  setName(v);
+                  setNameTouched(true);
+                }}
+                error={errors().name}
+                description={
+                  fromRepository()
+                    ? "Lowercase letters, digits and dashes; it becomes part of the app's address. Use a name you haven't used for another app."
+                    : "Lowercase letters, digits and dashes; it becomes part of the app's address. Reusing one of your app names deploys a new release to it."
+                }
+                mono
+              />
+            </Show>
+            <Show when={existing()}>
+              {(app) => (
+                <Callout tone="info" role="status" title={`This updates ${app().slug}`}>
+                  <p>
+                    {app().owner_email === store.user().email
+                      ? `You already have an app called ${app().slug}.`
+                      : `${app().slug} is ${app().owner_email}'s app, and you can edit it.`}{" "}
+                    Deploying puts these files live in its place, at the same address, with the same sharing and data.
+                    You can roll back from its Releases tab. For a separate app, pick another name.
+                  </p>
+                </Callout>
+              )}
+            </Show>
             <Show when={progress()}>
               {(p) => (
                 <div class="newapp-progress">
@@ -769,6 +818,7 @@ export function NewAppDialog(props: {
                   <Match when={busy() && fromRepository()}>Creating…</Match>
                   <Match when={busy()}>Deploying…</Match>
                   <Match when={fromRepository()}>Create and deploy</Match>
+                  <Match when={updating() || existing()}>Deploy new version</Match>
                 </Switch>
               </Button>
             </div>

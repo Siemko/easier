@@ -13,6 +13,7 @@ export interface AppStatus {
     | "failed"
     | "stopped"
     | "creating"
+    | "empty"
     | "paused"
     | "budget"
     | "archived";
@@ -54,10 +55,15 @@ function activeStatus(containerState: AppSummary["container_state"]): AppStatus 
  * to another tier keeps its last `container_state`, which no longer describes it.
  */
 export function appStatus(
-  app: Pick<AppSummary, "state" | "container_state" | "runtime_tier" | "operator_quarantined">,
+  app: Pick<AppSummary, "state" | "container_state" | "runtime_tier" | "operator_quarantined"> &
+    Partial<Pick<AppSummary, "active_release_id">>,
 ): AppStatus {
   switch (app.state) {
     case "active":
+      // Created, but nothing went live yet (a first deploy that failed, or an app made empty from the CLI or the API).
+      if (app.active_release_id === "") {
+        return { key: "empty", label: "Not deployed", tone: "muted", hint: "Deploy files to put it online" };
+      }
       return activeStatus(app.runtime_tier === "container" ? app.container_state : "");
     case "sleeping":
       return { key: "sleeping", label: "Asleep", tone: "muted", hint: "Wakes in about a minute when someone opens it" };

@@ -29,6 +29,8 @@ export interface AppSummary {
   /** Non-zero when the automated deploy-time scan flagged this app's latest release. */
   readonly content_flagged_at?: number;
   readonly content_flag_summary?: string;
+  /** When its newest release that went live was created (the apps list; null before the first, absent elsewhere). */
+  readonly last_deployed_at?: string | null;
 }
 
 export interface PublicSharingStatus {

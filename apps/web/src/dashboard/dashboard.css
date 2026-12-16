@@ -1836,6 +1836,18 @@ div.ui-dialog-body.ui-dialog-desc {
   text-overflow: ellipsis;
 }
 
+.apps-meta-line {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.apps-deployed {
+  font-size: 0.76rem;
+  color: var(--ui-dim);
+}
+
 .apps-owner {
   display: inline-flex;
   align-items: center;

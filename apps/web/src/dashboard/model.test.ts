@@ -68,6 +68,12 @@ describe("dashboard model", () => {
 
   test("statuses speak plainly", () => {
     expect(appStatus({ state: "active" }).label).toBe("Live");
+    expect(appStatus({ state: "active", active_release_id: "rel_1" }).label).toBe("Live");
+    // Created, nothing live yet: not "Live" (opening it shows nothing of the app's).
+    expect(appStatus({ state: "active", active_release_id: "" })).toMatchObject({ key: "empty", label: "Not deployed", tone: "muted" });
+    expect(appStatus({ state: "active", active_release_id: "", runtime_tier: "container", container_state: "asleep" }).key).toBe("empty");
+    // Paused wins: nobody can open it either way.
+    expect(appStatus({ state: "quarantined", active_release_id: "" }).key).toBe("paused");
     expect(appStatus({ state: "quarantined" })).toMatchObject({ key: "paused", tone: "err" });
     expect(appStatus({ state: "budget_paused" }).key).toBe("budget");
   });

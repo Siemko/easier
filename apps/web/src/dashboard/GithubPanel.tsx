@@ -8,7 +8,7 @@
  */
 import { A, useSearchParams } from "@solidjs/router";
 import GitBranch from "lucide-solid/icons/git-branch";
-import { createSignal, For, onCleanup, onMount, Show } from "solid-js";
+import { createSignal, For, type JSX, onCleanup, onMount, Show } from "solid-js";
 import { apiRequest, describeError } from "../api.ts";
 import type { AppSummary } from "../apps.ts";
 import { useUi } from "./Dashboard.tsx";
@@ -152,14 +152,20 @@ export function GithubCard() {
  * app moments ago and the link queued one. Without a release and without one queued (a branch with no commits, or a
  * deploy that failed) it says there is nothing to deploy yet, instead of promising one that never comes.
  */
-export function GithubDeployNotice(props: { readonly app: AppSummary }) {
+export function GithubDeployNotice(props: {
+  readonly app: AppSummary;
+  /** Shown instead once the app is known not to be linked to a repository (or the link can't be read). */
+  readonly unlinked?: JSX.Element;
+}) {
   const store = useStore();
   const [link, setLink] = createSignal<GithubLink | null>(null);
+  const [checked, setChecked] = createSignal(false);
   const [now, setNow] = createSignal(Date.now());
   onMount(() => {
     void apiRequest<{ link: GithubLink | null }>(`/v1/apps/${props.app.id}/github`)
       .then((res) => setLink(res.link ?? null))
-      .catch(() => undefined);
+      .catch(() => undefined)
+      .finally(() => setChecked(true));
     const timer = setInterval(() => setNow(Date.now()), 10_000);
     onCleanup(() => clearInterval(timer));
   });
@@ -173,7 +179,7 @@ export function GithubDeployNotice(props: { readonly app: AppSummary }) {
     </A>
   );
   return (
-    <Show when={link()}>
+    <Show when={link()} fallback={<Show when={checked()}>{props.unlinked}</Show>}>
       {(current) => (
         <Show
           when={!props.app.active_release_id}

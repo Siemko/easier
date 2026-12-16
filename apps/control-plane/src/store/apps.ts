@@ -32,6 +32,11 @@ export type AppWithRole = AppRecord & {
   readonly is_preview: boolean;
   /** The app this PR preview follows, when the user can see it (`previewOfFor`); else null. */
   readonly preview_of: PreviewOf | null;
+  /**
+   * When the app's newest release that went live was created (`listForUser`; null before its first one). A rollback
+   * doesn't change it: it says when the app was last deployed, not which release it serves.
+   */
+  readonly last_deployed_at?: string | null;
 };
 
 export type AppGrantRow = AclGrant & { readonly app_id: string };
@@ -604,10 +609,15 @@ export class Apps {
        )`;
     const visibleParams = [user.id, user.org_domain, user.id, user.email];
     const rows = await this.db.all<Record<string, unknown>>(
-      `SELECT * FROM apps WHERE id IN (${visibleApps}) ORDER BY created_at DESC`,
+      `SELECT apps.*,
+         (SELECT r.created_at FROM releases r
+          WHERE r.app_id = apps.id AND r.activated_at IS NOT NULL
+          ORDER BY r.seq_num DESC LIMIT 1) AS last_deployed_at
+       FROM apps WHERE id IN (${visibleApps}) ORDER BY created_at DESC`,
       ...visibleParams,
     );
     const apps = rows.map(mapAppRow);
+    const lastDeployedAt = new Map(rows.map((r) => [String(r["id"]), r["last_deployed_at"] ? String(r["last_deployed_at"]) : null]));
     // A subquery instead of an IN (?, ?, …) list keeps the parameter count constant however many apps are visible.
     const grantRows = await this.db.all<AppGrantRow>(
       `SELECT app_id, principal_type, principal_id, role FROM app_acl_grants
@@ -625,7 +635,7 @@ export class Apps {
     for (const app of apps) {
       const grants = grantsByApp.get(app.id) ?? [];
       const role = roleFromGrants(app, user, grants);
-      if (role) result.push({ ...app, role, grants });
+      if (role) result.push({ ...app, role, grants, last_deployed_at: lastDeployedAt.get(app.id) ?? null });
     }
     // A parent is named only to someone who can see it (it is in this list too).
     const listed = new Set(result.map((a) => a.id));
