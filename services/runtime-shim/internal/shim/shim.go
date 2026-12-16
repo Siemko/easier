@@ -83,6 +83,8 @@ type lockHooks struct {
 	restartWindow, restartMargin time.Duration
 	// procRoot replaces /proc for the look at the shim's children (tests).
 	procRoot string
+	// asInit runs the orphan reaper as if the shim were PID 1 (tests: a subreaper stands in for PID 1).
+	asInit bool
 }
 
 // forwarder is a running portfwd watcher.
@@ -203,6 +205,13 @@ func runApp(argv []string, environ []string, stdin io.Reader, stdout, stderr io.
 	}
 	sigs := newRelay(signals)
 	defer sigs.close()
+	// As PID 1 (ECS: the container's entrypoint) every orphan of the app is reparented to the shim and stays a zombie
+	// until the shim waits for it: see reaper. On Lambda the shim is not PID 1 and nothing is different.
+	var orphans *reaper
+	if hooks.asInit || os.Getpid() == 1 {
+		orphans = startReaper()
+		defer orphans.close()
+	}
 
 	// The lock is held for the whole run, across a restart; the watchdog kills whichever process group runs then.
 	var curPid atomic.Int64
@@ -222,7 +231,7 @@ func runApp(argv []string, environ []string, stdin io.Reader, stdout, stderr io.
 		// Its own process group, so that a restart (and the watchdog) can end everything the app started.
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		began := time.Now()
-		if err := cmd.Start(); err != nil {
+		if err := orphans.start(cmd); err != nil {
 			fmt.Fprintf(stderr, "runtime-shim: cannot start %s: %v\n", argv[0], err)
 			return 127
 		}
@@ -283,6 +292,7 @@ func runApp(argv []string, environ []string, stdin io.Reader, stdout, stderr io.
 
 		sigs.attach(cmd.Process)
 		err = cmd.Wait()
+		orphans.release()
 		sigs.detach()
 		code := exitCode(cmd, err)
 		lifetime := time.Since(began)

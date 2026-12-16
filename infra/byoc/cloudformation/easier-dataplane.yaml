@@ -69,7 +69,7 @@ Parameters:
 
   RuntimeShimVersion:
     Type: String
-    Default: "0.3.0"
+    Default: "0.3.1"
     AllowedPattern: "^[0-9]+\\.[0-9]+\\.[0-9]+$"
     Description: >-
       Version of the runtime shim image (services/runtime-shim) the builder wraps every app image with; it must be

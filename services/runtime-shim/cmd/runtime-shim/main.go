@@ -40,8 +40,8 @@ import (
 )
 
 // Version is the shim's release; the control plane refuses container deploys of images wrapped with < 0.2.0.
-// 0.3.0 added start-python and the $PORT forwarder.
-const Version = "0.3.0"
+// 0.3.0 added start-python and the $PORT forwarder; 0.3.1 reaps the app's orphans when the shim is PID 1.
+const Version = "0.3.1"
 
 func main() {
 	args := os.Args[1:]
