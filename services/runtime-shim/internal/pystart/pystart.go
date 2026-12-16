@@ -384,6 +384,19 @@ func webReceivers(src string) map[string]bool {
 	for _, m := range reWebObject.FindAllStringSubmatch(src, -1) {
 		out[m[1]] = true
 	}
+	for name := range factoryReceivers(src) {
+		out[name] = true
+	}
+	return out
+}
+
+// factoryReceivers are the names a file assigns an app factory's result to (`server = create_app()`): an app object
+// whatever the file imports, since the factory may live in another module.
+func factoryReceivers(src string) map[string]bool {
+	out := map[string]bool{}
+	for _, m := range reFactoryCall.FindAllStringSubmatch(src, -1) {
+		out[m[1]] = true
+	}
 	return out
 }
 
@@ -403,6 +416,12 @@ func startsServer(line, src string, receivers map[string]bool) bool {
 	}
 	if reGradioMod.MatchString(src) && reLaunch.MatchString(line) {
 		return true
+	}
+	factories := factoryReceivers(src)
+	for _, m := range reDotRun.FindAllStringSubmatch(line, -1) {
+		if factories[m[1]] {
+			return true
+		}
 	}
 	if reWebImport.MatchString(src) {
 		for _, m := range reDotRun.FindAllStringSubmatch(line, -1) {

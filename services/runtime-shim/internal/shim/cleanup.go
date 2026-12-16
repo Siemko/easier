@@ -19,6 +19,10 @@ var addrInUseMarkers = []string{
 	"Address already in use",
 	"address already in use",
 	"Errno 98",
+	// musl's strerror (Alpine, static-musl builds): Rust "Address in use (os error 98)", nginx "(98: Address in use)",
+	// busybox "bind: Address in use".
+	"Address in use",
+	"os error 98",
 	// Spring Boot ("Port 8080 was already in use."), Vite strictPort ("Port 5173 is already in use"): checked last, so a
 	// more specific marker is the one named.
 	"already in use",

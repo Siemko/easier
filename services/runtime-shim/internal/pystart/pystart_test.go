@@ -115,6 +115,20 @@ if __name__ == "__main__":
 			want: launcherArgv("app.py", "app", "wsgi"), kind: Runpy,
 		},
 		{
+			// No main guard: gunicorn would import main.py, whose server.run() would then start a dev server on 5000
+			// inside the worker and never boot it.
+			name: "unguarded factory object with a run call",
+			files: map[string]string{
+				"main.py": `from flask import Flask
+from myapp import create_app
+
+server = create_app()
+server.run(port=5000)
+`,
+			},
+			want: launcherArgv("main.py", "server", "wsgi"), kind: Runpy,
+		},
+		{
 			name: "flask whose main block only sets up (no run call) still runs as __main__",
 			files: map[string]string{
 				"app.py": "from flask import Flask\napp = Flask(__name__)\nif __name__ == '__main__':\n    init_db()\n",
