@@ -257,3 +257,26 @@ describe("nextConfigExportsStatically: conditional mutations and functions with 
     expect(exports('const config = { output: "export" };\nfunction g({ config }) { config.output = "x"; }\nexport default config;')).toBe(true);
   });
 });
+
+describe("nextConfigExportsStatically: changes made behind the analysis' back are dynamic", () => {
+  test("an alias, a side-effect call or Object.assign on the config, and an output getter → server", () => {
+    expect(exports('const config = { output: "export" };\nfunction server() { const c = config; c.output = "standalone"; }\nserver();\nexport default config;')).toBe(false);
+    expect(exports('const config = { output: "export" };\nObject.assign(config, { output: "standalone" });\nexport default config;')).toBe(false);
+    expect(exports('const config = { output: "export" };\nconst x = Object.assign(config, { output: "standalone" });\nexport default config;')).toBe(false);
+    expect(exports('const config = { output: "export" };\nmutate(config);\nexport default config;')).toBe(false);
+    expect(exports('const config = { output: "export" };\nconfig.set("output", "x");\nexport default config;')).toBe(false);
+    expect(exports('const base = { output: "export" };\nexport default { ...base, get output() { return "standalone"; } };')).toBe(false);
+    expect(exports('export default { output() { return "export"; } };')).toBe(false);
+  });
+
+  test("the usual configs are still static", () => {
+    expect(exports('const nextConfig = { output: "export" };\nmodule.exports = nextConfig;', "next.config.js")).toBe(true);
+    expect(exports('const nextConfig = { output: "export" };\nexport default withBundleAnalyzer(nextConfig);')).toBe(true);
+    expect(exports('const nextConfig = { output: "export" };\nmodule.exports = withX(nextConfig);', "next.config.js")).toBe(true);
+    expect(exports('const nextConfig = {};\nnextConfig.output = "export";\nexport default nextConfig;')).toBe(true);
+    expect(exports('const base = "/docs";\nconst basePath = base;\nexport default { output: "export", basePath };')).toBe(true);
+    expect(exports('const nextConfig = { output: "export" };\nconsole.log(nextConfig);\nexport default nextConfig;')).toBe(true);
+    expect(exports('const nextConfig = { output: "export" };\nmodule.exports = () => nextConfig;', "next.config.js")).toBe(true);
+    expect(exports('const nextConfig = { output: "export" };\nexport { nextConfig as default };')).toBe(true);
+  });
+});

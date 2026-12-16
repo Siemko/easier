@@ -17,7 +17,11 @@ import { parse } from "acorn";
  *  - a top-level assignment `nextConfig.output = "export"` (or `module.exports.output = "export"`).
  * Anything else is dynamic and counts as a server (what the build does when the condition turns out false): a
  * conditional or computed value (`process.env.X ? "export" : undefined`, `output: mode`), an assignment inside `if`, a
- * config built by a function call. A config that can't be parsed counts as a server too, and is logged.
+ * config built by a function call, a getter/setter/method named `output`, and a config object that something else can
+ * change behind the analysis' back: aliased inside a function or block (`const c = config; c.output = …`), passed to a
+ * call made only for its effect (`Object.assign(config, …);`, `mutate(config);`; console logging excepted), to
+ * Object.assign/defineProperty or Reflect anywhere, or with a method called on it. A wrapper whose value is used
+ * (`withBundleAnalyzer(config)`) is trusted. A config that can't be parsed counts as a server too, and is logged.
  */
 export function nextConfigExportsStatically(fileName: string, source: string): boolean {
   // The analysis runs on the request thread: a bound on the size of what is parsed, and (below) on the work done on it.
@@ -156,9 +160,10 @@ function outputOf(node: Ast, scope: Scope, depth: number, ctx: Context): Output 
         if (prop.type === "SpreadElement") {
           const spread = outputOf(prop.argument as Ast, scope, depth + 1, ctx);
           if (spread !== "unset") output = spread;
-        } else if (prop.type === "Property" && prop.kind === "init") {
+        } else if (prop.type === "Property") {
           const key = prop.computed ? (isStringLiteral(prop.key as Ast, "output") ? "output" : null) : (prop.key.name ?? prop.key.value);
-          if (key === "output") output = isStringLiteral(prop.value as Ast, "export") ? "export" : "other";
+          // A getter, setter or method named output computes its value: dynamic.
+          if (key === "output") output = prop.kind === "init" && !prop.method && isStringLiteral(prop.value as Ast, "export") ? "export" : "other";
         }
       }
       return output;
@@ -255,10 +260,20 @@ function hasConditionalOutputAssignment(program: Ast, ctx: Context): boolean {
   const direct = new Set<Ast>();
   for (const s of body) if (s.type === "ExpressionStatement" && s.expression.type === "AssignmentExpression") direct.add(s.expression as Ast);
   const topLevel = new Set<string>();
+  /** Top-level bindings that can hold an object (not a string, number or other primitive literal): the ones an alias or a call could change. */
+  const objects = new Set<string>();
+  const PRIMITIVE = new Set(["Literal", "TemplateLiteral", "BinaryExpression", "UnaryExpression", "UpdateExpression"]);
+  /** Declarations directly in the program body: an alias there (`const config = base`) is followed by the evaluation. */
+  const topDeclarators = new Set<Ast>();
   for (const s of body) {
     const declaration = s.type === "ExportNamedDeclaration" && s.declaration ? (s.declaration as Ast) : s;
     if (declaration.type === "VariableDeclaration") {
-      for (const d of declaration.declarations as Ast[]) if (d.id.type === "Identifier") topLevel.add(d.id.name as string);
+      for (const d of declaration.declarations as Ast[]) {
+        topDeclarators.add(d);
+        if (d.id.type !== "Identifier") continue;
+        topLevel.add(d.id.name as string);
+        if (!d.init || !PRIMITIVE.has((d.init as Ast).type)) objects.add(d.id.name as string);
+      }
     }
   }
   /** The names a function makes its own: parameters (plain, defaulted, rest, destructured) and the variables its body declares. */
@@ -283,9 +298,39 @@ function hasConditionalOutputAssignment(program: Ast, ctx: Context): boolean {
     return names;
   };
   let found = false;
-  const visit = (node: Ast, shadowed: ReadonlySet<string>): void => {
+  /** Whether `id`, a reference to a top-level binding, lets something else change the config behind this analysis' back. */
+  const escapes = (id: Ast, parent: Ast | null, grandparent: Ast | null): boolean => {
+    if (!parent) return false;
+    // An alias inside a function or block (`const c = config`) or made by assignment (`x = config`): a change made through
+    // it isn't seen here. One directly in the program body is followed, with its own top-level assignments.
+    if (parent.type === "VariableDeclarator" && parent.init === id) return !topDeclarators.has(parent);
+    if (parent.type === "AssignmentExpression" && parent.right === id) {
+      // `module.exports = config` / `exports.default = config` is the export itself, not an alias.
+      const left = parent.left as Ast;
+      const exportsDefault = left.type === "MemberExpression" && !left.computed && left.property.name === "default" && left.object.type === "Identifier" && left.object.name === "exports";
+      return !(isModuleExports(left) || exportsDefault);
+    }
+    // A method called on it (`config.set(…)`).
+    if (parent.type === "MemberExpression" && parent.object === id && grandparent?.type === "CallExpression" && grandparent.callee === parent) return true;
+    if (parent.type === "CallExpression" && (parent.arguments as Ast[]).includes(id)) {
+      // A call made only for its effect (`Object.assign(config, …);`, `mutate(config);`), or one of the built-ins that
+      // change an object wherever it is; a call whose value is used (`withBundleAnalyzer(config)`) is a wrapper.
+      const callee = parent.callee as Ast;
+      const logging = callee.type === "MemberExpression" && callee.object.type === "Identifier" && callee.object.name === "console";
+      if (grandparent?.type === "ExpressionStatement" && !logging) return true;
+      const named = (object: string, ...props: string[]): boolean =>
+        callee.type === "MemberExpression" && !callee.computed && callee.object.type === "Identifier" && callee.object.name === object && props.includes(callee.property.name as string);
+      if (named("Object", "assign", "defineProperty", "defineProperties", "setPrototypeOf") || named("Reflect", "set", "defineProperty", "setPrototypeOf")) return true;
+    }
+    return false;
+  };
+  const visit = (node: Ast, shadowed: ReadonlySet<string>, parent: Ast | null = null, grandparent: Ast | null = null): void => {
     if (found) return;
     spend(ctx);
+    if (node.type === "Identifier" && objects.has(node.name as string) && !shadowed.has(node.name as string) && escapes(node, parent, grandparent)) {
+      found = true;
+      return;
+    }
     let inner = shadowed;
     if (isFunction(node)) inner = new Set([...shadowed, ...ownNames(node)]);
     if (node.type === "AssignmentExpression") {
@@ -296,7 +341,7 @@ function hasConditionalOutputAssignment(program: Ast, ctx: Context): boolean {
         return;
       }
     }
-    for (const child of children(node)) visit(child, inner);
+    for (const child of children(node)) visit(child, inner, node, parent);
   };
   visit(program, new Set());
   return found;

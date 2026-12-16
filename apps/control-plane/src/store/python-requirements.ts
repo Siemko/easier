@@ -252,11 +252,14 @@ const alternativesOf = (constraint: string): string[] => constraint.split(/\|\|?
  * are written (`==3.12` is any 3.12.x, Poetry's `python_version == "3.12"`). So `<=3.12` and `!=3.12` mean 3.12.0.
  */
 function holds(spec: string, python: readonly number[]): boolean {
-  const m = /^(>=|<=|===|==|!=|>|<)(\d+(?:\.\d+)*)(?:\.\*)?$/.exec(spec);
+  const m = /^(>=|<=|===|==|!=|>|<)(\d+(?:\.\d+)*)(\.\*)?$/.exec(spec);
   if (!m) return true;
   const op = m[1] as string;
   const version = (m[2] as string).split(".").map(Number);
-  if (op === "==" || op === "===") return version.every((n, i) => n === (python[i] ?? 0));
+  const prefix = version.every((n, i) => n === (python[i] ?? 0));
+  if (op === "==" || op === "===") return prefix;
+  // A wildcard exclusion (`!=3.12.*`) excludes every version under the prefix.
+  if (op === "!=" && m[3] !== undefined) return !prefix;
   const compare = (a: readonly number[], b: readonly number[]): number => {
     for (let i = 0; i < 3; i++) {
       const diff = (a[i] ?? 0) - (b[i] ?? 0);

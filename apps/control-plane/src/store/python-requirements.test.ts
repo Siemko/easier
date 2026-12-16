@@ -70,6 +70,9 @@ describe("Poetry constraints as pip specifiers", () => {
     expect(pythonSelectorMatches("==3.12.*")).toBe(true);
     expect(pythonSelectorMatches("!=3.12")).toBe(true); // Poetry: python_full_version != "3.12.0"
     expect(pythonSelectorMatches("!=3.12.16")).toBe(false);
+    expect(pythonSelectorMatches("!=3.12.*")).toBe(false); // excludes every 3.12.x
+    expect(pythonSelectorMatches("!=3.11.*")).toBe(true);
+    expect(pythonSelectorMatches("==3.12.*")).toBe(true);
     expect(pythonSelectorMatches("*")).toBe(true);
     expect(pythonSelectorMatches("^2.7 | ^3.5")).toBe(true);
   });
@@ -636,6 +639,9 @@ describe("Python selectors are evaluated on a concrete patch of 3.12", () => {
     expect(pythonSelectorMatches("==3.12")).toBe(true);
     expect(pythonSelectorMatches("!=3.12")).toBe(true); // Poetry: python_full_version != "3.12.0"
     expect(pythonSelectorMatches("!=3.12.16")).toBe(false);
+    expect(pythonSelectorMatches("!=3.12.*")).toBe(false); // excludes every 3.12.x
+    expect(pythonSelectorMatches("!=3.11.*")).toBe(true);
+    expect(pythonSelectorMatches("==3.12.*")).toBe(true);
     expect(pythonSelectorMatches("==3.12.0")).toBe(false);
     expect(pythonSelectorMatches("^3.12")).toBe(true);
     expect(pythonSelectorMatches("~3.12")).toBe(true);
