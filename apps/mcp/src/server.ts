@@ -64,7 +64,7 @@ export const EASIER_MCP_TOOLS: readonly McpToolSpec[] = [
     title: "Deploy, host or publish an app",
     description:
       "Deploy, host or publish a web app and get its HTTPS URL: a static site or build output (e.g. ./dist), a " +
-      "single .html file, inline files, or a server app (server.ts, index.js, app.py, …; built in the cloud). Use it " +
+      "single .html file, inline files, or a server app (server.ts, index.js, app.py, a Node package.json with a server dependency and a start script or main file, a Python file importing flask, fastapi or streamlit, …; built in the cloud). Use it " +
       "whenever the user asks to deploy, host, publish, ship, put online, go live or get a link for something you " +
       "built; no AWS account, Dockerfile or hosting config is needed. Deploying again with the same name ships a new " +
       "release of that app and keeps its sharing as it is. A newly created app starts private (only its owner can " +
@@ -77,7 +77,9 @@ export const EASIER_MCP_TOOLS: readonly McpToolSpec[] = [
       "serving), so poll get_app_status until build.status is 'succeeded' or 'failed' (see build.error), every ~5 " +
       "seconds; builds take a few minutes. A build doesn't see the app's environment variables (no VITE_* values). " +
       "Config the app reads (env vars) is declared in a .env.schema file in the deployed files; see set_app_config. " +
-      "Streamlit and Gradio apps run on containers (WebSockets) and may be refused where those aren't enabled.",
+      "Streamlit and Gradio apps run on containers (WebSockets) and may be refused where those aren't enabled. " +
+      "If the response has a `warning`, the release was published as static files although it looks like a server app: " +
+      "read it, fix what it names and deploy again.",
     // A deploy adds a release; the previous one stays and rollback_app restores it.
     destructive: false,
   },

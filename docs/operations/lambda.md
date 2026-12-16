@@ -63,10 +63,29 @@ Enabling it: store the data-plane stack's ExternalId as a plain-string secret (e
 update the data-plane stack, publish the shim image, then update the control-plane stack with `DynamicRuntime=lambda`,
 `EnvExternalIdSecretArn=<full secret ARN>` and `DynamicRuntimeAllowlist`. `DynamicRuntime=disabled` turns it off.
 
+### Which releases are server apps
+
+`isDynamicRelease` (`apps/control-plane/src/store/server-release.ts`) decides, from the deployed files, between static
+hosting and the server runtime. A release is a **server app** when any of these holds:
+
+- it has a root `server.ts`, `index.ts`, `server.js`, `index.js` or `app.py` (with a root `index.html`, `index.js` and
+  `index.ts` are browser scripts and don't count);
+- its `package.json` lists a server framework in `dependencies` (`express`, `hono`, `@hono/node-server`, `fastify`,
+  `koa`, `next`, `@nestjs/core`, `h3`, `polka`, `restify`, `socket.io`, `ws`, `elysia`) and has a `start` script, or a
+  `main` that names a file in the release (`src/index.js`). The generated Node image runs `bun run start`, else a root
+  `server.ts`/`index.ts`/`server.js`/`index.js`, else `bun run <main>`;
+- a top-level `.py` file (not a test or `setup.py`) imports `flask`, `fastapi`, `starlette`, `quart`, `django`, `bottle`,
+  `streamlit`, `gradio` or `dash`. `start-python` then picks the entry (below).
+
+Everything else is static: a site with a `package.json` but no server dependency, a Vite or Create React App project (a
+`build` script, the framework in `devDependencies`), a `.py` file that imports no web framework. When such a static
+release has a `package.json` with a `start` script (and no `build` script) or top-level `.py` files, the deploy response
+carries a `warning` saying it was published as static files and why (shown by the CLI, returned by MCP `deploy_app`).
+
 ### How Python apps start
 
 The builder's generated Python image (used when the source has no `Dockerfile` and has a `requirements.txt`,
-`pyproject.toml` or `app.py`) installs `requirements.txt` and adds what the start command needs when the app doesn't
+`pyproject.toml` or `app.py`, or, with no `package.json`, any top-level `.py` file such as `streamlit_app.py`) installs `requirements.txt` and adds what the start command needs when the app doesn't
 list it, with pinned versions: uvicorn 0.57.0 with its `standard` extras, so WebSocket routes work (the dependencies name
 FastAPI, Starlette, Quart or Litestar; an uvicorn the app installed without a WebSocket library gets `websockets`), waitress
 3.0.2 and gunicorn 27.0.1 (Flask, Django, Bottle, Werkzeug), waitress for Dash (gunicorn only when the app has

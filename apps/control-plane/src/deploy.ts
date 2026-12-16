@@ -529,7 +529,7 @@ export function createDeployPipeline(
         throw new DomainError(
           "dynamic_runtime_unavailable",
           422,
-          "This environment only serves static releases (no server runtime is configured). Remove server entrypoints (server.ts, index.ts, server.js, index.js, app.py) or deploy prebuilt static files.",
+          "This environment only serves static releases (no server runtime is configured). Remove what makes this a server app (a root server.ts, index.ts, server.js, index.js or app.py; a package.json that lists a server framework such as express or hono in dependencies and has a start script or a main file; a top-level .py file that imports flask, fastapi, streamlit or another web framework) or deploy prebuilt static files.",
         );
       }
       const envSchemaFile = files[".env.schema"];

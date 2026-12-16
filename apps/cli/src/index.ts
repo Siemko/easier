@@ -962,6 +962,8 @@ async function runAuthenticated(
       app: { slug: string; url: string; visibility: string };
       release: { id: string; seq_num: number; file_count: number; runtime_tier?: string };
       build?: BuildState;
+      /** Set when the release went out as static files but looks like it was meant to run as a server. */
+      warning?: string;
     };
     // Server apps, and static sites with a build script, are built first (202); the previous release stays live until
     // the new one is deployed.
@@ -994,6 +996,7 @@ async function runAuthenticated(
         `Deployed ${depData.app.slug} (release #${depData.release.seq_num}, ${depData.release.file_count} files)`,
         `Live (${depData.app.visibility}): ${depData.app.url}`,
         `Share it: easier share ${depData.app.slug} colleague@acme.com   or   easier share ${depData.app.slug} --org`,
+        ...(depData.warning ? [`Warning: ${toPlainText(depData.warning)}`] : []),
       ].join("\n"),
     };
   }

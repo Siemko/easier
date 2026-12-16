@@ -693,7 +693,7 @@ Resources:
                   EXPOSE 8080
                   ENTRYPOINT ["/app"]
                   EOF
-                    elif [ -f requirements.txt ] || [ -f pyproject.toml ] || [ -f app.py ]; then
+                    elif [ -f requirements.txt ] || [ -f pyproject.toml ] || [ -f app.py ] || { [ ! -f package.json ] && ls ./*.py >/dev/null 2>&1; }; then
                       cat <<'EOF' > Dockerfile
                   FROM public.ecr.aws/docker/library/python:3.12-slim
                   COPY --from=public.ecr.aws/awsguru/aws-lambda-adapter:0.8.4 /lambda-adapter /opt/extensions/lambda-adapter
@@ -743,7 +743,8 @@ Resources:
                   RUN if [ -f package.json ]; then bun install --production; fi
                   ENV PORT=8080
                   EXPOSE 8080
-                  CMD ["sh", "-c", "if [ -f package.json ] && grep -q '\"start\"' package.json; then exec bun run start; elif [ -f server.ts ]; then exec bun run server.ts; elif [ -f index.ts ]; then exec bun run index.ts; elif [ -f server.js ]; then exec bun run server.js; else exec bun run index.js; fi"]
+                  # `start` script, else a root server/index file, else package.json's `main` (an entry such as src/index.js).
+                  CMD ["sh", "-c", "if [ -f package.json ] && grep -q '\"start\"' package.json; then exec bun run start; elif [ -f server.ts ]; then exec bun run server.ts; elif [ -f index.ts ]; then exec bun run index.ts; elif [ -f server.js ]; then exec bun run server.js; elif [ -f index.js ]; then exec bun run index.js; else M=$(node -p \"require('./package.json').main || ''\" 2>/dev/null); exec bun run \"${M:-index.js}\"; fi"]
                   EOF
                     fi
                   fi

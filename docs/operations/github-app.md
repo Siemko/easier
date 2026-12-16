@@ -24,7 +24,8 @@ against the owner's `build_minutes_per_month` and `deploys_per_day`. Where no st
 environment's `StaticBuilds` is off, or the owner isn't on its allowlist), the deploy is refused as before and the app's log says `In-process builds are
 disabled in production`; then deploy the built output with **Upload** (or the CLI), or link a branch whose root holds
 the files to serve and whose `package.json` has no `build` script. A repository with a server entrypoint
-(`server.ts`, `app.py`, …) is a server app and is built from its Dockerfile on deploy, never by its `build` script.
+(`server.ts`, `app.py`, a Node `package.json` with a server dependency and a `start` script or `main`, a Python file
+importing a web framework, …) is a server app and is built from its Dockerfile on deploy, never by its `build` script.
 
 **Creating an app from a repository.** Two entry points run the same flow. In **New app → GitHub**, a connected
 person gets a searchable list of the repositories they can link (private ones marked), a branch field that defaults to

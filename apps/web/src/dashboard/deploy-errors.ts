@@ -144,7 +144,7 @@ export function explainDeployError(err: unknown, sent?: "zip" | "files" | "githu
     case "no_deployable_files_in_repo":
       return {
         title: "Nothing to deploy in that repository",
-        fix: "It needs your app's files at the top level: an index.html for a website, or a server.ts or app.py for a server.",
+        fix: "It needs your app's files at the top level: an index.html for a website, or a server.ts, app.py, or package.json with a start script for a server.",
         field: "repo",
       };
     case "payload_too_large":
