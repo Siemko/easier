@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Siemko/easier/services/runtime-shim/internal/fakeclock"
+	"github.com/Siemko/easier/services/runtime-shim/internal/portfwd"
 	"github.com/Siemko/easier/services/runtime-shim/internal/redact"
 	"github.com/Siemko/easier/services/runtime-shim/internal/writerlock"
 )
@@ -274,4 +275,209 @@ func TestWatchdogKillsTheAppsProcessGroup(t *testing.T) {
 		t.Fatal("the lock was released after a watchdog kill")
 	}
 	fakeclock.WaitFor(t, func() bool { return syscall.Kill(background, 0) == syscall.ESRCH })
+}
+
+// fakeForwarder stands in for portfwd: it says it forwarded, and records when it was stopped.
+type fakeForwarder struct {
+	forwarded bool
+	started   *atomic.Int32
+	stopped   *atomic.Int32
+	// onStop runs inside Stop (the restart gap).
+	onStop func()
+}
+
+func (f *fakeForwarder) Forwarded() bool { return f.forwarded }
+func (f *fakeForwarder) Stop() {
+	f.stopped.Add(1)
+	if f.onStop != nil {
+		f.onStop()
+	}
+}
+
+type selfHeal struct {
+	started, stopped atomic.Int32
+	forwarded        bool
+	onStop           func()
+	window           time.Duration
+}
+
+func (s *selfHeal) hooks() lockHooks {
+	return lockHooks{
+		clock:         writerlock.RealClock{},
+		restartWindow: s.window,
+		forward: func(portfwd.Config) forwarder {
+			s.started.Add(1)
+			return &fakeForwarder{forwarded: s.forwarded, started: &s.started, stopped: &s.stopped, onStop: s.onStop}
+		},
+	}
+}
+
+// failsFirst: the first run exits 3 (and notes it), later ones print their environment and exit 0.
+func failsFirst(dir string) string {
+	return `if [ -f ` + dir + `/ran ]; then echo "second forwarding=${EASIER_PORT_FORWARD:-unset} stopped=$([ -f ` + dir + `/stopped ] && echo yes || echo no)"; exit 0; fi; touch ` + dir + `/ran; echo "first"; exit 3`
+}
+
+func runHealing(t *testing.T, h *selfHeal, environ []string, script string, signals chan os.Signal) (int, string, string) {
+	t.Helper()
+	var stdout, stderr syncBuffer
+	if signals == nil {
+		signals = make(chan os.Signal)
+	}
+	code := runApp([]string{"sh", "-c", script}, environ, strings.NewReader(""), &stdout, &stderr, signals, h.hooks())
+	return code, stdout.String(), stderr.String()
+}
+
+func TestRestartsOnceWithoutForwardingWhenTheAppFailsWhileForwarded(t *testing.T) {
+	dir := t.TempDir()
+	h := &selfHeal{forwarded: true, window: time.Minute}
+	h.onStop = func() { _ = os.WriteFile(filepath.Join(dir, "stopped"), nil, 0o644) } // the first forwarder is closed before the restart
+	code, out, errOut := runHealing(t, h, env("EASIER_PORT_FORWARD=1", "PORT=8080"), failsFirst(dir), nil)
+	if code != 0 {
+		t.Fatalf("exit code = %d, stderr %q", code, errOut)
+	}
+	if out != "first\nsecond forwarding=0 stopped=yes\n" {
+		t.Fatalf("stdout = %q", out)
+	}
+	for _, want := range []string{"exited with code 3", "forwarding $PORT", "Restarting it once", "EASIER_PORT_FORWARD=0", "bind $PORT first"} {
+		if !strings.Contains(errOut, want) {
+			t.Errorf("stderr lacks %q: %q", want, errOut)
+		}
+	}
+	if h.started.Load() != 1 || h.stopped.Load() != 1 {
+		t.Fatalf("forwarders started %d, stopped %d; want 1 and 1 (none after the restart)", h.started.Load(), h.stopped.Load())
+	}
+}
+
+func TestRestartsOnlyOnce(t *testing.T) {
+	dir := t.TempDir()
+	h := &selfHeal{forwarded: true, window: time.Minute}
+	code, out, _ := runHealing(t, h, env(), `echo run >> `+dir+`/runs; echo again; exit 3`, nil)
+	if code != 3 {
+		t.Fatalf("exit code = %d", code)
+	}
+	if runs, _ := os.ReadFile(filepath.Join(dir, "runs")); strings.Count(string(runs), "run") != 2 {
+		t.Fatalf("ran %q times, want twice", runs)
+	}
+	if strings.Count(out, "again") != 2 {
+		t.Fatalf("stdout = %q", out)
+	}
+}
+
+func TestDoesNotRestartWhenNothingWasForwardedOrTheAppExitedCleanlyOrLate(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		forwarded bool
+		script    string
+		window    time.Duration
+		want      int
+	}{
+		{"not forwarded", false, `echo run >> RUNS; exit 3`, time.Minute, 3},
+		{"clean exit", true, `echo run >> RUNS; exit 0`, time.Minute, 0},
+		{"after the window", true, `echo run >> RUNS; sleep 0.2; exit 3`, 50 * time.Millisecond, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			h := &selfHeal{forwarded: tc.forwarded, window: tc.window}
+			code, _, errOut := runHealing(t, h, env(), strings.ReplaceAll(tc.script, "RUNS", dir+"/runs"), nil)
+			if code != tc.want {
+				t.Fatalf("exit code = %d", code)
+			}
+			if runs, _ := os.ReadFile(filepath.Join(dir, "runs")); strings.Count(string(runs), "run") != 1 {
+				t.Fatalf("ran %q times", runs)
+			}
+			if strings.Contains(errOut, "Restarting") {
+				t.Fatalf("stderr = %q", errOut)
+			}
+		})
+	}
+}
+
+func TestNoForwarderIsStartedWhenForwardingIsOff(t *testing.T) {
+	h := &selfHeal{forwarded: true, window: time.Minute}
+	code, _, _ := runHealing(t, h, env("EASIER_PORT_FORWARD=0"), `exit 3`, nil)
+	if code != 3 || h.started.Load() != 0 {
+		t.Fatalf("code=%d forwarders=%d", code, h.started.Load())
+	}
+}
+
+// A signal that arrives in the gap between the failed run and its restart still reaches the app that is started.
+func TestSignalsDuringTheRestartAreForwardedToTheNewApp(t *testing.T) {
+	dir := t.TempDir()
+	signals := make(chan os.Signal, 2)
+	h := &selfHeal{forwarded: true, window: time.Minute}
+	h.onStop = func() { // the gap: the first app is gone, the second not started yet
+		signals <- syscall.SIGUSR1
+		time.Sleep(100 * time.Millisecond) // the relay has taken it (no app: held)
+	}
+	// The held signal is delivered as the second app starts, and (it has no handler yet) ends it.
+	script := `if [ -f ` + dir + `/ran ]; then touch ` + dir + `/second; sleep 5; exit 0; fi; touch ` + dir + `/ran; exit 3`
+	code, _, errOut := runHealing(t, h, env(), script, signals)
+	if !strings.Contains(errOut, "Restarting") {
+		t.Fatalf("the app was not restarted: stderr %q", errOut)
+	}
+	if code != 128+int(syscall.SIGUSR1) {
+		t.Fatalf("code=%d, want the second app killed by the forwarded SIGUSR1; stderr=%q", code, errOut)
+	}
+}
+
+// SIGTERM in the gap: the shim ends instead of starting the app again.
+func TestATerminationSignalDuringTheRestartPreventsIt(t *testing.T) {
+	dir := t.TempDir()
+	signals := make(chan os.Signal, 2)
+	h := &selfHeal{forwarded: true, window: time.Minute}
+	h.onStop = func() {
+		signals <- syscall.SIGTERM
+		time.Sleep(100 * time.Millisecond)
+	}
+	code, _, _ := runHealing(t, h, env(), `echo run >> `+dir+`/runs; exit 3`, signals)
+	if code == 0 {
+		t.Fatal("exit code 0 after a failure")
+	}
+	if runs, _ := os.ReadFile(filepath.Join(dir, "runs")); strings.Count(string(runs), "run") != 1 {
+		t.Fatalf("the app was started again after SIGTERM: %q", runs)
+	}
+}
+
+// The writer lock is taken once, held across the restart (the second app runs under it too), released once, and the
+// first app's whole process group is gone before the second one starts.
+func TestRestartKeepsTheWriterLockAndKillsTheFirstGroup(t *testing.T) {
+	dir := t.TempDir()
+	lockFile := filepath.Join(dir, ".easier", "writer.lock")
+	var released atomic.Int32
+	h := &selfHeal{forwarded: true, window: time.Minute}
+	hooks := h.hooks()
+	hooks.released = func() { released.Add(1) }
+	pidFile := filepath.Join(dir, "bg.pid")
+	// First run: a background process, then fail. Second run: show the lock file is held (written) and the
+	// background process of the first run is dead.
+	script := `if [ -f ` + dir + `/ran ]; then bg=$(cat ` + pidFile + `); if kill -0 $bg 2>/dev/null && ! grep -q ') Z' /proc/$bg/stat 2>/dev/null; then echo bg-alive; else echo bg-dead; fi; cat ` + lockFile + `; exit 0; fi; touch ` + dir + `/ran; sleep 300 & echo $! > ` + pidFile + `; exit 3`
+	var stdout, stderr syncBuffer
+	code := runApp([]string{"sh", "-c", script}, lockEnv(dir), strings.NewReader(""), &stdout, &stderr, make(chan os.Signal), hooks)
+	if code != 0 {
+		t.Fatalf("exit code = %d, stderr %q", code, stderr.String())
+	}
+	if !strings.HasPrefix(stdout.String(), "bg-dead\n") {
+		t.Fatalf("stdout = %q: the first app's group was still alive when the second started", stdout.String())
+	}
+	if h, ok := writerlock.ParseHolder([]byte(strings.TrimPrefix(stdout.String(), "bg-dead\n"))); !ok || h.HB == 0 {
+		t.Fatalf("the second app ran without the lock: %q", stdout.String())
+	}
+	if released.Load() != 1 {
+		t.Fatalf("lock released %d times, want once", released.Load())
+	}
+}
+
+// The output of both runs goes through the same redactor, and a line the first run left unfinished doesn't run into
+// the second one's.
+func TestRestartKeepsRedactingAndSeparatesLines(t *testing.T) {
+	dir := t.TempDir()
+	h := &selfHeal{forwarded: true, window: time.Minute}
+	script := `if [ -f ` + dir + `/ran ]; then echo "second $STRIPE_KEY"; exit 0; fi; touch ` + dir + `/ran; printf 'partial %s' "$STRIPE_KEY"; echo "err $STRIPE_KEY" >&2; exit 3`
+	code, out, errOut := runHealing(t, h, env(), script, nil)
+	if code != 0 || out != "partial [REDACTED:STRIPE_KEY]\nsecond [REDACTED:STRIPE_KEY]\n" {
+		t.Fatalf("code=%d stdout=%q", code, out)
+	}
+	if strings.Contains(errOut, secret) || !strings.Contains(errOut, "err [REDACTED:STRIPE_KEY]") {
+		t.Fatalf("stderr = %q", errOut)
+	}
 }

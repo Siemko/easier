@@ -1,15 +1,19 @@
 # runtime-shim start-python launcher. Embedded in the Go binary and run as
 #   python -c <this file> <entry file> <variable> <kind>
-# so nothing is added to the image. kind is wsgi, asgi, wsgi-factory or asgi-factory.
+# so nothing is added to the image. kind is wsgi, asgi, wsgi-factory or asgi-factory; variable is empty when the script
+# has no top-level app object (it starts its server from a function).
 #
 # It runs the entry script as __main__ (so `init_db()`, `db.create_all()`, seeding or a scheduler start under
 # `if __name__ == "__main__":` all happen) with the usual "start the dev server" calls redirected to a production-style
-# server on 0.0.0.0:$PORT: no debugger, no reloader, one process. If the script returns without having started a
-# server, the app object it defined is served instead.
+# server on 0.0.0.0:$PORT: no debugger, no reloader, one process. If the script returns (or exits, like a click or
+# argparse command line does when it was given no arguments) without having started a server, the app object it defined
+# is served instead.
+#
+# Nothing but the standard library's always-loaded modules is imported before the script runs: the server libraries are
+# patched when the script (or anything it imports) first imports them, through an import hook. Importing flask or
+# werkzeug here first would break a script that begins with `eventlet.monkey_patch()` or `gevent.monkey.patch_all()`.
 import os
-import runpy
 import sys
-import threading
 
 try:
     PORT = int(os.environ.get("PORT") or "8080")
@@ -20,11 +24,16 @@ THREADS = 8
 
 entry, variable, kind = sys.argv[1], sys.argv[2], sys.argv[3]
 entry = os.path.abspath(entry)
-sys.path.insert(0, os.path.dirname(entry))
+root = os.getcwd()
+# The same sys.path as `uvicorn app.main:app` (the project root first), then the script's own directory as for
+# `python app/main.py`.
+for _path in reversed([root] + ([os.path.dirname(entry)] if os.path.dirname(entry) != root else [])):
+    sys.path.insert(0, _path)
 sys.argv = [entry]
 
-_state = threading.local()
-_started = threading.Event()
+_started = []  # non-empty once a server was started (a list: no threading import before the app's monkey-patching)
+_flags = {"werkzeug": False}
+_orig = {}
 
 
 def log(msg):
@@ -39,18 +48,32 @@ def _import(name):
         return None
 
 
+def _drain_on_sigterm():
+    """On SIGTERM stop waitress the way Ctrl-C does: it stops accepting and gives requests in flight a few seconds."""
+    try:
+        import signal
+
+        def handler(signum, frame):
+            raise SystemExit(0)
+
+        signal.signal(signal.SIGTERM, handler)
+    except Exception:  # not the main thread
+        pass
+
+
 def serve_wsgi(app, prefer_werkzeug=False):
     """Serve a WSGI app: waitress when installed (threaded, no fork, no /dev/shm), else werkzeug, else wsgiref."""
-    _started.set()
+    _started.append(1)
     waitress = None if prefer_werkzeug else _import("waitress")
     if waitress is not None:
         log("serving WSGI with waitress on %s:%d" % (HOST, PORT))
-        _orig["waitress.serve"](app, host=HOST, port=PORT, threads=THREADS, ident="easier")
+        _drain_on_sigterm()
+        _orig.get("waitress.serve", waitress.serve)(app, host=HOST, port=PORT, threads=THREADS, ident="easier")
         return
     serving = _import("werkzeug.serving")
     if serving is not None:
         log("serving WSGI with werkzeug on %s:%d" % (HOST, PORT))
-        _orig["run_simple"](HOST, PORT, app, threaded=True, use_reloader=False, use_debugger=False)
+        _orig.get("run_simple", serving.run_simple)(HOST, PORT, app, threaded=True, use_reloader=False, use_debugger=False)
         return
     from socketserver import ThreadingMixIn
     from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
@@ -66,92 +89,176 @@ def serve_asgi(app, **kwargs):
     uvicorn = _import("uvicorn")
     if uvicorn is None:
         raise SystemExit("runtime-shim start-python: uvicorn is not installed, cannot serve an ASGI app")
-    _started.set()
+    _started.append(1)
     for key in ("host", "port", "uds", "fd", "reload", "reload_dirs", "reload_includes", "reload_excludes",
                 "reload_delay", "workers", "debug"):
         kwargs.pop(key, None)
     log("serving ASGI with uvicorn on %s:%d" % (HOST, PORT))
-    _orig["uvicorn.run"](app, host=HOST, port=PORT, reload=False, workers=None, **kwargs)
+    _orig.get("uvicorn.run", uvicorn.run)(app, host=HOST, port=PORT, reload=False, workers=None, **kwargs)
 
 
-_orig = {}
+# --- the patches, applied when a module has finished importing -------------------------------------------------------
+
+_patchers = {}
 
 
-def patch():
-    werkzeug = _import("werkzeug.serving")
-    if werkzeug is not None:
-        _orig["run_simple"] = werkzeug.run_simple
+def _patches(name):
+    def register(fn):
+        _patchers[name] = fn
+        return fn
 
-        def run_simple(hostname, port, application, *args, **kwargs):
-            serve_wsgi(application, prefer_werkzeug=getattr(_state, "werkzeug", False))
+    return register
 
-        werkzeug.run_simple = run_simple
 
-    flask = _import("flask")
-    if flask is not None:
-        def flask_run(self, host=None, port=None, debug=None, load_dotenv=True, **options):
-            serve_wsgi(self, prefer_werkzeug=getattr(_state, "werkzeug", False))
+@_patches("werkzeug.serving")
+def _patch_werkzeug(module):
+    _orig["run_simple"] = module.run_simple
 
-        flask.Flask.run = flask_run
+    def run_simple(hostname, port, application, *args, **kwargs):
+        serve_wsgi(application, prefer_werkzeug=_flags["werkzeug"])
 
-    waitress = _import("waitress")
-    if waitress is not None:
-        _orig["waitress.serve"] = waitress.serve
+    module.run_simple = run_simple
 
-        def waitress_serve(app, **kwargs):
-            for key in ("host", "port", "listen", "unix_socket", "unix_socket_perms", "sockets"):
-                kwargs.pop(key, None)
-            kwargs.setdefault("threads", THREADS)
-            _started.set()
-            log("serving WSGI with waitress on %s:%d" % (HOST, PORT))
-            _orig["waitress.serve"](app, host=HOST, port=PORT, **kwargs)
 
-        waitress.serve = waitress_serve
-
-    uvicorn = _import("uvicorn")
-    if uvicorn is not None:
-        _orig["uvicorn.run"] = uvicorn.run
-        uvicorn.run = serve_asgi
-
-    source = ""
+def _load_dotenv(load_dotenv):
+    """What Flask.run does first: read .env / .flaskenv (when python-dotenv is installed)."""
+    if not load_dotenv:
+        return
     try:
-        with open(entry, encoding="utf-8", errors="replace") as f:
-            source = f.read()
-    except OSError:
-        pass
+        from flask import cli
 
-    if "quart" in source:
-        quart = _import("quart")
-        if quart is not None:
-            quart.Quart.run = lambda self, *a, **k: serve_asgi(self)
+        try:
+            from flask.helpers import get_load_dotenv
 
-    if "flask_socketio" in source:
-        fsio = _import("flask_socketio")
-        if fsio is not None:
-            original = fsio.SocketIO.run
+            wanted = get_load_dotenv(load_dotenv)
+        except ImportError:  # Flask < 2.2
+            wanted = load_dotenv
+        if wanted:
+            cli.load_dotenv()
+    except Exception as exc:
+        log("could not load .env files: %s" % exc)
 
-            def socketio_run(self, app, host=None, port=None, **kwargs):
-                for key in ("host", "port", "debug", "use_reloader", "reloader_options", "log_output"):
-                    kwargs.pop(key, None)
-                _started.set()
-                _state.werkzeug = True  # websockets need werkzeug's server in threading mode, not waitress
-                try:
-                    original(self, app, host=HOST, port=PORT, debug=False, use_reloader=False,
-                             allow_unsafe_werkzeug=True, **kwargs)
-                finally:
-                    _state.werkzeug = False
 
-            fsio.SocketIO.run = socketio_run
+@_patches("flask.app")
+def _patch_flask(module):
+    def flask_run(self, host=None, port=None, debug=None, load_dotenv=True, **options):
+        _load_dotenv(load_dotenv)
+        serve_wsgi(self, prefer_werkzeug=_flags["werkzeug"])
 
-    if "bottle" in source:
-        bottle = _import("bottle")
-        if bottle is not None:
-            def bottle_run(app=None, *args, **kwargs):
-                if app is None or isinstance(app, str):
-                    app = bottle.default_app()
-                serve_wsgi(app)
+    module.Flask.run = flask_run
 
-            bottle.run = bottle_run
+
+@_patches("waitress")
+def _patch_waitress(module):
+    _orig["waitress.serve"] = module.serve
+
+    def waitress_serve(app, **kwargs):
+        for key in ("host", "port", "listen", "unix_socket", "unix_socket_perms", "sockets"):
+            kwargs.pop(key, None)
+        kwargs.setdefault("threads", THREADS)
+        _started.append(1)
+        log("serving WSGI with waitress on %s:%d" % (HOST, PORT))
+        _drain_on_sigterm()
+        _orig["waitress.serve"](app, host=HOST, port=PORT, **kwargs)
+
+    module.serve = waitress_serve
+
+
+@_patches("uvicorn.main")
+def _patch_uvicorn(module):
+    # uvicorn/__init__.py does `from uvicorn.main import run`: patching it here is what `uvicorn.run` becomes.
+    _orig["uvicorn.run"] = module.run
+    module.run = serve_asgi
+
+
+@_patches("quart.app")
+def _patch_quart(module):
+    module.Quart.run = lambda self, *args, **kwargs: serve_asgi(self)
+
+
+@_patches("flask_socketio")
+def _patch_socketio(module):
+    original = module.SocketIO.run
+
+    def socketio_run(self, app, host=None, port=None, **kwargs):
+        # allow_unsafe_werkzeug is passed explicitly below: a caller's own would be "multiple values for keyword argument".
+        for key in ("host", "port", "debug", "use_reloader", "reloader_options", "log_output", "allow_unsafe_werkzeug"):
+            kwargs.pop(key, None)
+        _started.append(1)
+        _flags["werkzeug"] = True  # websockets need werkzeug's server in threading mode, not waitress
+        try:
+            original(self, app, host=HOST, port=PORT, debug=False, use_reloader=False, allow_unsafe_werkzeug=True,
+                     **kwargs)
+        finally:
+            _flags["werkzeug"] = False
+
+    module.SocketIO.run = socketio_run
+
+
+@_patches("bottle")
+def _patch_bottle(module):
+    def bottle_run(app=None, *args, **kwargs):
+        if app is None or isinstance(app, str):
+            app = module.default_app()
+        serve_wsgi(app)
+
+    module.run = bottle_run
+
+
+def _apply(name, module):
+    patcher = _patchers.pop(name, None)
+    if patcher is None:
+        return
+    try:
+        patcher(module)
+    except Exception as exc:  # the app is better off with its own server call than with a broken launcher
+        log("could not patch %s: %s: %s" % (name, type(exc).__name__, exc))
+
+
+class _PostImportFinder:
+    """Applies a patch to a module right after its code ran, and before whoever imported it gets it."""
+
+    def __init__(self):
+        self._busy = set()
+
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname not in _patchers or fullname in self._busy:
+            return None
+        self._busy.add(fullname)
+        try:
+            spec = None
+            for finder in sys.meta_path:
+                if finder is self or not hasattr(finder, "find_spec"):
+                    continue
+                spec = finder.find_spec(fullname, path, target)
+                if spec is not None:
+                    break
+        finally:
+            self._busy.discard(fullname)
+        loader = getattr(spec, "loader", None)
+        if spec is None or loader is None or not hasattr(loader, "exec_module"):
+            return spec
+        original = loader.exec_module
+
+        def exec_module(module, _original=original, _name=fullname):
+            _original(module)
+            _apply(_name, module)
+
+        try:
+            loader.exec_module = exec_module
+        except (AttributeError, TypeError):
+            log("cannot patch %s: its loader can't be wrapped" % fullname)
+        return spec
+
+
+def install_patches():
+    sys.meta_path.insert(0, _PostImportFinder())
+    for name in list(_patchers):  # imported before the hook (a sitecustomize): patch what is there
+        if name in sys.modules:
+            _apply(name, sys.modules[name])
+
+
+# --- running the script -------------------------------------------------------------------------------------------------
 
 
 def resolve(namespace, dotted):
@@ -161,21 +268,47 @@ def resolve(namespace, dotted):
     return obj
 
 
+def run_entry():
+    """Run the entry script as __main__ in a module of its own (so its globals survive an exit) and return them."""
+    module = type(sys)("__main__")
+    module.__file__ = entry
+    module.__package__ = ""
+    module.__cached__ = None
+    module.__spec__ = None
+    sys.modules["__main__"] = module
+    with open(entry, "rb") as f:
+        code = compile(f.read(), entry, "exec")
+    try:
+        exec(code, module.__dict__)
+    except SystemExit as exc:
+        if _started:
+            raise  # a server ran and the script ended the process: honour it
+        # A command line (click, argparse, typer) that ran with no arguments, printed its usage and exited, or a script
+        # that exits when it is not asked to do anything. The app is still served.
+        return module.__dict__, exc
+    return module.__dict__, None
+
+
 def main():
-    patch()
-    namespace = runpy.run_path(entry, run_name="__main__")
-    if _started.is_set():
+    install_patches()
+    namespace, exited = run_entry()
+    if _started:
         return  # a server ran and returned (it was stopped): nothing left to do
-    factory = kind.endswith("-factory")
     if not variable:
+        if exited is not None:
+            raise exited
         log("the script returned without starting a server and defines no app object; nothing to serve")
         return
     try:
         obj = resolve(namespace, variable)
     except (KeyError, AttributeError):
+        if exited is not None:
+            raise exited
         log("the script returned without starting a server and defines no %r" % variable)
         raise SystemExit(1)
-    if factory:
+    if exited is not None:
+        log("the script exited (%s) without starting a server: serving %r instead" % (exited.code, variable))
+    if kind.endswith("-factory"):
         obj = obj()
     if kind.startswith("asgi"):
         serve_asgi(obj)

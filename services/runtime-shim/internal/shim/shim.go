@@ -49,9 +49,18 @@ func SecretsFromEnv(environ []string) map[string]string {
 //
 // With EASIER_WRITER_LOCK set, the app only starts once the writer lock is held (exit 1 when it can't be taken in
 // time), runs in its own process group, and that whole group is SIGKILLed when the lock's watchdog fires.
+//
+// An app that ignores $PORT is reached through a forwarder (package portfwd). If the shim was forwarding $PORT and
+// the app then fails shortly after starting (typically: it bound $PORT late and found the forwarder on it), it is
+// started once more with forwarding off; see restartWindow.
 func Run(argv []string, environ []string, stdin io.Reader, stdout, stderr io.Writer, signals <-chan os.Signal) int {
 	return runApp(argv, environ, stdin, stdout, stderr, signals, lockHooks{clock: writerlock.RealClock{}})
 }
+
+// restartWindow bounds the self-heal restart: an app that fails later than this after it started has a problem a
+// restart without forwarding would not fix (a collision on $PORT happens at start-up, when the app binds it). The
+// Lambda init phase is 10 s, an ECS task may start slower; a minute covers both.
+const restartWindow = 60 * time.Second
 
 // lockHooks let tests drive the writer lock's clock and heartbeat, and observe how the shim ends.
 type lockHooks struct {
@@ -62,6 +71,99 @@ type lockHooks struct {
 	exit func(code int)
 	// released is called after the lock was released normally.
 	released func()
+	// forward replaces portfwd.Start (and the /proc check) when set.
+	forward func(portfwd.Config) forwarder
+	// tune adjusts the forwarder's configuration (short durations in tests).
+	tune func(*portfwd.Config)
+	// restartWindow replaces the package default when set.
+	restartWindow time.Duration
+}
+
+// forwarder is a running portfwd watcher.
+type forwarder interface {
+	Stop()
+	Forwarded() bool
+}
+
+// terminating says whether a signal asks the app to end: the shim must not start it again after one.
+func terminating(sig os.Signal) bool {
+	switch sig {
+	case syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT:
+		return true
+	}
+	return false
+}
+
+// relay passes the signals the shim receives to the app that runs now. A signal that arrives while no app runs (between
+// a failed start and its restart) is held and delivered to the next one, unless it asks the app to end: then there is no
+// next one.
+type relay struct {
+	mu      sync.Mutex
+	proc    *os.Process
+	held    []os.Signal
+	ending  os.Signal // the first terminating signal seen
+	stopped chan struct{}
+}
+
+func newRelay(signals <-chan os.Signal) *relay {
+	r := &relay{stopped: make(chan struct{})}
+	go func() {
+		for {
+			select {
+			case sig := <-signals:
+				r.mu.Lock()
+				if terminating(sig) && r.ending == nil {
+					r.ending = sig
+				}
+				if r.proc != nil {
+					_ = r.proc.Signal(sig)
+				} else {
+					r.held = append(r.held, sig)
+				}
+				r.mu.Unlock()
+			case <-r.stopped:
+				return
+			}
+		}
+	}()
+	return r
+}
+
+// attach makes p the app signals go to, and delivers the ones that were held.
+func (r *relay) attach(p *os.Process) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.proc = p
+	for _, sig := range r.held {
+		_ = p.Signal(sig)
+	}
+	r.held = nil
+}
+
+func (r *relay) detach() {
+	r.mu.Lock()
+	r.proc = nil
+	r.mu.Unlock()
+}
+
+// endingSignal is the terminating signal received so far, if any.
+func (r *relay) endingSignal() os.Signal {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.ending
+}
+
+func (r *relay) close() { close(r.stopped) }
+
+// withoutForwarding is environ with EASIER_PORT_FORWARD=0.
+func withoutForwarding(environ []string) []string {
+	out := make([]string, 0, len(environ)+1)
+	for _, kv := range environ {
+		if !strings.HasPrefix(kv, portfwd.EnabledVar+"=") {
+			out = append(out, kv)
+		}
+	}
+	return append(out, portfwd.EnabledVar+"=0")
 }
 
 func runApp(argv []string, environ []string, stdin io.Reader, stdout, stderr io.Writer, signals <-chan os.Signal, hooks lockHooks) int {
@@ -92,66 +194,109 @@ func runApp(argv []string, environ []string, stdin io.Reader, stdout, stderr io.
 		}
 	}()
 
-	cmd := exec.Command(argv[0], argv[1:]...)
-	cmd.Env = environ
-	cmd.Stdin = stdin
-	cmd.Stdout = outW
-	cmd.Stderr = errW
-	// Bounds Wait if a grandchild keeps the output pipes open after the app exits.
-	cmd.WaitDelay = 5 * time.Second
-	if lock != nil {
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	window := restartWindow
+	if hooks.restartWindow > 0 {
+		window = hooks.restartWindow
 	}
-	if err := cmd.Start(); err != nil {
-		fmt.Fprintf(stderr, "runtime-shim: cannot start %s: %v\n", argv[0], err)
-		return 127
-	}
-	if lock != nil {
-		beat := lock.Beat
-		if hooks.beat != nil {
-			beat = hooks.beat(beat)
+	sigs := newRelay(signals)
+	defer sigs.close()
+
+	// The lock is held for the whole run, across a restart; the watchdog kills whichever process group runs then.
+	var curPid atomic.Int64
+	watching := false
+	env := environ
+	restarted := false
+	for {
+		cmd := exec.Command(argv[0], argv[1:]...)
+		cmd.Env = env
+		cmd.Stdin = stdin
+		cmd.Stdout = outW
+		cmd.Stderr = errW
+		// Bounds Wait if a grandchild keeps the output pipes open after the app exits.
+		cmd.WaitDelay = 5 * time.Second
+		if lock != nil {
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		}
+		began := time.Now()
+		if err := cmd.Start(); err != nil {
+			fmt.Fprintf(stderr, "runtime-shim: cannot start %s: %v\n", argv[0], err)
+			return 127
 		}
 		pid := cmd.Process.Pid
-		exit := hooks.exit
-		if exit == nil {
-			exit = os.Exit
+		curPid.Store(int64(pid))
+		if lock != nil && !watching {
+			watching = true
+			beat := lock.Beat
+			if hooks.beat != nil {
+				beat = hooks.beat(beat)
+			}
+			exit := hooks.exit
+			if exit == nil {
+				exit = os.Exit
+			}
+			stop := writerlock.Watch(lockCfg, hooks.clock, beat, func(err error) {
+				fatal.Store(true)
+				fmt.Fprintf(stderr, "runtime-shim: %v; killing the app\n", err)
+				if p := int(curPid.Load()); p > 0 {
+					_ = syscall.Kill(-p, syscall.SIGKILL)
+				}
+				// Exit now: waiting for the app (it may be stuck in the file system) or closing the lock could block.
+				exit(128 + int(syscall.SIGKILL))
+			})
+			defer stop()
 		}
-		stop := writerlock.Watch(lockCfg, hooks.clock, beat, func(err error) {
-			fatal.Store(true)
-			fmt.Fprintf(stderr, "runtime-shim: %v; killing the app\n", err)
-			_ = syscall.Kill(-pid, syscall.SIGKILL)
-			// Exit now: waiting for the app (it may be stuck in the file system) or closing the lock could block.
-			exit(128 + int(syscall.SIGKILL))
-		})
-		defer stop()
-	}
 
-	// An app that ignores $PORT (a hard-coded app.listen(3000)) is served anyway: see package portfwd.
-	if portfwd.Enabled(environ) && portfwd.ProcAvailable("/proc") {
-		stopForward := portfwd.Start(portfwd.Config{
-			Port: portfwd.Port(environ),
-			Root: cmd.Process.Pid,
-			Logf: func(format string, args ...any) { errW.WriteLine(fmt.Sprintf(format, args...)) },
-		})
-		defer stopForward()
-	}
-
-	done := make(chan struct{})
-	go func() {
-		for {
-			select {
-			case sig := <-signals:
-				_ = cmd.Process.Signal(sig)
-			case <-done:
-				return
+		// An app that ignores $PORT (a hard-coded app.listen(3000)) is served anyway: see package portfwd. Not again
+		// after the restart that gave it $PORT back.
+		var fwd forwarder
+		if !restarted && portfwd.Enabled(env) {
+			cfg := portfwd.Config{
+				Port: portfwd.Port(env),
+				Root: pid,
+				Logf: func(format string, args ...any) { errW.WriteLine(fmt.Sprintf(format, args...)) },
+			}
+			if hooks.tune != nil {
+				hooks.tune(&cfg)
+			}
+			switch {
+			case hooks.forward != nil:
+				fwd = hooks.forward(cfg)
+			case portfwd.ProcAvailable("/proc"):
+				fwd = portfwd.Start(cfg)
 			}
 		}
-	}()
-	err = cmd.Wait()
-	close(done)
-	outW.Flush()
-	errW.Flush()
-	return exitCode(cmd, err)
+
+		sigs.attach(cmd.Process)
+		err = cmd.Wait()
+		sigs.detach()
+		code := exitCode(cmd, err)
+		curPid.Store(0)
+		forwarded := false
+		if fwd != nil {
+			forwarded = fwd.Forwarded()
+			fwd.Stop() // $PORT is free again before anything else can try to bind it
+		}
+
+		// Self-heal: the shim held $PORT for an app that then failed at start-up. The usual cause is an app that opens a
+		// helper port first and binds $PORT later than the forwarder's settle time: its bind fails with "address in
+		// use". Start it once more without forwarding, so it can have $PORT.
+		if !restarted && forwarded && code != 0 && time.Since(began) < window && sigs.endingSignal() == nil {
+			restarted = true
+			if lock != nil {
+				// Nothing of the first run may still write while the second one starts.
+				_ = syscall.Kill(-pid, syscall.SIGKILL)
+			}
+			errW.WriteLine(fmt.Sprintf("runtime-shim: the app exited with code %d after %s, while this shim was forwarding $PORT to its own port; "+
+				"it may have tried to bind $PORT after the shim had taken it. Restarting it once with port forwarding off (%s=0): "+
+				"the app must listen on $PORT itself (bind $PORT first, before any other port)", code, time.Since(began).Round(time.Millisecond), portfwd.EnabledVar))
+			outW.Break()
+			env = withoutForwarding(environ)
+			continue
+		}
+		outW.Flush()
+		errW.Flush()
+		return code
+	}
 }
 
 func exitCode(cmd *exec.Cmd, err error) int {
@@ -211,11 +356,22 @@ func (w *lineWriter) Write(p []byte) (int, error) {
 func (w *lineWriter) WriteLine(s string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.breakLine()
+	_ = w.emit([]byte(s + "\n"))
+}
+
+// Break ends a partial line that is held back with a newline, so that what is written next starts a new line.
+func (w *lineWriter) Break() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.breakLine()
+}
+
+func (w *lineWriter) breakLine() {
 	if len(w.buf) > 0 {
 		_ = w.emit(append(w.buf, '\n'))
 		w.buf = w.buf[:0]
 	}
-	_ = w.emit([]byte(s + "\n"))
 }
 
 // Flush writes out a final line without a newline.

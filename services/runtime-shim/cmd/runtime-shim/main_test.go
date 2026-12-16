@@ -56,8 +56,8 @@ func TestStartPythonExecsTheDetectedServer(t *testing.T) {
 	if !reflect.DeepEqual(gotArgv, want) {
 		t.Errorf("argv = %q, want %q", gotArgv, want)
 	}
-	if !reflect.DeepEqual(gotEnv, env) {
-		t.Errorf("env = %q", gotEnv)
+	if wantEnv := append(append([]string(nil), env...), "GRADIO_SERVER_NAME=0.0.0.0", "GRADIO_SERVER_PORT=9090"); !reflect.DeepEqual(gotEnv, wantEnv) {
+		t.Errorf("env = %q, want %q", gotEnv, wantEnv)
 	}
 	line := stderr.String()
 	if strings.Count(line, "\n") != 1 || !strings.Contains(line, "Flask in main.py") || !strings.HasPrefix(line, "runtime-shim start-python: ") {
@@ -138,10 +138,10 @@ func TestStartPythonFallsBackToTheLauncherWhenGunicornIsMissing(t *testing.T) {
 	if !reflect.DeepEqual(probed, []string{"python", "-m", "gunicorn", "--help"}) {
 		t.Errorf("probed %q", probed)
 	}
-	if len(argv) != 6 || argv[1] != "-c" || !strings.Contains(argv[2], "runpy") || argv[3] != "app.py" || argv[4] != "app" || argv[5] != "wsgi" {
+	if len(argv) != 6 || argv[1] != "-c" || !strings.Contains(argv[2], "_PostImportFinder") || argv[3] != "app.py" || argv[4] != "app" || argv[5] != "wsgi" {
 		t.Fatalf("argv = %.80q", argv)
 	}
-	if !strings.Contains(stderr, "gunicorn can't be run") || strings.Contains(stderr, "import runpy") || strings.Count(stderr, "\n") != 2 {
+	if !strings.Contains(stderr, "gunicorn can't be run") || strings.Contains(stderr, "_PostImportFinder") || strings.Count(stderr, "\n") != 2 {
 		t.Errorf("stderr = %q", stderr)
 	}
 }
@@ -160,5 +160,39 @@ func TestStartPythonLauncherPlanSkipsTheProbe(t *testing.T) {
 	})
 	if argv[1] != "-c" {
 		t.Fatalf("argv = %.80q", argv)
+	}
+}
+
+// Gradio's demo.launch() binds 127.0.0.1:7860 unless told otherwise: the environment tells it, for every plan.
+func TestStartPythonPointsGradioAtPort(t *testing.T) {
+	fakePython(t)
+	for name, source := range map[string]string{
+		"launcher plan": "import gradio as gr\ndemo = gr.Interface(fn=len, inputs='text', outputs='text')\ndemo.launch()\n",
+		"gunicorn plan": "from flask import Flask\napp = Flask(__name__)\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "app.py"), []byte(source), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			var gotEnv []string
+			startPython([]string{dir}, []string{"PORT=8123"}, &bytes.Buffer{}, func(_ string, _, e []string) error {
+				gotEnv = e
+				return nil
+			}, helpOutput(""))
+			joined := strings.Join(gotEnv, "\n")
+			if !strings.Contains(joined, "GRADIO_SERVER_NAME=0.0.0.0") || !strings.Contains(joined, "GRADIO_SERVER_PORT=8123") {
+				t.Fatalf("env = %q", gotEnv)
+			}
+		})
+	}
+	// Values the app set itself are kept.
+	var gotEnv []string
+	startPython([]string{t.TempDir()}, []string{"PORT=8123", "GRADIO_SERVER_PORT=7000", "GRADIO_SERVER_NAME=::"}, &bytes.Buffer{}, func(_ string, _, e []string) error {
+		gotEnv = e
+		return nil
+	}, notInstalled)
+	if joined := strings.Join(gotEnv, " "); strings.Count(joined, "GRADIO_SERVER_PORT") != 1 || strings.Count(joined, "GRADIO_SERVER_NAME") != 1 || !strings.Contains(joined, "GRADIO_SERVER_PORT=7000") {
+		t.Fatalf("env = %q", gotEnv)
 	}
 }

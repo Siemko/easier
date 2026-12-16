@@ -8,8 +8,9 @@
 //
 // Two ways to serve a Python web app:
 //
-//   - The entry script runs something at start-up (`app.run(...)`, `uvicorn.run(...)`, an `if __name__ == "__main__":`
-//     block, where agent-written apps put `init_db()`, `db.create_all()`, seeding, a scheduler): it is executed as
+//   - The entry script runs something at start-up (a server start such as `app.run(...)` or `uvicorn.run(...)`, even
+//     inside a function, or an `if __name__ == "__main__":` block, where agent-written apps put `init_db()`,
+//     `db.create_all()`, seeding, a scheduler): it is executed as
 //     __main__ by an embedded launcher (Launcher) that moves the server call to 0.0.0.0:$PORT, without debug mode, a
 //     reloader or extra processes. If the script returns without starting a server, the app object it defined is served.
 //   - No such code (a plain FastAPI module, a factory, Django's wsgi.py): uvicorn or gunicorn serves `module:variable`.
@@ -149,6 +150,13 @@ func Detect(dir, port string) Plan {
 			return serve(t, port)
 		}
 	}
+	// A script that starts a server from a function (`def main(): app = Flask(__name__); app.run(...)`) or a library that
+	// has no app object to name (Gradio's `demo.launch()`): run it as __main__ with the server call moved to $PORT.
+	for _, f := range files {
+		if serverStarts(srcs[f]) {
+			return launchScript(f, port)
+		}
+	}
 	entry := "app.py"
 	reason := "no web framework recognised"
 	if len(files) > 0 {
@@ -237,6 +245,16 @@ func launch(t target, port string) Plan {
 		Argv: []string{"python", "-c", Launcher, t.file, t.variable, kind},
 		Reason: fmt.Sprintf("%s: running it as __main__ (its start-up code runs), its server call moved to $PORT (%s) on %s",
 			t.where(), port, server),
+	}
+}
+
+// launchScript runs a file that starts its own server, without an app object the launcher could fall back to.
+func launchScript(file, port string) Plan {
+	return Plan{
+		Kind: Runpy,
+		Argv: []string{"python", "-c", Launcher, file, "", "wsgi"},
+		Reason: fmt.Sprintf("%s starts a server: running it as __main__, its server call moved to $PORT (%s) on waitress, werkzeug, wsgiref or uvicorn",
+			file, port),
 	}
 }
 
@@ -338,28 +356,78 @@ var (
 	reWSGIDjango  = regexp.MustCompile(`(?m)^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:[A-Za-z_][A-Za-z0-9_]*\.)*get_wsgi_application\s*\(`)
 	reNamedApp    = regexp.MustCompile(`(?m)^(app|application|api|server)\s*(?::[^=\n]+)?=[^=]`)
 
-	// A server being started: app.run(, uvicorn.run(, run_simple(, socketio.run(, waitress's serve(, Bottle's run(.
-	reRunCall   = regexp.MustCompile(`\.run\s*\(|\brun_simple\s*\(|\bserve\s*\(`)
-	reBareRun   = regexp.MustCompile(`^(?:bottle\.)?run\s*\(`)
 	reDefOrComm = regexp.MustCompile(`^(?:#|def\s|async\s+def\s|class\s)`)
+
+	// What imports tell about a line that looks like a server being started.
+	reWebImport     = regexp.MustCompile(`(?m)^\s*(?:import|from)\s+(?:flask|flask_socketio|dash|quart|bottle)\b`)
+	reWaitressMod   = regexp.MustCompile(`(?m)^\s*(?:import|from)\s+waitress\b`)
+	reBottleMod     = regexp.MustCompile(`(?m)^\s*(?:import|from)\s+bottle\b`)
+	reGradioMod     = regexp.MustCompile(`(?m)^\s*(?:import|from)\s+gradio\b`)
+	reUvicornRun    = regexp.MustCompile(`\buvicorn\.run\s*\(`)
+	reRunSimple     = regexp.MustCompile(`\brun_simple\s*\(`)
+	reWaitressServe = regexp.MustCompile(`(?:^|[^\w.])serve\s*\(|\bwaitress\.serve\s*\(`)
+	reBottleRun     = regexp.MustCompile(`^run\s*\(|\bbottle\.run\s*\(`)
+	reLaunch        = regexp.MustCompile(`\b[A-Za-z_][A-Za-z0-9_]*\.launch\s*\(`)
+	reDotRun        = regexp.MustCompile(`\b([A-Za-z_][A-Za-z0-9_.]*)\.run(?:_server)?\s*\(`)
 )
 
-// runsStartup reports whether running the file does more than define things: it starts a server, or has a
-// `if __name__ == "__main__":` block (where apps keep init_db(), seeding, create_all()).
-func runsStartup(src string) bool {
-	if reMainGuard.MatchString(src) {
+// notServers are the receivers of a `.run(` that start something other than a web server.
+var notServers = map[string]bool{
+	"subprocess": true, "asyncio": true, "trio": true, "anyio": true, "curio": true, "uvloop": true, "loop": true,
+	"runner": true, "unittest": true, "pytest": true, "nox": true, "invoke": true, "ctx": true, "conn": true,
+	"connection": true, "pool": true, "executor": true, "session": true,
+}
+
+// startsServer reports whether a line of code starts a web server: Flask / Flask-SocketIO / Dash / Quart / Bottle's
+// `x.run(`, `uvicorn.run(`, werkzeug's `run_simple(`, waitress's `serve(`, Bottle's `run(`, Gradio's `demo.launch(`. The
+// frameworks a bare `.run(` could be are told from `subprocess.run(`, `asyncio.run(`, `trio.run(` and the like by what
+// the file imports (src) and by the receiver.
+func startsServer(line, src string) bool {
+	if reUvicornRun.MatchString(line) || reRunSimple.MatchString(line) {
 		return true
 	}
+	if reWaitressMod.MatchString(src) && reWaitressServe.MatchString(line) {
+		return true
+	}
+	if reBottleMod.MatchString(src) && reBottleRun.MatchString(line) {
+		return true
+	}
+	if reGradioMod.MatchString(src) && reLaunch.MatchString(line) {
+		return true
+	}
+	if reWebImport.MatchString(src) {
+		for _, m := range reDotRun.FindAllStringSubmatch(line, -1) {
+			recv := m[1]
+			if i := strings.LastIndexByte(recv, '.'); i >= 0 {
+				recv = recv[i+1:]
+			}
+			if !notServers[strings.ToLower(recv)] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// serverStarts reports whether any line of the file starts a web server (see startsServer), wherever it is: at the top
+// level, in a __main__ block, or in a function.
+func serverStarts(src string) bool {
 	for _, line := range strings.Split(src, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || reDefOrComm.MatchString(line) {
 			continue
 		}
-		if reRunCall.MatchString(line) || reBareRun.MatchString(line) {
+		if startsServer(line, src) {
 			return true
 		}
 	}
 	return false
+}
+
+// runsStartup reports whether running the file does more than define things: it starts a server, or has a
+// `if __name__ == "__main__":` block (where apps keep init_db(), seeding, create_all()).
+func runsStartup(src string) bool {
+	return reMainGuard.MatchString(src) || serverStarts(src)
 }
 
 var frameworkKind = map[string]Kind{

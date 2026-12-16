@@ -15,7 +15,8 @@
 //	runtime-shim version
 //
 // In the `--` form the shim also watches the app: one that listens on a single port other than $PORT (a hard-coded
-// app.listen(3000)) is reached through a forwarder on $PORT, unless EASIER_PORT_FORWARD=0.
+// app.listen(3000)) is reached through a forwarder on $PORT, unless EASIER_PORT_FORWARD=0. An app that fails soon after
+// the forwarder took $PORT (it bound $PORT late) is started once more with forwarding off.
 package main
 
 import (
@@ -119,6 +120,24 @@ func envOr(key, def string) string {
 	return def
 }
 
+// withGradioEnv tells Gradio where to listen: `demo.launch()` with no arguments binds 127.0.0.1:7860 otherwise, and
+// needs no forwarder (or settle) when it reads these. A value the app's environment already sets is the app's own.
+func withGradioEnv(environ []string, port string) []string {
+	out := append([]string(nil), environ...)
+	for _, kv := range []struct{ key, value string }{{"GRADIO_SERVER_NAME", "0.0.0.0"}, {"GRADIO_SERVER_PORT", port}} {
+		set := false
+		for _, e := range environ {
+			if strings.HasPrefix(e, kv.key+"=") {
+				set = true
+			}
+		}
+		if !set {
+			out = append(out, kv.key+"="+kv.value)
+		}
+	}
+	return out
+}
+
 // runProbe runs argv and returns what it printed; it fails when the command can't run or exits non-zero (for
 // `python -m gunicorn --help`: gunicorn is not installed).
 func runProbe(argv []string) (string, error) {
@@ -146,6 +165,7 @@ func startPython(args, environ []string, stderr io.Writer, execFn func(path stri
 			port = v
 		}
 	}
+	environ = withGradioEnv(environ, port)
 	plan := pystart.Detect(dir, port)
 	for plan.Needs != "" {
 		out, err := probe([]string{"python", "-m", plan.Needs, "--help"})

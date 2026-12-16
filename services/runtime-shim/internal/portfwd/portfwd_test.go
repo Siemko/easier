@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -379,7 +380,7 @@ func TestStartForwardsPortToTheAppsOwnPort(t *testing.T) {
 	p, root := startFixture(t, appPort, "")
 	port := freePort(t)
 	var lg logs
-	stop := Start(Config{Port: port, Root: root, ProcRoot: p.root, Interval: 10 * time.Millisecond, Settle: 30 * time.Millisecond, Window: 5 * time.Second, Logf: lg.logf})
+	stop := startStop(Config{Port: port, Root: root, ProcRoot: p.root, Interval: 10 * time.Millisecond, Settle: 30 * time.Millisecond, Window: 5 * time.Second, Logf: lg.logf})
 	defer stop()
 
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
@@ -416,7 +417,7 @@ func TestStartLeavesAnAppThatServesPortAlone(t *testing.T) {
 	extra := fmt.Sprintf("   1: 0100007F:%04X 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 7 1 0\n", port)
 	p, root := startFixture(t, backend.Addr().(*net.TCPAddr).Port, extra)
 	var lg logs
-	stop := Start(Config{Port: port, Root: root, ProcRoot: p.root, Interval: 10 * time.Millisecond, Settle: 30 * time.Millisecond, Window: 300 * time.Millisecond, Logf: lg.logf})
+	stop := startStop(Config{Port: port, Root: root, ProcRoot: p.root, Interval: 10 * time.Millisecond, Settle: 30 * time.Millisecond, Window: 300 * time.Millisecond, Logf: lg.logf})
 	time.Sleep(400 * time.Millisecond)
 	stop()
 	if lg.String() != "" {
@@ -435,7 +436,7 @@ func TestStartLogsAndCarriesOnWhenPortCannotBeBound(t *testing.T) {
 	port := squatter.Addr().(*net.TCPAddr).Port
 	p, root := startFixture(t, backend.Addr().(*net.TCPAddr).Port, "")
 	var lg logs
-	stop := Start(Config{Port: port, Root: root, ProcRoot: p.root, Interval: 10 * time.Millisecond, Settle: 30 * time.Millisecond, Window: 2 * time.Second, Logf: lg.logf})
+	stop := startStop(Config{Port: port, Root: root, ProcRoot: p.root, Interval: 10 * time.Millisecond, Settle: 30 * time.Millisecond, Window: 2 * time.Second, Logf: lg.logf})
 	defer stop()
 	deadline := time.Now().Add(3 * time.Second)
 	for !strings.Contains(lg.String(), "can't be bound") {
@@ -455,7 +456,7 @@ func TestStartWaitsForTheAppToSettle(t *testing.T) {
 	port := freePort(t)
 	p, root := startFixture(t, backend.Addr().(*net.TCPAddr).Port, "")
 	var lg logs
-	stop := Start(Config{Port: port, Root: root, ProcRoot: p.root, Interval: 20 * time.Millisecond, Settle: 200 * time.Millisecond, Window: time.Second, Logf: lg.logf})
+	stop := startStop(Config{Port: port, Root: root, ProcRoot: p.root, Interval: 20 * time.Millisecond, Settle: 200 * time.Millisecond, Window: time.Second, Logf: lg.logf})
 	defer stop()
 	time.Sleep(60 * time.Millisecond)
 	// The app opens a second listener (inode 4243).
@@ -477,7 +478,7 @@ func TestStartWaitsForTheAppToSettle(t *testing.T) {
 
 func TestStartWithoutProcDoesNothing(t *testing.T) {
 	var lg logs
-	stop := Start(Config{Port: freePort(t), Root: 1, ProcRoot: filepath.Join(t.TempDir(), "none"), Interval: 5 * time.Millisecond, Logf: lg.logf})
+	stop := startStop(Config{Port: freePort(t), Root: 1, ProcRoot: filepath.Join(t.TempDir(), "none"), Interval: 5 * time.Millisecond, Logf: lg.logf})
 	time.Sleep(50 * time.Millisecond)
 	stop()
 	if lg.String() != "" {
@@ -510,7 +511,7 @@ func TestStartDoesNotStealPortFromAnAppThatBindsItLate(t *testing.T) {
 	port := freePort(t)
 	p, root := startFixture(t, helper.Addr().(*net.TCPAddr).Port, "")
 	var lg logs
-	stop := Start(Config{Port: port, Root: root, ProcRoot: p.root, Interval: 10 * time.Millisecond, Settle: 600 * time.Millisecond, Window: 3 * time.Second, Logf: lg.logf})
+	stop := startStop(Config{Port: port, Root: root, ProcRoot: p.root, Interval: 10 * time.Millisecond, Settle: 600 * time.Millisecond, Window: 3 * time.Second, Logf: lg.logf})
 	defer stop()
 	time.Sleep(300 * time.Millisecond)
 	// The app now serves $PORT as well (inode 4243), held by the app.
@@ -566,7 +567,7 @@ func TestStartStopsForwardingWhenTheAppsSocketDisappears(t *testing.T) {
 	port := freePort(t)
 	p, root := startFixture(t, appPort, "")
 	var lg logs
-	stop := Start(Config{Port: port, Root: root, ProcRoot: p.root, Interval: 10 * time.Millisecond, Settle: 30 * time.Millisecond, Window: 5 * time.Second, Logf: lg.logf})
+	stop := startStop(Config{Port: port, Root: root, ProcRoot: p.root, Interval: 10 * time.Millisecond, Settle: 30 * time.Millisecond, Window: 5 * time.Second, Logf: lg.logf})
 	defer stop()
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
 	waitForwarding(t, addr)
@@ -587,7 +588,7 @@ func TestStartStopsForwardingWhenTheListenersInodeChanges(t *testing.T) {
 	port := freePort(t)
 	p, root := startFixture(t, appPort, "")
 	var lg logs
-	stop := Start(Config{Port: port, Root: root, ProcRoot: p.root, Interval: 10 * time.Millisecond, Settle: 30 * time.Millisecond, Window: 5 * time.Second, Logf: lg.logf})
+	stop := startStop(Config{Port: port, Root: root, ProcRoot: p.root, Interval: 10 * time.Millisecond, Settle: 30 * time.Millisecond, Window: 5 * time.Second, Logf: lg.logf})
 	defer stop()
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
 	waitForwarding(t, addr)
@@ -662,7 +663,7 @@ func TestServeDropsConnectionsWhenTheTargetIsNotTheAppsAnymore(t *testing.T) {
 	defer front.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go serve(ctx, front, []string{backend.Addr().String()}, func() bool { return false })
+	go serve(ctx, front, []string{backend.Addr().String()}, func(time.Time) bool { return false })
 	c, err := net.Dial("tcp", front.Addr().String())
 	if err != nil {
 		t.Fatal(err)
@@ -672,5 +673,155 @@ func TestServeDropsConnectionsWhenTheTargetIsNotTheAppsAnymore(t *testing.T) {
 	_, _ = c.Write([]byte("x"))
 	if b, err := io.ReadAll(c); len(b) != 0 || (err != nil && !strings.Contains(err.Error(), "reset")) {
 		t.Fatalf("got %q, %v; want the connection dropped without dialing the target", b, err)
+	}
+}
+
+// startStop is Start for tests that only need to stop it.
+func startStop(cfg Config) func() { return Start(cfg).Stop }
+
+// countingServer is an echo server that counts the connections it accepted.
+func countingServer(t *testing.T, addr string) (net.Listener, *atomic.Int32) {
+	t.Helper()
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var n atomic.Int32
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			n.Add(1)
+			go func() {
+				defer c.Close()
+				buf := make([]byte, 64)
+				k, _ := c.Read(buf)
+				_, _ = c.Write(append([]byte("echo:"), buf[:k]...))
+			}()
+		}
+	}()
+	return ln, &n
+}
+
+func TestEveryConnectionIsCheckedAgainstTheAppsTree(t *testing.T) {
+	// The idle recheck is turned off (an hour): only the check made for a connection can notice that the port is no
+	// longer the app's. The app's listener is replaced by a socket of a stranger on the same port; the connection must
+	// be dropped without a byte reaching it.
+	backend, accepted := countingServer(t, "127.0.0.1:0")
+	appPort := backend.Addr().(*net.TCPAddr).Port
+	port := freePort(t)
+	p, root := startFixture(t, appPort, "")
+	var lg logs
+	stop := startStop(Config{Port: port, Root: root, ProcRoot: p.root, Interval: 10 * time.Millisecond, Recheck: time.Hour, Settle: 30 * time.Millisecond, Window: 5 * time.Second, Logf: lg.logf})
+	defer stop()
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	waitForwarding(t, addr)
+	if got := roundTrip(t, addr, "mine"); got != "echo:mine" {
+		t.Fatalf("got %q", got)
+	}
+	before := accepted.Load()
+
+	// Same port, a socket nobody in the app's tree holds (inode 9999): a replacement that took the port over.
+	rewriteTable(t, p, listenRow(0, appPort, 9999)+listenRow(1, 9001, 100))
+	time.Sleep(ownerCache + 50*time.Millisecond) // a look is reused for ownerCache
+	c, err := net.Dial("tcp", addr)
+	if err == nil {
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+		_, _ = c.Write([]byte("secret"))
+		if b, err := io.ReadAll(c); len(b) != 0 || (err != nil && !strings.Contains(err.Error(), "reset")) {
+			t.Fatalf("the replacement answered a client: %q, %v", b, err)
+		}
+	}
+	if n := accepted.Load(); n != before {
+		t.Fatalf("the replacement socket accepted %d connection(s) from the forwarder", n-before)
+	}
+	waitNotListening(t, addr)
+	if !strings.Contains(lg.String(), "no longer listens") {
+		t.Fatalf("log = %q", lg.String())
+	}
+}
+
+func TestAConnectionIsDroppedWhenTheSocketChangesDuringTheDial(t *testing.T) {
+	// The look made before the dial is still fresh (cached) and says "held", but the replacement took the port before
+	// the connection was made: the check after the dial, which needs a look that began before the dial, drops it.
+	backend, accepted := countingServer(t, "127.0.0.1:0")
+	appPort := backend.Addr().(*net.TCPAddr).Port
+	p, root := startFixture(t, appPort, "")
+	o := &owner{cfg: Config{ProcRoot: p.root, Root: root}, target: Listener{IP: net.ParseIP("127.0.0.1"), Port: appPort, Inode: 4242}}
+	if held, known := o.holds(time.Now()); !held || !known {
+		t.Fatalf("holds = %v, %v", held, known)
+	}
+	rewriteTable(t, p, listenRow(0, appPort, 9999)+listenRow(1, 9001, 100))
+	if held, _ := o.holds(time.Now().Add(-time.Minute)); !held {
+		t.Fatal("a cached look should still be used for a connection that began before it")
+	}
+	if held, known := o.holds(time.Now()); held || !known {
+		t.Fatalf("a connection that began after the look must get a new one: holds = %v, %v", held, known)
+	}
+	if accepted.Load() != 0 {
+		t.Fatal("nothing should have connected")
+	}
+}
+
+func TestStartWatchesAgainAfterTheAppClosesAndReopensItsPort(t *testing.T) {
+	first, _ := countingServer(t, "127.0.0.1:0")
+	port := freePort(t)
+	p, root := startFixture(t, first.Addr().(*net.TCPAddr).Port, "")
+	var lg logs
+	w := Start(Config{Port: port, Root: root, ProcRoot: p.root, Interval: 10 * time.Millisecond, Settle: 60 * time.Millisecond, Window: time.Second, Logf: lg.logf})
+	defer w.Stop()
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	waitForwarding(t, addr)
+	if got := roundTrip(t, addr, "a"); got != "echo:a" {
+		t.Fatalf("got %q", got)
+	}
+	// The app closes its listener, and only well after the first watch's window, opens another one (inode 5555).
+	rewriteTable(t, p, listenRow(0, 9001, 100))
+	waitNotListening(t, addr)
+	time.Sleep(1200 * time.Millisecond)
+	second, _ := countingServer(t, "127.0.0.1:0")
+	rewriteTable(t, p, listenRow(0, second.Addr().(*net.TCPAddr).Port, 5555)+listenRow(1, 9001, 100))
+	if err := os.Symlink("socket:[5555]", filepath.Join(p.root, "50", "fd", "30")); err != nil {
+		t.Fatal(err)
+	}
+	waitForwarding(t, addr)
+	if got := roundTrip(t, addr, "b"); got != "echo:b" {
+		t.Fatalf("got %q after the app opened a new port", got)
+	}
+	if !w.Forwarded() {
+		t.Fatal("Forwarded() = false")
+	}
+	if n := strings.Count(lg.String(), "forwarding 0.0.0.0"); n != 2 {
+		t.Fatalf("log = %q, want two forwarding lines", lg.String())
+	}
+}
+
+func TestStartGivesUpForGoodWhenTheAppTakesPortAfterLosingItsOwn(t *testing.T) {
+	first, _ := countingServer(t, "127.0.0.1:0")
+	port := freePort(t)
+	p, root := startFixture(t, first.Addr().(*net.TCPAddr).Port, "")
+	w := Start(Config{Port: port, Root: root, ProcRoot: p.root, Interval: 10 * time.Millisecond, Settle: 30 * time.Millisecond, Window: time.Second})
+	defer w.Stop()
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	waitForwarding(t, addr)
+	// The app now serves $PORT itself (inode 6000, held by the app) and nothing else.
+	rewriteTable(t, p, listenRow(0, 9001, 100)+listenRow(1, port, 6000))
+	if err := os.Symlink("socket:[6000]", filepath.Join(p.root, "50", "fd", "31")); err != nil {
+		t.Fatal(err)
+	}
+	waitNotListening(t, addr)
+	// A later single other listener is not forwarded to either: the watch ended when it saw $PORT taken.
+	time.Sleep(200 * time.Millisecond)
+	other, _ := countingServer(t, "127.0.0.1:0")
+	rewriteTable(t, p, listenRow(0, 9001, 100)+listenRow(1, other.Addr().(*net.TCPAddr).Port, 6001))
+	_ = os.Symlink("socket:[6001]", filepath.Join(p.root, "50", "fd", "32"))
+	time.Sleep(300 * time.Millisecond)
+	if c, err := net.DialTimeout("tcp", addr, 100*time.Millisecond); err == nil {
+		c.Close()
+		t.Fatal("forwarding resumed although the app had taken $PORT itself")
 	}
 }

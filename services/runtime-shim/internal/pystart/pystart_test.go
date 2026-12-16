@@ -410,6 +410,96 @@ if __name__ == "__main__":
 			want:  []string{"python", "app.py"}, kind: Script,
 		},
 		{
+			name: "function-local Flask app with a run call goes through the launcher",
+			files: map[string]string{
+				"requirements.txt": "flask\n",
+				"app.py":           "from flask import Flask\n\ndef main():\n    app = Flask(__name__)\n    app.run(port=5000, debug=True)\n\nif __name__ == '__main__':\n    main()\n",
+			},
+			want: launcherArgv("app.py", "", "wsgi"), kind: Runpy, reason: "starts a server",
+		},
+		{
+			name: "function-local app with a run call and no main guard",
+			files: map[string]string{
+				"run.py": "from flask import Flask\n\ndef start():\n    application = Flask(__name__)\n    application.run(host='0.0.0.0')\n\nstart()\n",
+			},
+			want: launcherArgv("run.py", "", "wsgi"), kind: Runpy,
+		},
+		{
+			name: "SocketIO object from another module, run call in a function",
+			files: map[string]string{
+				"extensions.py": "from flask_socketio import SocketIO\nsocketio = SocketIO()\n",
+				"server.py":     "from extensions import socketio\nfrom flask_socketio import SocketIO\n\ndef main(app):\n    socketio.run(app, allow_unsafe_werkzeug=True)\n",
+			},
+			want: launcherArgv("server.py", "", "wsgi"), kind: Runpy,
+		},
+		{
+			name: "uvicorn.run in a function of a script without an app object",
+			files: map[string]string{
+				"serve.py": "import uvicorn\n\ndef main():\n    uvicorn.run('pkg.app:app', port=8000)\n",
+			},
+			want: launcherArgv("serve.py", "", "wsgi"), kind: Runpy,
+		},
+		{
+			name: "werkzeug run_simple in a function",
+			files: map[string]string{
+				"wsgi_app.py": "from werkzeug.serving import run_simple\n\ndef go(app):\n    run_simple('localhost', 5000, app)\n",
+			},
+			want: launcherArgv("wsgi_app.py", "", "wsgi"), kind: Runpy,
+		},
+		{
+			name: "waitress serve in a function",
+			files: map[string]string{
+				"prod.py": "from waitress import serve\n\ndef go(app):\n    serve(app, port=8000)\n",
+			},
+			want: launcherArgv("prod.py", "", "wsgi"), kind: Runpy,
+		},
+		{
+			name: "bottle run",
+			files: map[string]string{
+				"site.py": "from bottle import route, run\n\n@route('/')\ndef index():\n    return 'x'\n\ndef go():\n    run(host='localhost', port=8080)\n",
+			},
+			want: launcherArgv("site.py", "", "wsgi"), kind: Runpy,
+		},
+		{
+			name: "gradio demo.launch()",
+			files: map[string]string{
+				"requirements.txt": "gradio\n",
+				"app.py":           "import gradio as gr\n\ndef greet(n):\n    return 'hi ' + n\n\ndemo = gr.Interface(fn=greet, inputs='text', outputs='text')\ndemo.launch()\n",
+			},
+			want: launcherArgv("app.py", "", "wsgi"), kind: Runpy,
+		},
+		{
+			name: "a FastAPI handler calling subprocess.run is not a server start",
+			files: map[string]string{
+				"requirements.txt": "fastapi\n",
+				"app.py":           "import subprocess\nfrom fastapi import FastAPI\n\napp = FastAPI()\n\n@app.get('/ls')\ndef ls():\n    return subprocess.run(['ls'], capture_output=True).stdout.decode()\n",
+			},
+			want: uvicorn("app:app"), kind: ASGI,
+		},
+		{
+			name: "asyncio.run, trio.run and anyio.run are not server starts, not even in a Flask file",
+			files: map[string]string{
+				"requirements.txt": "flask\n",
+				"app.py":           "import asyncio, anyio, trio, subprocess\nfrom flask import Flask\n\napp = Flask(__name__)\n\n@app.route('/')\ndef index():\n    asyncio.run(work())\n    trio.run(w)\n    anyio.run(w)\n    subprocess.run(['true'])\n    return 'x'\n",
+			},
+			want: gunicorn("app:app"), kind: WSGI,
+		},
+		{
+			name: "a script that only calls subprocess.run is a plain script",
+			files: map[string]string{
+				"tool.py": "import subprocess\nsubprocess.run(['true'])\n",
+			},
+			want: []string{"python", "tool.py"}, kind: Script,
+		},
+		{
+			name: "click group with an app object: still the launcher, which serves the app when the CLI returns",
+			files: map[string]string{
+				"requirements.txt": "flask\nclick\n",
+				"app.py":           "import click\nfrom flask import Flask\n\napp = Flask(__name__)\n\n@click.group()\ndef cli():\n    pass\n\nif __name__ == '__main__':\n    cli()\n",
+			},
+			want: launcherArgv("app.py", "app", "wsgi"), kind: Runpy,
+		},
+		{
 			name: "port is passed on",
 			files: map[string]string{
 				"app.py": "from fastapi import FastAPI\napp = FastAPI()\n",
@@ -449,7 +539,7 @@ if __name__ == "__main__":
 			if got.Kind != tc.kind {
 				t.Errorf("kind = %q, want %q", got.Kind, tc.kind)
 			}
-			if strings.Contains(got.Display(), "<launcher>") != (tc.kind == Runpy) || strings.Contains(got.Display(), "import runpy") {
+			if strings.Contains(got.Display(), "<launcher>") != (tc.kind == Runpy) || strings.Contains(got.Display(), "_PostImportFinder") {
 				t.Errorf("display = %q: the launcher source must not be logged", got.Display())
 			}
 			if got.Reason == "" || strings.Contains(got.Reason, "\n") {

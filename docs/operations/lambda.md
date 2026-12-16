@@ -67,7 +67,8 @@ update the data-plane stack, publish the shim image, then update the control-pla
 
 The builder's generated Python image (used when the source has no `Dockerfile` and has a `requirements.txt`,
 `pyproject.toml` or `app.py`) installs `requirements.txt` and adds what the start command needs when the app doesn't
-list it, with pinned versions: uvicorn 0.57.0 (the dependencies name FastAPI, Starlette, Quart or Litestar), waitress
+list it, with pinned versions: uvicorn 0.57.0 with its `standard` extras, so WebSocket routes work (the dependencies name
+FastAPI, Starlette, Quart or Litestar; an uvicorn the app installed without a WebSocket library gets `websockets`), waitress
 3.0.2 and gunicorn 27.0.1 (Flask, Django, Bottle, Werkzeug), waitress for Dash (gunicorn only when the app has
 `server = app.server`). Package names match as whole words (`dash` is not `dashboard`) and `-r` includes in
 `requirements.txt` are read one level deep. The image starts with `runtime-shim start-python`. That subcommand looks at
@@ -82,16 +83,28 @@ files), it says so and falls back: gunicorn to the launcher below, uvicorn to `p
   factory that builds it (`app = create_app("production")` is served as `app`); `create_app()`-style factories without
   required arguments work otherwise; a Django project's `<project>/wsgi.py` is used. An `app = something()` it can't
   read is served as the framework named in `requirements.txt` / `pyproject.toml`.
-- **The file runs start-up code** (it calls `app.run(...)`, `uvicorn.run(...)`, `run_simple(...)`, `socketio.run(...)`,
-  waitress's or Bottle's `serve` / `run`, or has an `if __name__ == "__main__":` block): this is where agent-written
+- **The file runs start-up code** (it starts a server: `app.run(...)` on a Flask / Flask-SocketIO / Dash / Quart / Bottle
+  object, `uvicorn.run(...)`, `run_simple(...)`, waitress's `serve`, Bottle's `run`, Gradio's `demo.launch()`, wherever
+  in the file, including inside a function; or it has an `if __name__ == "__main__":` block): this is where agent-written
   apps create their tables (`init_db()`, `db.create_all()`), seed data, set `app.secret_key` and start schedulers, so
-  the file is run as `__main__`. The shim execs `python -c <launcher> <file> <object> <kind>`; the launcher is embedded
-  in the shim binary (nothing else is added to the image). It runs the script with `runpy`, after redirecting the
-  server calls (`Flask.run`, `werkzeug.serving.run_simple`, `uvicorn.run`, `waitress.serve`, `bottle.run`, Quart's `run`
-  and Flask-SocketIO's `SocketIO.run`) to `0.0.0.0:$PORT` with debug mode, the reloader and extra workers switched off.
-  WSGI apps are served by waitress (pure Python, threaded, no fork, no `/dev/shm`), else werkzeug's threaded server,
-  else the standard library's; ASGI apps by uvicorn. If the script returns without having started a server, the app
-  object it defined is served the same way.
+  the file is run as `__main__`. `subprocess.run`, `asyncio.run`, `trio.run`, `anyio.run` and the like are not server
+  starts. A script that starts its server from a function and has no top-level app object (`def main(): app =
+  Flask(__name__); app.run(...)`) takes this path too. The shim execs `python -c <launcher> <file> <object> <kind>`;
+  the launcher is embedded in the shim binary (nothing else is added to the image). It executes the script as
+  `__main__` (project root first on `sys.path`, as for `uvicorn app.main:app`) after redirecting the server calls
+  (`Flask.run`, `werkzeug.serving.run_simple`, `uvicorn.run`, `waitress.serve`, `bottle.run`, Quart's `run` and
+  Flask-SocketIO's `SocketIO.run`, which also works when the `SocketIO` object comes from another module and when the
+  app passes `allow_unsafe_werkzeug=True`) to `0.0.0.0:$PORT` with debug mode, the reloader and extra workers switched
+  off. The libraries are patched by an import hook when the script (or anything it imports) first imports them, so the
+  launcher itself imports nothing heavy before the script runs, and `eventlet.monkey_patch()` /
+  `gevent.monkey.patch_all()` at the top of the script still come first. `Flask.run` reads `.env` files as Flask does
+  (with `python-dotenv` installed). WSGI apps are served by waitress (pure Python, threaded, no fork, no `/dev/shm`;
+  on SIGTERM it stops accepting and lets requests in flight finish for a few seconds), else werkzeug's threaded server,
+  else the standard library's; ASGI apps by uvicorn. If the script returns without having started a server (or exits:
+  a `click` / `argparse` command line in `__main__` that prints its usage and calls `sys.exit` does), the app object it
+  defined is served the same way, with the globals the script set up. `GRADIO_SERVER_NAME=0.0.0.0` and
+  `GRADIO_SERVER_PORT=$PORT` are set in the app's environment (unless the app sets them), so `demo.launch()` binds
+  `$PORT` directly.
 - **No start-up code** (a plain FastAPI module, a factory, Django's `wsgi.py`, Dash's `server`):
   ASGI (FastAPI, Starlette, Quart, Litestar) is `python -m uvicorn <module>:<object> --host 0.0.0.0 --port $PORT`;
   WSGI is `python -m gunicorn <module>:<object> --bind 0.0.0.0:$PORT --worker-tmp-dir /tmp --threads 8 --timeout 120
@@ -116,21 +129,45 @@ keep deploying (without the new behaviour) until the shim is published.
 ### Apps that ignore `$PORT`
 
 The Lambda Web Adapter, the container task's health check and its sidecar only talk to `$PORT` (8080). With
-`runtime-shim -- <command>` the shim therefore watches the app for up to 20 s: when the app's own process tree (not
-other processes of the network namespace, like the Lambda runtime API or the sidecar) listens on exactly one TCP port,
-that port isn't `$PORT`, and nothing listens on `$PORT`, **for 3 seconds in a row** (the same socket the whole time;
-the Lambda init budget is 10 s), the shim listens on `0.0.0.0:$PORT` and forwards the connections to it (`0.0.0.0` is
-reached on `127.0.0.1`, `::` on `::1` then `127.0.0.1`). The wait is what keeps the shim from taking `$PORT` from an app
-that opens a helper port first and binds `$PORT` a little later: as soon as anything listens on `$PORT` the shim leaves
-it alone for good. The sockets come from `/proc/net/tcp{,6}` rows whose inode is open in the app or its descendants.
+`runtime-shim -- <command>` the shim therefore watches the app: when the app's own process tree (not other processes of
+the network namespace, like the Lambda runtime API or the sidecar) listens on exactly one TCP port, that port isn't
+`$PORT`, and nothing listens on `$PORT`, **for 3 seconds in a row** (the same socket the whole time; the Lambda init
+budget is 10 s), the shim listens on `0.0.0.0:$PORT` and forwards the connections to it (`0.0.0.0` is reached on
+`127.0.0.1`, `::` on `::1` then `127.0.0.1`). The first watch gives up after 20 s. The sockets come from
+`/proc/net/tcp{,6}` rows whose inode is open in the app or its descendants. This is how an Express app with
+`app.listen(3000)` is served. It logs one line when forwarding starts (`the app listens on …, not $PORT: forwarding
+0.0.0.0:8080 to it (set EASIER_PORT_FORWARD=0 to turn this off)`), on its own line even when the app's stderr is in the
+middle of one. An app that listens on two ports, or on `$PORT` itself, is left alone, and if `$PORT` can't be bound the
+shim logs that and carries on. `EASIER_PORT_FORWARD=0` turns all of this off.
 
-It keeps checking afterwards: if that socket is no longer one of the app's (the app closed it, restarted, or something
-else got the port) the shim closes its `$PORT` listener, logs it, and never dials the address again. A temporary accept
-error (out of file descriptors) is retried with a back-off instead of ending the forwarding. It logs one line when
-forwarding starts (`the app listens on …, not $PORT: forwarding 0.0.0.0:8080 to it (set EASIER_PORT_FORWARD=0 to turn
-this off)`), on its own line even when the app's stderr is in the middle of one. An app that listens on two ports, or
-on `$PORT` itself, is left alone, and if `$PORT` can't be bound the shim logs that and carries on.
-`EASIER_PORT_FORWARD=0` turns it off. This is how an Express app with `app.listen(3000)` is served.
+**Bind `$PORT` first.** The settle keeps the shim from taking `$PORT` from an app that opens a helper port first and
+binds `$PORT` a little later, but it can't wait forever: an app that binds `$PORT` after more than the settle time
+finds the shim on it. The safe way to write an app is to listen on `$PORT` before anything else (and not on a second
+port at all if it can be avoided). If an app does bind late, the shim heals it:
+
+- **Self-heal restart.** If the shim was forwarding `$PORT` and the app then exits with a non-zero status (or dies from a
+  signal other than the shim's own) within 60 s of starting, the shim closes its `$PORT` listener, ends the forwarded
+  connections, logs why (`the app exited with code 1 after 5.1s, while this shim was forwarding $PORT … Restarting it
+  once with port forwarding off (EASIER_PORT_FORWARD=0) …`) and starts the app once more with `EASIER_PORT_FORWARD=0` in
+  its environment, so it can have `$PORT`. It happens once; after that the app's exit status is the shim's. A start-up
+  that fails later than 60 s, or exits with status 0, is not a collision on `$PORT` and is not restarted. A SIGTERM or
+  SIGINT the shim received ends the run without a restart; other signals that arrive while the app is being restarted
+  are held and delivered to the new process. The restart works the same on Lambda (the shim is the container's entrypoint
+  under the Web Adapter extension) and on ECS. With `EASIER_WRITER_LOCK` the lock stays held across the restart, the
+  first run's process group is killed before the second starts, and the watchdog covers the new process; output of both
+  runs goes through the same redaction. The restart costs the first run's start-up time on top of the second's, which
+  on Lambda can be most of the 10 s init budget: another reason to bind `$PORT` first.
+- **Watching again.** When the app closes the socket the shim forwards to (it restarted a server, or switched ports),
+  the shim stops forwarding, logs it, and starts watching again, with a fresh settle and no deadline, so an app that
+  opens its port again later is forwarded to again. The watch ends for good when something listens on `$PORT`.
+
+**Ownership of every connection.** The shim only ever connects to a socket that is the app's. Before it dials for a
+client it checks `/proc` (a look at most 100 ms old is reused) that the target port's LISTEN socket inode is still open
+in the app's process tree, and again right after the dial, before any data is copied; if not, the client's connection is
+closed, the shim stops forwarding (it logs `the app no longer listens on …`) and starts watching again. An idle
+forwarder looks every 200 ms as well. A replacement socket that takes the port over (another process, or the app
+restarted by something else) therefore never receives a client's connection. A temporary accept error (out of file
+descriptors) is retried with a back-off instead of ending the forwarding.
 
 ## Static sites with a build script
 
