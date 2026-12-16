@@ -1,0 +1,107 @@
+import { describe, expect, test } from "bun:test";
+import { DomainError } from "./errors.ts";
+import { parseManifest } from "./deploy.ts";
+import { unknownManifestKeys } from "./manifest-problems.ts";
+
+const manifest = (toml: string) => ({ "easier.toml": new TextEncoder().encode(toml) });
+
+/** The `problems` an invalid easier.toml is refused with. */
+function problemsOf(toml: string): string[] {
+  try {
+    parseManifest(manifest(toml));
+  } catch (err) {
+    expect(err).toBeInstanceOf(DomainError);
+    const e = err as DomainError;
+    expect(e.code).toBe("invalid_manifest");
+    expect(e.status).toBe(422);
+    return e.details?.["problems"] as string[];
+  }
+  throw new Error("expected easier.toml to be refused");
+}
+
+describe("invalid easier.toml: one plain line per field (#75)", () => {
+  test("a cron without its path says what path is, with an example", () => {
+    const problems = problemsOf('[[crons]]\nname = "digest"\nschedule = "0 7 * * *"\n');
+    expect(problems).toEqual([
+      'crons[0].path is missing; it takes the path on the app Easier POSTs to when the job runs (e.g. path = "/cron/digest").',
+    ]);
+  });
+
+  test("a value of the wrong kind names what it was and what the field takes, once", () => {
+    expect(problemsOf('[resources]\nmemory = "4gb"\n')).toEqual([
+      'resources.memory is "4gb"; it takes one of "128mb", "256mb", "512mb", "1gb" or "2gb".',
+    ]);
+    const schedule = problemsOf('[[crons]]\nname = "d"\nschedule = 7\npath = "/x"\n');
+    expect(schedule).toHaveLength(1);
+    expect(schedule[0]).toStartWith("crons[0].schedule is 7; it takes when it runs: a 5-field cron");
+    expect(problemsOf('[[webhooks]]\npath = "/h"\nmethods = ["POST", "HEAD"]\n')).toEqual([
+      'webhooks[0].methods[1] is "HEAD"; it takes one of "GET", "POST", "PUT", "PATCH" or "DELETE".',
+    ]);
+  });
+
+  test("[crons] as one table instead of a list of [[crons]] says to use double brackets", () => {
+    const problems = problemsOf('[crons]\nname = "x"\nschedule = "@daily"\npath = "/x"\n');
+    expect(problems).toHaveLength(1);
+    expect(problems[0]).toContain("crons is ");
+    expect(problems[0]).toContain("[[crons]] (double brackets)");
+  });
+
+  test("the message lists every problem and where the format is documented", () => {
+    try {
+      parseManifest(manifest('build = "yes"\n[[crons]]\nname = "d"\nschedule = "@daily"\n'));
+      throw new Error("expected a refusal");
+    } catch (err) {
+      const message = (err as Error).message;
+      expect(message).toStartWith("easier.toml has 2 problems:\n- ");
+      expect(message).toContain("- build is \"yes\"; it takes true or false");
+      expect(message).toContain("- crons[0].path is missing");
+      expect(message).toContain("get_manifest_reference");
+      expect(message).not.toContain("Expected undefined");
+    }
+  });
+
+  test("a valid file still parses", () => {
+    expect(parseManifest(manifest('[[crons]]\nname = "d"\nschedule = "0 7 * * *"\ntimezone = "Europe/Warsaw"\npath = "/cron/d"\n'))?.crons).toEqual([
+      { name: "d", schedule: "0 7 * * *", timezone: "Europe/Warsaw", path: "/cron/d" },
+    ]);
+  });
+});
+
+describe("unknownManifestKeys", () => {
+  test("names keys Easier ignores, with the one most likely meant", () => {
+    expect(
+      unknownManifestKeys({
+        cron: [{ name: "d" }],
+        jobs: [],
+        builds: true,
+        crons: [{ name: "d", schedule: "@daily", url: "/x", tz: "UTC" }],
+        webhooks: [{ path: "/h", method: ["POST"] }],
+        resources: { memroy: "1gb" },
+        colour: "red",
+      }),
+    ).toEqual([
+      "`cron` isn't an easier.toml key, so it was ignored; did you mean [[crons]]?",
+      "`jobs` isn't an easier.toml key, so it was ignored; did you mean [[crons]]?",
+      "`builds` isn't an easier.toml key, so it was ignored; did you mean `build`?",
+      "`colour` isn't an easier.toml key, so it was ignored.",
+      "`resources.memroy` isn't an easier.toml key, so it was ignored; did you mean `memory`?",
+      "`crons[0].url` isn't an easier.toml key, so it was ignored; did you mean `path`?",
+      "`crons[0].tz` isn't an easier.toml key, so it was ignored; did you mean `timezone`?",
+      "`webhooks[0].method` isn't an easier.toml key, so it was ignored; did you mean `methods`?",
+    ]);
+  });
+
+  test("a manifest of known keys has none", () => {
+    expect(
+      unknownManifestKeys({
+        name: "x",
+        build: true,
+        static: { output: "dist", spa_fallback: true },
+        resources: { memory: "1gb" },
+        crons: [{ name: "d", schedule: "@daily", timezone: "UTC", path: "/d" }],
+        webhooks: [{ path: "/h", methods: ["POST"], verify: { type: "slack-signing", secret_env: "S" } }],
+      }),
+    ).toEqual([]);
+    expect(unknownManifestKeys(null)).toEqual([]);
+  });
+});

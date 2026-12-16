@@ -2,7 +2,8 @@
 
 An app's `[[crons]]` (in `easier.toml`) run on their schedules once the control-plane stack has
 `CronScheduler=enabled`. Without it they only run when someone presses **Run now** in the dashboard's Jobs tab, as
-before. Issue [#12](https://github.com/Siemko/easier/issues/12).
+before. Issue [#12](https://github.com/Siemko/easier/issues/12). The whole `easier.toml` format, as agents get it from
+the MCP tool `get_manifest_reference`: [easier.toml reference](../manifest.md).
 
 ```toml
 [[crons]]

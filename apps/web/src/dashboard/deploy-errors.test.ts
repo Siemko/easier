@@ -83,6 +83,16 @@ describe("deploy errors in plain words", () => {
     expect(explainDeployError(apiError(422, { error: "invalid_manifest", message: "easier.toml is not valid TOML: x" })).details).toEqual([
       "easier.toml is not valid TOML: x",
     ]);
+    // A field's problems, one line each, without the summary and the agent-facing pointer around them.
+    expect(
+      explainDeployError(
+        apiError(422, {
+          error: "invalid_manifest",
+          message: "easier.toml has a problem:\n- crons[0].path is missing …\nThe easier.toml reference: …",
+          problems: ["crons[0].path is missing …"],
+        }),
+      ).details,
+    ).toEqual(["crons[0].path is missing …"]);
   });
 
   test("GitHub problems point at the repository field", () => {

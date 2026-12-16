@@ -3,6 +3,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import pkg from "../package.json" with { type: "json" };
 import { collectDeployableFiles, type DeployFileContent, type EasierMcpClient } from "./client.ts";
+import { MANIFEST_REFERENCE } from "./manifest-reference.ts";
 
 export const MCP_VERSION: string = pkg.version;
 
@@ -36,7 +37,8 @@ export const EASIER_MCP_INSTRUCTIONS =
   "then send the app's URL to the people it's shared with (they sign in with that email; the app needs no login " +
   "code). Revoke access (remove_email) in a share_app call of its own. To start from scratch, list_templates and " +
   "deploy_template create a new private app from a starter (a page, a CSV dashboard, a SQLite form, a webhook " +
-  "logger). Never put secrets " +
+  "logger). Scheduled jobs (crons), webhooks open to callers that don't sign in, a static site's build and more " +
+  "memory go in an optional easier.toml; get_manifest_reference has its format. Never put secrets " +
   "in deployed files: declare them in .env.schema and ask the user to set the values in the dashboard " +
   "(www.easier.sh) or with `easier env set`.";
 
@@ -82,9 +84,24 @@ export const EASIER_MCP_TOOLS: readonly McpToolSpec[] = [
       "Config the app reads (env vars) is declared in a .env.schema file in the deployed files; see set_app_config. " +
       "Streamlit and Gradio apps run on containers (WebSockets) and may be refused where those aren't enabled. " +
       "If the response has a `warning`, the release was published as static files; if this is meant to run as a server, " +
-      "do what it says and deploy again, and if it is a static site, ignore it.",
+      "do what it says and deploy again, and if it is a static site, ignore it. " +
+      "Scheduled jobs, webhooks, a build and memory are set in an optional easier.toml at the folder's root (call " +
+      "get_manifest_reference for its format), e.g. a job every day at 07:00 Warsaw time: [[crons]] name = " +
+      '"digest", schedule = "0 7 * * *", timezone = "Europe/Warsaw", path = "/cron/digest" (Easier POSTs to that ' +
+      "path). An invalid easier.toml is refused (invalid_manifest) with `problems`, one line per field; keys Easier " +
+      "doesn't know are ignored and listed in `manifest_warnings`.",
     // A deploy adds a release; the previous one stays and rollback_app restores it.
     destructive: false,
+  },
+  {
+    name: "get_manifest_reference",
+    title: "easier.toml reference",
+    description:
+      "Return the easier.toml format: scheduled jobs ([[crons]]: name, schedule, optional timezone, path), webhooks " +
+      "open to callers that don't sign in ([[webhooks]] with optional signature checks), a static site's build " +
+      "(build, [static] output) and memory ([resources]). Call it before writing an easier.toml. Answers locally; " +
+      "nothing is deployed.",
+    readOnly: true,
   },
   {
     name: "get_app_logs",
@@ -348,6 +365,15 @@ export function createEasierMcpServer(client: EasierMcpClient): McpServer {
       );
       return jsonResult(depRes.data, !depRes.ok);
     },
+  );
+
+  server.registerTool(
+    "get_manifest_reference",
+    {
+      ...toolMeta("get_manifest_reference"),
+      inputSchema: {},
+    },
+    async () => ({ content: [{ type: "text" as const, text: MANIFEST_REFERENCE }] }),
   );
 
   server.registerTool(

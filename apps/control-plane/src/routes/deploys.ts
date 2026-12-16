@@ -13,6 +13,7 @@ import { readBody, readJson } from "../http/body.ts";
 import type { AppContext, AppRouter } from "../http/context.ts";
 import { jsonResponse } from "../http/respond.ts";
 import { LIMITS } from "../limits.ts";
+import { unknownManifestKeys } from "../manifest-problems.ts";
 import { makeId, staticReleaseWarning, type BuildRecord, type ReleaseRecord } from "../store/index.ts";
 import { extractZip } from "../zip.ts";
 
@@ -34,6 +35,23 @@ function staticWarning(release: Pick<ReleaseRecord, "runtime_tier">, files: Depl
   if (build || release.runtime_tier !== "static") return {};
   const warning = staticReleaseWarning(files);
   return warning ? { warning } : {};
+}
+
+/**
+ * `{ manifest_warnings }` naming the easier.toml keys Easier doesn't read (ignored, so a `[[cron]]` would otherwise
+ * leave a job unscheduled without a word); nothing when there are none. The file is valid here: publish checked it.
+ */
+function manifestWarnings(files: DeployFiles) {
+  const raw = files["easier.toml"];
+  if (!raw) return {};
+  let parsed: unknown;
+  try {
+    parsed = Bun.TOML.parse(new TextDecoder().decode(raw));
+  } catch {
+    return {};
+  }
+  const warnings = unknownManifestKeys(parsed);
+  return warnings.length > 0 ? { manifest_warnings: warnings } : {};
 }
 
 export function registerDeployRoutes(router: AppRouter, ctx: AppContext): void {
@@ -76,6 +94,7 @@ export function registerDeployRoutes(router: AppRouter, ctx: AppContext): void {
           release,
           ...(build ? { build: buildPayload(build) } : {}),
           ...staticWarning(release, files, build),
+          ...manifestWarnings(files),
           missing_required_env: store.appConfig.envSchemaSummary(envSchema).missing_required,
         },
         build ? 202 : 200,
@@ -99,6 +118,7 @@ export function registerDeployRoutes(router: AppRouter, ctx: AppContext): void {
         release,
         ...(build ? { build: buildPayload(build) } : {}),
         ...staticWarning(release, files, build),
+        ...manifestWarnings(files),
       },
       build ? 202 : 200,
     );
@@ -136,6 +156,7 @@ export function registerDeployRoutes(router: AppRouter, ctx: AppContext): void {
           release,
           ...(build ? { build: buildPayload(build) } : {}),
           ...staticWarning(release, files, build),
+          ...manifestWarnings(files),
         },
         build ? 202 : 200,
       );

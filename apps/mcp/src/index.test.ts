@@ -158,7 +158,7 @@ describe("tool docs", () => {
 });
 
 describe("@easier/mcp", () => {
-  test("lists all 12 tools (RFC-004's, get_usage and the templates') over live MCP transport", async () => {
+  test("lists all 13 tools (RFC-004's, get_usage, the templates' and the manifest reference) over live MCP transport", async () => {
     const { client, cleanup } = await setupMcpIntegration();
     try {
       const { tools } = await client.listTools();
@@ -166,7 +166,7 @@ describe("@easier/mcp", () => {
       for (const spec of EASIER_MCP_TOOLS) {
         expect(names).toContain(spec.name);
       }
-      expect(tools).toHaveLength(12);
+      expect(tools).toHaveLength(13);
       // Agents must not report a server deploy as live before its build finished.
       const deployTool = tools.find((t) => t.name === "deploy_app")!;
       expect(deployTool.description).toContain("poll get_app_status until build.status");
@@ -440,6 +440,64 @@ describe("@easier/mcp", () => {
       const unknown = await client.callTool({ name: "deploy_template", arguments: { template: "nope" } });
       expect(unknown.isError).toBe(true);
       expect(parseToolText(unknown)["error"]).toBe("template_not_found");
+    } finally {
+      await cleanup();
+    }
+  });
+});
+
+// Issue #75: an agent asked for a daily job had nothing to read the [[crons]] format from, and guessed.
+describe("easier.toml reference", () => {
+  test("get_manifest_reference returns docs/manifest.md's reference, which documents [[crons]]", async () => {
+    const doc = readFileSync(join(import.meta.dir, "../../../docs/manifest.md"), "utf8");
+    const section = doc.split("<!-- reference:start -->\n")[1]!.split("<!-- reference:end -->")[0]!.trimEnd();
+    const { client, cleanup } = await setupMcpIntegration();
+    try {
+      const result = await client.callTool({ name: "get_manifest_reference", arguments: {} });
+      expect(result.isError).toBeFalsy();
+      const text = (result.content as Array<{ text: string }>)[0]!.text;
+      expect(text).toBe(section);
+      for (const field of ["[[crons]]", "name =", "schedule =", "timezone =", "path =", "[[webhooks]]", "[static]", "[resources]"]) {
+        expect(text).toContain(field);
+      }
+      const { tools } = await client.listTools();
+      const deploy = tools.find((t) => t.name === "deploy_app")!;
+      expect(deploy.description).toContain("get_manifest_reference");
+      expect(deploy.description).toContain('schedule = "0 7 * * *"');
+      expect(client.getInstructions()).toContain("get_manifest_reference");
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test("deploy_app names keys Easier ignores, and refuses an invalid easier.toml one plain line per field", async () => {
+    const { client, cleanup } = await setupMcpIntegration();
+    try {
+      const ignored = await client.callTool({
+        name: "deploy_app",
+        arguments: {
+          name: "cron-typo",
+          files: { "index.html": "<h1>hi</h1>", "easier.toml": '[[cron]]\nname = "d"\nschedule = "@daily"\npath = "/d"\n' },
+        },
+      });
+      expect(ignored.isError).toBeFalsy();
+      expect(parseToolText(ignored)["manifest_warnings"]).toEqual([
+        "`cron` isn't an easier.toml key, so it was ignored; did you mean [[crons]]?",
+      ]);
+
+      const invalid = await client.callTool({
+        name: "deploy_app",
+        arguments: {
+          name: "cron-missing-path",
+          files: { "index.html": "<h1>hi</h1>", "easier.toml": '[[crons]]\nname = "d"\nschedule = "@daily"\n' },
+        },
+      });
+      expect(invalid.isError).toBe(true);
+      const refusal = parseToolText(invalid);
+      expect(refusal["error"]).toBe("invalid_manifest");
+      expect(refusal["problems"]).toEqual([
+        'crons[0].path is missing; it takes the path on the app Easier POSTs to when the job runs (e.g. path = "/cron/digest").',
+      ]);
     } finally {
       await cleanup();
     }

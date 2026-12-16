@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **`get_manifest_reference`** (new): the `easier.toml` format, so an agent can write `[[crons]]` (name, schedule,
+  optional timezone, path), `[[webhooks]]`, `build`, `[static] output` and `[resources] memory` on the first try
+  instead of guessing from a refusal (#75). `deploy_app`'s description and the server instructions point to it, with a
+  `[[crons]]` example. An invalid `easier.toml` is refused with `problems`, one plain line per field; keys Easier
+  doesn't know are listed in the deploy's `manifest_warnings`.
 - **`set_app_config`**: a key that isn't declared in the app's `.env.schema` counts as a secret, and the tool's description now says so (declare it `# @sensitive=false` above `KEY=`, deploy, then set it). The refusal for such a key lists the lines to add (`undeclared_keys`, `schema_snippet`) instead of only pointing at the human channel. Names that look like secrets (KEY, TOKEN, PASSWORD, DATABASE_URL…) get no snippet, only the human channel (`easier env set` or the Dashboard, `secrets_url`); the refusal also says a server app's new schema applies only once its build succeeded.
 - **`deploy_app`**: Streamlit and Gradio apps run on containers (they need WebSockets) and are refused with `websocket_runtime_unavailable` where those aren't enabled.
 - **`get_usage`** reports the subscription when billing is on (`billing`: active, past due with its grace period,
