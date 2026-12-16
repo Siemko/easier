@@ -347,8 +347,18 @@ describe("nextConfigExportsStatically: aliases and conditional replacement of th
     expect(exports("export default () => { let c = { output: 'export' }; if (process.env.S) c = {}; return c; };")).toBe(false);
   });
 
-  test("a whole-variable reassignment isn't followed: it counts as a server (the safe side)", () => {
+  test("any reassignment of the config's binding counts as a server (the evaluation reads only its declaration)", () => {
     expect(exports("let config = {};\nconfig = { output: 'export' };\nexport default config;")).toBe(false);
+    expect(exports("let config = { output: 'export' };\nconfig = { output: 'standalone' };\nexport default config;")).toBe(false);
+    expect(exports("let config = { output: 'export' };\nconfig = { output: 'standalone' };\nmodule.exports = config;", "next.config.js")).toBe(false);
+    expect(exports("export default () => { let c = { output: 'export' }; c = { ...c, output: 'standalone' }; return c; };")).toBe(false);
+  });
+
+  test("a write through an alias, or a config picked by a condition", () => {
+    expect(exports("const config = { output: 'export' };\nconst alias = config;\nalias.output = 'standalone';\nexport default config;")).toBe(false);
+    expect(exports("const config = { output: 'export' };\nconst a = process.env.X ? config : {};\na.output = 's';\nexport default config;")).toBe(false);
+    expect(exports("const config = { output: 'export' };\nconst a = config || {};\na.output = 's';\nexport default config;")).toBe(false);
+    expect(exports("const config = { output: 'export' };\nconst a = (0, config);\na.output = 's';\nexport default config;")).toBe(false);
   });
 });
 

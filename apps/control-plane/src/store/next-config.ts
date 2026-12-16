@@ -288,6 +288,8 @@ function hasConditionalOutputAssignment(program: Ast, ctx: Context): boolean {
   }
   // A top-level alias of something the config is built from (`const alias = config`) can change it too: it counts as
   // reached, transitively.
+  /** Names that became reached only as aliases (`const alias = config`): the evaluation doesn't apply their writes. */
+  const aliases = new Set<string>();
   for (let grew = true; grew; ) {
     grew = false;
     for (const d of topDeclarators) {
@@ -295,6 +297,7 @@ function hasConditionalOutputAssignment(program: Ast, ctx: Context): boolean {
       const init = d.init as Ast | null;
       if (d.id.type === "Identifier" && init?.type === "Identifier" && ctx.reached.has(init.name as string) && !ctx.reached.has(d.id.name as string)) {
         ctx.reached.add(d.id.name as string);
+        aliases.add(d.id.name as string);
         grew = true;
       }
     }
@@ -336,6 +339,9 @@ function hasConditionalOutputAssignment(program: Ast, ctx: Context): boolean {
     // A spread (`{ ...config }`) copies and is fine.
     if (parent.type === "Property" && parent.value === id && !parent.method) return true;
     if (parent.type === "ArrayExpression") return true;
+    // Picked by a condition (`x ? config : {}`, `config || {}`, `(0, config)`): whatever gets it may change it.
+    if (parent.type === "ConditionalExpression" && (parent.consequent === id || parent.alternate === id)) return true;
+    if (parent.type === "LogicalExpression" || parent.type === "SequenceExpression") return true;
     // An alias inside a function or block (`const c = config`) or made by assignment (`x = config`): a change made through
     // it isn't seen here. One directly in the program body is followed, with its own top-level assignments.
     if (parent.type === "VariableDeclarator" && parent.init === id) return !topDeclarators.has(parent);
@@ -414,13 +420,17 @@ function hasConditionalOutputAssignment(program: Ast, ctx: Context): boolean {
       found = true;
       return;
     }
-    if (node.type === "AssignmentExpression" && (!direct.has(node) || node.operator !== "=")) {
-      // The config itself replaced only on some paths: `if (env) config = {…}`, `if (env) module.exports = {…}`.
+    if (node.type === "AssignmentExpression") {
+      // The config itself replaced: `config = {…}` anywhere (the evaluation reads only its declaration), and
+      // `module.exports = …` other than directly at the top level.
       const left = node.left as Ast;
       const n = left.type === "Identifier" ? (left.name as string) : "";
-      const replaced = isModuleExports(left) || (ctx.reached.has(n) && ((topLevel.has(n) && !shadowed.has(n)) || owners.has(n)));
-      const localDirect = owners.get(n);
-      if (replaced && !(localDirect?.has(node) && node.operator === "=")) {
+      const rebound = ctx.reached.has(n) && ((topLevel.has(n) && !shadowed.has(n)) || owners.has(n));
+      const exportsReplaced = isModuleExports(left) && (!direct.has(node) || node.operator !== "=");
+      // `alias.output = …` through an alias the evaluation didn't follow.
+      const target = outputTarget(left);
+      const throughAlias = target !== null && aliases.has(target) && !shadowed.has(target);
+      if (rebound || exportsReplaced || throughAlias) {
         found = true;
         return;
       }

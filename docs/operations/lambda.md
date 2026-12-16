@@ -93,7 +93,8 @@ same decision (below). A release is a **server app** when any of these holds:
     a static export) and no `output: "export"` in `next.config.*`.
     It has a `build` script, which the Next image runs itself (`npm ci` or `npm install`, then `npm run build`). If that
     build makes a static export (Next writes `export-detail.json`, with the export's folder, only then; an uploaded `out/`
-    and a stale `export-detail.json` in any top-level folder, dot-folders included, are removed before the build), the image serves that folder with `serve`
+    and a stale `export-detail.json` in any top-level folder, dot-folders included, are removed before the build; so a
+    Next.js app can't keep source files of its own in a folder named `out/`), the image serves that folder with `serve`
     instead of running `next start` (which refuses an export config): a static export the config analysis below takes
     for a server still works, as a server. The analysis is therefore cautious towards "server": anything that could
     change what the exported config is built from (an alias, a call made for its effect, `Object.assign`, a method
