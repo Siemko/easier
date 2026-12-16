@@ -17,7 +17,7 @@ export function nonSensitiveSchemaSnippet(keys: readonly string[]): string {
 /** Words (between `_`, `-` or `.`) that name a credential: `SMTP_PASS`, `JWT`, `SORT_KEY` (erring towards secret). */
 const SECRET_WORD = new Set([
   "KEY", "KEYS", "TOKEN", "TOKENS", "SECRET", "SECRETS", "PASSWORD", "PASSWD", "PASS", "PWD", "CREDENTIAL",
-  "CREDENTIALS", "CREDS", "PRIVATE", "AUTH", "DSN", "SALT", "CERT", "PEM", "JWT", "SK", "SIGNING", "COOKIE",
+  "CREDENTIALS", "CREDS", "PRIVATE", "AUTH", "AUTHORIZATION", "BEARER", "PASSPHRASE", "HMAC", "DSN", "SALT", "CERT", "PEM", "JWT", "SK", "SIGNING", "COOKIE",
 ]);
 /** The same inside a joined word: `APIKEY`, `GITHUBTOKEN`, `DBPASSWORD`. */
 const SECRET_INFIX = /(?:API|ACCESS|SECRET|PRIVATE|SIGNING|MASTER|ENCRYPTION)KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL/;

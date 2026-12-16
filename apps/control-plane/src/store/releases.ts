@@ -159,7 +159,7 @@ const tomlStrings = (value: string): string[] =>
     .filter((m) => {
       const before = value.slice(0, m.index);
       const after = value.slice(m.index + m[0].length);
-      return !/^\s*=/.test(after) && !/include-group\s*=\s*$/i.test(before);
+      return !/^\s*=/.test(after) && !/["']?include-group["']?\s*=\s*$/i.test(before);
     })
     .map((m) => (m[1] ?? m[2]) as string);
 

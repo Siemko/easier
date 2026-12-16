@@ -186,7 +186,7 @@ describe("setting config an agent can't declare as a secret", () => {
     const secrets = [
       "SMTP_PASS", "DB_PASS", "POSTGRES_URL", "MYSQL_URL", "AMQP_URL", "CELERY_BROKER_URL", "DATABASE_URL_UNPOOLED",
       "DB_CONNECTION_STRING", "SESSION_SALT", "STRIPE_SK", "JWT", "CERT_PEM", "OPENAI_APIKEY", "GITHUBTOKEN",
-      "REDIS_URL", "MONGODB_URI", "SUPABASE_URL",
+      "REDIS_URL", "MONGODB_URI", "SUPABASE_URL", "AUTHORIZATION", "HTTP_AUTHORIZATION", "BEARER", "GPG_PASSPHRASE",
     ];
     expect(secrets.filter((k) => !looksLikeSecret(k))).toEqual([]);
     // Words that merely contain a secret-ish fragment aren't secrets.

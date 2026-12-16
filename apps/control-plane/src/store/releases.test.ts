@@ -100,6 +100,8 @@ describe("releaseNeedsWebSockets", () => {
       // A group named streamlit, and a reference to it, aren't the package.
       '[project]\noptional-dependencies = { "streamlit" = ["flask"] }\n',
       '[dependency-groups]\nweb = [{include-group = "streamlit"}]\nstreamlit = ["flask"]\n',
+      '[dependency-groups]\nweb = [{"include-group" = "streamlit"}]\nstreamlit = ["flask"]\n',
+      "[dependency-groups]\nweb = [{'include-group' = 'streamlit'}]\nstreamlit = ['flask']\n",
     ];
     for (const pyproject of no) {
       expect([pyproject, releaseNeedsWebSockets(files({ "app.py": "x = 1\n", "pyproject.toml": pyproject }))]).toEqual([
