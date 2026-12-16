@@ -21,10 +21,11 @@ checks once, or exits twice, while starting fails the deploy.
   before starting the app (defence in depth against two tasks writing at once; its watchdog kills the app when
   heartbeats stall for `EASIER_CONTAINER_WRITER_LOCK_STALL`, default 30 s);
 - the shim is PID 1 of the app container (the task definition doesn't set `initProcessEnabled`: the restart's stray
-  detection needs the app's orphans to land on the shim). From shim 0.3.1 it also reaps them: every process the app
-  leaves behind (`sh -c 'cmd &'`, a helper that daemonises) is collected as soon as it exits, so a long-running app
-  that shells out no longer fills the task's PID limit with `<defunct>` processes. Details in
-  [Server apps on AWS Lambda](lambda.md);
+  detection needs the app's orphans to land on the shim). From shim 0.3.1 it also reaps them: an orphan (a process
+  whose parent exited, like `sh -c 'cmd &'` or a helper that daemonises) is collected as soon as it exits, so a
+  long-running app that shells out no longer fills the task's PID limit with `<defunct>` processes. A child whose own
+  parent is still running is that parent's to wait for, as everywhere. Details in [the runtime shim's
+  restart and reaping notes](lambda.md#how-python-apps-start);
 - one op at a time per app: ops arriving meanwhile queue (the latest deploy/rollback/resume wins; a config change only
   fills an empty slot); quarantine, delete and a static deploy stop the task at once;
 - caps: 25 container apps (a database, Streamlit or Gradio) per environment (409 `container_capacity_reached`) and the owner's plan's
