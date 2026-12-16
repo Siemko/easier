@@ -293,3 +293,27 @@ describe("nextConfigExportsStatically: a function config's own variable follows 
     expect(exports('export default (phase, { defaultConfig }) => { const nextConfig = { output: "export" }; return nextConfig; };')).toBe(true);
   });
 });
+
+describe("nextConfigExportsStatically: only what the exported config is built from can make it dynamic", () => {
+  test("helpers used with method calls or side-effect calls don't (CommonJS configs)", () => {
+    expect(exports("const path = require('path');\nmodule.exports = { output: 'export', sassOptions: { includePaths: [path.join(__dirname, 'styles')] } };", "next.config.js")).toBe(true);
+    expect(
+      exports("const path = require('path');\nmodule.exports = { output: 'export', webpack(config) { config.resolve.alias['@'] = path.resolve(__dirname, 'src'); return config; } };", "next.config.js"),
+    ).toBe(true);
+    expect(exports("const dotenv = require('dotenv');\ndotenv.config();\nmodule.exports = { output: 'export' };", "next.config.js")).toBe(true);
+    expect(exports("const locales = ['en', 'de'];\nmodule.exports = { output: 'export', async rewrites() { return locales.map((l) => ({ source: `/${l}`, destination: '/' })); } };", "next.config.js")).toBe(true);
+    expect(exports("const options = {};\nObject.assign(options, { a: 1 });\nexport default { output: 'export' };")).toBe(true);
+  });
+
+  test("a function config's own variable changed by a call, a delete or a computed write → server", () => {
+    expect(exports("module.exports = () => { const c = { output: 'export' }; if (process.env.S) Object.assign(c, { output: 'standalone' }); return c; };", "next.config.js")).toBe(false);
+    expect(exports("module.exports = () => { const c = { output: 'export' }; mutate(c); return c; };", "next.config.js")).toBe(false);
+    expect(exports("export default () => { const config = { output: 'export' }; Object.assign(config, { output: 'standalone' }); return config; };")).toBe(false);
+  });
+
+  test("delete and computed writes on the config → server", () => {
+    expect(exports("const nextConfig = { output: 'export' };\nif (process.env.SERVER) delete nextConfig.output;\nmodule.exports = nextConfig;", "next.config.js")).toBe(false);
+    expect(exports("const config = { output: 'export' };\nconfig['out' + 'put'] = 'standalone';\nexport default config;")).toBe(false);
+    expect(exports("const config = { output: 'export' };\nfor (const k in over) config[k] = over[k];\nexport default config;")).toBe(false);
+  });
+});

@@ -37,9 +37,11 @@ export function nextConfigExportsStatically(fileName: string, source: string): b
     return false;
   }
   try {
-    // One pass over the whole tree (linear, so its own, larger budget), then the evaluation of the exported config.
-    if (hasConditionalOutputAssignment(program, { budget: MAX_WALK, memo: new Map() })) return false;
-    return configOutput(program, { budget: MAX_VISITS, memo: new Map() }) === "export";
+    // The evaluation of the exported config, then one pass over the whole tree (linear, so its own, larger budget) for
+    // anything that could change what the evaluation followed.
+    const evaluation: Context = { budget: MAX_VISITS, memo: new Map(), reached: new Set() };
+    if (configOutput(program, evaluation) !== "export") return false;
+    return !hasConditionalOutputAssignment(program, { budget: MAX_WALK, memo: new Map(), reached: evaluation.reached });
   } catch (err) {
     console.warn(`[server-release] could not analyse ${fileName}, treating Next.js as a server app: ${err instanceof Error ? err.message : String(err)}`);
     return false;
@@ -57,6 +59,8 @@ const MAX_WALK = 300_000;
 interface Context {
   budget: number;
   readonly memo: Map<Ast, Output | "pending">;
+  /** The names the evaluation of the exported config followed (its declaration chain, wrappers' arguments, returns). */
+  readonly reached: Set<string>;
 }
 
 function spend(ctx: Context): void {
@@ -169,6 +173,7 @@ function outputOf(node: Ast, scope: Scope, depth: number, ctx: Context): Output 
       return output;
     }
     case "Identifier": {
+      ctx.reached.add(node.name as string);
       const found = lookup(scope, node.name as string);
       if (!found) return "unset";
       // A declaration is evaluated once: a config whose declarations refer to each other many times over would otherwise
@@ -337,7 +342,10 @@ function hasConditionalOutputAssignment(program: Ast, ctx: Context): boolean {
   const visit = (node: Ast, shadowed: ReadonlySet<string>, parent: Ast | null = null, grandparent: Ast | null = null, owners: Owners = new Map()): void => {
     if (found) return;
     spend(ctx);
-    if (node.type === "Identifier" && objects.has(node.name as string) && !shadowed.has(node.name as string) && escapes(node, parent, grandparent)) {
+    const name = node.type === "Identifier" ? (node.name as string) : "";
+    // Only the bindings the exported config is built from: a helper (`path.join(…)`, `dotenv.config()`) can't change it.
+    const relevant = ctx.reached.has(name) && ((objects.has(name) && !shadowed.has(name)) || owners.has(name));
+    if (relevant && escapes(node, parent, grandparent)) {
       found = true;
       return;
     }
@@ -350,6 +358,21 @@ function hasConditionalOutputAssignment(program: Ast, ctx: Context): boolean {
       for (const name of own.params) next.delete(name);
       for (const name of own.locals) next.set(name, own.direct);
       innerOwners = next;
+    }
+    // `delete config.output` or a write through a computed key (`config[k] = …`) on a binding the config is built from.
+    const onReached = (member: Ast): boolean => {
+      const object = member.type === "MemberExpression" ? (member.object as Ast) : null;
+      if (!object || object.type !== "Identifier") return false;
+      const n = object.name as string;
+      return ctx.reached.has(n) && ((topLevel.has(n) && !shadowed.has(n)) || owners.has(n));
+    };
+    if (node.type === "UnaryExpression" && node.operator === "delete" && onReached(node.argument as Ast)) {
+      found = true;
+      return;
+    }
+    if (node.type === "AssignmentExpression" && (node.left as Ast).type === "MemberExpression" && (node.left as Ast).computed && outputTarget(node.left as Ast) === null && onReached(node.left as Ast)) {
+      found = true;
+      return;
     }
     if (node.type === "AssignmentExpression") {
       const target = outputTarget(node.left as Ast);

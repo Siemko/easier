@@ -779,10 +779,10 @@ Resources:
                   COPY --from=public.ecr.aws/awsguru/aws-lambda-adapter:0.8.4 /lambda-adapter /opt/extensions/lambda-adapter
                   WORKDIR /app
                   COPY . .
-                  RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi && npm run build
+                  RUN had_out=0; [ -d out ] && had_out=1; if [ -f package-lock.json ]; then npm ci; else npm install; fi && npm run build && if [ "$had_out" = 0 ] && [ -d out ]; then echo "easier: the build made a static export (out/): serving it" && touch .easier-static-export && npm install -g serve@14.2.6; fi
                   ENV PORT=8080
                   EXPOSE 8080
-                  CMD ["npm", "run", "start", "--", "-p", "8080"]
+                  CMD ["sh", "-c", "if [ -f .easier-static-export ]; then exec serve out -l tcp://0.0.0.0:8080 --no-request-logging; else exec npm run start -- -p 8080; fi"]
                   EOF
                     else
                       cat <<'EOF' > Dockerfile

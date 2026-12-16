@@ -91,7 +91,13 @@ same decision (below). A release is a **server app** when any of these holds:
     never a server signal;
   - **Next.js in server mode**: `next` in `dependencies`, a `start` script that isn't a static file server (`serve out` serves
     a static export) and no `output: "export"` in `next.config.*`.
-    It has a `build` script, which the Next image runs itself (`npm ci` or `npm install`, then `npm run build`).
+    It has a `build` script, which the Next image runs itself (`npm ci` or `npm install`, then `npm run build`). If that
+    build makes a static export (an `out/` folder that wasn't in the upload), the image serves `out/` with `serve`
+    instead of running `next start` (which refuses an export config): a static export the config analysis below takes
+    for a server still works, as a server. The analysis is therefore cautious towards "server": anything that could
+    change what the exported config is built from (an alias, a call made for its effect, `Object.assign`, a method
+    call, `delete`, a computed write, a conditional or in-function assignment) makes it one; helpers the config isn't
+    built from (`path.join(…)`, `dotenv.config()`) don't.
     `next.config.*` is **parsed, not scanned** (`store/next-config.ts`): TypeScript is stripped with `Bun.Transpiler` (the
     control plane runs on Bun) and the JavaScript is parsed with [acorn](https://github.com/acornjs/acorn) (pinned; tiny,
     maintained, no dependencies, the parser under ESLint's espree and webpack), so strings, template literals (nested
