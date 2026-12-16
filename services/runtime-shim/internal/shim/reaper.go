@@ -70,7 +70,9 @@ func (r *reaper) start(cmd *exec.Cmd) error {
 	return nil
 }
 
-// release says the app was waited for: its pid is free to be reused, and must not be mistaken for the app.
+// release says the app was waited for: its pid is free to be reused, and must not be mistaken for the app. It runs
+// when exec.Cmd.Wait returns, which can be up to WaitDelay (5 s) after the app was reaped, when a grandchild holds its
+// output pipes; an orphan that got the app's pid number in that window (it needs a pid wrap) is only reaped late.
 func (r *reaper) release() {
 	if r == nil {
 		return

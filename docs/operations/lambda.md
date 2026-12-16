@@ -181,7 +181,8 @@ port at all if it can be avoided). If an app does bind late, the shim heals it:
   settle on top of the second's, which on Lambda can exceed the 10 s init budget.
 - **Orphans (shim 0.3.1).** When the shim is PID 1 (the container tier: ECS doesn't run an init process in the app
   container), processes the app starts and leaves behind (`sh -c 'cmd &'`, a daemonising helper, a wrapper that doesn't
-  wait) are reparented to the shim when their parent dies, and stay `<defunct>` until the shim waits for them. Before
+  wait) are reparented to the shim when their parent dies, and stay `<defunct>` until the shim waits for them (only orphans:
+  a child whose parent still runs is that parent's to collect). Before
   0.3.1 it only did in the restart above, so an app that spawned a background process every few seconds ran out of PIDs.
   Now one loop collects them: on each `SIGCHLD`, plus a 1 s tick as a safety net, it looks at the shim's next zombie child
   with `waitid(P_ALL, WNOWAIT)` and `wait4`s it by pid unless it is the app. The app is never reaped there: it stays
