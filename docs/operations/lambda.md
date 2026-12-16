@@ -152,7 +152,7 @@ port at all if it can be avoided). If an app does bind late, the shim heals it:
 
 - **Self-heal restart (narrow).** The shim restarts the app only when all three hold: it was forwarding `$PORT` (it had
   taken it), the app exited with a non-zero status within about 20 s of starting, **and the app's own output (stdout or
-  stderr, the last 16 KiB of it, which the shim already passes through) contains an address-in-use marker**:
+  stderr, anywhere since it started: each stream is scanned as the shim passes it through) contains an address-in-use marker**:
   `EADDRINUSE`, `Address already in use`, `address already in use`, `Errno 98`, `bind: address already in use`, musl's `Address in use` or `os error 98` (Alpine, static-musl Rust), or, last, a plain `already in use` (Spring Boot, Vite). Any
   other exit, whether a crash with another error (an unhandled promise rejection, a `TypeError`), a clean exit, or a
   failure later than that, is the app's own: the shim exits with the app's status exactly as it did before port

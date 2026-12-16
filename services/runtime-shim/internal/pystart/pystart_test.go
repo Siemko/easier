@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func gunicorn(spec string) []string {
@@ -127,6 +128,20 @@ server.run(port=5000)
 `,
 			},
 			want: launcherArgv("main.py", "server", "wsgi"), kind: Runpy,
+		},
+		{
+			// The factory's result is assigned inside the main block: no module-level app object, but the script starts
+			// a server, so the launcher runs it (not `python main.py` with a dev server on 5000).
+			name: "indented factory object with a run call in the main block",
+			files: map[string]string{
+				"main.py": `from myapp import create_app
+
+if __name__ == "__main__":
+    server = create_app()
+    server.run(port=5000)
+`,
+			},
+			want: launcherArgv("main.py", "", "wsgi"), kind: Runpy,
 		},
 		{
 			name: "flask whose main block only sets up (no run call) still runs as __main__",
@@ -693,5 +708,22 @@ func TestReadDepsFollowsIncludesOneLevel(t *testing.T) {
 	}
 	if deps["streamlit"] {
 		t.Errorf("followed an include two levels deep: %v", deps)
+	}
+}
+
+// Detection must stay linear in a file's size: whole-file checks once per file, not once per line.
+func TestServerStartsIsFastOnLargeFiles(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("from flask import Flask\nimport json\n")
+	for b.Len() < 256<<10 { // the old per-line whole-file checks took over a minute on half this
+		b.WriteString("x = json.dumps({'a': 1})\n")
+	}
+	src := b.String()
+	start := time.Now()
+	if serverStarts(src) {
+		t.Fatal("no line starts a server")
+	}
+	if took := time.Since(start); took > 2*time.Second {
+		t.Fatalf("serverStarts on %d bytes took %s", len(src), took)
 	}
 }

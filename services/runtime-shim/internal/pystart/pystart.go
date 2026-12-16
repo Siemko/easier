@@ -375,78 +375,89 @@ var (
 // `sio = socketio.SocketIO(app)`, `dash_app: Dash = Dash(...)`.
 var reWebObject = regexp.MustCompile(`(?m)^\s*(?:self\.)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=\n]+)?=\s*(?:[A-Za-z_][A-Za-z0-9_]*\.)*(Flask|Quart|Bottle|Dash|SocketIO)\s*\(`)
 
-// webReceivers are the names a `.run(` / `.run_server(` can be called on to start a server: `app`, `application`,
-// `socketio` and `sio` (the SocketIO object is often created in another module), and every name the file assigns a
-// Flask / Quart / Bottle / Dash / SocketIO object to. Anything else (`chain.run(`, `agent.run(`,
-// `subprocess.run(`, `crew.run(`) is some other library's run.
-func webReceivers(src string) map[string]bool {
-	out := map[string]bool{"app": true, "application": true, "socketio": true, "sio": true}
-	for _, m := range reWebObject.FindAllStringSubmatch(src, -1) {
-		out[m[1]] = true
-	}
-	for name := range factoryReceivers(src) {
-		out[name] = true
-	}
-	return out
+// reFactoryReceiver is an assignment of an app factory's result anywhere in a file, indented or not:
+// `server = create_app()`, `    app = make_app(config)` inside `if __name__ == "__main__":`.
+var reFactoryReceiver = regexp.MustCompile(`(?m)^\s*(?:self\.)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=\n]+)?=\s*(?:[A-Za-z_][A-Za-z0-9_]*\.)*(?:create_app|make_app|build_app|get_app|app_factory)\s*\(`)
+
+// serverFacts are what a file's imports and assignments tell about the lines that look like a server being started.
+// They are worked out once per file: each is a regexp over the whole source, and checking them for every line made
+// detection take lines × bytes (minutes for a large file).
+type serverFacts struct {
+	web, waitress, bottle, gradio bool
+	// receivers are the names a `.run(` / `.run_server(` can be called on to start a server, in a file that imports a
+	// web framework: `app`, `application`, `socketio` and `sio` (the SocketIO object is often created in another
+	// module), and every name the file assigns a Flask / Quart / Bottle / Dash / SocketIO object to. Anything else
+	// (`chain.run(`, `agent.run(`, `subprocess.run(`, `crew.run(`) is some other library's run.
+	receivers map[string]bool
+	// factories are the names a file assigns an app factory's result to (`server = create_app()`): an app object
+	// whatever the file imports, since the factory may live in another module.
+	factories map[string]bool
 }
 
-// factoryReceivers are the names a file assigns an app factory's result to (`server = create_app()`): an app object
-// whatever the file imports, since the factory may live in another module.
-func factoryReceivers(src string) map[string]bool {
-	out := map[string]bool{}
-	for _, m := range reFactoryCall.FindAllStringSubmatch(src, -1) {
-		out[m[1]] = true
+func factsOf(src string) serverFacts {
+	f := serverFacts{
+		web:       reWebImport.MatchString(src),
+		waitress:  reWaitressMod.MatchString(src),
+		bottle:    reBottleMod.MatchString(src),
+		gradio:    reGradioMod.MatchString(src),
+		receivers: map[string]bool{"app": true, "application": true, "socketio": true, "sio": true},
+		factories: map[string]bool{},
 	}
-	return out
+	for _, m := range reWebObject.FindAllStringSubmatch(src, -1) {
+		f.receivers[m[1]] = true
+	}
+	for _, m := range reFactoryReceiver.FindAllStringSubmatch(src, -1) {
+		f.factories[m[1]] = true
+		f.receivers[m[1]] = true
+	}
+	return f
 }
 
 // startsServer reports whether a line of code starts a web server: Flask / Flask-SocketIO / Dash / Quart / Bottle's
 // `x.run(`, `uvicorn.run(`, werkzeug's `run_simple(`, waitress's `serve(`, Bottle's `run(`, Gradio's `demo.launch(`. A
-// bare `.run(` only counts in a file that imports one of those frameworks and on a receiver that is `app` or assigned
-// such an object in the file (webReceivers): `subprocess.run(`, `asyncio.run(`, `chain.run(`, `agent.run(` are not.
-func startsServer(line, src string, receivers map[string]bool) bool {
+// bare `.run(` only counts on an app factory's result, or in a file that imports one of those frameworks on a receiver
+// that is `app` or assigned such an object in the file: `subprocess.run(`, `asyncio.run(`, `chain.run(` are not.
+func startsServer(line string, f serverFacts) bool {
 	if reUvicornRun.MatchString(line) || reRunSimple.MatchString(line) {
 		return true
 	}
-	if reWaitressMod.MatchString(src) && reWaitressServe.MatchString(line) {
+	if f.waitress && reWaitressServe.MatchString(line) {
 		return true
 	}
-	if reBottleMod.MatchString(src) && reBottleRun.MatchString(line) {
+	if f.bottle && reBottleRun.MatchString(line) {
 		return true
 	}
-	if reGradioMod.MatchString(src) && reLaunch.MatchString(line) {
+	if f.gradio && reLaunch.MatchString(line) {
 		return true
 	}
-	factories := factoryReceivers(src)
 	for _, m := range reDotRun.FindAllStringSubmatch(line, -1) {
-		if factories[m[1]] {
+		if f.factories[m[1]] {
 			return true
 		}
-	}
-	if reWebImport.MatchString(src) {
-		for _, m := range reDotRun.FindAllStringSubmatch(line, -1) {
-			recv := m[1]
-			if i := strings.LastIndexByte(recv, '.'); i >= 0 {
-				recv = recv[i+1:]
-			}
-			if receivers[recv] {
-				return true
-			}
+		if !f.web {
+			continue
+		}
+		recv := m[1]
+		if i := strings.LastIndexByte(recv, '.'); i >= 0 {
+			recv = recv[i+1:]
+		}
+		if f.receivers[recv] {
+			return true
 		}
 	}
 	return false
 }
 
 // serverStarts reports whether any line of the file starts a web server (see startsServer), wherever it is: at the top
-// level, in a __main__ block, or in a function.
+// level, in a __main__ block, or in a function. Linear in the file's size.
 func serverStarts(src string) bool {
-	receivers := webReceivers(src)
+	facts := factsOf(src)
 	for _, line := range strings.Split(src, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || reDefOrComm.MatchString(line) {
 			continue
 		}
-		if startsServer(line, src, receivers) {
+		if startsServer(line, facts) {
 			return true
 		}
 	}

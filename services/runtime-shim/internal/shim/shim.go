@@ -317,10 +317,10 @@ func runApp(argv []string, environ []string, stdin io.Reader, stdout, stderr io.
 			restarted = true
 			settleFloor = 2*lifetime + margin
 			errW.WriteLine(fmt.Sprintf("runtime-shim: the app exited with code %d after %s with %q in its output, while this shim was forwarding $PORT to the app's own port; "+
-				"it probably tried to bind $PORT after the shim had taken it. Starting it once more; this time the shim waits %s before it forwards $PORT, "+
+				"%s Starting it once more; this time the shim waits %s before it forwards $PORT, "+
 				"so an app that binds $PORT late gets it (set %s=0 to turn forwarding off; an app should bind $PORT first, before any other port). "+
 				"Start-up side effects of the app run again.",
-				code, lifetime.Round(time.Millisecond), marker, max(portfwd.DefaultSettle, settleFloor).Round(time.Millisecond), portfwd.EnabledVar))
+				code, lifetime.Round(time.Millisecond), marker, likelyCause(marker), max(portfwd.DefaultSettle, settleFloor).Round(time.Millisecond), portfwd.EnabledVar))
 			outW.Break()
 			continue
 		}
@@ -328,6 +328,15 @@ func runApp(argv []string, environ []string, stdin io.Reader, stdout, stderr io.
 		errW.Flush()
 		return code
 	}
+}
+
+// likelyCause words the restart's reason: a bind error names the late bind; the generic "already in use" (also what
+// "Email already in use" says) only suggests it.
+func likelyCause(marker string) string {
+	if marker == genericMarker {
+		return "That may mean it tried to bind $PORT after the shim had taken it (the message isn't a bind error for certain)."
+	}
+	return "It probably tried to bind $PORT after the shim had taken it."
 }
 
 func exitCode(cmd *exec.Cmd, err error) int {

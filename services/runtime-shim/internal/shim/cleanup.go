@@ -25,8 +25,11 @@ var addrInUseMarkers = []string{
 	"os error 98",
 	// Spring Boot ("Port 8080 was already in use."), Vite strictPort ("Port 5173 is already in use"): checked last, so a
 	// more specific marker is the one named.
-	"already in use",
+	genericMarker,
 }
+
+// genericMarker is the last, least specific marker.
+const genericMarker = "already in use"
 
 // addrInUse returns the first marker found in the app's output, or "".
 func addrInUse(output []byte) string {
