@@ -2,7 +2,7 @@
 
 Sign-up is open and every account's apps run on Easier's AWS account, so each account (the owner of the apps) has a
 **plan** with limits. The control plane enforces them on every path; people see them in the dashboard (**Settings →
-Plan and usage**), with `easier usage` / `easier whoami`, and agents with the MCP tool `get_usage`.
+Usage**, each limit's note behind its ⓘ), with `easier usage` / `easier whoami`, and agents with the MCP tool `get_usage`.
 
 ## The limits
 

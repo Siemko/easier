@@ -23,7 +23,7 @@ Code: [`billing.ts`](../../apps/control-plane/src/billing.ts) (the service, the 
 [`polar.ts`](../../apps/control-plane/src/polar.ts) (Polar's official SDK, `@polar-sh/sdk`, API version 2026-10),
 [`routes/billing.ts`](../../apps/control-plane/src/routes/billing.ts).
 
-- **Checkout.** Settings → Plan and usage → **Upgrade to Pro** (or **Upgrade yearly**), and the **Upgrade to Pro**
+- **Checkout.** Settings → Your plan → **Upgrade to Pro** (or **Upgrade yearly**), and the **Upgrade to Pro**
   link on a plan-limit refusal's toast, call `POST /v1/billing/checkout`. That creates a Polar checkout session for the
   Pro product with the Polar customer's **external id set to our user id**, and the dashboard sends the person there.
   Only people can do this, not agent tokens, and only for their own account: a refusal on someone else's app (an

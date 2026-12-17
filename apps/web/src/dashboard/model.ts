@@ -454,8 +454,50 @@ export function billingStatusText(report: Pick<UsageReport, "plan" | "billing">,
   }
 }
 
+/**
+ * The subscription's state as a short badge next to the plan's name (null: nothing to show, e.g. Free without a
+ * subscription, or an operator's plan).
+ */
+export function planStatusBadge(
+  report: Pick<UsageReport, "billing">,
+): { readonly label: string; readonly tone: "ok" | "warn" | "err" | "muted" } | null {
+  switch (report.billing?.status) {
+    case "active":
+      return report.billing.cancel_at_period_end ? { label: "Canceled", tone: "warn" } : { label: "Active", tone: "ok" };
+    case "past_due":
+      return { label: "Payment failed", tone: "err" };
+    case "ended":
+      return { label: "Ended", tone: "muted" };
+    default:
+      return null;
+  }
+}
+
+/**
+ * Settings → Usage shows the limits in these groups, in this order. A limit the API adds later and that isn't listed
+ * here still shows, under "Other".
+ */
+export const USAGE_GROUPS: readonly { readonly title: string; readonly names: readonly string[] }[] = [
+  { title: "Apps", names: ["active_apps", "public_apps", "previews"] },
+  { title: "Deploys and storage", names: ["deploys_per_day", "build_minutes_per_month", "storage_bytes"] },
+  { title: "Running", names: ["awake_containers", "always_on_apps", "scheduled_crons"] },
+];
+
+/** The limits in their `USAGE_GROUPS`, empty groups left out, anything unlisted last under "Other". */
+export function groupUsage<L extends Pick<UsageLimit, "name">>(
+  limits: readonly L[],
+): { readonly title: string; readonly limits: readonly L[] }[] {
+  const known = new Set(USAGE_GROUPS.flatMap((g) => g.names));
+  const groups = USAGE_GROUPS.map((g) => ({
+    title: g.title,
+    limits: g.names.flatMap((name) => limits.filter((l) => l.name === name)),
+  }));
+  groups.push({ title: "Other", limits: limits.filter((l) => !known.has(l.name)) });
+  return groups.filter((g) => g.limits.length > 0);
+}
+
 /** A limit the plan doesn't include and that nothing uses (always-on apps on Free): neither reached nor advised. */
-function notIncluded(limit: Pick<UsageLimit, "used" | "max"> & { readonly name?: string }): boolean {
+export function notIncluded(limit: Pick<UsageLimit, "used" | "max"> & { readonly name?: string }): boolean {
   return limit.name === "always_on_apps" && limit.max === 0 && limit.used === 0;
 }
 
@@ -470,6 +512,18 @@ function amount(unit: UsageLimit["unit"], value: number): string {
 /** "3 of 10", "12 min of 120 min", "1.5 MB of 1 GB". */
 export function usageAmount(limit: Pick<UsageLimit, "unit" | "used" | "max">): string {
   return `${amount(limit.unit, limit.used)} of ${amount(limit.unit, limit.max)}`;
+}
+
+/**
+ * The used and allowed amounts on their own, for a usage tile ("2,410" of "3,000 min", "1.2 GB" of "20 GB"): counts
+ * and minutes with thousands separators, the unit only on the allowed amount when both share it.
+ */
+export function usageParts(limit: Pick<UsageLimit, "unit" | "used" | "max">): { readonly used: string; readonly max: string } {
+  if (limit.unit === "bytes") return { used: amount("bytes", limit.used), max: amount("bytes", limit.max) };
+  const n = (v: number) => v.toLocaleString("en-US");
+  return limit.unit === "minutes"
+    ? { used: n(limit.used), max: `${n(limit.max)} min` }
+    : { used: n(limit.used), max: n(limit.max) };
 }
 
 /** Ok below 80%, warn from 80%, err once the limit is reached. */
@@ -503,7 +557,7 @@ export function usageAdvice(limit: UsageLimit, locale?: string): string | null {
     case "always_on_apps":
       return "Turn always on off for an app before keeping another awake.";
     case "scheduled_crons":
-      return "Remove [[crons]] from an app's easier.toml (and deploy it) before adding more.";
+      return "Remove a cron from an app's easier.toml (and deploy it) before adding more.";
     default:
       return "Limit reached.";
   }

@@ -6,10 +6,12 @@
 // which turns `Dialog.Content` into an alertdialog. The modules' named exports are not affected.
 import * as AlertDialog from "@kobalte/core/alert-dialog";
 import * as Dialog from "@kobalte/core/dialog";
+import * as Popover from "@kobalte/core/popover";
 import { TextField } from "@kobalte/core/text-field";
 import { Toast, toaster } from "@kobalte/core/toast";
 import Check from "lucide-solid/icons/check";
 import Copy from "lucide-solid/icons/copy";
+import Info from "lucide-solid/icons/info";
 import X from "lucide-solid/icons/x";
 import { writeClipboard } from "../clipboard.ts";
 import { createComputed, createSignal, createUniqueId, type JSX, on, onCleanup, Show, splitProps } from "solid-js";
@@ -403,6 +405,68 @@ export function CodeLine(props: { readonly code: string; readonly what: string; 
       <code aria-label={props.label}>{props.code}</code>
       <CopyButton text={props.code} what={props.what} variant="ghost" />
     </div>
+  );
+}
+
+/**
+ * A small ⓘ button with a short explanation, for details that would clutter the page if always shown. A mouse shows it
+ * while hovering; a click, tap or Enter keeps it open until Escape, a click elsewhere or another click on it. Focus
+ * stays on the button: the explanation is the button's popover, not a place to go.
+ */
+export function InfoTip(props: { readonly label: string; readonly children: JSX.Element }) {
+  const [open, setOpen] = createSignal(false);
+  // "hover": opened by the mouse resting on it (closes when it leaves); "click": kept open.
+  let source: "hover" | "click" | null = null;
+  let clicked = false;
+  const show = (how: "hover" | "click") => {
+    source = how;
+    setOpen(true);
+  };
+  const hide = () => {
+    source = null;
+    setOpen(false);
+  };
+  return (
+    <Popover.Root
+      open={open()}
+      onOpenChange={(next) => {
+        // A click on the button while the hover shows it keeps it open, instead of toggling it away.
+        if (!next && clicked && source === "hover") show("click");
+        else if (next) show("click");
+        else hide();
+        clicked = false;
+      }}
+      placement="bottom-start"
+      gutter={6}
+    >
+      <Popover.Trigger
+        class="ui-infotip"
+        aria-label={props.label}
+        onClick={(e: MouseEvent) => {
+          clicked = true;
+          // Clicked while the hover shows it, the browser doesn't focus the button: Escape must still land back here.
+          (e.currentTarget as HTMLElement).focus();
+        }}
+        onPointerEnter={(e: PointerEvent) => {
+          if (e.pointerType === "mouse" && !open()) show("hover");
+        }}
+        onPointerLeave={(e: PointerEvent) => {
+          if (e.pointerType === "mouse" && source === "hover") hide();
+        }}
+      >
+        <Info size={14} aria-hidden="true" />
+      </Popover.Trigger>
+      <Popover.Portal>
+        <Popover.Content
+          class="ui-infotip-content"
+          aria-label={props.label}
+          onOpenAutoFocus={(e: Event) => e.preventDefault()}
+          onCloseAutoFocus={(e: Event) => e.preventDefault()}
+        >
+          <Popover.Description>{props.children}</Popover.Description>
+        </Popover.Content>
+      </Popover.Portal>
+    </Popover.Root>
   );
 }
 
