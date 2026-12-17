@@ -1,6 +1,6 @@
 # Changelog: easier-sh (CLI)
 
-## Unreleased
+## 0.2.0
 
 - A deploy of a Streamlit or Gradio app that can't run here (no containers for the account) shows the server's explanation (`websocket_runtime_unavailable`), and so do the other container refusals (`persistent_storage_unavailable`, `container_runtime_unavailable`) and a refused `set_app_config` (`sensitive_keys_require_human_channel`).
 - A deploy refused with `unsupported_python_dependency` (a `pyproject.toml` dependency the builder can't install: a local path that isn't in the deploy, a git or URL source with credentials, an unusable index) shows the server's explanation instead of raw JSON.
