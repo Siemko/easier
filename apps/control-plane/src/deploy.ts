@@ -5,7 +5,7 @@ import { PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { EasierManifest } from "@easier/schema";
 import { checkCrons } from "./cron-rules.ts";
 import { parseEnvSchema, scanTextForSecrets } from "@easier/varlock-bridge";
-import { Either, ParseResult, Schema } from "effect";
+import { Either, Schema } from "effect";
 import { publishAppChangeInTx } from "./app-events.ts";
 import { describeScan, scanFingerprint, scanForPhishing } from "./content-scan.ts";
 import { DomainError } from "./errors.ts";
@@ -28,6 +28,7 @@ import {
   type ReleaseRecord,
   type UserRecord,
 } from "./store/index.ts";
+import { MANIFEST_REFERENCE_HINT, manifestProblems } from "./manifest-problems.ts";
 import { pythonRequirements } from "./store/python-requirements.ts";
 import { serverImageLang } from "./store/server-release.ts";
 
@@ -38,7 +39,8 @@ const UPLOAD_REQUEST_TIMEOUT_MS = 2 * 60_000;
 const INSTALL_TIMEOUT_MS = 180_000;
 const BUILD_TIMEOUT_MS = 300_000;
 
-const decodeManifest = Schema.decodeUnknownEither(EasierManifest);
+// Every problem at once (not only the first), so one refusal lists all a file needs fixed.
+const decodeManifest = Schema.decodeUnknownEither(EasierManifest, { errors: "all" });
 
 export function parseManifest(files: DeployFiles): EasierManifest | undefined {
   const raw = files["easier.toml"];
@@ -51,10 +53,18 @@ export function parseManifest(files: DeployFiles): EasierManifest | undefined {
   }
   const decoded = decodeManifest(parsed);
   if (Either.isLeft(decoded)) {
+    // One plain line per field (issue #75), not the schema's dump: agents fix the file from this.
+    const problems = manifestProblems(decoded.left);
+    if (problems.length === 0) {
+      throw new DomainError("invalid_manifest", 422, `easier.toml isn't valid.\n${MANIFEST_REFERENCE_HINT}`);
+    }
     throw new DomainError(
       "invalid_manifest",
       422,
-      `easier.toml failed validation:\n${ParseResult.TreeFormatter.formatErrorSync(decoded.left)}`,
+      `easier.toml has ${problems.length === 1 ? "a problem" : `${problems.length} problems`}:\n${problems
+        .map((p) => `- ${p}`)
+        .join("\n")}\n${MANIFEST_REFERENCE_HINT}`,
+      { problems },
     );
   }
   return decoded.right;

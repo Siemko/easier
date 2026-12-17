@@ -94,6 +94,7 @@ MCP registry name: `io.github.Siemko/easier` (https://registry.modelcontextproto
 | `get_app_status` | The app's URL, state, visibility, people it's shared with, releases, and the build of a server release (`queued`, `building`, `deploying`, `succeeded`, `failed`). |
 | `share_app` | Share with a person by email (`grant: { email, role: "user" \| "editor" }`), change visibility (`restricted`, `org`, `public`), or revoke (`remove_email`, in a call of its own). |
 | `get_app_logs` | Redacted runtime, deploy and audit logs. |
+| `get_manifest_reference` | The `easier.toml` format (scheduled jobs, webhooks, a static site's build, memory). Answers locally. |
 | `rollback_app` | Roll back to the previous release, or to a given `release_id`. |
 | `set_app_config` | Set non-secret config variables (declared `@sensitive=false` in `.env.schema`). Refuses secrets. |
 | `read_env_schema` | The app's `.env.schema` declarations and which keys are set, never the values. |
@@ -127,7 +128,15 @@ Agents can't set secrets, create or revoke tokens, delete or rename apps, keep a
 
 ## Jobs, webhooks and resources
 
-Most apps need no config. Add `easier.toml` at the app's root only for scheduled jobs (`[[crons]]`), webhooks verified before the app wakes (`[[webhooks]]`), or more memory for a SQLite app (`resources.memory = "1gb"` or `"2gb"`).
+Most apps need no config. Add `easier.toml` at the app's root only for scheduled jobs (`[[crons]]`), webhooks verified before the app wakes (`[[webhooks]]`), or more memory for a SQLite app (`resources.memory = "1gb"` or `"2gb"`). A job every day at 07:00 Warsaw time:
+
+    [[crons]]
+    name = "daily-digest"          # unique in the app
+    schedule = "0 7 * * *"         # 5-field cron, or "rate(1 hour)", "@daily"
+    timezone = "Europe/Warsaw"     # optional IANA time zone; default UTC
+    path = "/cron/daily-digest"    # Easier POSTs here when the job runs
+
+The whole format: https://github.com/Siemko/easier/blob/main/docs/manifest.md (or the MCP tool `get_manifest_reference`). An invalid file is refused (`invalid_manifest`) with `problems`, one line per field; keys Easier doesn't know are ignored and listed in the deploy's `manifest_warnings`.
 
 ## CLI (for people, and agents without the MCP server)
 

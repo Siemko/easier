@@ -199,13 +199,23 @@ export function explainDeployError(err: unknown, sent?: "zip" | "files" | "githu
         field: "files",
       };
     }
-    case "invalid_manifest":
+    case "invalid_manifest": {
+      // One line per field when the server lists them (`problems`); else its words (a TOML syntax error).
+      const problems = Array.isArray(body["problems"]) ? body["problems"].filter((p): p is string => typeof p === "string") : [];
       return {
         title: "easier.toml has a mistake",
         fix: "Fix the easier.toml file (what's wrong is below), or delete it to use the defaults. Then deploy again.",
-        details: said ? [said] : undefined,
+        details:
+          problems.length > 8
+            ? [...problems.slice(0, 7), `…and ${problems.length - 7} more`]
+            : problems.length > 0
+              ? problems
+              : said
+                ? [said]
+                : undefined,
         field: "files",
       };
+    }
     case "build_failed":
       return {
         title: "Your app didn't build",

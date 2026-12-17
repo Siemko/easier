@@ -965,6 +965,8 @@ async function runAuthenticated(
       build?: BuildState;
       /** Set when the release went out as static files but looks like it was meant to run as a server. */
       warning?: string;
+      /** easier.toml keys Easier doesn't know, each ignored (a typo like `[[cron]]` leaves a job unscheduled). */
+      manifest_warnings?: string[];
     };
     // Server apps, and static sites with a build script, are built first (202); the previous release stays live until
     // the new one is deployed.
@@ -998,6 +1000,7 @@ async function runAuthenticated(
         `Live (${depData.app.visibility}): ${depData.app.url}`,
         `Share it: easier share ${depData.app.slug} colleague@acme.com   or   easier share ${depData.app.slug} --org`,
         ...(depData.warning ? [`Warning: ${toPlainText(depData.warning)}`] : []),
+        ...(depData.manifest_warnings ?? []).map((w) => `Warning: ${toPlainText(w)}`),
       ].join("\n"),
     };
   }
