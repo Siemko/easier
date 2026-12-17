@@ -25,18 +25,39 @@ function connectorTargetError(targetBaseUrl: string): string | null {
   return isBlockedHost ? "connector_target_must_be_public_https" : null;
 }
 
+/**
+ * Whether connectors can be used here: off on a production deployment unless `EASIER_CONNECTORS=true`, on elsewhere
+ * (`false` turns them off anywhere). On the hosted cloud they are "coming soon": apps there can't reach the proxy (its URL
+ * is the IAP's local one) and one environment-wide caller secret can't tell apps apart, so nobody should be asked for
+ * a third-party credential yet. Read on every request, like billing's switch.
+ */
+export function connectorsAvailable(env: Readonly<Record<string, string | undefined>> = process.env): boolean {
+  const flag = env["EASIER_CONNECTORS"]?.trim();
+  if (flag === "true") return true;
+  if (flag === "false") return false;
+  return env["NODE_ENV"] !== "production";
+}
+
+const COMING_SOON_MESSAGE =
+  "Connectors are coming soon: apps here can't call them yet. Tell us which APIs you need (Connectors → Missing something?).";
+
 export function registerConnectorRoutes(router: AppRouter, { store, sse, config }: AppContext): void {
+  const comingSoon = () => jsonResponse({ error: "connectors_coming_soon", message: COMING_SOON_MESSAGE }, 404);
   const withProxyUrl = (c: ConnectorRecord) => ({
     ...c,
     proxy_url: `http://127.0.0.1:${config.iapPort}/__easier/connectors/${c.name}`,
   });
 
   router.get("/v1/connectors", "session", async ({ session }) => {
+    if (!connectorsAvailable()) {
+      return jsonResponse({ env_id: store.defaultEnvId, available: false, message: COMING_SOON_MESSAGE, connectors: [] });
+    }
     const connectors = (await store.connectors.list(session.user.id)).map(withProxyUrl);
-    return jsonResponse({ env_id: store.defaultEnvId, connectors });
+    return jsonResponse({ env_id: store.defaultEnvId, available: true, connectors });
   });
 
   router.post("/v1/connectors", "session", async ({ req, session }) => {
+    if (!connectorsAvailable()) return comingSoon();
     if (session.actorType === "agent") return jsonResponse({ error: "agents_cannot_create_connectors" }, 403);
     const body = await readJson<{
       name: string;
@@ -76,6 +97,7 @@ export function registerConnectorRoutes(router: AppRouter, { store, sse, config 
 
   for (const action of ["revoke", "enable"] as const) {
     router.post(`/v1/connectors/:name/${action}`, "session", async ({ params, session }) => {
+      if (!connectorsAvailable()) return comingSoon();
       if (session.actorType === "agent") return jsonResponse({ error: "agents_cannot_modify_connectors" }, 403);
       const updated = await store.connectors.setRevoked(params["name"]!, action === "revoke", session.user.id);
       if (!updated) return jsonResponse({ error: "connector_not_found" }, 404);

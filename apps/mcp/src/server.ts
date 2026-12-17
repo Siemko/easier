@@ -52,7 +52,8 @@ export const EASIER_MCP_TOOLS: readonly McpToolSpec[] = [
   {
     name: "list_connectors",
     title: "List connectors",
-    description: "List available Managed Connectors and their usage docs (zero credentials).",
+    description:
+      "List available Managed Connectors and their usage docs (zero credentials). Where connectors are coming soon (the hosted cloud, for now) it returns `available: false` and none: don't plan an app around one there.",
     readOnly: true,
   },
   {

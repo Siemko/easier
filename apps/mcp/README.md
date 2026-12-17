@@ -62,7 +62,7 @@ Requires Node.js 20 or later.
 | Tool | What it does |
 | --- | --- |
 | `list_environments` | Hosted / BYOC environments, policies and allowed connectors |
-| `list_connectors` | Managed connectors and their usage docs (no credentials) |
+| `list_connectors` | Managed connectors and their usage docs (no credentials); `available: false` where they're coming soon (the hosted cloud, for now) |
 | `read_env_schema` | The app's `.env.schema` declarations and which keys are set (never values) |
 | `deploy_app` | Deploy, host or publish: secret scan, build and deploy a directory, `.html` file or inline files (a new app starts private; a redeploy keeps its sharing) |
 | `get_app_status` | URL, state, sharing, releases, build progress, runtime state and whether the app is kept awake (always on; only its owner can change that) |

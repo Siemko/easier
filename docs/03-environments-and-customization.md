@@ -55,6 +55,11 @@ Easier provides an open-source, auditable **Environment Bootstrap Template** (av
 
 ## 3. Managed Connectors (Safe Access to Company Data)
 
+> **Status: coming soon on the hosted cloud.** The control plane refuses connectors where `NODE_ENV=production` unless
+> `EASIER_CONNECTORS=true` (`connectorsAvailable()` in `apps/control-plane/src/routes/connectors.ts`); the dashboard
+> shows "coming soon" and `list_connectors` answers `available: false`. Before they're turned on, apps need their own
+> access instead of one environment-wide caller secret ([#84](https://github.com/Siemko/easier/issues/84)).
+
 The #1 thing that makes internal Small Software genuinely useful is connecting to real company data: a Postgres read replica, Snowflake, BigQuery, Salesforce, Jira, Linear, Slack, or an internal microservice.
 
 The #1 security mistake is handing employees or AI agents raw API keys or database admin passwords to paste into `.env` files.
