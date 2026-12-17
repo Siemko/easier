@@ -417,3 +417,118 @@ describe("the builder's buildspec", () => {
     expect((await new Response(proc.stdout).text()).trim()).toBe("bun run ./src/app.js");
   });
 });
+
+/**
+ * Remote sources (`ADD <url>`) are fetched by the Docker daemon on the builder's own network, outside the FORWARD rules:
+ * the buildspec denies them with a BuildKit source policy, checks that Docker enforces it, and explains the refusal.
+ * Run with a fake `docker` on PATH (every branch), and once with the real one when it's there.
+ */
+describe("remote ADD sources", () => {
+  const policyStep = () => builderCommands().find((c) => c.includes("policy-probe"))!;
+  const buildStep = () => builderCommands().find((c) => c.includes("app-build.status"))!;
+
+  /** Runs `command` in a scratch /tmp (its paths rewritten) with a fake docker; returns its exit code, output and calls. */
+  async function withFakeDocker(
+    command: string,
+    fake: { readonly enforces?: boolean; readonly buildOutput?: string; readonly buildExit?: number },
+    tree: Record<string, string> = {},
+  ) {
+    const dir = mkdtempSync(join(tmpdir(), "easier-add-policy-"));
+    scratch.push(dir);
+    const tmp = join(dir, "tmp");
+    const app = join(tmp, "app");
+    mkdirSync(app, { recursive: true });
+    for (const [path, text] of Object.entries(tree)) writeFileSync(join(app, path), text);
+    const bin = join(dir, "bin");
+    mkdirSync(bin);
+    const calls = join(dir, "calls");
+    writeFileSync(
+      join(bin, "docker"),
+      [
+        "#!/bin/sh",
+        `echo "policy=$EXPERIMENTAL_BUILDKIT_SOURCE_POLICY args=$*" >> '${calls}'`,
+        'case "$*" in',
+        `  *policy-probe*) [ '${fake.enforces ? 1 : 0}' = 1 ] && echo 'ERROR: source "http://127.0.0.1:9/" denied by policy: source denied by policy'; exit 1 ;;`,
+        `  *) printf '%s\\n' '${fake.buildOutput ?? "#1 done"}'; exit ${fake.buildExit ?? 0} ;;`,
+        "esac",
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    const script = command.replaceAll("/tmp/", `${tmp}/`);
+    const proc = Bun.spawn(["sh", "-c", script], {
+      cwd: app,
+      env: { PATH: `${bin}:${process.env["PATH"]}`, RELEASE_ID: "rel_1" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const out = (await new Response(proc.stdout).text()) + (await new Response(proc.stderr).text());
+    const code = await proc.exited;
+    return { code, out, calls: existsSync(calls) ? readFileSync(calls, "utf8") : "", tmp };
+  }
+
+  test("the policy denies http, https and git sources, and an enforcing Docker lets every build through", async () => {
+    const own = await withFakeDocker(policyStep(), { enforces: true }, { Dockerfile: "FROM scratch\n" });
+    expect(own.code).toBe(0);
+    expect(own.out).toContain("Remote ADD sources are denied for this build");
+    const policy = JSON.parse(readFileSync(join(own.tmp, "source-policy.json"), "utf8")) as {
+      rules: Array<{ action: string; selector: { identifier: string; matchType: string } }>;
+    };
+    expect(policy.rules.map((r) => [r.action, r.selector.identifier, r.selector.matchType])).toEqual([
+      ["DENY", "http://*", "WILDCARD"],
+      ["DENY", "https://*", "WILDCARD"],
+      ["DENY", "git://*", "WILDCARD"],
+    ]);
+    // The probe runs under the policy, and needs no image (FROM scratch) and no network (it must be refused first).
+    expect(own.calls).toContain(`policy=${own.tmp}/source-policy.json args=build -q ${own.tmp}/policy-probe`);
+    expect(readFileSync(join(own.tmp, "policy-probe", "Dockerfile"), "utf8")).toBe("FROM scratch\nADD http://127.0.0.1:9/ /probe\n");
+  });
+
+  test("a Docker that doesn't enforce it: an app's own Dockerfile isn't built; a generated one is, with a warning", async () => {
+    const own = await withFakeDocker(policyStep(), { enforces: false }, { Dockerfile: "FROM scratch\n" });
+    expect(own.code).toBe(1);
+    expect(own.out).toContain("This app's own Dockerfile can't be built here right now");
+    const generated = await withFakeDocker(policyStep(), { enforces: false });
+    expect(generated.code).toBe(0);
+    expect(generated.out).toContain("WARNING: this Docker doesn't enforce BuildKit source policies");
+  });
+
+  test("the app's build runs under the policy; a refusal says why, other failures just fail", async () => {
+    const ok = await withFakeDocker(buildStep(), { buildOutput: "#1 [internal] load build definition", buildExit: 0 });
+    expect(ok.code).toBe(0);
+    expect(ok.out).toContain("#1 [internal] load build definition");
+    expect(ok.calls).toContain(`policy=${ok.tmp}/source-policy.json args=build -t easier-local/app:rel_1 ${ok.tmp}/app`);
+
+    const denied = await withFakeDocker(buildStep(), {
+      buildOutput: 'ERROR: failed to solve: source "https://example.com/x" denied by policy',
+      buildExit: 1,
+    });
+    expect(denied.code).toBe(1);
+    expect(denied.out).toContain("download it in a RUN step instead");
+
+    const broken = await withFakeDocker(buildStep(), { buildOutput: "ERROR: npm install failed", buildExit: 1 });
+    expect(broken.code).toBe(1);
+    expect(broken.out).not.toContain("download it in a RUN step");
+  });
+
+  // The policy file as written, against the real BuildKit: no image pulls (FROM scratch), refused before any fetch.
+  const realDocker = Bun.spawnSync(["docker", "buildx", "version"], { stdout: "ignore", stderr: "ignore" }).exitCode === 0;
+  test.skipIf(!realDocker)("real BuildKit refuses ADD of a URL under the policy, even through an ARG", async () => {
+    const { tmp } = await withFakeDocker(policyStep(), { enforces: true });
+    for (const dockerfile of [
+      "FROM scratch\nADD http://127.0.0.1:9/ /x\n",
+      "FROM scratch\nARG U=http://127.0.0.1:9/\nADD $U /x\n",
+      "FROM scratch\nADD https://github.com/moby/moby.git#v20.10.0:hack /src\n",
+    ]) {
+      const ctx = mkdtempSync(join(tmp, "ctx-"));
+      writeFileSync(join(ctx, "Dockerfile"), dockerfile);
+      const proc = Bun.spawn(["docker", "build", "-q", ctx], {
+        env: { ...process.env, EXPERIMENTAL_BUILDKIT_SOURCE_POLICY: join(tmp, "source-policy.json") },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const out = (await new Response(proc.stdout).text()) + (await new Response(proc.stderr).text());
+      expect({ code: await proc.exited, denied: out.includes("denied by policy") }).toEqual({ code: 1, denied: true });
+    }
+  }, 120_000);
+});

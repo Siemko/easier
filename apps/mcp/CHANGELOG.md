@@ -1,5 +1,10 @@
 # Changelog: easier-sh-mcp
 
+## Unreleased
+
+- `get_manifest_reference`: `[[webhooks]]` with `hmac-sha256` verification can be replayed (the signature has no
+  time in it), so the reference tells apps to handle each delivery once, by the sender's delivery id.
+
 ## 0.2.0
 
 - **`get_manifest_reference`** (new): the `easier.toml` format, so an agent can write `[[crons]]` (name, schedule,
