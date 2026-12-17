@@ -103,6 +103,10 @@ export const test = base.extend<{ user: TestUser }>({
       // Sign in before any page loads: a signed-out page's own session check could race with the new cookie.
       await signIn(page, email);
       await use({ email });
+      // A test's routes can still be running when it ends: the dashboard polls (GET /v1/apps every few seconds), and a
+      // handler that forwards the request (`route.fetch()`) then throws "Test ended" outside any test, which fails the
+      // run and skips the next test in that worker. Remove them first, ignoring errors from ones still in flight.
+      await page.unrouteAll({ behavior: "ignoreErrors" });
     },
     { auto: true },
   ],
