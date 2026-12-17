@@ -17,11 +17,13 @@ type LambdaInvoker interface {
 	Invoke(ctx context.Context, params *lambda.InvokeInput, optFns ...func(*lambda.Options)) (*lambda.InvokeOutput, error)
 }
 
+// apigwV2Request is an API Gateway HTTP API v2.0 event. RawQueryString is omitempty because the Lambda Web Adapter
+// (0.8.4) turns an empty one into a trailing "?": the app would see `req.url` "/?" for "/".
 type apigwV2Request struct {
 	Version         string            `json:"version"`
 	RouteKey        string            `json:"routeKey"`
 	RawPath         string            `json:"rawPath"`
-	RawQueryString  string            `json:"rawQueryString"`
+	RawQueryString  string            `json:"rawQueryString,omitempty"`
 	Headers         map[string]string `json:"headers"`
 	Body            string            `json:"body,omitempty"`
 	IsBase64Encoded bool              `json:"isBase64Encoded"`
