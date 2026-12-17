@@ -223,6 +223,8 @@ describe("moving an environment to another app domain", () => {
     const moved = (await store.dataplane.snapshot(ENV)).routes.find((r) => r.app_id === tool.id)!;
     expect(moved.hostname).toBe(`tool.${NEW}`);
     expect(moved.route_version!).toBeGreaterThan(stale.route_version!);
+    // Each moved app claimed its new hostname: above every claim before the move (#67).
+    expect(moved.host_claim!).toBeGreaterThan(stale.host_claim!);
     // The deleted app moved too, and its version is in the snapshot's tombstones.
     expect((await store.dataplane.snapshot(ENV)).deleted_routes).toEqual({ [gone.id]: goneBefore + 1 });
 
@@ -273,8 +275,11 @@ describe("moving an environment to another app domain", () => {
     const renamed = await store.apps.rename(app.id, "crm-2", alice);
     expect(renamed.hostname).toBe("crm-2.apps.acme.com");
     expect(renamed.route_version).toBe(app.route_version + 1);
-    // A rename that keeps the hostname keeps the version.
-    expect((await store.apps.rename(app.id, "crm-2", alice)).route_version).toBe(renamed.route_version);
+    expect(renamed.host_claim).toBeGreaterThan(app.host_claim);
+    // A rename that keeps the hostname keeps the version and the claim.
+    const again = await store.apps.rename(app.id, "crm-2", alice);
+    expect(again.route_version).toBe(renamed.route_version);
+    expect(again.host_claim).toBe(renamed.host_claim);
 
     await store.apps.moveAppDomain(env.id, "tools.acme.com", OPERATOR, { apply: true });
     expect((await store.apps.getById(app.id))!.hostname).toBe("crm-2.tools.acme.com");
@@ -504,6 +509,36 @@ describe("moving an environment to another app domain", () => {
     expect(await deletedAt(recent.id)).toBe(recentAt);
   });
 
+  test("upgrading: apps from before hostname claims are numbered, in creation order; later claims go above them", async () => {
+    const task = sqliteTasks();
+    const before = await task(NEW);
+    const alice = await before.users.upsert("alice@acme.com");
+    const { app: first } = await before.apps.createOrGet(alice, "first");
+    const { app: second } = await before.apps.createOrGet(alice, "second");
+    // Created a moment apart (the same millisecond would order them by id).
+    await before.db.run("UPDATE apps SET created_at = '2030-01-01T00:00:00.000Z' WHERE id = ?", first.id);
+    await before.db.run("UPDATE apps SET created_at = '2030-01-02T00:00:00.000Z' WHERE id = ?", second.id);
+    // As the previous release left it: no host_claim column.
+    await before.db.exec("DROP INDEX apps_host_claim_idx");
+    await before.db.exec("ALTER TABLE apps DROP COLUMN host_claim");
+
+    const upgraded = await task(NEW);
+    const claim = async (id: string) => (await upgraded.apps.getById(id))!.host_claim;
+    const [a, b] = [await claim(first.id), await claim(second.id)];
+    expect(a).toBeGreaterThan(0);
+    expect(b).toBeGreaterThan(a);
+    // Idempotent: a later start renumbers nothing.
+    await task(NEW);
+    expect([await claim(first.id), await claim(second.id)]).toEqual([a, b]);
+    // An app an older task created meanwhile (0) is numbered above them at the next start.
+    await upgraded.db.run("UPDATE apps SET host_claim = 0 WHERE id = ?", first.id);
+    await task(NEW);
+    expect(await claim(first.id)).toBeGreaterThan(b);
+    const { app: third } = await upgraded.apps.createOrGet(alice, "third");
+    expect(third.host_claim).toBeGreaterThan(await claim(first.id));
+    expect(upgraded.dataplane.routeRecord(third).host_claim).toBe(third.host_claim);
+  });
+
   test("deleting and restoring an app are new route versions (the IAPs' tombstones)", async () => {
     const store = await sqliteTasks()(NEW);
     const alice = await store.users.upsert("alice@acme.com");
@@ -512,9 +547,15 @@ describe("moving an environment to another app domain", () => {
     expect(deleted.route_version).toBe(app.route_version + 1);
     expect((await store.dataplane.snapshot(ENV)).deleted_routes).toEqual({ [app.id]: deleted.route_version });
     expect((await store.apps.delete(app.id, alice))!.route_version).toBe(deleted.route_version); // already deleted
+    // A delete claims nothing; a restore takes the hostname again, above every claim so far (#67).
+    expect(deleted.host_claim).toBe(app.host_claim);
+    const { app: later } = await store.apps.createOrGet(alice, "later");
     const restored = await store.apps.setState(app.id, "active");
     expect(restored.route_version).toBe(deleted.route_version + 1);
-    expect((await store.apps.setState(app.id, "quarantined")).route_version).toBe(restored.route_version);
+    expect(restored.host_claim).toBeGreaterThan(later.host_claim);
+    const quarantined = await store.apps.setState(app.id, "quarantined");
+    expect(quarantined.route_version).toBe(restored.route_version);
+    expect(quarantined.host_claim).toBe(restored.host_claim);
     expect((await store.dataplane.snapshot(ENV)).deleted_routes).toEqual({});
 
     // Tombstones are bounded: apps deleted more than TOMBSTONE_TTL_MS ago (or before deletes were timed) drop out.

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -834,6 +835,137 @@ func TestRouteVersionDecidesWhoOwnsTheHostname(t *testing.T) {
 		mustApply(t, s, "route.upsert", upsert("app_a", 3, h, "active")) // restored
 		if got := owner(t, s, h); got != "app_a" {
 			t.Fatalf("a restore must take the hostname, got %q", got)
+		}
+	})
+}
+
+// Route versions are per app, so they can't order two apps' claims of one hostname; host_claim can (#67). An older
+// claim delivered after a newer one must not take the name, or the newer holder's later move away leaves it empty.
+func TestHostClaimOrdersClaimsAcrossApps(t *testing.T) {
+	const h, x, y = "h.easierapps.online", "x.easierapps.online", "y.easierapps.online"
+	upsert := func(app string, version int, hostname string, claim int) string {
+		return fmt.Sprintf(`{"type":"route.upsert","route":{"app_id":%q,"slug":"s","hostname":%q,"route_version":%d,"host_claim":%d,"state":"active"}}`, app, hostname, version, claim)
+	}
+	owner := func(s *Store, hostname string) string {
+		r, ok := s.RouteForHost(hostname)
+		if !ok {
+			return ""
+		}
+		return r.AppID
+	}
+	snapshot := func(t *testing.T, s *Store, a, b string) {
+		t.Helper()
+		mustApply(t, s, "snapshot", `{"env_id":"e","routes":[
+			{"app_id":"app_a","slug":"s","hostname":"`+a+`","route_version":1,"host_claim":1,"state":"active"},
+			{"app_id":"app_b","slug":"s","hostname":"`+b+`","route_version":1,"host_claim":2,"state":"active"}
+		],"acls":[],"revoked_users":{}}`)
+	}
+
+	// Snapshot A/h, B/x. Source: A→y (v2, claim 3), B→h (v2, 4), B→x (v3, 5), A→h (v3, 6).
+	sourceA := []string{upsert("app_a", 2, y, 3), upsert("app_b", 2, h, 4), upsert("app_b", 3, x, 5), upsert("app_a", 3, h, 6)}
+	// Snapshot A/x, B/y. Source: A→h (v2, claim 3), A→x (v3, 4), B→h (v2, 5), then a refresh of B (v2, 5).
+	sourceB := []string{upsert("app_a", 2, h, 3), upsert("app_a", 3, x, 4), upsert("app_b", 2, h, 5), upsert("app_b", 2, h, 5)}
+
+	for _, tc := range []struct {
+		name     string
+		a, b     string // snapshot hostnames of A and B
+		events   []string
+		order    []int
+		wantH    string
+		wantX    string
+		emptyY   bool
+		wantAVer int64
+	}{
+		{"issue: A's re-claim delivered before B's older claim", h, x, sourceA, []int{3, 1, 2, 0}, "app_a", "app_b", true, 3},
+		{"issue: same events in commit order", h, x, sourceA, []int{0, 1, 2, 3}, "app_a", "app_b", true, 3},
+		{"comment: B's claim delivered before A's older one", x, y, sourceB, []int{2, 0, 1, 3}, "app_b", "app_a", true, 3},
+		{"comment: same events in commit order", x, y, sourceB, []int{0, 1, 2, 3}, "app_b", "app_a", true, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewStore()
+			snapshot(t, s, tc.a, tc.b)
+			for _, i := range tc.order {
+				mustApply(t, s, "route.upsert", tc.events[i])
+			}
+			if got := owner(s, h); got != tc.wantH {
+				t.Fatalf("expected %q on %s, got %q", tc.wantH, h, got)
+			}
+			if got := owner(s, x); got != tc.wantX {
+				t.Fatalf("expected %q on %s, got %q", tc.wantX, x, got)
+			}
+			if got := owner(s, y); tc.emptyY && got != "" {
+				t.Fatalf("expected %s empty, got %q", y, got)
+			}
+			if r := s.Load().RoutesByID["app_a"]; r.RouteVersion != tc.wantAVer {
+				t.Fatalf("expected app_a at v%d, got %+v", tc.wantAVer, r)
+			}
+			// Every hostname entry is its app's current route.
+			st := s.Load()
+			for host, r := range st.RoutesByHost {
+				if byID := st.RoutesByID[r.AppID]; !reflect.DeepEqual(r, byID) || strings.ToLower(byID.Hostname) != host {
+					t.Fatalf("entry %s=%+v isn't its app's route %+v", host, r, byID)
+				}
+			}
+		})
+	}
+
+	t.Run("a late refresh of the previous holder doesn't take the name back", func(t *testing.T) {
+		s := NewStore()
+		snapshot(t, s, h, x)
+		mustApply(t, s, "route.upsert", upsert("app_b", 2, h, 4))
+		mustApply(t, s, "route.upsert", upsert("app_a", 1, h, 1)) // A's container state, built before B's claim
+		if got := owner(s, h); got != "app_b" {
+			t.Fatalf("a late refresh took app_b's entry: %q", got)
+		}
+	})
+
+	t.Run("a snapshot's claims order later events", func(t *testing.T) {
+		s := NewStore()
+		snapshot(t, s, h, x)
+		mustApply(t, s, "route.upsert", upsert("app_c", 1, x, 1)) // older than B's claim of x in the snapshot (2)
+		if got := owner(s, x); got != "app_b" {
+			t.Fatalf("a claim older than the snapshot's took the name: %q", got)
+		}
+		mustApply(t, s, "route.upsert", upsert("app_d", 1, x, 7)) // a newer one takes it
+		if got := owner(s, x); got != "app_d" {
+			t.Fatalf("a newer claim must take the name, got %q", got)
+		}
+	})
+
+	t.Run("an equal claim number leaves the holder's entry", func(t *testing.T) {
+		s := NewStore()
+		snapshot(t, s, h, x)
+		mustApply(t, s, "route.upsert", upsert("app_c", 1, x, 2)) // B holds x with claim 2
+		if got := owner(s, x); got != "app_b" {
+			t.Fatalf("an equal claim took the name: %q", got)
+		}
+	})
+
+	t.Run("a claim number against an unnumbered holder, or the reverse, decides as before", func(t *testing.T) {
+		s := NewStore()
+		mustApply(t, s, "snapshot", `{"env_id":"e","routes":[
+			{"app_id":"app_a","slug":"s","hostname":"`+h+`","route_version":1,"state":"active"}
+		],"acls":[],"revoked_users":{}}`)
+		mustApply(t, s, "route.upsert", upsert("app_b", 1, h, 5)) // a create, numbered: a claim takes it
+		if got := owner(s, h); got != "app_b" {
+			t.Fatalf("a numbered create must take an unnumbered holder's name, got %q", got)
+		}
+		mustApply(t, s, "route.upsert", `{"type":"route.upsert","route":{"app_id":"app_a","slug":"s","hostname":"`+h+`","route_version":1,"state":"stopped"}}`)
+		if got := owner(s, h); got != "app_b" {
+			t.Fatalf("an unnumbered refresh took a numbered holder's name: %q", got)
+		}
+		mustApply(t, s, "route.upsert", `{"type":"route.upsert","route":{"app_id":"app_c","slug":"s","hostname":"`+h+`","route_version":1,"state":"active"}}`)
+		if got := owner(s, h); got != "app_c" {
+			t.Fatalf("an unnumbered create must take the name as before, got %q", got)
+		}
+	})
+
+	t.Run("without claim numbers, a claim takes another app's entry as before", func(t *testing.T) {
+		s := NewStore()
+		snapshot(t, s, h, x)
+		mustApply(t, s, "route.upsert", `{"type":"route.upsert","route":{"app_id":"app_c","slug":"s","hostname":"`+h+`","route_version":1,"state":"active"}}`)
+		if got := owner(s, h); got != "app_c" {
+			t.Fatalf("an unnumbered create must take the name, got %q", got)
 		}
 	})
 }

@@ -197,5 +197,65 @@ export function iapSyncCases(label: string, backend: () => IapSyncBackend): void
       { type: "route.upsert", route: store.dataplane.routeRecord(restored) },
     ]);
     expect(restored.route_version).toBeGreaterThan(created.route_version);
+    expect(restored.host_claim).toBeGreaterThan(created.host_claim);
+  });
+
+  test("each claim of a hostname is numbered above every earlier claim, so IAPs can order apps' claims (#67)", async () => {
+    const [store] = backend().stores;
+    const user = await owner(store);
+    const name = unique("claimed");
+    const a = (await store.apps.createOrGet(user, name)).app;
+    const b = (await store.apps.createOrGet(user, unique("other"))).app;
+    expect(b.host_claim).toBeGreaterThan(a.host_claim);
+
+    // A moves away; B takes the name: B's claim of it is above A's.
+    const movedA = await store.apps.rename(a.id, unique("moved"), user);
+    expect(movedA.host_claim).toBeGreaterThan(b.host_claim);
+    const renamedB = await store.apps.rename(b.id, name, user);
+    expect(renamedB.hostname).toBe(a.hostname);
+    expect(renamedB.host_claim).toBeGreaterThan(movedA.host_claim);
+
+    // B is deleted, and a new app takes the name: the deleted app's released name, then the new app's claim, each higher.
+    await store.apps.delete(b.id, user);
+    const c = (await store.apps.createOrGet(user, name)).app;
+    const released = (await store.apps.getById(b.id))!;
+    expect(released.hostname).not.toBe(c.hostname);
+    expect(released.host_claim).toBeGreaterThan(renamedB.host_claim);
+    expect(c.host_claim).toBeGreaterThan(released.host_claim);
+
+    // Routes carry it, in events (built by routeRecord) and snapshots.
+    expect(store.dataplane.routeRecord(c).host_claim).toBe(c.host_claim);
+    const route = (await store.dataplane.snapshot(c.env_id)).routes.find((r) => r.app_id === c.id)!;
+    expect(route.host_claim).toBe(c.host_claim);
+  });
+
+  test("a name is only claimed once its move away committed, and the claim is numbered above it (#67)", async () => {
+    const { stores } = backend();
+    const [alice, bob] = [await owner(stores[0]), await owner(stores[0])];
+    const name = unique("handoff");
+    const a = (await stores[0].apps.createOrGet(alice, name)).app;
+    const b = (await stores[0].apps.createOrGet(bob, unique("taker"))).app;
+    // A's rename away stops right before it writes its new hostname; meanwhile bob renames B onto A's name.
+    const pause = pauseBefore(stores[0], (sql) => sql.includes("UPDATE apps SET slug = ?, hostname = ?, acl_epoch"));
+    let moved!: Awaited<ReturnType<ControlPlaneStore["apps"]["rename"]>>;
+    let attempt: unknown;
+    try {
+      const moving = stores[0].apps.rename(a.id, unique("away"), alice);
+      await pause.reached;
+      const taking = stores[1].apps.rename(b.id, name, bob).catch((err: unknown) => err);
+      // Postgres answers bob at once (below); SQLite serializes the two transactions, so bob's waits for A's.
+      expect(await within(taking, label === "pg" ? 10_000 : 1_000)).toBe(label === "pg" ? "done" : "waiting");
+      pause.release();
+      [moved, attempt] = await Promise.all([moving, taking]);
+    } finally {
+      pause.restore();
+    }
+    // Postgres: the name was still A's when bob's rename looked (A's move hadn't committed), so it was refused rather
+    // than claimed from a read that didn't see the move. SQLite: bob's ran after A's committed.
+    if (label === "pg") expect(attempt).toMatchObject({ code: "slug_in_use" });
+    const taken = label === "pg" ? await stores[1].apps.rename(b.id, name, bob) : (attempt as typeof moved);
+    expect(taken.hostname).toBe(a.hostname);
+    expect(taken.host_claim).toBeGreaterThan(a.host_claim);
+    expect(taken.host_claim).toBeGreaterThan(moved.host_claim);
   });
 }

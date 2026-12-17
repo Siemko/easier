@@ -56,6 +56,10 @@ type RouteRecord struct {
 	// restored (from 1; 0: a control plane that doesn't send it); not by container-state changes or deploys. A
 	// route.upsert older than the route held is stale, built before the change: dropped. A newer one claims the hostname.
 	RouteVersion int64 `json:"route_version,omitempty"`
+	// HostClaim is where the app's claim of its hostname falls in one order across apps (0: a control plane that doesn't
+	// send it). Route versions are per app, so they can't say which of two apps took a hostname last; claims can: a
+	// later claim of a name always has a higher number, whatever order the events arrive in.
+	HostClaim int64 `json:"host_claim,omitempty"`
 	// RunningSince is when this IAP saw ContainerState become "running" (zero: not running, or running since before
 	// the IAP's first snapshot). Not part of the wire format.
 	RunningSince time.Time `json:"-"`
@@ -319,17 +323,30 @@ func decodeEvent(eventType string, raw json.RawMessage) (decodedEvent, error) {
 			}
 			delete(next.Tombstones, payload.Route.AppID)
 			host := strings.ToLower(payload.Route.Hostname)
-			// A create, a rename onto this name, or any upsert with a newer route version claims the hostname and
-			// replaces whatever entry is there (a stale one of another app's). The control plane bumps route_version
-			// only for a route-shaping change (hostname, delete, restore), never for a container-state change, a deploy
-			// or a refresh, so a newer version means the app took the name after the version the IAP holds, even if it
-			// arrives after events of the other app that held the name in between. A refresh at the version held (or
-			// an unversioned one) of the hostname the app already has only updates its own entry: if another app holds
-			// it now, that app's create or rename came first and this upsert is the late one; if it is empty, the
-			// app's route was dropped from the index and a refresh doesn't resurrect it.
+			// A create, a rename onto this name, or any upsert with a newer route version claims the hostname. The
+			// control plane bumps route_version only for a route-shaping change (hostname, delete, restore), never for a
+			// container-state change, a deploy or a refresh, so a newer version means the app took the name after the
+			// version the IAP holds, even if it arrives after events of the other app that held the name in between. A
+			// refresh at the version held (or an unversioned one) of the hostname the app already has only updates its
+			// own entry: if the entry is empty, the app's route was dropped from the index and a refresh doesn't
+			// resurrect it.
 			claims := !ok || strings.ToLower(prev.Hostname) != host || (version > 0 && version > prev.RouteVersion)
 			cur, held := next.RoutesByHost[host]
-			write := claims || (held && cur.AppID == payload.Route.AppID)
+			var write bool
+			switch {
+			case !held:
+				write = claims
+			case cur.AppID == payload.Route.AppID:
+				write = true
+			case payload.Route.HostClaim > 0 && cur.HostClaim > 0:
+				// Another app's entry: whichever app claimed the name later keeps it. An older claim delivered after a
+				// newer one (out of order) must not take it, or the newer holder's move away would leave the name empty.
+				write = payload.Route.HostClaim > cur.HostClaim
+			default:
+				// Without claim numbers (a control plane that doesn't send them): a claim replaces another app's entry
+				// (a stale one, when events arrive in commit order); a refresh never takes it.
+				write = claims
+			}
 			if ok {
 				next.dropHostOf(prev)
 			}

@@ -37,10 +37,14 @@ revoked person still getting in, a new share not working yet, a quarantined app 
   still that app's (only a create, or an upsert with a newer `route_version` than the one the IAP holds, takes it:
   container-state changes and deploys don't bump the version, a rename, delete or restore does), so a late refresh of
   one app can't take the route of another that has the hostname now. Versions are per app, so they can't order two
-  apps' claims of one hostname: if an app's older claim were delivered after another app's newer claim of the same
-  name, it would take the name, and that app's later move away would leave the hostname empty until a reconnect loads a
-  snapshot (there is no timed resync). Delivery in commit order rules this out today (a name can only be claimed after
-  its previous holder's move committed, and that move is applied first); a global claim order is tracked in #67. The
+  apps' claims of one hostname; each route also carries `host_claim` (`apps.host_claim`), the number of its claim of
+  the hostname in one order across apps, set whenever an app takes its hostname (a create, a rename, a restore, an
+  app-domain move, a released name). A name can only be claimed after its previous holder's move committed, so a later
+  claim always has a higher number, and of two apps' entries for one hostname the IAP keeps the higher claim: an older
+  claim delivered after a newer one (if delivery were ever out of commit order) can't take the name and leave it empty
+  after the newer holder moves away (#67). Without claim numbers (an older control plane) the IAP decides as before. A
+  rename or app-domain move done by an older control-plane task during a rolling deploy keeps the app's previous, lower
+  number until its next claim; that only matters if delivery is also out of order, and the deploy resyncs the IAPs. The
   ACL is published before the route, so a restored route never meets an older ACL. Details: [App domain](app-domain.md)
   (stale route and ACL events).
 - **A deleted app's name goes to a new app.** Routes, tombstones, ACLs and sign-in cookies are per app id; only the
