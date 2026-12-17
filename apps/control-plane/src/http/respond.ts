@@ -36,6 +36,26 @@ export function htmlResponse(html: string, status = 200, extraHeaders?: Record<s
   });
 }
 
+/** HSTS for the API's own host: the site's (www.easier.sh) has no includeSubDomains, so it doesn't cover api.easier.sh. */
+export const API_HSTS = "max-age=63072000; includeSubDomains";
+
+/**
+ * Headers every control-plane response gets unless its route set them: `nosniff`, `Cache-Control: no-store` (API
+ * answers are per person and may carry a raw token), and in production HSTS (never on plain-http development).
+ */
+export function withSecurityHeaders(res: Response, production: boolean): Response {
+  const defaults: Array<[string, string]> = [
+    ["X-Content-Type-Options", "nosniff"],
+    ["Cache-Control", "no-store"],
+    ...(production ? ([["Strict-Transport-Security", API_HSTS]] as Array<[string, string]>) : []),
+  ];
+  const missing = defaults.filter(([name]) => !res.headers.has(name));
+  if (missing.length === 0) return res;
+  const headers = new Headers(res.headers);
+  for (const [name, value] of missing) headers.set(name, value);
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+}
+
 /** Adds credentialed CORS headers when `origin` is on the allowlist; otherwise returns `res` unchanged. */
 export function withCors(res: Response, origin: string | null, allowedOrigins: ReadonlySet<string>): Response {
   if (!origin || !allowedOrigins.has(origin)) return res;

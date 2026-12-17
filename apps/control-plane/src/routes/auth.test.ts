@@ -320,6 +320,73 @@ describe("sign out", () => {
   });
 });
 
+describe("return_to of a magic link requested as JSON", () => {
+  /** Signs in through an emailed link to `app` asking to come back to `returnTo`: the app's callback URL. */
+  async function callbackFor(returnTo: string): Promise<URL> {
+    const owner = await store.users.upsert("owner@acme.com");
+    const { app } = await store.apps.createOrGet(owner, "return-to-app");
+    const requested = await handle(
+      new Request(`${BASE}/v1/auth/magic-link/request`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: "owner@acme.com", app_id: app.id, return_to: returnTo }),
+      }),
+    );
+    const { dev_preview_url } = (await requested.json()) as { dev_preview_url: string };
+    const form = new FormData();
+    form.set("token", new URL(dev_preview_url).searchParams.get("token")!);
+    const verified = await handle(new Request(`${BASE}/auth/magic/verify`, { method: "POST", body: form, headers: { Origin: BASE } }));
+    expect(verified.status).toBe(302);
+    const location = new URL(verified.headers.get("location")!);
+    expect(location.pathname).toBe("/__easier/callback");
+    return location;
+  }
+
+  test("only a path in the app is passed on (the IAP checks it again); anything else becomes /", async () => {
+    expect((await callbackFor("/dashboard?tab=2")).searchParams.get("return_to")).toBe("/dashboard?tab=2");
+    for (const outside of ["https://evil.example/x", "//evil.example/x", "/\\evil.example", "javascript:alert(1)"]) {
+      expect((await callbackFor(outside)).searchParams.get("return_to")).toBe("/");
+    }
+  });
+});
+
+describe("headers on every API response", () => {
+  let savedNodeEnv: string | undefined;
+  beforeEach(() => {
+    savedNodeEnv = process.env["NODE_ENV"];
+  });
+  afterEach(() => {
+    if (savedNodeEnv === undefined) delete process.env["NODE_ENV"];
+    else process.env["NODE_ENV"] = savedNodeEnv;
+  });
+
+  test("nosniff and no-store unless the route set its own caching; HSTS only in production", async () => {
+    const alice = await store.users.upsert("alice@acme.com");
+    const { token } = await store.sessions.createToken(alice.id, "cli");
+    const responses = [
+      await bearer(token, "GET", "/v1/me"),
+      await bearer(token, "POST", "/v1/auth/cli-tokens"), // a raw token in the body
+      await handle(new Request(`${BASE}/v1/nowhere`)), // 404 from the router
+      await handle(new Request(`${BASE}/v1/me`)), // 401
+    ];
+    for (const res of responses) {
+      expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(res.headers.get("cache-control")).toBe("no-store");
+      // Development is plain http on localhost: pinning HTTPS there would break it.
+      expect(res.headers.get("strict-transport-security")).toBeNull();
+    }
+
+    process.env["NODE_ENV"] = "production";
+    const prod = createControlPlaneHandler(store, new IapSseHub(store.db), { iapPort: 8080, webOrigin: "https://www.easier.sh" });
+    for (const path of ["/healthz", "/v1/me", "/auth/magic?token=nope"]) {
+      const res = await prod(new Request(`https://api.easier.sh${path}`));
+      // The site's own HSTS has no includeSubDomains, so api.easier.sh sends its own.
+      expect(res.headers.get("strict-transport-security")).toBe("max-age=63072000; includeSubDomains");
+      expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+    }
+  });
+});
+
 describe("production session cookie (__Host- prefix)", () => {
   const API = "https://api.easier.sh";
   const DASHBOARD = "https://www.easier.sh";

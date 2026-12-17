@@ -252,7 +252,8 @@ export function registerAuthRoutes(router: AppRouter, ctx: AppContext): void {
     const appId = optionalString(body?.app_id);
     const created = await store.sessions.createMagicLink(email, {
       appId,
-      returnTo: optionalString(body?.return_to),
+      // A path in the app, like the form posts' (the IAP checks it again): never somewhere else.
+      returnTo: cleanReturnTo(body?.return_to),
       ...(requester ? { requester: requester.handle } : {}),
     });
     if ("rateLimited" in created) {
