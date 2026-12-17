@@ -374,9 +374,14 @@ describe("static builds (docs/operations/lambda.md#static-sites-with-a-build-scr
     expect(grant).toContain("                - !Ref AWS::NoValue\n");
     const statement = grant.slice(grant.indexOf("Sid: ManageEnvStaticBuilds"), grant.indexOf("Sid: CreateAppRolesOnlyWithBoundary"));
     expect(statement).toContain("                    - codebuild:StartBuild\n                    - codebuild:StopBuild\n                    - codebuild:BatchGetBuilds\n");
-    expect(statement).toContain("                  Resource: !GetAtt StaticBuilderProject.Arn\n");
-    // The app builder's statement is untouched.
-    expect(grant).toContain("                Resource: !GetAtt AppBuilderProject.Arn\n");
+    // By name, not !GetAtt (dataplane-roles.test.ts: a reference makes every buildspec change an IAM change).
+    expect(statement).toContain(
+      '                  Resource: !Sub "arn:aws:codebuild:${AWS::Region}:${AWS::AccountId}:project/easier-${EnvId}-static-builder"\n',
+    );
+    // The app builder's statement is untouched (apart from naming its project the same way).
+    expect(grant).toContain(
+      '                Resource: !Sub "arn:aws:codebuild:${AWS::Region}:${AWS::AccountId}:project/easier-${EnvId}-builder"\n',
+    );
   });
 
   /**
