@@ -4,6 +4,8 @@
 
 - `get_manifest_reference`: `[[webhooks]]` with `hmac-sha256` verification can be replayed (the signature has no
   time in it), so the reference tells apps to handle each delivery once, by the sender's delivery id.
+- `list_connectors` says where connectors are coming soon (the hosted cloud, for now): the API answers
+  `available: false` with none listed, and the description tells agents not to plan an app around one there.
 
 ## 0.2.0
 

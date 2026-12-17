@@ -124,6 +124,22 @@ test("connectors: validated create dialog, then the connector is listed", async 
   await expect(page.getByRole("heading", { level: 2, name })).toBeVisible();
 });
 
+test("connectors coming soon (the hosted cloud): no list and nothing to create, the request form stays", async ({ page }) => {
+  // What a production control plane answers while connectors are off (routes/connectors.ts, connectorsAvailable).
+  await page.route("**/v1/connectors", async (route) => {
+    if (route.request().method() !== "GET") return route.continue();
+    await route.fulfill({
+      json: { env_id: "hosted", available: false, message: "Connectors are coming soon", connectors: [] },
+    });
+  });
+  await page.goto("/connectors");
+  await expect(page.getByRole("heading", { level: 1, name: "Connectors" })).toBeVisible();
+  await expect(page.getByText("Connectors are coming soon")).toBeVisible();
+  await expect(page.getByRole("button", { name: "New connector" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Send request" })).toBeVisible();
+  await expectAccessible(page);
+});
+
 test("AWS environments and the connect dialog are accessible", async ({ page }) => {
   await page.goto("/environments");
   await expect(page.getByRole("heading", { level: 1, name: "AWS environments" })).toBeVisible();

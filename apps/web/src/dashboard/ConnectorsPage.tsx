@@ -37,12 +37,15 @@ export function ConnectorsPage() {
   const [connectors, setConnectors] = createSignal<readonly ConnectorItem[] | null>(null);
   const [requests, setRequests] = createSignal<readonly IntegrationRequest[]>([]);
   const [creating, setCreating] = createSignal(false);
+  // False where the API says connectors are coming soon (the hosted cloud, for now): no list, nothing to create.
+  const [available, setAvailable] = createSignal(true);
 
   const load = async () => {
     const [c, r] = await Promise.allSettled([
-      apiRequest<{ connectors: ConnectorItem[] }>("/v1/connectors"),
+      apiRequest<{ connectors: ConnectorItem[]; available?: boolean }>("/v1/connectors"),
       apiRequest<{ requests: IntegrationRequest[] }>("/v1/integration-requests"),
     ]);
+    if (c.status === "fulfilled") setAvailable(c.value.available !== false);
     setConnectors(c.status === "fulfilled" ? (c.value.connectors ?? []) : (connectors() ?? []));
     if (c.status === "rejected") notify.err("Could not load connectors", describeError(c.reason));
     if (r.status === "fulfilled") setRequests(r.value.requests ?? []);
@@ -74,67 +77,83 @@ export function ConnectorsPage() {
         title="Connectors"
         description="Let apps and agents call internal or third-party APIs through an allowlisted proxy. Apps call through the connector and never see its credentials."
         actions={
-          <Button variant="primary" onClick={() => setCreating(true)}>
-            <Plus size={16} aria-hidden="true" /> New connector
-          </Button>
+          <Show when={available()}>
+            <Button variant="primary" onClick={() => setCreating(true)}>
+              <Plus size={16} aria-hidden="true" /> New connector
+            </Button>
+          </Show>
         }
       />
 
       <Show when={connectors()} fallback={<Spinner label="Loading connectors" />}>
         {(items) => (
           <Show
-            when={items().length > 0}
+            when={available()}
             fallback={
-              <EmptyState
-                icon={<Plug size={28} />}
-                title="No connectors yet"
-                actions={
-                  <Button variant="primary" onClick={() => setCreating(true)}>
-                    <Plus size={16} aria-hidden="true" /> New connector
-                  </Button>
-                }
-              >
-                <p>Register an API once, and every app and agent in your organization can discover and use it safely.</p>
+              <EmptyState icon={<Plug size={28} />} title="Connectors are coming soon">
+                <p>
+                  Register an API once, and your apps and agents call it through Easier without ever seeing its
+                  credentials. It isn't available here yet: tell us below which APIs you'd connect first.
+                </p>
               </EmptyState>
             }
           >
-            <ul class="cards-list" aria-label="Connectors">
-              <For each={items()}>
-                {(con) => (
-                  <li class="ui-card connector">
-                    <div class="connector-head">
-                      <h2 class="ui-card-title">{con.name}</h2>
-                      <Badge tone={con.revoked ? "err" : "ok"}>{con.revoked ? "Revoked" : "Active"}</Badge>
-                      <span class="ui-spacer" />
-                      <Button size="sm" variant={con.revoked ? "secondary" : "ghost"} onClick={() => toggle(con)}>
-                        {con.revoked ? "Enable" : "Revoke…"}
-                        <span class="ui-sr-only"> {con.name}</span>
-                      </Button>
-                    </div>
-                    <Show when={con.docs}>
-                      <p class="ui-muted">{con.docs}</p>
-                    </Show>
-                    <dl class="ui-dl">
-                      <dt>Upstream</dt>
-                      <dd>
-                        <code>{con.target_base_url}</code>
-                      </dd>
-                      <dt>Allowed</dt>
-                      <dd>
-                        {con.allowed_methods.join(", ")} on {con.allowed_path_prefixes.map((p) => p).join(", ") || "any path"}
-                      </dd>
-                    </dl>
-                    <CodeLine code={con.proxy_url} what={`${con.name} proxy URL`} label="Proxy URL" />
-                  </li>
-                )}
-              </For>
-            </ul>
+            <Show
+              when={items().length > 0}
+              fallback={
+                <EmptyState
+                  icon={<Plug size={28} />}
+                  title="No connectors yet"
+                  actions={
+                    <Button variant="primary" onClick={() => setCreating(true)}>
+                      <Plus size={16} aria-hidden="true" /> New connector
+                    </Button>
+                  }
+                >
+                  <p>Register an API once, and every app and agent in your organization can discover and use it safely.</p>
+                </EmptyState>
+              }
+            >
+              <ul class="cards-list" aria-label="Connectors">
+                <For each={items()}>
+                  {(con) => (
+                    <li class="ui-card connector">
+                      <div class="connector-head">
+                        <h2 class="ui-card-title">{con.name}</h2>
+                        <Badge tone={con.revoked ? "err" : "ok"}>{con.revoked ? "Revoked" : "Active"}</Badge>
+                        <span class="ui-spacer" />
+                        <Button size="sm" variant={con.revoked ? "secondary" : "ghost"} onClick={() => toggle(con)}>
+                          {con.revoked ? "Enable" : "Revoke…"}
+                          <span class="ui-sr-only"> {con.name}</span>
+                        </Button>
+                      </div>
+                      <Show when={con.docs}>
+                        <p class="ui-muted">{con.docs}</p>
+                      </Show>
+                      <dl class="ui-dl">
+                        <dt>Upstream</dt>
+                        <dd>
+                          <code>{con.target_base_url}</code>
+                        </dd>
+                        <dt>Allowed</dt>
+                        <dd>
+                          {con.allowed_methods.join(", ")} on {con.allowed_path_prefixes.map((p) => p).join(", ") || "any path"}
+                        </dd>
+                      </dl>
+                      <CodeLine code={con.proxy_url} what={`${con.name} proxy URL`} label="Proxy URL" />
+                    </li>
+                  )}
+                </For>
+              </ul>
+            </Show>
           </Show>
         )}
       </Show>
 
       <IntegrationRequests requests={requests()} onSubmitted={load} />
-      <NewConnectorDialog open={creating()} onOpenChange={setCreating} onCreated={load} />
+      <Show when={available()}>
+        <NewConnectorDialog open={creating()} onOpenChange={setCreating} onCreated={load} />
+      </Show>
     </div>
   );
 }
