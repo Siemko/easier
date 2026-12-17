@@ -39,8 +39,8 @@ jobs:
 
       - run: bun run test
 
-      # Deploy tooling (not a workspace package).
-      - run: bun test ./scripts/deploy
+      # Deploy and release tooling (not workspace packages).
+      - run: bun test ./scripts/deploy ./scripts/release
 
       - run: bun run build
 

@@ -194,9 +194,11 @@ jobs:
           if [ "$actual" != "$expected" ]; then
             echo "::error::Unexpected tarball contents:"; echo "$actual"; exit 1
           fi
-          # Every import must be a Node built-in: nothing else is installed with the package.
-          if tar xzOf "$tgz" package/dist/index.mjs | grep -oE '(from |import\(|__require\()"[^"]+"' | grep -v '"node:'; then
-            echo "::error::The bundle imports packages that aren't bundled"; exit 1
+          # Every import must be a Node built-in: nothing else is installed with the package. Read by Bun's scanner, not
+          # grep: the CLI carries its templates' files as strings, and their imports (bun:sqlite) aren't the CLI's.
+          tar xzOf "$tgz" package/dist/index.mjs > "$RUNNER_TEMP/bundle.mjs"
+          if ! foreign="$(bun scripts/release/bundle-imports.ts "$RUNNER_TEMP/bundle.mjs")"; then
+            echo "::error::The bundle imports packages that aren't bundled:"; echo "$foreign"; exit 1
           fi
           echo "tgz=$tgz" >> "$GITHUB_OUTPUT"
           sha="$(sha256sum "$tgz" | cut -d' ' -f1)"
