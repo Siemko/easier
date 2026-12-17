@@ -127,6 +127,8 @@ type Source = "status" | "logs" | "db";
 interface Workspace {
   readonly releases: readonly ReleaseItem[];
   readonly env: readonly EnvEntry[];
+  /** The live release has a `.env.schema` (without one, `env` lists only config values, and every other key is a secret). */
+  readonly envSchema: boolean;
   readonly webhooks: readonly WebhookItem[];
   readonly crons: readonly CronItem[];
   /** "enabled": crons run on their schedules; "disabled": only with "Run now" (null until known). */
@@ -146,6 +148,7 @@ interface Workspace {
 const emptyWorkspace = (): Workspace => ({
   releases: [],
   env: [],
+  envSchema: false,
   webhooks: [],
   crons: [],
   cronScheduling: null,
@@ -227,7 +230,7 @@ function AppWorkspace(props: { readonly app: AppSummary }) {
     const [status, logs, db] = await Promise.allSettled([
       apiRequest<{
         releases?: ReleaseItem[];
-        env_schema?: { entries: EnvEntry[] };
+        env_schema?: { has_schema?: boolean; entries: EnvEntry[] };
         webhooks?: WebhookItem[];
         crons?: CronItem[];
         cron_scheduling?: "enabled" | "disabled";
@@ -244,6 +247,7 @@ function AppWorkspace(props: { readonly app: AppSummary }) {
     const next: Workspace = {
       releases: s?.releases ?? prev?.releases ?? [],
       env: s?.env_schema?.entries ?? prev?.env ?? [],
+      envSchema: s?.env_schema ? s.env_schema.has_schema !== false : (prev?.envSchema ?? false),
       webhooks: s?.webhooks ?? prev?.webhooks ?? [],
       crons: s?.crons ?? prev?.crons ?? [],
       cronScheduling: s ? (s.cron_scheduling ?? null) : (prev?.cronScheduling ?? null),
@@ -273,6 +277,7 @@ function AppWorkspace(props: { readonly app: AppSummary }) {
       setState("db", reconcile(next.db, { key: "name" }));
       setState("build", reconcile(next.build, { key: null }));
       setState("container", reconcile(next.container, { key: null }));
+      setState("envSchema", next.envSchema);
       setState("runtimeError", next.runtimeError);
       setState("cronScheduling", next.cronScheduling);
       setState("loaded", reconcile(next.loaded));
@@ -760,6 +765,8 @@ function ConfigTab(props: { readonly app: AppSummary; readonly ws: Workspace; re
    * this page doesn't show, and an agent's later change to the setting would do nothing.
    */
   const plain = () => {
+    // Without a schema the server counts every key as a secret, even one listed here from an earlier config value.
+    if (!props.ws.envSchema) return false;
     const declared = props.ws.env.find((e) => e.key === key().trim());
     return !!declared && !declared.sensitive;
   };
@@ -844,7 +851,7 @@ function ConfigTab(props: { readonly app: AppSummary; readonly ws: Workspace; re
                         onClick={() => {
                           setKey(e.key);
                           // A setting's value is shown, so it starts from the current one; a secret's never is.
-                          setValue(e.sensitive ? "" : (e.value ?? ""));
+                          setValue(plain() ? (e.value ?? "") : "");
                           valueInput?.focus();
                         }}
                       >
