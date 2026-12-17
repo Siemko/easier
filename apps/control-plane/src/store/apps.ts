@@ -44,11 +44,18 @@ export type AppGrantRow = AclGrant & { readonly app_id: string };
 /**
  * The next hostname claim (`apps.host_claim`, #67), as an SQL expression: above every claim so far, of any app. Written
  * whenever an app takes its hostname (a create, a rename, a restore, an app-domain move, a deleted app's name released),
- * in the statement that writes the hostname. A hostname is unique, so an app can only claim one after its previous
- * holder's move away committed, and so after that holder's own claim: later claims of a name always get higher numbers,
- * which lets an IAP tell which of two apps took a name last whatever order their events arrive in. Rows are never
- * removed (deleted apps stay), so the maximum never goes back. Concurrent claims of different names may get the same
- * number; only claims of one name are compared.
+ * in the statement that writes the hostname. Later claims of a name always get higher numbers, which lets an IAP tell
+ * which of two apps took a name last whatever order their events arrive in:
+ * - A create, a rename, a released name and an app-domain move write the hostname under the environment's app-domain
+ *   lock (`lockAppDomain`), which every write of a hostname holds until commit. So the claiming statement starts after
+ *   every earlier claim and move of that name committed, and its maximum (read at statement start on Postgres's READ
+ *   COMMITTED; SQLite serializes writes) includes the previous holder's claim. A unique-index wait alone wouldn't do:
+ *   it doesn't refresh the statement's snapshot. (A create or a rename that finds the name still held, its holder's
+ *   move away not committed yet, is refused, never left to wait for it.)
+ * - A restore takes no such lock, but it reclaims the app's own hostname, which its row kept while deleted (nobody else
+ *   could claim it meanwhile), so the maximum includes the app's own earlier claim.
+ * Rows are never removed (deleted apps stay), so the maximum never goes back. Concurrent claims of different names may
+ * get the same number; only claims of one name are compared.
  */
 export const NEXT_HOST_CLAIM = "(SELECT COALESCE(MAX(host_claim), 0) + 1 FROM apps)";
 

@@ -228,4 +228,34 @@ export function iapSyncCases(label: string, backend: () => IapSyncBackend): void
     const route = (await store.dataplane.snapshot(c.env_id)).routes.find((r) => r.app_id === c.id)!;
     expect(route.host_claim).toBe(c.host_claim);
   });
+
+  test("a name is only claimed once its move away committed, and the claim is numbered above it (#67)", async () => {
+    const { stores } = backend();
+    const [alice, bob] = [await owner(stores[0]), await owner(stores[0])];
+    const name = unique("handoff");
+    const a = (await stores[0].apps.createOrGet(alice, name)).app;
+    const b = (await stores[0].apps.createOrGet(bob, unique("taker"))).app;
+    // A's rename away stops right before it writes its new hostname; meanwhile bob renames B onto A's name.
+    const pause = pauseBefore(stores[0], (sql) => sql.includes("UPDATE apps SET slug = ?, hostname = ?, acl_epoch"));
+    let moved!: Awaited<ReturnType<ControlPlaneStore["apps"]["rename"]>>;
+    let attempt: unknown;
+    try {
+      const moving = stores[0].apps.rename(a.id, unique("away"), alice);
+      await pause.reached;
+      const taking = stores[1].apps.rename(b.id, name, bob).catch((err: unknown) => err);
+      // Postgres answers bob at once (below); SQLite serializes the two transactions, so bob's waits for A's.
+      expect(await within(taking, 1_000)).toBe(label === "pg" ? "done" : "waiting");
+      pause.release();
+      [moved, attempt] = await Promise.all([moving, taking]);
+    } finally {
+      pause.restore();
+    }
+    // Postgres: the name was still A's when bob's rename looked (A's move hadn't committed), so it was refused rather
+    // than claimed from a read that didn't see the move. SQLite: bob's ran after A's committed.
+    if (label === "pg") expect(attempt).toMatchObject({ code: "slug_in_use" });
+    const taken = label === "pg" ? await stores[1].apps.rename(b.id, name, bob) : (attempt as typeof moved);
+    expect(taken.hostname).toBe(a.hostname);
+    expect(taken.host_claim).toBeGreaterThan(a.host_claim);
+    expect(taken.host_claim).toBeGreaterThan(moved.host_claim);
+  });
 }
