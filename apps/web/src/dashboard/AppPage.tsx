@@ -8,6 +8,7 @@ import Pause from "lucide-solid/icons/pause";
 import Play from "lucide-solid/icons/play";
 import RotateCcw from "lucide-solid/icons/rotate-ccw";
 import SearchX from "lucide-solid/icons/search-x";
+import Upload from "lucide-solid/icons/upload";
 import UserPlus from "lucide-solid/icons/user-plus";
 import { batch, createEffect, createMemo, createSignal, For, Index, on, onCleanup, Show } from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
@@ -28,9 +29,11 @@ import {
   type CronScheduleState,
   cronScheduleBadge,
   parseAppTab,
+  peopleSummary,
   runtimeLabel,
   slugify,
 } from "./model.ts";
+import { PageDrop } from "./PageDrop.tsx";
 import { useStore } from "./store.ts";
 import {
   Badge,
@@ -124,6 +127,8 @@ type Source = "status" | "logs" | "db";
 interface Workspace {
   readonly releases: readonly ReleaseItem[];
   readonly env: readonly EnvEntry[];
+  /** The live release has a `.env.schema` (without one, `env` lists only config values, and every other key is a secret). */
+  readonly envSchema: boolean;
   readonly webhooks: readonly WebhookItem[];
   readonly crons: readonly CronItem[];
   /** "enabled": crons run on their schedules; "disabled": only with "Run now" (null until known). */
@@ -143,6 +148,7 @@ interface Workspace {
 const emptyWorkspace = (): Workspace => ({
   releases: [],
   env: [],
+  envSchema: false,
   webhooks: [],
   crons: [],
   cronScheduling: null,
@@ -210,6 +216,8 @@ function AppWorkspace(props: { readonly app: AppSummary }) {
   const ui = useUi();
   const [search, setSearch] = useSearchParams<{ tab?: string }>();
   const manage = () => canManage(props.app);
+  /** A new version can be uploaded here: by its owner or an editor, and not to a PR's preview (pushes deploy those). */
+  const canUpload = () => manage() && !props.app.is_preview;
   const tab = () => (manage() ? parseAppTab(search.tab) : "overview");
   // Reconciled like the store's apps: a refresh keeps rows (releases, logs, tables) and their focus in place. `ws()` is
   // null until the first load.
@@ -222,7 +230,7 @@ function AppWorkspace(props: { readonly app: AppSummary }) {
     const [status, logs, db] = await Promise.allSettled([
       apiRequest<{
         releases?: ReleaseItem[];
-        env_schema?: { entries: EnvEntry[] };
+        env_schema?: { has_schema?: boolean; entries: EnvEntry[] };
         webhooks?: WebhookItem[];
         crons?: CronItem[];
         cron_scheduling?: "enabled" | "disabled";
@@ -239,6 +247,7 @@ function AppWorkspace(props: { readonly app: AppSummary }) {
     const next: Workspace = {
       releases: s?.releases ?? prev?.releases ?? [],
       env: s?.env_schema?.entries ?? prev?.env ?? [],
+      envSchema: s?.env_schema ? s.env_schema.has_schema !== false : (prev?.envSchema ?? false),
       webhooks: s?.webhooks ?? prev?.webhooks ?? [],
       crons: s?.crons ?? prev?.crons ?? [],
       cronScheduling: s ? (s.cron_scheduling ?? null) : (prev?.cronScheduling ?? null),
@@ -268,6 +277,7 @@ function AppWorkspace(props: { readonly app: AppSummary }) {
       setState("db", reconcile(next.db, { key: "name" }));
       setState("build", reconcile(next.build, { key: null }));
       setState("container", reconcile(next.container, { key: null }));
+      setState("envSchema", next.envSchema);
       setState("runtimeError", next.runtimeError);
       setState("cronScheduling", next.cronScheduling);
       setState("loaded", reconcile(next.loaded));
@@ -358,6 +368,11 @@ function AppWorkspace(props: { readonly app: AppSummary }) {
               Open <ExternalLink size={14} aria-hidden="true" />
               <span class="ui-sr-only"> {props.app.slug} in a new tab</span>
             </a>
+            <Show when={canUpload()}>
+              <Button onClick={(e) => ui.openNewVersion(props.app, e)}>
+                <Upload size={16} aria-hidden="true" /> Deploy new version
+              </Button>
+            </Show>
             <Show when={manage()}>
               <Button variant="primary" onClick={(e) => ui.openShare(props.app, e)}>
                 <UserPlus size={16} aria-hidden="true" /> Share
@@ -366,6 +381,14 @@ function AppWorkspace(props: { readonly app: AppSummary }) {
           </>
         }
       />
+
+      <Show when={canUpload()}>
+        <PageDrop
+          title={`Drop to update ${props.app.slug}`}
+          help="A folder, a .zip or an .html file. It goes live in place of the current version; sharing and data stay."
+          onDropped={(dropped) => ui.openNewVersion(props.app, undefined, dropped)}
+        />
+      </Show>
 
       <AppBanners ws={ws()} />
 
@@ -509,7 +532,13 @@ function OverviewTab(props: {
   readonly onRetry: () => Promise<void>;
 }) {
   const ui = useUi();
+  const store = useStore();
   const missing = () => props.ws.env.filter((e) => e.required && !e.is_set);
+  /** Its first release is being built: the header says so, and it isn't "nothing online" for long. */
+  const firstBuildRunning = () => {
+    const status = props.ws.build?.status;
+    return status === "queued" || status === "building" || status === "deploying";
+  };
   return (
     <div class="app-overview">
       <div class="app-overview-grid">
@@ -534,7 +563,27 @@ function OverviewTab(props: {
         />
       </div>
 
-      <GithubDeployNotice app={props.app} />
+      <GithubDeployNotice
+        app={props.app}
+        unlinked={
+          <Show when={!props.app.active_release_id && !props.app.is_preview && !firstBuildRunning()}>
+            <Callout
+              tone="pink"
+              title="Nothing is online yet"
+              actions={
+                <Button size="sm" onClick={(e) => ui.openNewVersion(props.app, e)}>
+                  <Upload size={14} aria-hidden="true" /> Deploy files
+                </Button>
+              }
+            >
+              <p>
+                {props.app.slug} has its address, but no files to serve: anyone opening it sees nothing of yours. Deploy a
+                folder, a .zip or an .html file (or drop one on this page), or deploy from your terminal or AI agent.
+              </p>
+            </Callout>
+          </Show>
+        }
+      />
 
       <Show when={missing().length > 0}>
         <Callout
@@ -582,14 +631,24 @@ function OverviewTab(props: {
       </Card>
 
       <Card title="People with access" actions={<Button size="sm" variant="ghost" onClick={(e) => ui.openShare(props.app, e)}>Manage</Button>}>
-        <p class="ui-muted">
-          {props.app.grants.map((g) => g.principal_id).join(", ")}
-          {props.app.visibility === "org" ? `, and anyone at ${props.app.org_domain}` : ""}
-          {props.app.visibility === "public" ? ", and anyone with the link" : ""}
-        </p>
+        <p class="ui-muted">{peopleSummary(props.app, store.user().email)}</p>
       </Card>
     </div>
   );
+}
+
+/** Where a release came from, in plain words (its `actor_type`). */
+function releaseSource(actorType: string): string {
+  switch (actorType) {
+    case "human":
+      return "uploaded by a person (dashboard or CLI)";
+    case "agent":
+      return "deployed by an AI agent";
+    case "git":
+      return "from a GitHub push";
+    default:
+      return `via ${actorType}`;
+  }
 }
 
 function ReleasesTab(props: { readonly app: AppSummary; readonly ws: Workspace; readonly onChanged: () => Promise<void> }) {
@@ -627,7 +686,7 @@ function ReleasesTab(props: { readonly app: AppSummary; readonly ws: Workspace; 
               <span class="release-seq">#{rel.seq_num}</span>
               <span class="release-meta">
                 <span>
-                  {rel.file_count} file{rel.file_count === 1 ? "" : "s"} · via {rel.actor_type}
+                  {rel.file_count} file{rel.file_count === 1 ? "" : "s"} · {releaseSource(rel.actor_type)}
                 </span>
                 <span class="ui-muted">
                   <Time iso={rel.created_at} />
@@ -700,6 +759,17 @@ function ConfigTab(props: { readonly app: AppSummary; readonly ws: Workspace; re
   const [keyError, setKeyError] = createSignal("");
   const [busy, setBusy] = createSignal(false);
   let valueInput: HTMLInputElement | undefined;
+  /**
+   * The key typed is one `.env.schema` declares non-sensitive: a setting, saved as config (its value shown here, and
+   * agents may change it). Never as a secret: a secret of the same name wins at runtime, so the app would use a value
+   * this page doesn't show, and an agent's later change to the setting would do nothing.
+   */
+  const plain = () => {
+    // Without a schema the server counts every key as a secret, even one listed here from an earlier config value.
+    if (!props.ws.envSchema) return false;
+    const declared = props.ws.env.find((e) => e.key === key().trim());
+    return !!declared && !declared.sensitive;
+  };
 
   const save = async (e: SubmitEvent) => {
     e.preventDefault();
@@ -711,14 +781,23 @@ function ConfigTab(props: { readonly app: AppSummary; readonly ws: Workspace; re
     if (!value()) return;
     setKeyError("");
     setBusy(true);
+    const setting = plain();
     try {
-      await apiRequest(`/v1/apps/${props.app.id}/secrets`, {
-        method: "POST",
-        body: JSON.stringify({ secrets: { [k]: value() } }),
-      });
+      if (setting) {
+        await apiRequest(`/v1/apps/${props.app.id}/config`, {
+          method: "PUT",
+          body: JSON.stringify({ vars: { [k]: value() } }),
+        });
+      } else {
+        await apiRequest(`/v1/apps/${props.app.id}/secrets`, {
+          method: "POST",
+          body: JSON.stringify({ secrets: { [k]: value() } }),
+        });
+      }
       setKey("");
       setValue("");
-      notify.ok(`Saved ${k}`, "Injected at runtime and redacted from logs.");
+      if (setting) notify.ok(`Saved ${k}`, "The app picks it up within moments; no deploy needed.");
+      else notify.ok(`Saved ${k}`, "Injected at runtime and redacted from logs.");
       await props.onChanged();
     } catch (err) {
       notify.err(`Could not save ${k}`, describeError(err));
@@ -771,6 +850,8 @@ function ConfigTab(props: { readonly app: AppSummary; readonly ws: Workspace; re
                         variant="ghost"
                         onClick={() => {
                           setKey(e.key);
+                          // A setting's value is shown, so it starts from the current one; a secret's never is.
+                          setValue(plain() ? (e.value ?? "") : "");
                           valueInput?.focus();
                         }}
                       >
@@ -786,23 +867,31 @@ function ConfigTab(props: { readonly app: AppSummary; readonly ws: Workspace; re
         </Show>
       </Card>
 
-      <Card title="Add or change a secret">
+      <Card title={plain() ? "Change a setting" : "Add or change a secret"}>
         <form class="secret-form" onSubmit={save} novalidate>
           <Field label="Key" placeholder="API_KEY" value={key()} onChange={setKey} error={keyError()} mono />
           <Field
             label="Value"
-            type="password"
-            placeholder="Never shown to agents"
+            type={plain() ? "text" : "password"}
+            placeholder={plain() ? undefined : "Never shown to agents"}
             value={value()}
             onChange={setValue}
-            autocomplete="new-password"
+            autocomplete={plain() ? "off" : "new-password"}
             ref={(el) => (valueInput = el)}
           />
           <Button type="submit" variant="primary" disabled={busy() || !key().trim() || !value()}>
-            {busy() ? "Saving…" : "Save secret"}
+            {busy() ? "Saving…" : plain() ? "Save setting" : "Save secret"}
           </Button>
         </form>
-        <p class="ui-help">Given to the app when it runs and hidden in its logs. Once saved, a value is never shown again, to you or to agents.</p>
+        <p class="ui-help">
+          <Show
+            when={plain()}
+            fallback="Given to the app when it runs and hidden in its logs. Once saved, a value is never shown again, to you or to agents."
+          >
+            <code>{key().trim()}</code> isn't a secret: the app's <code>.env.schema</code> says so. Its value is shown
+            here, agents can change it too, and the app picks a change up within moments, without a deploy.
+          </Show>
+        </p>
       </Card>
     </div>
   );

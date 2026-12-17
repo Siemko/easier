@@ -168,6 +168,27 @@ test("sharing: validation, invite, general access, and focus back on Share", asy
   await expect(page.getByText("Anyone at acme.com").first()).toBeVisible();
 });
 
+test("without a .env.schema, a key listed from earlier config is changed as a secret (the server refuses it as config)", async ({ page }) => {
+  const app = await createStaticApp(page, "no-schema", { "index.html": "<h1>hi</h1>" });
+  // The live release has no schema; GREETING is listed only because config still holds it.
+  await page.route(`**/v1/apps/${app.id}/status`, async (route) => {
+    const response = await route.fetch();
+    const body = await response.json();
+    const env = [{ key: "GREETING", type: "string", sensitive: false, required: false, buildArg: false, is_set: true, value: "Hello" }];
+    await route.fulfill({ response, json: { ...body, env_schema: { has_schema: false, entries: env, missing_required: [] } } });
+  });
+  await page.goto(`/apps/${app.id}?tab=config`);
+  const panel = page.getByRole("tabpanel", { name: "Config & secrets" });
+  await panel.getByRole("row", { name: /GREETING/ }).getByRole("button", { name: "Change GREETING" }).click();
+  const value = panel.getByLabel("Value", { exact: true });
+  await expect(value).toHaveValue("");
+  await expect(value).toHaveAttribute("type", "password");
+  await value.fill("Good morning");
+  const saved = page.waitForRequest((r) => r.method() === "POST" && r.url().endsWith(`/v1/apps/${app.id}/secrets`));
+  await panel.getByRole("button", { name: "Save secret" }).click();
+  expect((await saved).postDataJSON()).toEqual({ secrets: { GREETING: "Good morning" } });
+});
+
 test("saving a secret marks it set, and its value is never shown back", async ({ page }) => {
   const secret = "s3cr3t-value-for-e2e";
   const app = await createStaticApp(page, "secret-keeper", {
@@ -381,4 +402,37 @@ test("a refresh that adds or reorders settings and jobs keeps each row with its 
   await expect(page.getByRole("button", { name: "Run now hourly" })).toBeVisible();
   await expect(runNightly).toBeFocused();
   await expect(page.getByRole("listitem").filter({ hasText: "hourly" })).toContainText("/jobs/hourly");
+});
+
+test("a setting .env.schema says isn't secret is changed as config, shown, never saved as a secret", async ({ page }) => {
+  const app = await createStaticApp(page, "greeter", {
+    "index.html": "<h1>hi</h1>",
+    ".env.schema": "# @sensitive=false\nGREETING=Hello\n\n# @sensitive @required\nAPI_KEY=\n",
+  });
+  await page.goto(`/apps/${app.id}?tab=config`);
+  const panel = page.getByRole("tabpanel", { name: "Config & secrets" });
+  const row = panel.getByRole("row", { name: /GREETING/ });
+  await expect(row).toContainText("Hello");
+
+  // Its button starts from the current value, in plain text: it isn't a secret.
+  await row.getByRole("button", { name: "Change GREETING" }).click();
+  const value = panel.getByLabel("Value", { exact: true });
+  await expect(value).toHaveValue("Hello");
+  await expect(value).toHaveAttribute("type", "text");
+  await expect(panel.getByRole("heading", { name: "Change a setting" })).toBeVisible();
+  await expect(panel).toContainText("isn't a secret");
+  await expectAccessible(page);
+
+  await value.fill("Good morning");
+  const saved = page.waitForRequest((r) => r.method() === "PUT" && r.url().endsWith(`/v1/apps/${app.id}/config`));
+  await panel.getByRole("button", { name: "Save setting" }).click();
+  expect((await saved).postDataJSON()).toEqual({ vars: { GREETING: "Good morning" } });
+  await expect(page.getByRole("status").filter({ hasText: "Saved GREETING" })).toBeVisible();
+  await expect(row).toContainText("Good morning");
+
+  // A secret's key turns the form back: hidden value, saved as a secret.
+  await panel.getByRole("row", { name: /API_KEY/ }).getByRole("button", { name: "Set API_KEY" }).click();
+  await expect(value).toHaveValue("");
+  await expect(value).toHaveAttribute("type", "password");
+  await expect(panel.getByRole("button", { name: "Save secret" })).toBeVisible();
 });

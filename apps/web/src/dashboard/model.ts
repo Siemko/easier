@@ -13,6 +13,7 @@ export interface AppStatus {
     | "failed"
     | "stopped"
     | "creating"
+    | "empty"
     | "paused"
     | "budget"
     | "archived";
@@ -54,10 +55,15 @@ function activeStatus(containerState: AppSummary["container_state"]): AppStatus 
  * to another tier keeps its last `container_state`, which no longer describes it.
  */
 export function appStatus(
-  app: Pick<AppSummary, "state" | "container_state" | "runtime_tier" | "operator_quarantined">,
+  app: Pick<AppSummary, "state" | "container_state" | "runtime_tier" | "operator_quarantined"> &
+    Partial<Pick<AppSummary, "active_release_id">>,
 ): AppStatus {
   switch (app.state) {
     case "active":
+      // Created, but nothing went live yet (a first deploy that failed, or an app made empty from the CLI or the API).
+      if (app.active_release_id === "") {
+        return { key: "empty", label: "Not deployed", tone: "muted", hint: "Deploy files to put it online" };
+      }
       return activeStatus(app.runtime_tier === "container" ? app.container_state : "");
     case "sleeping":
       return { key: "sleeping", label: "Asleep", tone: "muted", hint: "Wakes in about a minute when someone opens it" };
@@ -91,6 +97,25 @@ export function accessLabel(app: Pick<AppSummary, "visibility" | "grants" | "org
   if (app.visibility === "org") return `Anyone at ${app.org_domain}`;
   const people = app.grants.length;
   return people <= 1 ? "Only you" : `${people} people`;
+}
+
+/**
+ * Who can open the app in one sentence, for its Overview: each person (you as "You", roles other than User named),
+ * then the general access. "You (owner), anna@acme.com (editor), bob@acme.com and anyone at acme.com".
+ */
+export function peopleSummary(app: Pick<AppSummary, "visibility" | "grants" | "org_domain">, me: string): string {
+  const isMe = (g: AppSummary["grants"][number]) => g.principal_id.toLowerCase() === me.toLowerCase();
+  const general =
+    app.visibility === "org" ? `anyone at ${app.org_domain}` : app.visibility === "public" ? "anyone with the link" : "";
+  if (!general && app.grants.length === 1 && isMe(app.grants[0]!)) return "Only you";
+  const parts = app.grants.map((g) => {
+    const who = isMe(g) ? "You" : g.principal_id;
+    return g.role === "user" ? who : `${who} (${g.role})`;
+  });
+  // Only the general access starts with a word to capitalize; an email never is.
+  if (general) parts.push(parts.length === 0 ? general[0]!.toUpperCase() + general.slice(1) : general);
+  if (parts.length === 0) return "Nobody yet";
+  return parts.length === 1 ? parts[0]! : `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]}`;
 }
 
 /** What happens when someone opens the app, for the share dialog's "Check what someone sees". */

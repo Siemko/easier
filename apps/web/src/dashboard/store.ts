@@ -216,14 +216,31 @@ export function createDashboardStore(initialUser: UserSummary, hooks: { readonly
    * Creates the app (or reuses one you own with that slug) and deploys a release to it. A failure comes back as a
    * plain-language problem (what went wrong, what to fix) for the dialog to show next to the form, not as a toast.
    */
-  const deploy = async (slug: string, source: DeploySource, onStep?: (step: DeployStep) => void): Promise<DeployResult> => {
+  const deploy = (slug: string, source: DeploySource, onStep?: (step: DeployStep) => void): Promise<DeployResult> =>
+    deployRelease(source, onStep, async () => {
+      onStep?.("creating");
+      const { app } = await apiRequest<{ app: AppSummary }>("/v1/apps", {
+        method: "POST",
+        body: JSON.stringify({ name: slug }),
+      });
+      return app;
+    });
+
+  /**
+   * Deploys a new release to an app that exists (its page's "Deploy new version"): straight to it, by id, so an editor
+   * who isn't its owner can too, and nothing is created under its name.
+   */
+  const deployTo = (app: AppSummary, source: DeploySource, onStep?: (step: DeployStep) => void): Promise<DeployResult> =>
+    deployRelease(source, onStep, async () => app);
+
+  const deployRelease = async (
+    source: DeploySource,
+    onStep: ((step: DeployStep) => void) | undefined,
+    target: () => Promise<AppSummary>,
+  ): Promise<DeployResult> => {
     try {
       const { app, res } = await mutate(async () => {
-        onStep?.("creating");
-        const { app } = await apiRequest<{ app: AppSummary }>("/v1/apps", {
-          method: "POST",
-          body: JSON.stringify({ name: slug }),
-        });
+        const app = await target();
         onStep?.("uploading");
         const res =
           source.kind === "zip"
@@ -615,6 +632,7 @@ export function createDashboardStore(initialUser: UserSummary, hooks: { readonly
     refresh,
     run,
     deploy,
+    deployTo,
     createFromGithub,
     expectGithubDeploy,
     clearGithubDeploy,

@@ -18,7 +18,7 @@ import Settings from "lucide-solid/icons/settings";
 import Shield from "lucide-solid/icons/shield";
 import Users from "lucide-solid/icons/users";
 import X from "lucide-solid/icons/x";
-import { createContext, createEffect, createSignal, type JSX, on, Show, useContext } from "solid-js";
+import { createContext, createEffect, createMemo, createSignal, type JSX, on, Show, useContext } from "solid-js";
 import type { AppSummary, UserSummary } from "../apps.ts";
 import { AppPage } from "./AppPage.tsx";
 import { AppsPage } from "./AppsPage.tsx";
@@ -45,6 +45,8 @@ interface DashboardUi {
   readonly openNewApp: (from?: Event | HTMLElement, dropped?: DroppedFiles) => void;
   /** Opens New app on its GitHub tab with one of the person's connected repositories chosen (Settings → GitHub). */
   readonly openNewAppFromRepository: (repository: GithubRepository, from?: Event | HTMLElement) => void;
+  /** Opens the dialog to deploy a new version of `app` (upload only); `dropped`, files dropped on its page. */
+  readonly openNewVersion: (app: AppSummary, from?: Event | HTMLElement, dropped?: DroppedFiles) => void;
   /**
    * How many times New app has been opened. A page drop read in the background compares it before opening the dialog:
    * once the dialog was opened since (and files maybe picked or dropped there), the late read is stale.
@@ -76,6 +78,8 @@ export function Dashboard(props: {
   const [newAppOpen, setNewAppOpen] = createSignal(false);
   const [newAppDropped, setNewAppDropped] = createSignal<DroppedFiles | null>(null);
   const [newAppRepository, setNewAppRepository] = createSignal<GithubRepository | null>(null);
+  /** The app New app deploys a new version of (by id: it follows the live app), or null for a new app. */
+  const [newAppTargetId, setNewAppTargetId] = createSignal<string | null>(null);
   // The share dialog stays mounted and closes (rather than unmounting), so focus returns to the button that opened
   // it; it follows the live app because grants change while it is open.
   const [sharingId, setSharingId] = createSignal<string | null>(null);
@@ -83,6 +87,11 @@ export function Dashboard(props: {
   let shareOpener: HTMLElement | null = null;
   let newAppOpener: HTMLElement | null = null;
   let newAppOpenings = 0;
+  // The last known app while the dialog is open, should it disappear (deleted) meanwhile: the dialog doesn't turn into New app.
+  const newAppTarget = createMemo<AppSummary | null>((prev) => {
+    const id = newAppTargetId();
+    return id ? (store.appById(id) ?? (prev?.id === id ? prev : null)) : null;
+  }, null);
   const sharingApp = () => {
     const id = sharingId();
     return id ? store.appById(id) : null;
@@ -94,6 +103,7 @@ export function Dashboard(props: {
     openNewApp: (from, dropped) => {
       newAppOpenings++;
       newAppOpener = openerOf(from);
+      setNewAppTargetId(null);
       setNewAppDropped(dropped ?? null);
       setNewAppRepository(null);
       setNewAppOpen(true);
@@ -101,8 +111,17 @@ export function Dashboard(props: {
     openNewAppFromRepository: (repository, from) => {
       newAppOpenings++;
       newAppOpener = openerOf(from);
+      setNewAppTargetId(null);
       setNewAppDropped(null);
       setNewAppRepository(repository);
+      setNewAppOpen(true);
+    },
+    openNewVersion: (app, from, dropped) => {
+      newAppOpenings++;
+      newAppOpener = openerOf(from);
+      setNewAppTargetId(app.id);
+      setNewAppDropped(dropped ?? null);
+      setNewAppRepository(null);
       setNewAppOpen(true);
     },
     newAppOpenings: () => newAppOpenings,
@@ -128,6 +147,7 @@ export function Dashboard(props: {
         returnFocusTo={() => newAppOpener}
         dropped={newAppDropped()}
         repository={newAppRepository()}
+        target={newAppTarget()}
       />
       <Show when={sharingApp()}>
         {(app) => <ShareDialog app={app()} open={shareOpen()} onOpenChange={setShareOpen} returnFocusTo={() => shareOpener} />}

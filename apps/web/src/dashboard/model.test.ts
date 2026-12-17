@@ -4,6 +4,7 @@ import { deployBodyBytes, planUpload, UPLOAD_LIMITS, uploadBudgetError } from ".
 import {
   accessLabel,
   appStatus,
+  peopleSummary,
   type CronRun,
   cronRunStatus,
   cronRunSummary,
@@ -68,6 +69,12 @@ describe("dashboard model", () => {
 
   test("statuses speak plainly", () => {
     expect(appStatus({ state: "active" }).label).toBe("Live");
+    expect(appStatus({ state: "active", active_release_id: "rel_1" }).label).toBe("Live");
+    // Created, nothing live yet: not "Live" (opening it shows nothing of the app's).
+    expect(appStatus({ state: "active", active_release_id: "" })).toMatchObject({ key: "empty", label: "Not deployed", tone: "muted" });
+    expect(appStatus({ state: "active", active_release_id: "", runtime_tier: "container", container_state: "asleep" }).key).toBe("empty");
+    // Paused wins: nobody can open it either way.
+    expect(appStatus({ state: "quarantined", active_release_id: "" }).key).toBe("paused");
     expect(appStatus({ state: "quarantined" })).toMatchObject({ key: "paused", tone: "err" });
     expect(appStatus({ state: "budget_paused" }).key).toBe("budget");
   });
@@ -532,5 +539,27 @@ describe("isValidBranchName", () => {
     ]) {
       expect(isValidBranchName(bad)).toBe(false);
     }
+  });
+});
+
+describe("peopleSummary", () => {
+  const grant = (email: string, role: "owner" | "editor" | "user") => ({ principal_type: "invite_email" as const, principal_id: email, role });
+  const app = (grants: ReturnType<typeof grant>[], visibility: "restricted" | "org" | "public" = "restricted") => ({
+    visibility,
+    grants,
+    org_domain: "acme.com",
+  });
+
+  test("names each person, you as You, and the general access last", () => {
+    expect(peopleSummary(app([grant("me@acme.com", "owner")]), "me@acme.com")).toBe("Only you");
+    expect(peopleSummary(app([grant("me@acme.com", "owner"), grant("anna@acme.com", "editor"), grant("bob@acme.com", "user")]), "ME@acme.com")).toBe(
+      "You (owner), anna@acme.com (editor) and bob@acme.com",
+    );
+    expect(peopleSummary(app([grant("me@acme.com", "owner")], "org"), "me@acme.com")).toBe("You (owner) and anyone at acme.com");
+    expect(peopleSummary(app([grant("boss@acme.com", "owner")], "public"), "me@acme.com")).toBe(
+      "boss@acme.com (owner) and anyone with the link",
+    );
+    expect(peopleSummary(app([], "org"), "me@acme.com")).toBe("Anyone at acme.com");
+    expect(peopleSummary(app([]), "me@acme.com")).toBe("Nobody yet");
   });
 });
