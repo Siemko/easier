@@ -91,6 +91,7 @@ Easier mitigates this at the browser layer:
    - `Permissions-Policy` disabling camera/mic/geolocation unless declared.
 2. **Optional Provenance Trust Bar:** Enterprise Environments can enable a lightweight, top-level shadow-DOM or framed provenance indicator (or reserved `/__easier/info` badge) informing employees: *"Internal app deployed by Jane Doe (`jane@acme.com`) · Not an official IT login page · [Report]"*.
 3. **Separate App Domain:** Apps are never hosted on the company's primary corporate SSO or marketing domain (`acme.com` or `sso.acme.com`)—always a dedicated sandboxed domain (e.g., `*.acme-apps.internal` or `*.apps.acme.com` with PSL/cookie isolation).
+4. **The control plane's own API** (`api.easier.sh`) sends `X-Content-Type-Options: nosniff` and `Cache-Control: no-store` on every response a route doesn't set them on (answers are per person and some carry a raw token), and in production `Strict-Transport-Security: max-age=63072000; includeSubDomains` (the site's HSTS doesn't cover `api.`). Its HTML pages add a CSP, `X-Frame-Options: DENY` and `Referrer-Policy: same-origin` (`apps/control-plane/src/http/respond.ts`).
 
 ---
 

@@ -630,4 +630,44 @@ export function billingCases(label: string, backend: () => BillingBackend): void
     expect(line).toContain(second.sub.id);
     expect(line).toContain("refund");
   });
+
+  test("Pro that pays nothing, or with a forever discount: still Pro, and an error once per new state", async () => {
+    const { store, polar, billing, errors } = setup();
+    const alerts = () => errors.filter((e) => e.includes("check its price"));
+    // A product with a 0 price in some currency, or a 100% code: Polar charges nothing.
+    const free = await account(store);
+    const zero = polar.subscribe(free.id, free.email, TEST_POLAR.products.month, { amount: 0 });
+    expect((await send(billing, zero.created)).body).toEqual({ ok: true, outcome: "applied" });
+    expect((await plan(store, free)).plan).toBe("pro");
+    expect(alerts()).toHaveLength(1);
+    expect(alerts()[0]).toContain(`subscription ${zero.sub.id}`);
+    expect(alerts()[0]).toContain("pays 0 USD");
+    // A replay: no new line. A newer state of it: one more. The reconcile finding that same state: none.
+    await send(billing, zero.created);
+    expect(alerts()).toHaveLength(1);
+    await send(billing, zero.active);
+    expect(alerts()).toHaveLength(2);
+    await billing.reconcile();
+    expect(alerts()).toHaveLength(2);
+
+    // A discount for as long as it lasts: named by its code.
+    const comped = await account(store);
+    const discount = { id: "dis_1", name: "Friends", code: "FRIENDS", type: "percentage", duration: "forever" };
+    const forever = polar.subscribe(comped.id, comped.email, TEST_POLAR.products.month, { amount: 600, discount });
+    await send(billing, forever.created);
+    expect((await plan(store, comped)).plan).toBe("pro");
+    expect(alerts()).toHaveLength(3);
+    expect(alerts()[2]).toContain("forever discount FRIENDS");
+    expect(alerts()[2]).not.toContain("pays 0");
+
+    // Full price, or a first-month discount (`once`): nothing to say. Neither for a subscription that gives no Pro.
+    const paying = await account(store);
+    const once = { ...discount, code: "FIRSTMONTH", duration: "once" };
+    await send(billing, polar.subscribe(paying.id, paying.email, TEST_POLAR.products.month, { amount: 100, discount: once }).created);
+    const other = await account(store);
+    await send(billing, polar.subscribe(other.id, other.email, "prod_something_else", { amount: 0 }).created);
+    const unpaid = await account(store);
+    await send(billing, polar.subscribe(unpaid.id, unpaid.email, TEST_POLAR.products.month, { amount: 0, status: "incomplete" }).created);
+    expect(alerts()).toHaveLength(3);
+  });
 }

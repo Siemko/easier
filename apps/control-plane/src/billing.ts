@@ -95,6 +95,32 @@ export function snapshotFromPolar(raw: unknown): SubscriptionSnapshot | null {
   };
 }
 
+/**
+ * What's off about the price of a subscription (Polar's raw object), or null: it charges nothing (a product with a 0
+ * price in some currency, a 100% discount), or carries a discount that never ends. Billing grants Pro either way (a
+ * comp may be meant); this only makes a wrong price or code visible the first time it's used.
+ */
+export function pricingConcern(raw: unknown): string | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const o = raw as Record<string, unknown>;
+  const concerns: string[] = [];
+  if (typeof o["amount"] === "number" && o["amount"] <= 0) {
+    concerns.push(`pays 0 ${typeof o["currency"] === "string" ? o["currency"].toUpperCase() : ""}`.trim());
+  }
+  const discount = o["discount"];
+  if (typeof discount === "object" && discount !== null) {
+    const d = discount as Record<string, unknown>;
+    if (d["duration"] === "forever") {
+      const name = [d["code"], d["name"], d["id"]].find((v): v is string => typeof v === "string" && v.length > 0);
+      concerns.push(`has a forever discount ${(name ?? "(unnamed)").slice(0, 60)}`);
+    }
+  }
+  return concerns.length > 0 ? concerns.join(" and ") : null;
+}
+
+/** Statuses in which a subscription gives Pro without a grace period (the ones a price matters for). */
+const IN_EFFECT = new Set(["active", "trialing"]);
+
 export interface WebhookOutcome {
   readonly status: number;
   readonly body: Record<string, unknown>;
@@ -259,6 +285,20 @@ export class Billing {
     );
   }
 
+  /**
+   * An error when a newer state of a Pro subscription in effect was just recorded and its price looks wrong
+   * (`pricingConcern`): once per state, so replays and the hourly reconcile don't repeat it.
+   */
+  private checkPrice(where: string, sub: SubscriptionSnapshot, raw: unknown, outcome: string): void {
+    if (outcome !== "applied" || !IN_EFFECT.has(sub.status) || !this.productIds().includes(sub.productId)) return;
+    const concern = pricingConcern(raw);
+    if (!concern) return;
+    this.error(
+      `[billing] ${where}: Pro subscription ${sub.id} (account ${sub.userId || "?"}, Polar customer ` +
+        `${sub.customerId || "?"}) ${concern}: check its price and discount codes in Polar (docs/operations/billing.md)`,
+    );
+  }
+
   /** A webhook delivery (raw body, headers): see the class comment. Never throws for what Polar sent. */
   async handleWebhook(body: string, headers: Headers): Promise<WebhookOutcome> {
     const verdict = await verifyPolarWebhook(body, headers, this.config.webhookSecret);
@@ -288,6 +328,7 @@ export class Billing {
     }
     const result = await this.applySubscription(sub, `${event.type} ${sub.id}`, { id, type: event.type });
     if (result.outcome === "unknown_customer") this.unknownCustomer(`webhook ${id} (${event.type})`, sub);
+    this.checkPrice(`webhook ${id} (${event.type})`, sub, event.data, result.outcome);
     this.report(result.change);
     this.report(result.previousChange);
     return { status: 200, body: { ok: true, outcome: result.outcome } };
@@ -378,6 +419,7 @@ export class Billing {
         unknownCustomers++;
         this.unknownCustomer("reconcile", sub);
       }
+      this.checkPrice("reconcile", sub, raw, result.outcome);
       for (const change of [result.change, result.previousChange]) {
         if (change && change.from !== change.to) planChanges++;
         this.report(change);
