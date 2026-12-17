@@ -1568,7 +1568,10 @@ Resources:
                   - codebuild:StartBuild
                   - codebuild:StopBuild
                   - codebuild:BatchGetBuilds
-                Resource: !GetAtt AppBuilderProject.Arn
+                # By name, not !GetAtt: the ARN is the same, but a reference makes every change to the project (its
+                # buildspec) show this role as modified, and CI refuses any IAM change (an admin deploy each time).
+                # The name must stay AppBuilderProject's Name (scripts/deploy/dataplane-roles.test.ts).
+                Resource: !Sub "arn:aws:codebuild:${AWS::Region}:${AWS::AccountId}:project/easier-${EnvId}-builder"
               - !If
                 - EnableStaticBuilds
                 - Sid: ManageEnvStaticBuilds
@@ -1577,7 +1580,8 @@ Resources:
                     - codebuild:StartBuild
                     - codebuild:StopBuild
                     - codebuild:BatchGetBuilds
-                  Resource: !GetAtt StaticBuilderProject.Arn
+                  # By name, like the builder above (StaticBuilderProject's Name).
+                  Resource: !Sub "arn:aws:codebuild:${AWS::Region}:${AWS::AccountId}:project/easier-${EnvId}-static-builder"
                 - !Ref AWS::NoValue
               - Sid: CreateAppRolesOnlyWithBoundary
                 Effect: Allow
