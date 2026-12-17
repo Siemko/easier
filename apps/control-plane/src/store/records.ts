@@ -26,6 +26,8 @@ export interface AppRecord {
   readonly acl_epoch: number;
   /** Bumped whenever the hostname changes (rename, app-domain move): IAPs drop route events older than theirs. */
   readonly route_version: number;
+  /** Where the app's claim of its hostname falls in one order across apps (store/apps.ts NEXT_HOST_CLAIM; 0: unknown). */
+  readonly host_claim: number;
   readonly env_schema_json: string | null;
   readonly env_config_json: string;
   readonly env_keys_set_json: string;
@@ -229,6 +231,7 @@ export function mapAppRow(row: Record<string, unknown>): AppRecord {
     active_release_id: String(row["active_release_id"]),
     acl_epoch: Number(row["acl_epoch"]),
     route_version: Number(row["route_version"] ?? 1),
+    host_claim: Number(row["host_claim"] ?? 0),
     env_schema_json: row["env_schema_json"] ? String(row["env_schema_json"]) : null,
     env_config_json: String(row["env_config_json"] ?? "{}"),
     env_keys_set_json: String(row["env_keys_set_json"] ?? "[]"),

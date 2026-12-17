@@ -41,6 +41,17 @@ export type AppWithRole = AppRecord & {
 
 export type AppGrantRow = AclGrant & { readonly app_id: string };
 
+/**
+ * The next hostname claim (`apps.host_claim`, #67), as an SQL expression: above every claim so far, of any app. Written
+ * whenever an app takes its hostname (a create, a rename, a restore, an app-domain move, a deleted app's name released),
+ * in the statement that writes the hostname. A hostname is unique, so an app can only claim one after its previous
+ * holder's move away committed, and so after that holder's own claim: later claims of a name always get higher numbers,
+ * which lets an IAP tell which of two apps took a name last whatever order their events arrive in. Rows are never
+ * removed (deleted apps stay), so the maximum never goes back. Concurrent claims of different names may get the same
+ * number; only claims of one name are compared.
+ */
+export const NEXT_HOST_CLAIM = "(SELECT COALESCE(MAX(host_claim), 0) + 1 FROM apps)";
+
 const DNS_NAME = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/;
 
 /** A lowercase DNS name: labels of 1-63 letters, digits and inner hyphens, 253 characters at most. */
@@ -372,7 +383,8 @@ export class Apps {
       await tx.run("UPDATE environments SET app_domain = ? WHERE id = ?", to, envId);
       for (const app of [...move.apps].sort((a, b) => compareAppIds(a.id, b.id))) {
         await tx.run(
-          "UPDATE apps SET slug = ?, hostname = ?, route_version = route_version + 1 WHERE id = ?",
+          `UPDATE apps SET slug = ?, hostname = ?, route_version = route_version + 1, host_claim = ${NEXT_HOST_CLAIM}
+           WHERE id = ?`,
           app.newSlug ?? app.slug,
           app.to,
           app.id,
@@ -455,8 +467,8 @@ export class Apps {
     const now = new Date().toISOString();
 
     await q.run(
-      `INSERT INTO apps (id, short_id, slug, hostname, owner_user_id, owner_email, runtime_tier, db_engine, spa_fallback, visibility, org_domain, state, active_release_id, acl_epoch, env_id, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, 'static', 'none', 1, 'restricted', ?, 'active', '', 1, ?, ?)`,
+      `INSERT INTO apps (id, short_id, slug, hostname, owner_user_id, owner_email, runtime_tier, db_engine, spa_fallback, visibility, org_domain, state, active_release_id, acl_epoch, env_id, created_at, host_claim)
+       VALUES (?, ?, ?, ?, ?, ?, 'static', 'none', 1, 'restricted', ?, 'active', '', 1, ?, ?, ${NEXT_HOST_CLAIM})`,
       id,
       shortId,
       slug,
@@ -547,7 +559,8 @@ export class Apps {
     const tombstone = releasedSlug(app);
     const hostname = appHostname(tombstone, appDomain);
     const { changes } = await q.run(
-      "UPDATE apps SET slug = ?, hostname = ? WHERE id = ? AND state = 'deleted' AND slug = ?",
+      `UPDATE apps SET slug = ?, hostname = ?, host_claim = ${NEXT_HOST_CLAIM}
+       WHERE id = ? AND state = 'deleted' AND slug = ?`,
       tombstone,
       hostname,
       app.id,
@@ -1026,11 +1039,13 @@ export class Apps {
      */
     from?: readonly AppState[],
   ): Promise<AppRecord> {
-    // Leaving `deleted` (a reopened PR's preview) is a new route version, like deleting.
+    // Leaving `deleted` (a reopened PR's preview) is a new route version, like deleting, and claims the hostname again.
     const { changes } = await q.run(
       `UPDATE apps SET state = ?, acl_epoch = acl_epoch + 1,
-         route_version = route_version + CASE WHEN state = 'deleted' AND CAST(? AS TEXT) != 'deleted' THEN 1 ELSE 0 END
+         route_version = route_version + CASE WHEN state = 'deleted' AND CAST(? AS TEXT) != 'deleted' THEN 1 ELSE 0 END,
+         host_claim = CASE WHEN state = 'deleted' AND CAST(? AS TEXT) != 'deleted' THEN ${NEXT_HOST_CLAIM} ELSE host_claim END
        WHERE id = ?${from ? ` AND state IN (${from.map(() => "?").join(", ")})` : ""}`,
+      state,
       state,
       state,
       appId,
@@ -1126,9 +1141,11 @@ export class Apps {
     if (holder) await this.releaseName(holder, actor, "human", q, domains.get(holder.env_id)!);
     await q.run(
       `UPDATE apps SET slug = ?, hostname = ?, acl_epoch = acl_epoch + 1,
-         route_version = route_version + CASE WHEN hostname = ? THEN 0 ELSE 1 END
+         route_version = route_version + CASE WHEN hostname = ? THEN 0 ELSE 1 END,
+         host_claim = CASE WHEN hostname = ? THEN host_claim ELSE ${NEXT_HOST_CLAIM} END
        WHERE id = ?`,
       newSlug,
+      hostname,
       hostname,
       hostname,
       appId,

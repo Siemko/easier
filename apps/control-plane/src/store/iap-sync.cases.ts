@@ -197,5 +197,35 @@ export function iapSyncCases(label: string, backend: () => IapSyncBackend): void
       { type: "route.upsert", route: store.dataplane.routeRecord(restored) },
     ]);
     expect(restored.route_version).toBeGreaterThan(created.route_version);
+    expect(restored.host_claim).toBeGreaterThan(created.host_claim);
+  });
+
+  test("each claim of a hostname is numbered above every earlier claim, so IAPs can order apps' claims (#67)", async () => {
+    const [store] = backend().stores;
+    const user = await owner(store);
+    const name = unique("claimed");
+    const a = (await store.apps.createOrGet(user, name)).app;
+    const b = (await store.apps.createOrGet(user, unique("other"))).app;
+    expect(b.host_claim).toBeGreaterThan(a.host_claim);
+
+    // A moves away; B takes the name: B's claim of it is above A's.
+    const movedA = await store.apps.rename(a.id, unique("moved"), user);
+    expect(movedA.host_claim).toBeGreaterThan(b.host_claim);
+    const renamedB = await store.apps.rename(b.id, name, user);
+    expect(renamedB.hostname).toBe(a.hostname);
+    expect(renamedB.host_claim).toBeGreaterThan(movedA.host_claim);
+
+    // B is deleted, and a new app takes the name: the deleted app's released name, then the new app's claim, each higher.
+    await store.apps.delete(b.id, user);
+    const c = (await store.apps.createOrGet(user, name)).app;
+    const released = (await store.apps.getById(b.id))!;
+    expect(released.hostname).not.toBe(c.hostname);
+    expect(released.host_claim).toBeGreaterThan(renamedB.host_claim);
+    expect(c.host_claim).toBeGreaterThan(released.host_claim);
+
+    // Routes carry it, in events (built by routeRecord) and snapshots.
+    expect(store.dataplane.routeRecord(c).host_claim).toBe(c.host_claim);
+    const route = (await store.dataplane.snapshot(c.env_id)).routes.find((r) => r.app_id === c.id)!;
+    expect(route.host_claim).toBe(c.host_claim);
   });
 }

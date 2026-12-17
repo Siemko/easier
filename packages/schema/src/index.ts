@@ -115,6 +115,11 @@ export const IapRouteRecord = Schema.Struct({
   hostname: Schema.String,
   /** Bumped whenever the hostname changes: an IAP drops an upsert older than the route it has (absent: unversioned). */
   route_version: Schema.optional(Schema.Number),
+  /**
+   * Where the app's claim of its hostname falls in one order across apps: of two apps' routes for one hostname, the
+   * higher claim took it later (absent: unknown, the IAP decides by route versions alone).
+   */
+  host_claim: Schema.optional(Schema.Number),
   runtime_tier: RuntimeTier,
   active_release_id: Schema.String,
   db_engine: DatabaseEngine,

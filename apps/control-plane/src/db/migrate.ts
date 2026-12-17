@@ -947,6 +947,22 @@ async function migrateSchema(db: DbAdapter, options: { readonly defaultEnvId: st
     CREATE INDEX IF NOT EXISTS cron_runs_status_idx ON cron_runs (status, started_at);
   `);
 
+  // Where each app's claim of its hostname falls in one order across apps (#67): set to the next number
+  // (store/apps.ts NEXT_HOST_CLAIM) whenever an app takes its hostname, so an IAP can tell which of two apps claimed a
+  // name last even if their events arrived out of order (route versions are per app). Apps from before are numbered
+  // above every claim so far, in creation order (only rows still at 0, so it is idempotent).
+  await ensureColumn(db, "apps", "host_claim", "BIGINT NOT NULL DEFAULT 0");
+  await db.exec("CREATE INDEX IF NOT EXISTS apps_host_claim_idx ON apps (host_claim)");
+  const unclaimed = await db.all<{ id: string }>(
+    "SELECT id FROM apps WHERE host_claim = 0 ORDER BY created_at ASC, id ASC",
+  );
+  if (unclaimed.length > 0) {
+    let claim = Number((await db.get<{ m: number | string | null }>("SELECT MAX(host_claim) AS m FROM apps"))?.m ?? 0);
+    for (const row of unclaimed) {
+      await db.run("UPDATE apps SET host_claim = ? WHERE id = ? AND host_claim = 0", ++claim, row.id);
+    }
+  }
+
   // Rows created before env scoping defaulted to 'local'; adopt them into this deployment's environment.
   if (options.defaultEnvId !== "local") {
     await db.run("UPDATE apps SET env_id = ? WHERE env_id = 'local'", options.defaultEnvId);
