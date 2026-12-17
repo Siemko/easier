@@ -163,9 +163,10 @@ Parameters:
     ConstraintDescription: must be empty or a FULL secret ARN (including the 6-character random suffix)
     Description: >-
       Optional Secrets Manager secret ARN (full ARN) holding billing's Polar settings, {"server":"sandbox"|"production",
-      "access_token":"polar_oat_...","webhook_secret":"...","pro_monthly_product_id":"...","pro_yearly_product_id":"..."}
-      (yearly optional), injected whole as EASIER_POLAR (docs/operations/billing.md). Empty: billing is off. Setting
-      or clearing it changes the execution role's policy: an admin deploy.
+      "access_token":"polar_oat_...","webhook_secret":"...","pro_monthly_product_id":"...","pro_yearly_product_id":"...",
+      "legacy_product_ids":["..."]} (yearly and legacy optional; legacy: former Pro products whose subscriptions keep
+      Pro), injected whole as EASIER_POLAR (docs/operations/billing.md). Empty: billing is off. Setting or clearing it
+      changes the execution role's policy: an admin deploy.
   DynamicRuntime:
     Type: String
     Default: disabled
