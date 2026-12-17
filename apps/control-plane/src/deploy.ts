@@ -55,6 +55,9 @@ export function parseManifest(files: DeployFiles): EasierManifest | undefined {
   if (Either.isLeft(decoded)) {
     // One plain line per field (issue #75), not the schema's dump: agents fix the file from this.
     const problems = manifestProblems(decoded.left);
+    if (problems.length === 0) {
+      throw new DomainError("invalid_manifest", 422, `easier.toml isn't valid.\n${MANIFEST_REFERENCE_HINT}`);
+    }
     throw new DomainError(
       "invalid_manifest",
       422,

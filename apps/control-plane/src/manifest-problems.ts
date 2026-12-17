@@ -15,7 +15,8 @@ const FIELD_HELP: Readonly<Record<string, string>> = {
   "static.output": 'the folder a build publishes, inside the project (e.g. output = "dist")',
   "static.spa_fallback": "true or false",
   resources: "a table: [resources]",
-  "resources.memory": 'one of "128mb", "256mb", "512mb", "1gb" or "2gb"',
+  "resources.memory":
+    '"512mb" (the default), "1gb" or "2gb" (a serverless app also takes "128mb" or "256mb")',
   "resources.idle_timeout": 'a duration, a string (e.g. "15m")',
   "resources.warm_schedule": "a string",
   "resources.timezone": 'an IANA time zone, a string (e.g. "Europe/Warsaw")',
@@ -111,6 +112,8 @@ const KNOWN: Readonly<Record<string, readonly string[]>> = {
   static: ["spa_fallback", "output"],
   "crons[]": ["name", "schedule", "timezone", "path"],
   "webhooks[]": ["path", "methods", "verify"],
+  "webhooks[].verify": ["type", "header", "secret_env", "prefix"],
+  "connectors.*": ["use", "reason"],
 };
 
 /** Common words for a key Easier knows under another name (the first whose key is known where it's used wins). */
@@ -189,8 +192,18 @@ export function unknownManifestKeys(manifest: unknown): string[] {
     const list = manifest[scope];
     if (!Array.isArray(list)) continue;
     list.forEach((item, i) => {
-      if (isTable(item)) check(item, `${scope}[]`, `${scope}[${i}]`);
+      if (!isTable(item)) return;
+      check(item, `${scope}[]`, `${scope}[${i}]`);
+      if (scope === "webhooks" && isTable(item["verify"])) {
+        check(item["verify"], "webhooks[].verify", `webhooks[${i}].verify`);
+      }
     });
+  }
+  const connectors = manifest["connectors"];
+  if (isTable(connectors)) {
+    for (const [name, binding] of Object.entries(connectors)) {
+      if (isTable(binding)) check(binding, "connectors.*", `connectors.${name}`);
+    }
   }
   return out;
 }

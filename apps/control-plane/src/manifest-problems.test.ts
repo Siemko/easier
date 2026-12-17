@@ -29,7 +29,7 @@ describe("invalid easier.toml: one plain line per field (#75)", () => {
 
   test("a value of the wrong kind names what it was and what the field takes, once", () => {
     expect(problemsOf('[resources]\nmemory = "4gb"\n')).toEqual([
-      'resources.memory is "4gb"; it takes one of "128mb", "256mb", "512mb", "1gb" or "2gb".',
+      'resources.memory is "4gb"; it takes "512mb" (the default), "1gb" or "2gb" (a serverless app also takes "128mb" or "256mb").',
     ]);
     const schedule = problemsOf('[[crons]]\nname = "d"\nschedule = 7\npath = "/x"\n');
     expect(schedule).toHaveLength(1);
@@ -91,6 +91,18 @@ describe("unknownManifestKeys", () => {
     ]);
   });
 
+  test("looks inside a webhook's verify table and each connector", () => {
+    expect(
+      unknownManifestKeys({
+        webhooks: [{ path: "/h", methods: ["POST"], verify: { type: "hmac-sha256", header: "X", secret_env: "S", prefx: "sha256=" } }],
+        connectors: { chat: { use: "slack", reson: "post digests" } },
+      }),
+    ).toEqual([
+      "`webhooks[0].verify.prefx` isn't an easier.toml key, so it was ignored; did you mean `prefix`?",
+      "`connectors.chat.reson` isn't an easier.toml key, so it was ignored; did you mean `reason`?",
+    ]);
+  });
+
   test("a manifest of known keys has none", () => {
     expect(
       unknownManifestKeys({
@@ -100,6 +112,7 @@ describe("unknownManifestKeys", () => {
         resources: { memory: "1gb" },
         crons: [{ name: "d", schedule: "@daily", timezone: "UTC", path: "/d" }],
         webhooks: [{ path: "/h", methods: ["POST"], verify: { type: "slack-signing", secret_env: "S" } }],
+        connectors: { chat: { use: "slack", reason: "post digests" } },
       }),
     ).toEqual([]);
     expect(unknownManifestKeys(null)).toEqual([]);

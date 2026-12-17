@@ -149,6 +149,7 @@ describe("@easier/cli", () => {
             app: { slug: "srv", url: "https://srv.example.test", visibility: "restricted" },
             release: { id: "rel_1", seq_num: 1, file_count: 1, runtime_tier: "static" },
             warning: "Published as static files because it has top-level Python files.",
+            manifest_warnings: ["`cron` isn't an easier.toml key, so it was ignored; did you mean [[crons]]?"],
           });
         }
         throw new Error(`Unexpected network call: ${url}`);
@@ -158,6 +159,7 @@ describe("@easier/cli", () => {
       const res = await runCli(["deploy", dir, "--name", "srv"], cfg);
       expect(res.exitCode).toBe(0);
       expect(res.output).toContain("Warning: Published as static files because it has top-level Python files.");
+      expect(res.output).toContain("Warning: `cron` isn't an easier.toml key, so it was ignored; did you mean [[crons]]?");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

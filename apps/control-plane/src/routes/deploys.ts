@@ -8,7 +8,7 @@ import { buildProjectIfNeeded, cloneRepo, gitBuildMode } from "../deploy.ts";
 import { DomainError } from "../errors.ts";
 import { contentFlaggedError, isPublicLikeVisibility } from "../guardrails.ts";
 import { isClearedFor } from "../store/abuse.ts";
-import { collectDirFiles, decodeDeployFiles, type DeployFiles } from "../files.ts";
+import { collectDirFiles, decodeDeployFiles, fileText, type DeployFiles } from "../files.ts";
 import { readBody, readJson } from "../http/body.ts";
 import type { AppContext, AppRouter } from "../http/context.ts";
 import { jsonResponse } from "../http/respond.ts";
@@ -46,7 +46,7 @@ function manifestWarnings(files: DeployFiles) {
   if (!raw) return {};
   let parsed: unknown;
   try {
-    parsed = Bun.TOML.parse(new TextDecoder().decode(raw));
+    parsed = Bun.TOML.parse(fileText(raw) ?? "");
   } catch {
     return {};
   }
