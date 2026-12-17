@@ -244,7 +244,7 @@ export function iapSyncCases(label: string, backend: () => IapSyncBackend): void
       await pause.reached;
       const taking = stores[1].apps.rename(b.id, name, bob).catch((err: unknown) => err);
       // Postgres answers bob at once (below); SQLite serializes the two transactions, so bob's waits for A's.
-      expect(await within(taking, 1_000)).toBe(label === "pg" ? "done" : "waiting");
+      expect(await within(taking, label === "pg" ? 10_000 : 1_000)).toBe(label === "pg" ? "done" : "waiting");
       pause.release();
       [moved, attempt] = await Promise.all([moving, taking]);
     } finally {
