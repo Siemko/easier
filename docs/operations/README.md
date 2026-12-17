@@ -15,6 +15,7 @@ profiles are that deployment's; adapt them for your own.
 | [IAP sync](iap-sync.md) | How IAPs learn about apps, sharing and revocations (outbox, stream, snapshot), signs of a stale IAP, what to check and how to fix it. |
 | [App domain](app-domain.md) | Apps at `<slug>.easierapps.online`: certificate, DNS, how apps move to a new domain, the cutover and its rollback. |
 | [Production smoke test](smoke-test.md) | `scripts/smoke.ts`, its schedule and alerts, and the smoke service account's credential. |
+| [End-to-end journey](e2e-journey.md) | `scripts/eval/journey.ts`: sharing, config and secrets, webhooks, crons, rollback and SQLite data checked against production as a test account; the manual pre-launch checklist (sign-in emails, GitHub, billing, devices, AWS capacity). |
 | [Agent evaluation](agent-eval.md) | The nightly first-try deploy evaluation through MCP (`scripts/eval`): prompts, success, results and weekly trend, cost bounds, the eval service account and its secrets. |
 | [Server apps on AWS Lambda](lambda.md) | `DynamicRuntime=lambda`: builds, ECR repositories, the runtime shim, build isolation, known gaps. |
 | [SQLite apps on ECS Fargate + EFS](containers.md) | `ContainerRuntime=ecs`: the reconciler, sleep and wake, kill switches, maintenance hold, restoring data, DNS check. |

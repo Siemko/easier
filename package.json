@@ -17,6 +17,7 @@
     "test": "turbo run test",
     "infra:preflight": "bun infra/alchemy/preflight.ts",
     "smoke": "bun scripts/smoke.ts",
+    "journey": "bun scripts/eval/journey.ts",
     "eval": "bun scripts/eval/run.ts",
     "clean": "turbo run clean && rm -rf .turbo"
   },
