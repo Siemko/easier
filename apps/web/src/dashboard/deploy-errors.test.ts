@@ -93,6 +93,11 @@ describe("deploy errors in plain words", () => {
         }),
       ).details,
     ).toEqual(["crons[0].path is missing …"]);
+    // Past eight, the rest are counted rather than dropped.
+    const many = Array.from({ length: 10 }, (_, i) => `crons[${i}].path is missing …`);
+    const details = explainDeployError(apiError(422, { error: "invalid_manifest", message: "…", problems: many })).details;
+    expect(details).toHaveLength(8);
+    expect(details?.at(-1)).toBe("…and 3 more");
   });
 
   test("GitHub problems point at the repository field", () => {

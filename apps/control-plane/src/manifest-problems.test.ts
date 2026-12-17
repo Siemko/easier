@@ -91,6 +91,13 @@ describe("unknownManifestKeys", () => {
     ]);
   });
 
+  test("a short key gets a guess only when one letter off", () => {
+    expect(unknownManifestKeys({ ram: "1gb", nme: "x" })).toEqual([
+      "`ram` isn't an easier.toml key, so it was ignored.",
+      "`nme` isn't an easier.toml key, so it was ignored; did you mean `name`?",
+    ]);
+  });
+
   test("looks inside a webhook's verify table and each connector", () => {
     expect(
       unknownManifestKeys({

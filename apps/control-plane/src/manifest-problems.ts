@@ -139,10 +139,12 @@ const ALIASES: readonly (readonly [string, string])[] = [
 function closest(key: string, known: readonly string[]): string | null {
   const alias = ALIASES.find(([from, to]) => from === key.toLowerCase() && known.includes(to));
   if (alias) return alias[1];
+  // Two letters off is too loose for a short key (`ram` isn't `name`).
+  const limit = key.length <= 4 ? 1 : 2;
   let best: { key: string; distance: number } | null = null;
   for (const candidate of known) {
     const distance = editDistance(key.toLowerCase(), candidate);
-    if (distance <= 2 && (!best || distance < best.distance)) best = { key: candidate, distance };
+    if (distance <= limit && (!best || distance < best.distance)) best = { key: candidate, distance };
   }
   return best?.key ?? null;
 }

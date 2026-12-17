@@ -205,7 +205,14 @@ export function explainDeployError(err: unknown, sent?: "zip" | "files" | "githu
       return {
         title: "easier.toml has a mistake",
         fix: "Fix the easier.toml file (what's wrong is below), or delete it to use the defaults. Then deploy again.",
-        details: problems.length > 0 ? problems.slice(0, 8) : said ? [said] : undefined,
+        details:
+          problems.length > 8
+            ? [...problems.slice(0, 7), `…and ${problems.length - 7} more`]
+            : problems.length > 0
+              ? problems
+              : said
+                ? [said]
+                : undefined,
         field: "files",
       };
     }
