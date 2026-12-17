@@ -188,6 +188,7 @@ test("without a .env.schema, a key listed from earlier config is changed as a se
   await panel.getByRole("button", { name: "Save secret" }).click();
   expect((await saved).postDataJSON()).toEqual({ secrets: { GREETING: "Good morning" } });
 });
+
 test("saving a secret marks it set, and its value is never shown back", async ({ page }) => {
   const secret = "s3cr3t-value-for-e2e";
   const app = await createStaticApp(page, "secret-keeper", {
