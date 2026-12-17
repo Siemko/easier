@@ -1,6 +1,6 @@
 # Changelog: easier-sh-mcp
 
-## Unreleased
+## 0.2.0
 
 - **`get_manifest_reference`** (new): the `easier.toml` format, so an agent can write `[[crons]]` (name, schedule,
   optional timezone, path), `[[webhooks]]`, `build`, `[static] output` and `[resources] memory` on the first try
