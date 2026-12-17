@@ -145,3 +145,5 @@ path = "/__cron/daily-digest"
 1. Unauthenticated internet scanners cannot wake sleeping containers or DoS the app.
 2. Cron routes (`/__cron/*`) only accept requests carrying an internal `X-Easier-Cron-Token` signed by EventBridge Scheduler + the Control Plane—never reachable from the public internet.
 3. All other paths (`/*`) remain strictly locked behind Google-Doc auth.
+
+**Replays:** a signature proves who sent a request, not when. `hmac-sha256` (GitHub's scheme) signs the body only, so a captured delivery can be sent again and still verifies: apps should handle each delivery once, keyed by the sender's delivery id (GitHub's `X-GitHub-Delivery`). `slack-signing` includes the timestamp in what it signs, and the IAP refuses one more than 5 minutes off.

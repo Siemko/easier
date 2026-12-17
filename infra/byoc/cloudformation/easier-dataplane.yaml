@@ -679,6 +679,25 @@ Resources:
                 - unzip -q /tmp/source.zip -d /tmp/app
                 - cd /tmp/app
                 - |
+                  # Remote sources (`ADD <url>`, `ADD <git repo>`) are fetched by the Docker daemon itself, on this
+                  # container's own network, where the FORWARD rules above don't apply. A BuildKit source policy denies
+                  # them for the app's build, whatever ARG they come from (downloads belong in RUN steps, on the filtered
+                  # bridge); the Dockerfiles generated below never use them. Checked, not assumed: if this Docker doesn't
+                  # enforce the policy, an app that brings its own Dockerfile isn't built.
+                  printf '%s\n' '{"rules":[' \
+                    '{"action":"DENY","selector":{"identifier":"http://*","matchType":"WILDCARD"}},' \
+                    '{"action":"DENY","selector":{"identifier":"https://*","matchType":"WILDCARD"}},' \
+                    '{"action":"DENY","selector":{"identifier":"git://*","matchType":"WILDCARD"}}]}' > /tmp/source-policy.json
+                  mkdir -p /tmp/policy-probe && printf 'FROM scratch\nADD http://127.0.0.1:9/ /probe\n' > /tmp/policy-probe/Dockerfile
+                  if EXPERIMENTAL_BUILDKIT_SOURCE_POLICY=/tmp/source-policy.json docker build -q /tmp/policy-probe 2>&1 | grep -q "denied by policy"; then
+                    echo "Remote ADD sources are denied for this build (download files in a RUN step instead)."
+                  elif [ -f Dockerfile ]; then
+                    echo "This app's own Dockerfile can't be built here right now (the builder can't restrict ADD of URLs). Remove the Dockerfile to use the generated one, or ask the Easier team." >&2
+                    exit 1
+                  else
+                    echo "WARNING: this Docker doesn't enforce BuildKit source policies; the generated Dockerfile adds no remote sources." >&2
+                  fi
+                - |
                   if [ ! -f Dockerfile ]; then
                     # The control plane says what it decided to build (EASIER_APP_LANG: go, python, node or next), so the
                     # image is the one for its decision. Unset (a control plane from before this) or unknown: sniff the files.
@@ -809,7 +828,17 @@ Resources:
               commands:
                 # Never pass `--network host` or `--allow network.host`: without that entitlement BuildKit refuses
                 # `RUN --network=host` ("network.host is not allowed"), so RUN steps stay on the filtered bridge.
-                - docker build -t "easier-local/app:${RELEASE_ID}" /tmp/app
+                - |
+                  # The source policy above applies to the app's build only (the wrap below pulls images, never URLs).
+                  # Its refusal names the URL, not the reason: say it once, after BuildKit's own error. (The status goes
+                  # through a file, not pipefail: these commands share one shell, and CodeBuild's sh may not be bash.)
+                  { EXPERIMENTAL_BUILDKIT_SOURCE_POLICY=/tmp/source-policy.json docker build -t "easier-local/app:${RELEASE_ID}" /tmp/app; echo $? > /tmp/app-build.status; } 2>&1 | tee /tmp/app-build.log
+                  if [ "$(cat /tmp/app-build.status)" != 0 ]; then
+                    if grep -q "denied by policy" /tmp/app-build.log; then
+                      echo "The Dockerfile adds a file from a URL or a git repository (ADD <url>), which builds here can't do: download it in a RUN step instead (e.g. RUN curl -fsSLo /app/file https://…)." >&2
+                    fi
+                    exit 1
+                  fi
                 - |
                   ENTRY=$(docker image inspect -f '{{json .Config.Entrypoint}}' "easier-local/app:${RELEASE_ID}")
                   CMD=$(docker image inspect -f '{{json .Config.Cmd}}' "easier-local/app:${RELEASE_ID}")

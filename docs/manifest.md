@@ -42,7 +42,9 @@ and "Run now" runs one at once. Where crons aren't scheduled yet (`cron_scheduli
 Run now. Plans limit how many crons are scheduled and how often (`get_usage`).
 
 **Webhooks.** `secret_env` names an app secret: a person sets its value on the app's page or with
-`easier env set`; agents can't. Until it is set, Easier refuses requests to that path.
+`easier env set`; agents can't. Until it is set, Easier refuses requests to that path. `hmac-sha256` signs the body
+only, with no time in it, so a captured request can be sent again and still pass: handle each delivery once (keep the
+sender's delivery id, e.g. GitHub's `X-GitHub-Delivery`). `slack-signing` also refuses requests over 5 minutes old.
 
 **Not here.** Runtime and database are detected from the files (a server file, a `requirements.txt`, SQLite use).
 Config the app reads goes in `.env.schema`, not in this file: declare a key `# @sensitive=false` on the line above
