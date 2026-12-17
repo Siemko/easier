@@ -777,7 +777,7 @@ export function NewAppDialog(props: {
               {(app) => (
                 <Callout tone="info" role="status" title={`This updates ${app().slug}`}>
                   <p>
-                    {app().owner_email === store.user().email
+                    {app().owner_email.toLowerCase() === store.user().email.toLowerCase()
                       ? `You already have an app called ${app().slug}.`
                       : `${app().slug} is ${app().owner_email}'s app, and you can edit it.`}{" "}
                     Deploying puts these files live in its place, at the same address, with the same sharing and data.
