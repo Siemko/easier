@@ -488,9 +488,13 @@ export function LandingPage(props: {
           <span class="lp-dot" /> easier.sh
         </span>
         <span>The open-source cloud for internal tools on AWS</span>
-        <a href="https://github.com/Siemko/easier" target="_blank" rel="noreferrer">
-          github.com/Siemko/easier
-        </a>
+        <span class="lp-foot-links">
+          <a href="/terms">Terms</a>
+          <a href="/privacy">Privacy</a>
+          <a href="https://github.com/Siemko/easier" target="_blank" rel="noreferrer">
+            github.com/Siemko/easier
+          </a>
+        </span>
       </footer>
 
       <Show when={showAuthModal()}>
@@ -580,6 +584,10 @@ export function LandingPage(props: {
                 Continue
               </button>
             </form>
+            <p class="lp-modal-legal">
+              By continuing, you agree to the <a href="/terms">Terms of Service</a> and acknowledge the{" "}
+              <a href="/privacy">Privacy Policy</a>.
+            </p>
           </div>
         </div>
       </Show>

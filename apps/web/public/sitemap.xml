@@ -4,4 +4,12 @@
     <loc>https://www.easier.sh/</loc>
     <changefreq>weekly</changefreq>
   </url>
+  <url>
+    <loc>https://www.easier.sh/terms</loc>
+    <changefreq>monthly</changefreq>
+  </url>
+  <url>
+    <loc>https://www.easier.sh/privacy</loc>
+    <changefreq>monthly</changefreq>
+  </url>
 </urlset>

@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Terms of Service · Easier</title>
+    <meta name="description" content="The terms for using Easier, the hosted service at easier.sh, including acceptable use." />
+    <link rel="canonical" href="https://www.easier.sh/terms" />
+    <meta name="theme-color" content="#050505" />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/legal.css" />
+  </head>
+  <body>
+    <header>
+      <div class="wrap">
+        <a class="logo" href="/"><span class="dot"></span> easier.sh</a>
+        <a href="/privacy">Privacy Policy</a>
+      </div>
+    </header>
+
+    <main class="wrap">
+      <h1>Terms of Service</h1>
+      <p class="meta">Effective <mark class="todo">TODO: date</mark></p>
+
+      <div class="summary">
+        <p>
+          <strong>In short:</strong> Easier hosts the apps you deploy. You own your code and data, and you're
+          responsible for what your apps do. Don't use Easier for anything illegal or harmful. We may take an app down to
+          protect people or the service. The service is early and comes without warranties.
+        </p>
+      </div>
+
+      <h2 id="who">1. Who we are</h2>
+      <p>
+        These terms are an agreement between you and
+        <mark class="todo">TODO: operator's legal name, form (e.g. sole proprietorship or company), registered address and
+          registration number</mark>
+        ("Easier", "we", "us"). They cover the hosted service at <code>easier.sh</code> and its subdomains,
+        including the dashboard, the API, apps served under <code>easierapps.online</code>, and the CLI
+        (<code>easier-sh</code>) and MCP server (<code>easier-sh-mcp</code>) when they talk to the service (together,
+        the "Service").
+      </p>
+      <p>
+        Easier's source code is open source under the
+        <a href="https://github.com/Siemko/easier/blob/main/LICENSE">Apache License 2.0</a>. That license governs the
+        code. These terms govern the hosted Service. If you run Easier yourself, only the license applies.
+      </p>
+      <p>
+        By creating an account or using the Service, you agree to these terms and to our
+        <a href="/privacy">Privacy Policy</a>. If you use the Service on behalf of an organization, you confirm that you
+        may bind it to these terms.
+      </p>
+
+      <h2 id="accounts">2. Your account</h2>
+      <ul>
+        <li>
+          You must be at least <mark class="todo">TODO: minimum age, e.g. 16</mark> years old, and allowed to use the
+          Service under the laws that apply to you.
+        </li>
+        <li>An account belongs to one person. Give us an email address you control; sign-in links are sent there.</li>
+        <li>
+          Keep your sign-in, CLI tokens and agent tokens secure. You're responsible for everything done with them,
+          including what an AI agent does with an agent token you gave it. If you think a token leaked, revoke it in the
+          dashboard right away.
+        </li>
+        <li>Don't create several accounts to get around plan limits or an enforcement action.</li>
+      </ul>
+
+      <h2 id="service">3. The Service</h2>
+      <p>
+        Easier deploys, runs and shares small apps on infrastructure we operate on Amazon Web Services. The Service is
+        early: features, limits and interfaces may change, and some may be removed. We don't offer a service-level
+        agreement. We'll try to give reasonable notice of changes that remove something you rely on.
+      </p>
+      <p>
+        Apps can go to sleep when idle and take time to wake up. Backups of app data are made on a best-effort basis.
+        <strong>Keep your own copies of your code and any data that matters to you.</strong>
+      </p>
+
+      <h2 id="content">4. Your content and your apps</h2>
+      <p>
+        "Your content" means the code, files, configuration, secrets and data you or your tokens upload to the Service,
+        and the data your apps store. You keep all rights to your content.
+      </p>
+      <p>
+        You give us a worldwide, non-exclusive, royalty-free license to host, copy, build, run, transmit and display your
+        content, only as needed to provide, secure and support the Service, and to enforce these terms. This license
+        ends when your content is deleted from the Service, except for copies kept in backups and logs until they
+        expire.
+      </p>
+      <p>You're responsible for your apps, including:</p>
+      <ul>
+        <li>having the rights to the code and content you deploy;</li>
+        <li>
+          the personal data your apps collect. When someone signs in to one of your apps, Easier passes their name,
+          email address and role to the app. For the data your apps handle, you decide what happens to it, and you're
+          responsible for doing that lawfully;
+        </li>
+        <li>who you share an app with, and what you make public.</li>
+      </ul>
+
+      <h2 id="acceptable-use">5. Acceptable use</h2>
+      <p>You may not use the Service, or let an app or agent use it, to:</p>
+      <ul>
+        <li>break the law, or help someone else break it;</li>
+        <li>
+          phish, harvest credentials, impersonate a person, company or brand, or host pages that mimic another service's
+          sign-in;
+        </li>
+        <li>distribute malware, or run command-and-control, botnet or exploit infrastructure;</li>
+        <li>send spam, or host content promoted through spam;</li>
+        <li>
+          host child sexual abuse material, content that sexually exploits anyone, non-consensual intimate imagery, or
+          content that incites violence;
+        </li>
+        <li>infringe anyone's copyright, trademark, privacy or other rights;</li>
+        <li>
+          attack, scan or overload other systems, or run open proxies, VPN endpoints or anonymizing relays;
+        </li>
+        <li>mine cryptocurrency, or run workloads unrelated to an app's purpose to consume resources;</li>
+        <li>
+          get around the Service's isolation, limits, sign-in or sharing checks, or access another account's apps or
+          data;
+        </li>
+        <li>
+          store or process data in ways that need special certification the Service doesn't offer, such as payment card
+          data subject to PCI DSS, or health records subject to HIPAA.
+        </li>
+      </ul>
+      <p>
+        Security research is welcome within the rules in our
+        <a href="https://github.com/Siemko/easier/blob/main/SECURITY.md">security policy</a>: test only your own
+        accounts and apps, and report vulnerabilities privately.
+      </p>
+      <p>
+        To report an app that breaks these rules, open <code>/__easier/report</code> on the app's address, or use the
+        <a href="https://api.easier.sh/report">report form</a>.
+      </p>
+
+      <h2 id="enforcement">6. Enforcement</h2>
+      <p>
+        To keep the Service safe, we scan deployed files for leaked secrets and for phishing, and we review reports. We
+        may limit public sharing for an account, pause or take down an app, or suspend an account when we reasonably
+        believe it breaks these terms, puts people at risk, or threatens the Service. Where we can, and where it's safe,
+        we'll tell you why and give you a chance to respond. We may act first when the harm is serious or ongoing.
+      </p>
+
+      <h2 id="plans">7. Plans, limits and payment</h2>
+      <p>
+        The Service has a Free plan and paid plans. Each plan's limits are listed on the
+        <a href="/#pricing">pricing section</a> and in the
+        <a href="https://github.com/Siemko/easier/blob/main/docs/operations/quotas.md">quota documentation</a>. When an
+        account reaches a limit, the Service refuses the action that would go over it.
+      </p>
+      <p>
+        Paid plans are sold through Polar (polar.sh), which acts as our merchant of record: Polar processes the payment,
+        handles sales tax and VAT, and issues your invoice. Your purchase is also subject to
+        <a href="https://polar.sh/legal/terms">Polar's terms</a>.
+      </p>
+      <ul>
+        <li>Subscriptions renew automatically each month or year until you cancel.</li>
+        <li>
+          You can cancel at any time in Settings. Your plan stays active until the end of the period you paid for, then
+          the account moves to the Free plan and its limits apply again. If a payment fails, the paid plan stays active
+          for 7 days while it's retried. Moving to Free never deletes an app, stops it or makes it private: apps beyond
+          the Free limit keep serving their current release but can't be deployed again, and always-on apps go back to
+          sleeping when idle.
+        </li>
+        <li>Refunds: <mark class="todo">TODO: refund policy (e.g. none for partial periods; or within 14 days)</mark></li>
+        <li>
+          We may change prices. A change applies from your next billing period after at least
+          <mark class="todo">TODO: notice period, e.g. 30 days</mark> notice by email.
+        </li>
+      </ul>
+
+      <h2 id="third-parties">8. Third-party services</h2>
+      <p>
+        Some features rely on other services, such as Google (sign-in), GitHub (deploying from a repository) and
+        Amazon Web Services (hosting). Your use of those services is subject to their own terms. We aren't responsible
+        for them.
+      </p>
+
+      <h2 id="disclaimer">9. Disclaimer</h2>
+      <p>
+        The Service is provided "as is" and "as available". To the extent the law allows, we disclaim all warranties,
+        express or implied, including merchantability, fitness for a particular purpose and non-infringement. We don't
+        promise that the Service will be uninterrupted, error-free or secure, or that data won't be lost.
+      </p>
+
+      <h2 id="liability">10. Limitation of liability</h2>
+      <p>
+        To the extent the law allows, we aren't liable for indirect, incidental, special, consequential or punitive
+        damages, or for lost profits, revenue, data or goodwill. Our total liability for all claims about the Service is
+        limited to the greater of the amount you paid us in the 12 months before the claim and
+        <mark class="todo">TODO: floor amount, e.g. EUR 100</mark>.
+      </p>
+      <p>
+        Nothing in these terms limits liability that can't be limited by law, such as liability for intent or gross
+        negligence, or your rights as a consumer under mandatory law.
+        <mark class="todo">TODO: have a lawyer check this section and section 9 against the governing law you choose</mark>
+      </p>
+
+      <h2 id="termination">11. Ending your use</h2>
+      <p>
+        You can stop using the Service at any time. You can delete your apps in the dashboard (an app's Settings →
+        Delete app). To delete your account, email
+        <mark class="todo">TODO: contact address, e.g. privacy@easier.sh (no self-service account deletion exists
+          yet)</mark>.
+      </p>
+      <p>
+        We may end these terms or suspend your account as described in section 6. We may also discontinue the Service
+        as a whole; if we do, we'll give at least <mark class="todo">TODO: e.g. 30 days</mark> notice so you can export
+        your content.
+      </p>
+
+      <h2 id="changes">12. Changes to these terms</h2>
+      <p>
+        We may update these terms. For material changes, we'll email account holders at least
+        <mark class="todo">TODO: e.g. 14 days</mark> before they take effect. If you keep using the Service after
+        that, the new terms apply. If you don't agree, stop using the Service and delete your account.
+      </p>
+
+      <h2 id="law">13. Governing law</h2>
+      <p>
+        These terms are governed by the laws of <mark class="todo">TODO: country</mark>, and disputes go to the courts
+        of <mark class="todo">TODO: city/country</mark>, except where mandatory consumer law gives you the right to sue
+        where you live.
+      </p>
+
+      <h2 id="contact">14. Contact</h2>
+      <p>
+        Questions about these terms: <mark class="todo">TODO: contact email</mark>. Security reports:
+        <a href="https://github.com/Siemko/easier/security/advisories/new">report a vulnerability privately</a>.
+      </p>
+    </main>
+
+    <footer>
+      <div class="wrap">
+        <a class="logo" href="/"><span class="dot"></span> easier.sh</a>
+        <span><a href="/terms">Terms</a> · <a href="/privacy">Privacy</a> ·
+          <a href="https://github.com/Siemko/easier">github.com/Siemko/easier</a></span>
+      </div>
+    </footer>
+  </body>
+</html>
