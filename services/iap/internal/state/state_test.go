@@ -932,6 +932,34 @@ func TestHostClaimOrdersClaimsAcrossApps(t *testing.T) {
 		}
 	})
 
+	t.Run("an equal claim number leaves the holder's entry", func(t *testing.T) {
+		s := NewStore()
+		snapshot(t, s, h, x)
+		mustApply(t, s, "route.upsert", upsert("app_c", 1, x, 2)) // B holds x with claim 2
+		if got := owner(s, x); got != "app_b" {
+			t.Fatalf("an equal claim took the name: %q", got)
+		}
+	})
+
+	t.Run("a claim number against an unnumbered holder, or the reverse, decides as before", func(t *testing.T) {
+		s := NewStore()
+		mustApply(t, s, "snapshot", `{"env_id":"e","routes":[
+			{"app_id":"app_a","slug":"s","hostname":"`+h+`","route_version":1,"state":"active"}
+		],"acls":[],"revoked_users":{}}`)
+		mustApply(t, s, "route.upsert", upsert("app_b", 1, h, 5)) // a create, numbered: a claim takes it
+		if got := owner(s, h); got != "app_b" {
+			t.Fatalf("a numbered create must take an unnumbered holder's name, got %q", got)
+		}
+		mustApply(t, s, "route.upsert", `{"type":"route.upsert","route":{"app_id":"app_a","slug":"s","hostname":"`+h+`","route_version":1,"state":"stopped"}}`)
+		if got := owner(s, h); got != "app_b" {
+			t.Fatalf("an unnumbered refresh took a numbered holder's name: %q", got)
+		}
+		mustApply(t, s, "route.upsert", `{"type":"route.upsert","route":{"app_id":"app_c","slug":"s","hostname":"`+h+`","route_version":1,"state":"active"}}`)
+		if got := owner(s, h); got != "app_c" {
+			t.Fatalf("an unnumbered create must take the name as before, got %q", got)
+		}
+	})
+
 	t.Run("without claim numbers, a claim takes another app's entry as before", func(t *testing.T) {
 		s := NewStore()
 		snapshot(t, s, h, x)
