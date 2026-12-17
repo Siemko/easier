@@ -13,10 +13,12 @@ import (
 
 type fakeLambda struct {
 	lastReq      apigwV2Request
+	lastPayload  []byte
 	functionName string
 }
 
 func (f *fakeLambda) Invoke(_ context.Context, params *lambda.InvokeInput, _ ...func(*lambda.Options)) (*lambda.InvokeOutput, error) {
+	f.lastPayload = params.Payload
 	_ = json.Unmarshal(params.Payload, &f.lastReq)
 	f.functionName = *params.FunctionName
 	resp, _ := json.Marshal(apigwV2Response{
@@ -41,6 +43,25 @@ func TestInvokeLambdaHTTPTranslatesIdentityHeaders(t *testing.T) {
 	}
 	if fake.lastReq.RawPath != "/api/items" || fake.lastReq.RawQueryString != "a=1" {
 		t.Fatalf("unexpected lambda event: %+v", fake.lastReq)
+	}
+}
+
+// The Lambda Web Adapter (0.8.4) turns `"rawQueryString": ""` into a trailing "?": the app saw `req.url` "/?" for
+// "/", so a plain node:http server comparing `req.url === "/"` answered 404. With no query, the key must be absent.
+func TestInvokeLambdaHTTPOmitsAnEmptyQueryString(t *testing.T) {
+	for _, target := range []string{"https://tool.easierapps.online/", "https://tool.easierapps.online/health", "https://tool.easierapps.online/?"} {
+		fake := &fakeLambda{}
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		if err := InvokeLambdaHTTP(context.Background(), fake, "arn:aws:lambda:eu-west-1:1:function:app", httptest.NewRecorder(), req); err != nil {
+			t.Fatal(err)
+		}
+		var event map[string]any
+		if err := json.Unmarshal(fake.lastPayload, &event); err != nil {
+			t.Fatal(err)
+		}
+		if q, ok := event["rawQueryString"]; ok {
+			t.Fatalf("%s: event carries rawQueryString %q; the adapter would append \"?\" to the path", target, q)
+		}
 	}
 }
 
