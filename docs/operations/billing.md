@@ -23,7 +23,7 @@ Code: [`billing.ts`](../../apps/control-plane/src/billing.ts) (the service, the 
 [`polar.ts`](../../apps/control-plane/src/polar.ts) (Polar's official SDK, `@polar-sh/sdk`, API version 2026-10),
 [`routes/billing.ts`](../../apps/control-plane/src/routes/billing.ts).
 
-- **Checkout.** Settings → Plan and usage → **Upgrade to Pro** (or **Upgrade yearly**), and the **Upgrade to Pro**
+- **Checkout.** Settings → Your plan → **Upgrade to Pro** (or **Upgrade yearly**), and the **Upgrade to Pro**
   link on a plan-limit refusal's toast, call `POST /v1/billing/checkout`. That creates a Polar checkout session for the
   Pro product with the Polar customer's **external id set to our user id**, and the dashboard sends the person there.
   Only people can do this, not agent tokens, and only for their own account: a refusal on someone else's app (an
@@ -149,8 +149,22 @@ test cards), then repeat it in production. Sandbox and production have separate 
    yearly)` at startup, and refuses to start if the value is malformed (the message never includes the secret).
 
 **Local development:** `EASIER_POLAR='{"server":"sandbox",…}' WEB_ORIGIN=http://localhost:3000 bun run --cwd
-apps/control-plane dev`, with the sandbox webhook pointed at a tunnel to `localhost:4000` (any HTTPS tunnel; Polar
-doesn't follow redirects).
+apps/control-plane dev`, with the sandbox webhook pointed at an HTTPS tunnel to `localhost:4000` (Polar doesn't
+follow redirects).
+
+- **Tunnel only the webhook's path.** The dev control plane signs anyone in (`EASIER_DEV_AUTH`), returns magic links
+  in its responses (`EASIER_DEV_MODE`) and builds in-process: a tunnel to all of `:4000` puts that on the internet.
+  With Tailscale, on a port nothing else serves (Funnel is per port, not per path):
+  `tailscale funnel --bg --https=8443 --set-path=/v1/billing/polar/webhook http://127.0.0.1:4000/v1/billing/polar/webhook`,
+  then `tailscale funnel --https=8443 off` when done. Polar's endpoint URL is that path on the tunnel, exactly (no
+  trailing slash).
+- **`WEB_ORIGIN`** is the dashboard's origin, port included (`http://localhost:3010` if Vite runs there): checkout
+  sends people back to it, and the API accepts the dashboard's requests from it only.
+- **A browser on another machine** (the dev box reached over SSH or a remote editor) needs both ports forwarded: the
+  dashboard's, and `4000`, because the dashboard calls `http://localhost:4000` and magic links point there.
+- **Check the deliveries** in Polar (the endpoint → deliveries): a 404 with `billing_off` means the URL is another
+  control plane (e.g. `api.easier.sh`) where billing is off; a 403 also logs `[billing] webhook … refused (403)` here.
+  Fix the URL or secret, then **Redeliver** the failed `subscription.*` deliveries.
 
 ## Release order
 
@@ -210,8 +224,8 @@ In production run them as one-off tasks of the control plane's task definition (
 `EASIER_POLAR`), e.g. with the `ops` helper from [Data-plane tokens](dataplane-tokens.md).
 
 - **"I paid but I'm still on Free."** `--account`: no subscription recorded means the webhook didn't reach us. Check
-  the endpoint's deliveries in Polar (a 403 is a wrong `webhook_secret`; a 404 means billing is off on that control
-  plane), then `--reconcile`. A delivery with outcome `unknown_customer` in `billing_events` (and an error line
+  the endpoint's deliveries in Polar (a 403 is a wrong `webhook_secret`, also logged by the control plane as
+  `[billing] webhook <id>: refused (403), …`; a 404 means billing is off on that control plane), then `--reconcile`. A delivery with outcome `unknown_customer` in `billing_events` (and an error line
   `[billing] … Polar customer cus_… matches no account`) is a subscription bought without our external id (not
   through our checkout); it isn't recorded. Link it by setting that customer's external id to the user id in Polar,
   then `--reconcile`.

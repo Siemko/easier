@@ -527,7 +527,7 @@ export class Quotas {
       previews: "Preview apps of open pull requests; a preview is deleted when its pull request closes.",
       always_on_apps:
         "Container apps (a database, Streamlit or Gradio) you keep awake (they never sleep). Apps kept always on before this limit existed keep it.",
-      scheduled_crons: `[[crons]] of your apps that run on a schedule (pull request previews' don't). Each runs at most every ${plural(account.limits.cron_min_interval_minutes, "minute")}.`,
+      scheduled_crons: `Crons in your apps' easier.toml that run on a schedule; pull request previews don't run theirs. Each runs at most every ${plural(account.limits.cron_min_interval_minutes, "minute")}.`,
     };
     const billing = await this.billingSummary(userId);
     const { url, checkout } = upgradeFor(account.plan, billing?.status ?? "");

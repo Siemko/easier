@@ -76,18 +76,21 @@ async function withBilling(page: Page) {
 }
 
 const planCard = (page: Page) => page.locator("section#plan");
+const usageCard = (page: Page) => page.locator("section#usage");
 
 test("Free with billing on: Settings offers Pro (monthly and yearly) and sends the person to Polar's checkout", async ({ page }) => {
   const { requests } = await withBilling(page);
   await page.goto("/settings");
   const card = planCard(page);
   await expect(card).toContainText("You're on the Free plan.");
-  await expect(card).toContainText("Pro: $12 a month");
+  await expect(card).toContainText("Pro $12 a month or $120 a year");
   // The limits come from the API's plan data; one VAT wording.
   await expect(card).toContainText("100 apps, 200 deploys a day, 3,000 build minutes, 20 GB, 100 public apps and one always-on app.");
   await expect(card).toContainText("VAT may be added at checkout depending on your country.");
-  await expect(card.getByRole("meter", { name: "Always-on apps" })).toHaveAttribute("aria-valuetext", "0 of 0");
-  await expect(card.getByText("Limit reached.")).toHaveCount(0);
+  // Always-on apps aren't on Free: said so in words, and the meter isn't a reached limit.
+  await expect(usageCard(page).getByRole("meter", { name: "Always-on apps" })).toHaveAttribute("aria-valuetext", "0 of 0");
+  await expect(usageCard(page)).toContainText("Not on the Free plan");
+  await expect(usageCard(page).getByText("Limit reached.")).toHaveCount(0);
   // The upgrade replaces the "Request a higher limit" link on Free.
   await expect(card.getByRole("link", { name: "Request a higher limit" })).toHaveCount(0);
   await expect(card.getByRole("button", { name: "Upgrade yearly ($120 a year)" })).toBeVisible();

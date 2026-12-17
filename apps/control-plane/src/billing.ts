@@ -262,7 +262,17 @@ export class Billing {
   /** A webhook delivery (raw body, headers): see the class comment. Never throws for what Polar sent. */
   async handleWebhook(body: string, headers: Headers): Promise<WebhookOutcome> {
     const verdict = await verifyPolarWebhook(body, headers, this.config.webhookSecret);
-    if (verdict.kind === "unverified") return { status: 403, body: { error: "invalid_webhook_signature" } };
+    if (verdict.kind === "unverified") {
+      // Polar's dashboard is otherwise the only place a wrong webhook_secret shows. Only for what looks like a delivery
+      // (all three Standard Webhooks headers): the endpoint is public, and bare requests to it aren't worth an error.
+      if (["webhook-id", "webhook-timestamp", "webhook-signature"].every((h) => headers.get(h))) {
+        this.error(
+          `[billing] webhook ${headers.get("webhook-id")!.slice(0, 80)}: refused (403), ${verdict.reason.slice(0, 120)}; ` +
+            "if Polar sent it, webhook_secret isn't this endpoint's secret (docs/operations/billing.md)",
+        );
+      }
+      return { status: 403, body: { error: "invalid_webhook_signature" } };
+    }
     if (verdict.kind === "malformed") return { status: 400, body: { error: "invalid_webhook_payload" } };
     if (verdict.kind === "unknown_type") return { status: 202, body: { ok: true, ignored: "unknown_type" } };
     const { event } = verdict;

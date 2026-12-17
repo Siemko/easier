@@ -18,7 +18,7 @@ const connected = {
 
 test("without the GitHub App, Settings shows no GitHub card", async ({ page }) => {
   await page.goto("/settings");
-  await expect(page.getByRole("heading", { name: "Plan and usage" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Your plan" })).toBeVisible();
   await expect(page.getByRole("heading", { name: "GitHub" })).toHaveCount(0);
 });
 

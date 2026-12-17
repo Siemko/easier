@@ -177,6 +177,7 @@ describe("billing over the API", () => {
   let handle: (req: Request) => Promise<Response>;
   let off: (req: Request) => Promise<Response>;
   let n = 0;
+  const errors: string[] = [];
 
   beforeAll(async () => {
     process.env["EASIER_DEV_AUTH"] = "true";
@@ -184,7 +185,11 @@ describe("billing over the API", () => {
     dir = mkdtempSync(join(tmpdir(), "easier-billing-routes-"));
     store = await ControlPlaneStore.open({ dbPath: ":memory:", storageDir: join(dir, "storage"), appDomain: "localhost" });
     polar = new FakePolar(TEST_POLAR.webhookSecret, Date.now);
-    const billing = new Billing(store, TEST_POLAR, polar, { webOrigin: "http://localhost:3000", log: () => {} });
+    const billing = new Billing(store, TEST_POLAR, polar, {
+      webOrigin: "http://localhost:3000",
+      log: () => {},
+      error: (line) => errors.push(line),
+    });
     const sse = new IapSseHub(store.db);
     handle = createControlPlaneHandler(store, sse, { iapPort: 8080, webOrigin: "http://localhost:3000", billing });
     off = createControlPlaneHandler(store, sse, { iapPort: 8080, webOrigin: "http://localhost:3000" });
@@ -239,6 +244,15 @@ describe("billing over the API", () => {
     const forged = polar.deliver("subscription.active", JSON.parse(active.body).data, undefined, "whsec_someone_else");
     expect((await post(forged)).status).toBe(403);
     expect((await store.quotas.account(user.id)).plan).toBe("free");
+    // Signed deliveries that fail verification are logged (a wrong webhook_secret shows up here, not only in Polar's
+    // dashboard), naming the delivery and never a secret; the unsigned request isn't.
+    expect(errors).toHaveLength(2);
+    errors.forEach((line, i) => {
+      const id = (i === 0 ? active : forged).headers.get("webhook-id");
+      expect(line).toContain(`[billing] webhook ${id}: refused (403), No matching signature found`);
+      expect(line).toContain("webhook_secret isn't this endpoint's secret");
+      expect(line).not.toContain("whsec_");
+    });
 
     expect((await post(polar.deliver("subscription.unheard_of", {}))).status).toBe(202);
     expect((await post(polar.deliver("order.paid", { id: "ord_1" }))).status).toBe(202);

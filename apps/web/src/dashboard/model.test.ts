@@ -25,11 +25,16 @@ import {
   billingStatusText,
   canManageBilling,
   canUpgrade,
+  groupUsage,
+  planStatusBadge,
   proLimitsText,
   type BillingSummary,
+  USAGE_GROUPS,
   type UsageLimit,
+  type UsageReport,
   usageAdvice,
   usageAmount,
+  usageParts,
   usageTone,
   viewerPreview,
   withGrantKeys,
@@ -331,6 +336,37 @@ describe("plan usage", () => {
     expect(usageAmount(limit({ unit: "minutes", used: 12, max: 120 }))).toBe("12 min of 120 min");
     expect(usageAmount(limit({ unit: "bytes", used: 1.5 * 1024 ** 2, max: 1024 ** 3 }))).toBe("1.5 MB of 1 GB");
     expect(usageAmount(limit({ unit: "bytes", used: 100, max: 1024 ** 3 }))).toBe("1 KB of 1 GB");
+  });
+
+  test("tile amounts: thousands separators, the unit once", () => {
+    expect(usageParts(limit({}))).toEqual({ used: "3", max: "10" });
+    expect(usageParts(limit({ unit: "minutes", used: 2410, max: 3000 }))).toEqual({ used: "2,410", max: "3,000 min" });
+    expect(usageParts(limit({ unit: "bytes", used: 1.2 * 1024 ** 3, max: 20 * 1024 ** 3 }))).toEqual({ used: "1.2 GB", max: "20 GB" });
+  });
+
+  test("groups in a fixed order; empty groups left out, unknown limits under Other", () => {
+    const names = (n: string[]) => n.map((name) => limit({ name }));
+    expect(groupUsage(names(["storage_bytes", "public_apps", "active_apps"]))).toEqual([
+      { title: "Apps", limits: names(["active_apps", "public_apps"]) },
+      { title: "Deploys and storage", limits: names(["storage_bytes"]) },
+    ]);
+    expect(groupUsage(names(["scheduled_crons", "gpu_hours"])).map((g) => g.title)).toEqual(["Running", "Other"]);
+    // Every limit the API sends today has a group.
+    const all = USAGE_GROUPS.flatMap((g) => g.names);
+    expect(new Set(all).size).toBe(all.length);
+    expect(groupUsage(names(all)).map((g) => g.title)).not.toContain("Other");
+  });
+
+  test("the subscription's badge", () => {
+    const b = (over: Partial<BillingSummary>): Pick<UsageReport, "billing"> => ({
+      billing: { enabled: true, status: "", period_end: null, cancel_at_period_end: false, grace_until: null, interval: "", intervals: ["month"], ...over },
+    });
+    expect(planStatusBadge({})).toBeNull();
+    expect(planStatusBadge(b({}))).toBeNull();
+    expect(planStatusBadge(b({ status: "active" }))).toEqual({ label: "Active", tone: "ok" });
+    expect(planStatusBadge(b({ status: "active", cancel_at_period_end: true }))).toEqual({ label: "Canceled", tone: "warn" });
+    expect(planStatusBadge(b({ status: "past_due" }))).toEqual({ label: "Payment failed", tone: "err" });
+    expect(planStatusBadge(b({ status: "ended" }))).toEqual({ label: "Ended", tone: "muted" });
   });
 
   test("tone: ok, warn from 80%, err at the limit", () => {

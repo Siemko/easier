@@ -1151,7 +1151,7 @@ function SettingsTab(props: { readonly app: AppSummary }) {
     <div class="ui-stack">
       <AppGithubCard app={props.app} />
       <Card title="Name and address">
-        <form class="ui-row ui-row-bottom" onSubmit={rename} novalidate>
+        <form class="settings-rename" onSubmit={rename} novalidate>
           <Field
             label="App name"
             value={slug()}

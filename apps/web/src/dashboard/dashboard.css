@@ -432,6 +432,17 @@
   flex-wrap: wrap;
 }
 
+/* On a phone the header's buttons share the width, so a wrapped one doesn't sit alone at its natural size. */
+@media (max-width: 600px) {
+  .ui-page-actions {
+    width: 100%;
+  }
+
+  .ui-page-actions > * {
+    flex: 1 1 auto;
+  }
+}
+
 .ui-crumbs ol {
   list-style: none;
   display: flex;
@@ -1064,6 +1075,8 @@
 
 /* ── Cards, lists, tables ─────────────────────────────── */
 
+/* Body text in a card is 0.87rem wherever it sits (a paragraph in a row, a span beside a button), not only as the
+   card's direct paragraph: components that size themselves (buttons, inputs, tables) use rem and aren't affected. */
 .ui-card {
   background: var(--ui-surface);
   border: 1px solid var(--ui-line);
@@ -1072,6 +1085,8 @@
   display: grid;
   gap: 0.75rem;
   min-width: 0;
+  font-size: 0.87rem;
+  line-height: 1.55;
 }
 
 .ui-card-head {
@@ -2170,9 +2185,28 @@ div.ui-dialog-body.ui-dialog-desc {
   }
 }
 
-.settings-slug {
-  flex: 1 1 260px;
-  max-width: 420px;
+/* Rename: the button on the input's row, whatever the field shows below it (help, an error). The field's own box steps
+   aside (display: contents) so its label, input and help are rows of this grid. */
+.settings-rename {
+  display: grid;
+  grid-template-columns: minmax(0, 420px) auto;
+  justify-content: start;
+  column-gap: 0.5rem;
+  row-gap: 0.35rem;
+}
+
+.settings-rename .settings-slug {
+  display: contents;
+}
+
+.settings-rename .settings-slug > * {
+  grid-column: 1;
+}
+
+.settings-rename > .ui-btn {
+  grid-column: 2;
+  grid-row: 2;
+  align-self: center;
 }
 
 /* ── Dialog contents ──────────────────────────────────── */
@@ -2754,48 +2788,229 @@ div.ui-dialog-body.ui-dialog-desc {
   font-size: 0.92rem;
 }
 
-.settings-create {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+/* ── Settings ─────────────────────────────────────────── */
+
+/* The plan: its name is the card's headline, with one billing action beside it. */
+.plan-card {
   gap: 1rem;
+  border-color: var(--ui-pink-line);
+  background:
+    linear-gradient(115deg, rgba(255, 79, 155, 0.09), rgba(255, 79, 155, 0) 55%),
+    var(--ui-surface);
 }
 
-.usage-list {
-  margin-top: 0.75rem;
-}
-
-.plan-upgrade {
+.plan-head {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 0.75rem 1rem;
-  margin-top: 0.75rem;
-  padding: 0.85rem 1rem;
-  border: 1px solid var(--ui-line);
-  border-radius: 10px;
+  gap: 1rem 1.5rem;
+}
+
+.plan-current {
+  display: grid;
+  gap: 0.3rem;
+  min-width: 0;
+  flex: 1 1 320px;
+}
+
+.plan-eyebrow {
+  margin: 0;
+  font-family: var(--ui-mono);
+  font-size: 0.68rem;
+  font-weight: 500;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--ui-dim);
+}
+
+.plan-name {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem;
+}
+
+.plan-name strong {
+  font-size: 1.85rem;
+  line-height: 1.1;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+}
+
+.plan-meta {
+  color: var(--ui-muted);
+}
+
+.plan-manage {
+  display: grid;
+  justify-items: end;
+  gap: 0.3rem;
+  text-align: right;
+}
+
+/* Free: what Pro adds, and the page's one pink button. */
+.plan-offer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.9rem 1.5rem;
+  padding: 0.95rem 1.05rem;
+  border: 1px solid var(--ui-line-strong);
+  border-radius: var(--ui-radius);
   background: var(--ui-surface-2);
 }
 
-.plan-upgrade-text {
+.plan-offer-text {
   display: grid;
   gap: 0.2rem;
   min-width: 0;
-  flex: 1 1 260px;
+  flex: 1 1 320px;
 }
 
-.usage-head {
+.plan-offer-price {
+  font-size: 0.95rem;
+}
+
+.plan-offer-amount {
+  font-size: 1.35rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.plan-offer-actions {
   display: flex;
   flex-wrap: wrap;
-  justify-content: space-between;
-  gap: 0.25rem 1rem;
+  gap: 0.5rem;
+}
+
+/* Usage: tiles in groups; what each limit counts is behind its ⓘ. */
+.usage-group {
+  display: grid;
+  gap: 0.5rem;
+}
+
+.usage-group-title {
+  margin: 0.35rem 0 0;
+  font-family: var(--ui-mono);
+  font-size: 0.68rem;
+  font-weight: 500;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--ui-dim);
+}
+
+.usage-tiles {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.6rem;
+}
+
+/* Content from the top; a tile beside a taller one (a reached limit's advice) gets the extra height at its bottom. */
+.usage-tile {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto auto auto 1fr;
+  grid-template-areas: "head" "value" "bar" "reached";
+  gap: 0.45rem;
+  min-width: 0;
+  padding: 0.75rem 0.85rem 0.85rem;
+  border: 1px solid var(--ui-line);
+  border-radius: var(--ui-radius-sm);
+  background: var(--ui-surface-2);
+}
+
+.usage-tile > .usage-tile-head {
+  grid-area: head;
+}
+
+.usage-tile > .usage-reached {
+  align-self: start;
+}
+
+.usage-tile > .usage-tile-value {
+  grid-area: value;
+}
+
+.usage-tile > .usage-bar {
+  grid-area: bar;
+}
+
+.usage-tile > .usage-reached {
+  grid-area: reached;
+}
+
+@media (max-width: 860px) {
+  .usage-tiles {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+/* A phone: one compact row per limit, its amount on the right. */
+@media (max-width: 600px) {
+  .usage-tiles {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.45rem;
+  }
+
+  .usage-tile {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-rows: auto;
+    grid-template-areas: "head value" "bar bar" "reached reached";
+    align-items: center;
+    padding: 0.6rem 0.75rem 0.7rem;
+    gap: 0.4rem 0.75rem;
+  }
+
+  .usage-tile > .usage-tile-value {
+    text-align: right;
+  }
+}
+
+.usage-tile-err {
+  border-color: var(--ui-err-line);
+  background: var(--ui-err-tint);
+}
+
+.usage-tile-head {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-height: 24px;
+}
+
+.usage-tile-label {
+  font-size: 0.82rem;
+  color: var(--ui-muted);
+}
+
+.usage-tile-value {
+  font-size: 0.82rem;
+  color: var(--ui-dim);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.usage-tile-value strong {
+  font-size: 1.2rem;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  color: var(--ui-text);
+}
+
+.usage-tile-value-none {
+  font-size: 0.82rem;
+  white-space: normal;
 }
 
 .usage-bar {
-  height: 6px;
+  height: 4px;
   border-radius: 999px;
   background: var(--ui-surface-3);
-  border: 1px solid var(--ui-line);
   overflow: hidden;
 }
 
@@ -2818,12 +3033,165 @@ div.ui-dialog-body.ui-dialog-desc {
   flex-wrap: wrap;
   align-items: center;
   gap: 0.25rem 0.5rem;
-  font-size: 0.84rem;
+  font-size: 0.8rem;
+}
+
+/* A card that is one row: what it is on the left, its action on the right (stacked on a phone). */
+.settings-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem 1.5rem;
+}
+
+.settings-row-text {
+  display: grid;
+  gap: 0.25rem;
+  min-width: 0;
+  flex: 1 1 360px;
+}
+
+/* Access tokens: the two kinds side by side, then every active one. */
+.token-kinds {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 0.6rem;
+}
+
+.token-kind {
+  display: grid;
+  grid-template-rows: auto 1fr auto;
+  gap: 0.4rem;
+  padding: 0.85rem 0.95rem 0.95rem;
+  border: 1px solid var(--ui-line);
+  border-radius: var(--ui-radius-sm);
+  background: var(--ui-surface-2);
+}
+
+.token-kind-title {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  margin: 0;
+  font-size: 0.9rem;
+  font-weight: 600;
+}
+
+.token-kind-title svg {
+  color: var(--ui-pink);
+}
+
+.token-kind-actions {
+  margin-top: 0.35rem;
+}
+
+.token-list-title {
+  margin: 0.6rem 0 -0.25rem;
+  font-size: 0.9rem;
+  font-weight: 600;
+}
+
+/* ── InfoTip ──────────────────────────────────────────── */
+
+.ui-infotip {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ui-dim);
+  cursor: help;
+}
+
+.ui-infotip:hover,
+.ui-infotip[data-expanded] {
+  color: var(--ui-text);
+  background: var(--ui-surface-3);
+}
+
+.ui-infotip-content {
+  z-index: 60;
+  max-width: min(300px, calc(100vw - 2rem));
+  padding: 0.55rem 0.7rem;
+  border: 1px solid var(--ui-line-strong);
+  border-radius: var(--ui-radius-sm);
+  background: var(--ui-surface-3);
+  color: var(--ui-text);
+  font-family: var(--ui-sans);
+  font-size: 0.8rem;
+  line-height: 1.5;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.55);
+}
+
+.ui-infotip-content:focus {
+  outline: none;
+}
+
+/* ── Tables that become stacked rows on a phone ───────── */
+
+@media (max-width: 600px) {
+  .ui-table-stack thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+  }
+
+  .ui-table-stack,
+  .ui-table-stack tbody {
+    display: block;
+  }
+
+  .ui-table-stack tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    column-gap: 0.75rem;
+    padding: 0.6rem 0;
+    border-bottom: 1px solid var(--ui-line);
+  }
+
+  .ui-table-stack tbody tr:last-child {
+    border-bottom: 0;
+  }
+
+  .ui-table-stack tr > * {
+    display: block;
+    padding: 0.15rem 0;
+    border-bottom: 0;
+    grid-column: 1;
+  }
+
+  .ui-table-stack td[data-label]::before {
+    content: attr(data-label) " · ";
+    color: var(--ui-dim);
+  }
+
+  .ui-table-stack .ui-cell-end {
+    grid-column: 2;
+    grid-row: 1 / span 4;
+    align-self: center;
+  }
 }
 
 @media (max-width: 600px) {
   .ui-hide-sm {
     display: none;
+  }
+
+  .plan-manage {
+    justify-items: start;
+    text-align: left;
+  }
+
+  .plan-offer-actions,
+  .plan-offer-actions > .ui-btn {
+    flex: 1 1 auto;
   }
 }
 
