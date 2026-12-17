@@ -234,6 +234,15 @@ In production run them as one-off tasks of the control plane's task definition (
   `[billing] account usr_… has 2 paid Pro subscriptions (sub_…, sub_…): refund and revoke all but one in Polar`.
   Keep the older one; refund the newer one's order and revoke that subscription in Polar. Its webhook leaves the
   account on Pro through the one kept.
+- **Pro that pays nothing, or forever discounted.** Billing grants Pro for any active subscription of the Pro
+  products, whatever it charges. When a new state of one is recorded that charges 0 (a product with a 0 price in some
+  currency, a 100% code) or carries a `forever` discount, the control plane logs
+  `[billing] …: Pro subscription sub_… (account usr_…, Polar customer …) pays 0 USD | has a forever discount CODE: check
+  its price and discount codes in Polar`, once per state (replays and the reconcile don't repeat it). If it wasn't a
+  deliberate comp, fix the product's prices or deactivate the code in Polar; the subscriptions already made keep
+  their price there (refund and revoke them, or let them be). Before taking payments, check every product has a
+  price above 0 in **each** of its currencies: Polar shows a buyer their local currency when the product has a price
+  in it.
 - **A subscription Polar answers 404 for** (a tombstone: `[billing] reconcile: Polar answers 404 for subscription
   sub_…`, `polar_gone_at` set): nothing about it changes any more, so **the account keeps the plan it gives** (Pro,
   if it was active) until an operator clears it. First check it's really gone: look it up in the Polar organization

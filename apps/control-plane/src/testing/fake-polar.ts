@@ -22,6 +22,10 @@ export interface FakeSubscription {
   canceled_at: string | null;
   created_at: string;
   modified_at: string | null;
+  /** What each period charges, after any discount (Polar's `amount`, in the currency's smallest unit). */
+  amount: number;
+  currency: string;
+  discount: { id: string; name: string; code: string | null; type: string; duration: string } | null;
 }
 
 export interface Delivery {
@@ -112,7 +116,12 @@ export class FakePolar implements PolarApi {
     userId: string,
     email: string,
     productId: string,
-    options: { readonly externalId?: boolean; readonly status?: string } = {},
+    options: {
+      readonly externalId?: boolean;
+      readonly status?: string;
+      readonly amount?: number;
+      readonly discount?: FakeSubscription["discount"];
+    } = {},
   ): {
     readonly sub: FakeSubscription;
     readonly created: Delivery;
@@ -134,6 +143,9 @@ export class FakePolar implements PolarApi {
       canceled_at: null,
       created_at: this.iso(now),
       modified_at: null,
+      amount: options.amount ?? 1200,
+      currency: "usd",
+      discount: options.discount ?? null,
     };
     this.subscriptions.set(sub.id, sub);
     const created = this.change(sub, "subscription.created", { status: options.status ?? "active" });
