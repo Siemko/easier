@@ -820,6 +820,24 @@ Resources:
                 Effect: Allow
                 Action: secretsmanager:*
                 Resource: !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:easier/${EnvId}/*"
+              # Read only: the scheduled crons' queues and schedule group (CronScheduler=enabled, an admin change set:
+              # docs/operations/crons.md). Every CI change set that touches the control-plane task definition resolves
+              # their !GetAtt …Arn, so without these reads it fails ("not authorized to perform: sqs:getqueueattributes").
+              - Sid: StackCronQueuesRead
+                Effect: Allow
+                Action:
+                  - sqs:GetQueueAttributes
+                  - sqs:GetQueueUrl
+                  - sqs:ListQueueTags
+                Resource:
+                  - !Sub "arn:aws:sqs:${AWS::Region}:${AWS::AccountId}:easier-${EnvId}-cron-runs"
+                  - !Sub "arn:aws:sqs:${AWS::Region}:${AWS::AccountId}:easier-${EnvId}-cron-runs-dlq"
+              - Sid: StackCronScheduleGroupRead
+                Effect: Allow
+                Action:
+                  - scheduler:GetScheduleGroup
+                  - scheduler:ListTagsForResource
+                Resource: !Sub "arn:aws:scheduler:${AWS::Region}:${AWS::AccountId}:schedule-group/easier-${EnvId}-crons"
               # IAM: read and pass the stacks' existing roles, nothing else. Any IAM change (a role, its policies, the
               # boundary policy) needs an admin deploy with CfnAdminRole; scripts/deploy/cfn-update.ts refuses them.
               - Sid: StackIamRead
@@ -837,6 +855,7 @@ Resources:
                   - !Sub "arn:aws:iam::${AWS::AccountId}:role/EasierControlPlaneRole-${EnvId}"
                   - !Sub "arn:aws:iam::${AWS::AccountId}:role/EasierCpExecRole-${EnvId}"
                   - !Sub "arn:aws:iam::${AWS::AccountId}:role/EasierCpTaskRole-${EnvId}"
+                  - !Sub "arn:aws:iam::${AWS::AccountId}:role/EasierCronSchedulerRole-${EnvId}"
               - Sid: StackIamPolicyRead
                 Effect: Allow
                 Action:
@@ -844,6 +863,8 @@ Resources:
                   - iam:GetPolicyVersion
                 Resource:
                   - !Sub "arn:aws:iam::${AWS::AccountId}:policy/EasierAppPermissionsBoundary-${EnvId}"
+                  # AppDataPurge=enabled (docs/operations/data-retention.md), attached to ControlPlaneRole.
+                  - !Sub "arn:aws:iam::${AWS::AccountId}:policy/EasierControlPlaneAppDataPurge-${EnvId}"
                   - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
               - Sid: PassTaskRoles
                 Effect: Allow

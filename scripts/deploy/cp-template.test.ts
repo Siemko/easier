@@ -869,3 +869,31 @@ describe("data retention: purging deleted apps' AWS resources (docs/operations/d
     expect(grant).toContain("                    aws:RequestTag/easier-app-id: \"false\"\n");
   });
 });
+
+describe("the CI service role can read what the control-plane template's !GetAtt resolves (docs/operations/crons.md)", () => {
+  // A CI change set that touches CpTaskDefinition resolves !GetAtt CronRunsQueue.Arn etc.; without the reads it fails
+  // with "not authorized to perform: sqs:getqueueattributes" once an admin has enabled the cron scheduler.
+  test("the cron queues, the schedule group and the scheduler role", () => {
+    const cfn = resource(ops, "CfnServiceRole");
+    for (const [name, arn] of [
+      ["CronRunsQueue", '"arn:aws:sqs:${AWS::Region}:${AWS::AccountId}:easier-${EnvId}-cron-runs"'],
+      ["CronRunsDeadLetterQueue", '"arn:aws:sqs:${AWS::Region}:${AWS::AccountId}:easier-${EnvId}-cron-runs-dlq"'],
+      ["CronScheduleGroup", '"arn:aws:scheduler:${AWS::Region}:${AWS::AccountId}:schedule-group/easier-${EnvId}-crons"'],
+      ["CronSchedulerRole", '"arn:aws:iam::${AWS::AccountId}:role/EasierCronSchedulerRole-${EnvId}"'],
+    ] as const) {
+      expect(template).toContain(`!GetAtt ${name}.Arn`);
+      expect(cfn).toContain(arn);
+    }
+    for (const action of ["sqs:GetQueueAttributes", "scheduler:GetScheduleGroup", "iam:GetRole"]) {
+      expect(cfn).toContain(`- ${action}\n`);
+    }
+    // Reads only: the CI role never changes these (an admin change set does).
+    expect(cfn).not.toMatch(/- (sqs|scheduler):(?!Get|List)/);
+  });
+
+  test("the data-retention purge policy, once AppDataPurge attaches it to ControlPlaneRole", () => {
+    expect(resource(ops, "CfnServiceRole")).toContain(
+      '"arn:aws:iam::${AWS::AccountId}:policy/EasierControlPlaneAppDataPurge-${EnvId}"',
+    );
+  });
+});
