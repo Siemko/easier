@@ -16,6 +16,7 @@ import { parsePolarConfig } from "./billing-config.ts";
 import { createPolarApi } from "./polar.ts";
 import { createContainerAws, createCostTagAws, createRuntimeAws } from "./runtime-aws.ts";
 import { parseGithubAppConfig } from "./github-app.ts";
+import { E2E_EMAIL, E2E_VIEWER_EMAIL, syncE2eAccountsFromEnv } from "./e2e-account.ts";
 import { EVAL_EMAIL, syncEvalAccountFromEnv } from "./eval-account.ts";
 import { parseGoogleOAuthConfig } from "./google-oidc.ts";
 import { createControlPlaneHandler } from "./server.ts";
@@ -119,6 +120,8 @@ if (import.meta.main) {
   // Optional: a malformed credential disables the eval account with a warning instead of stopping the control plane.
   const evalAccount = await syncEvalAccountFromEnv(store, process.env["EASIER_EVAL_CREDENTIAL"] || undefined);
   if (evalAccount.active) console.log(`agent eval service account ready (${EVAL_EMAIL})`);
+  const e2eAccounts = await syncE2eAccountsFromEnv(store, process.env["EASIER_E2E_CREDENTIAL"] || undefined);
+  if (e2eAccounts.active) console.log(`e2e journey service accounts ready (${E2E_EMAIL}, ${E2E_VIEWER_EMAIL})`);
   const lambdaRuntime = lambdaConfig
     ? new LambdaRuntime(store, sse, createRuntimeAws(lambdaConfig), lambdaConfig)
     : undefined;

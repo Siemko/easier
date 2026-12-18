@@ -136,6 +136,15 @@ Parameters:
       Optional Secrets Manager secret ARN (full ARN) holding {"token":"eas_...","generation":N}; provisions the
       eval@eval.invalid agent service account used by the nightly agent evaluation (docs/operations/agent-eval.md).
       Unset it to revoke the account's tokens.
+  E2eTokenSecretArn:
+    Type: String
+    Default: ""
+    AllowedPattern: '^$|^arn:aws:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+-[A-Za-z0-9]{6}$'
+    ConstraintDescription: must be empty or a FULL secret ARN (including the 6-character random suffix)
+    Description: >-
+      Optional Secrets Manager secret ARN (full ARN) holding {"token":"eas_...","viewer_token":"eas_...","generation":N};
+      provisions the e2e@e2e.invalid (human) and viewer@e2e-viewer.invalid (agent) service accounts used by the
+      end-to-end journey test (docs/operations/e2e-journey.md). Unset it to revoke both accounts' tokens.
   GoogleOAuthSecretArn:
     Type: String
     Default: ""
@@ -388,6 +397,7 @@ Conditions:
   CircuitBreakerRollbackEnabled: !Equals [!Ref CircuitBreakerRollback, "true"]
   HasSmokeToken: !Not [!Equals [!Ref SmokeTokenSecretArn, ""]]
   HasEvalToken: !Not [!Equals [!Ref EvalTokenSecretArn, ""]]
+  HasE2eToken: !Not [!Equals [!Ref E2eTokenSecretArn, ""]]
   HasGoogleOAuth: !Not [!Equals [!Ref GoogleOAuthSecretArn, ""]]
   HasGitHubApp: !Not [!Equals [!Ref GitHubAppSecretArn, ""]]
   HasPolar: !Not [!Equals [!Ref PolarSecretArn, ""]]
@@ -406,8 +416,8 @@ Conditions:
   EnableCronScheduler: !Equals [!Ref CronScheduler, "enabled"]
   # The execution role reads the RDS password from the instance's creation on (the copy task needs it before the
   # switch); the control-plane container gets it once DATABASE_URL points at RDS.
-  HasTaskSecrets: !Or [!Condition HasSmokeToken, !Condition HasEvalToken, !Condition EnableLambdaRuntime, !Condition HasRds, !Condition HasGoogleOAuth, !Condition HasCronSecret, !Condition HasPolar, !Condition HasGitHubApp]
-  HasContainerSecrets: !Or [!Condition HasSmokeToken, !Condition HasEvalToken, !Condition EnableLambdaRuntime, !Condition UseRds, !Condition HasGoogleOAuth, !Condition HasCronSecret, !Condition HasPolar, !Condition HasGitHubApp]
+  HasTaskSecrets: !Or [!Condition HasSmokeToken, !Condition HasEvalToken, !Condition HasE2eToken, !Condition EnableLambdaRuntime, !Condition HasRds, !Condition HasGoogleOAuth, !Condition HasCronSecret, !Condition HasPolar, !Condition HasGitHubApp]
+  HasContainerSecrets: !Or [!Condition HasSmokeToken, !Condition HasEvalToken, !Condition HasE2eToken, !Condition EnableLambdaRuntime, !Condition UseRds, !Condition HasGoogleOAuth, !Condition HasCronSecret, !Condition HasPolar, !Condition HasGitHubApp]
   HasLegacyDataPlaneToken: !Not [!Equals [!Ref DataPlaneToken, ""]]
   HasOperatorEmails: !Not [!Equals [!Ref OperatorEmails, ""]]
   HasContactEmail: !Not [!Equals [!Ref ContactEmail, ""]]
@@ -808,6 +818,7 @@ Resources:
                   Resource:
                     - !If [HasSmokeToken, !Ref SmokeTokenSecretArn, !Ref AWS::NoValue]
                     - !If [HasEvalToken, !Ref EvalTokenSecretArn, !Ref AWS::NoValue]
+                    - !If [HasE2eToken, !Ref E2eTokenSecretArn, !Ref AWS::NoValue]
                     - !If [HasGoogleOAuth, !Ref GoogleOAuthSecretArn, !Ref AWS::NoValue]
                     - !If [HasGitHubApp, !Ref GitHubAppSecretArn, !Ref AWS::NoValue]
                     - !If [HasPolar, !Ref PolarSecretArn, !Ref AWS::NoValue]
@@ -1253,6 +1264,12 @@ Resources:
                 - HasEvalToken
                 - Name: EASIER_EVAL_CREDENTIAL
                   ValueFrom: !Ref EvalTokenSecretArn
+                - !Ref AWS::NoValue
+              # Both tokens and their generation as ONE value, so they always come from the same secret version.
+              - !If
+                - HasE2eToken
+                - Name: EASIER_E2E_CREDENTIAL
+                  ValueFrom: !Ref E2eTokenSecretArn
                 - !Ref AWS::NoValue
               # Google sign-in's OAuth client, the whole JSON secret as ONE value (client id and secret together).
               - !If
