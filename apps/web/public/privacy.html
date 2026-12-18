@@ -1,0 +1,299 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Privacy Policy · Easier</title>
+    <meta name="description" content="What personal data Easier collects, why, who processes it, how long it's kept, and your rights." />
+    <link rel="canonical" href="https://www.easier.sh/privacy" />
+    <meta name="theme-color" content="#050505" />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/legal.css" />
+  </head>
+  <body>
+    <header>
+      <div class="wrap">
+        <a class="logo" href="/"><span class="dot"></span> easier.sh</a>
+        <a href="/terms">Terms of Service</a>
+      </div>
+    </header>
+
+    <main class="wrap">
+      <h1>Privacy Policy</h1>
+      <p class="meta">Effective 18 December 2026</p>
+
+      <div class="summary">
+        <p>
+          <strong>In short:</strong> we collect what we need to run your account and your apps: your email address,
+          your name, what you deploy, and logs. Data is stored in the EU (AWS, Ireland). We don't sell data, show ads, or
+          use analytics or tracking cookies. Data inside apps belongs to whoever deployed the app.
+        </p>
+      </div>
+
+      <h2 id="controller">1. Who is responsible</h2>
+      <p>
+        The controller of the personal data described here is
+        Guzy Dominik Guzy, a sole proprietorship registered in Poland (NIP PL6452567582). Contact:
+        <a href="mailto:privacy@easier.sh">privacy@easier.sh</a>.
+      </p>
+      <p>
+        This policy covers <code>easier.sh</code> and its subdomains (the website, dashboard and API), app sign-in on
+        <code>easierapps.online</code>, and the CLI and MCP server when they talk to the Service.
+      </p>
+      <p>
+        <strong>Apps deployed by others:</strong> each app on <code>easierapps.online</code> is run by the person who
+        deployed it. They decide what the app collects and what it does with that data, and their own privacy terms
+        apply. We host and serve the app on their behalf. If your app processes other people's personal data and you
+        need a data processing agreement with us, email us at the contact address above.
+      </p>
+
+      <h2 id="data">2. What we collect and why</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Data</th>
+            <th>Why</th>
+            <th>Legal basis (GDPR)</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>
+              <strong>Account:</strong> email address, display name, and your organization's email domain. With Google
+              sign-in, your Google account ID, name and email address (scopes <code>openid email profile</code>).
+            </td>
+            <td>Create your account, sign you in, group accounts by organization for sharing.</td>
+            <td>Contract</td>
+          </tr>
+          <tr>
+            <td>
+              <strong>Sign-in and tokens:</strong> single-use sign-in links sent by email, session cookies, and the
+              tokens you create (stored only as hashes).
+            </td>
+            <td>Authenticate you, your CLI and your agents.</td>
+            <td>Contract</td>
+          </tr>
+          <tr>
+            <td>
+              <strong>GitHub</strong> (if you connect it): your GitHub user ID and login, the app installations and
+              repositories you link, and source code from the branches you deploy.
+            </td>
+            <td>Deploy from your repositories and create pull request previews.</td>
+            <td>Contract</td>
+          </tr>
+          <tr>
+            <td>
+              <strong>Your content:</strong> files and code you deploy, builds, configuration, secrets (encrypted), app
+              data (for example SQLite databases and their backups), and release history.
+            </td>
+            <td>Build, run, serve and roll back your apps.</td>
+            <td>Contract</td>
+          </tr>
+          <tr>
+            <td>
+              <strong>Sharing:</strong> the email addresses you share apps with, access requests, and approvals.
+            </td>
+            <td>Let the right people open your apps.</td>
+            <td>Contract; legitimate interest of the app owner</td>
+          </tr>
+          <tr>
+            <td>
+              <strong>App visitors:</strong> when someone signs in to an app, their user ID, name, email address and
+              role. These are passed to the app, so the app's owner can see them.
+            </td>
+            <td>Check access before a request reaches the app, and tell the app who is using it.</td>
+            <td>Contract; legitimate interest</td>
+          </tr>
+          <tr>
+            <td>
+              <strong>Logs:</strong> your apps' runtime logs (secret values are redacted), build logs, request logs, and
+              an audit log of actions on your account and apps (who did what, and when).
+            </td>
+            <td>Operate and debug the Service, investigate abuse and security incidents, show you your history.</td>
+            <td>Contract; legitimate interest (security)</td>
+          </tr>
+          <tr>
+            <td>
+              <strong>Usage:</strong> per-app activity (requests, wake-ups, builds, storage) and counts of activation
+              milestones (for example "first app shared"). The milestone counts are aggregated and don't identify you.
+            </td>
+            <td>Put idle apps to sleep, enforce plan limits, understand whether the product works.</td>
+            <td>Contract; legitimate interest</td>
+          </tr>
+          <tr>
+            <td>
+              <strong>Billing:</strong> your plan, and the Polar customer ID, subscription status, price and discount
+              code. Polar collects your payment details; we never see your card.
+            </td>
+            <td>Give you the plan you paid for.</td>
+            <td>Contract; legal obligation (accounting)</td>
+          </tr>
+          <tr>
+            <td>
+              <strong>Reports and messages:</strong> what you send in an abuse report, a public-sharing review request,
+              the contact form or an email.
+            </td>
+            <td>Handle reports and reply to you.</td>
+            <td>Legitimate interest</td>
+          </tr>
+        </tbody>
+      </table>
+      <p>
+        We don't sell personal data, use it for advertising, or train AI models on your content. We don't use analytics
+        or third-party tracking.
+      </p>
+
+      <h2 id="cookies">3. Cookies and local storage</h2>
+      <p>We only use cookies that the Service needs to work:</p>
+      <table>
+        <thead>
+          <tr>
+            <th>Name</th>
+            <th>Where</th>
+            <th>Purpose</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>__Host-easier_cp_sess</code></td>
+            <td><code>api.easier.sh</code></td>
+            <td>Your dashboard session.</td>
+          </tr>
+          <tr>
+            <td><code>__Host-easier_sess</code></td>
+            <td>each app's own address</td>
+            <td>Your session for that app (12 hours).</td>
+          </tr>
+          <tr>
+            <td><code>__Host-easier_state</code></td>
+            <td>each app's own address</td>
+            <td>Protects a sign-in in progress (10 minutes).</td>
+          </tr>
+          <tr>
+            <td>sign-in flow cookies</td>
+            <td><code>api.easier.sh</code></td>
+            <td>Protect a Google or GitHub connection in progress.</td>
+          </tr>
+        </tbody>
+      </table>
+      <p>
+        The website also uses your browser's session storage to remember which dashboard page to return to after you
+        sign in. Apps deployed on Easier may set their own cookies; see each app's own privacy information.
+      </p>
+      <p>
+        The website and dashboard load no third-party scripts, fonts or trackers: everything comes from our own
+        domains.
+      </p>
+
+      <h2 id="processors">4. Who processes data for us</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Provider</th>
+            <th>What for</th>
+            <th>Where</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Amazon Web Services</td>
+            <td>Hosting the API, databases, apps, builds, logs and backups; sending email (Amazon SES).</td>
+            <td>EU (Ireland, <code>eu-west-1</code>)</td>
+          </tr>
+          <tr>
+            <td>Vercel</td>
+            <td>Hosting the website and dashboard files.</td>
+            <td>United States, with servers worldwide; standard contractual clauses</td>
+          </tr>
+          <tr>
+            <td>Polar</td>
+            <td>Payments, as merchant of record (Polar is an independent controller for payment data).</td>
+            <td>United States; standard contractual clauses</td>
+          </tr>
+          <tr>
+            <td>Google</td>
+            <td>Sign-in with Google, if you use it.</td>
+            <td>United States; EU-U.S. Data Privacy Framework</td>
+          </tr>
+          <tr>
+            <td>GitHub</td>
+            <td>Deploying from repositories, if you connect it; hosting our open-source code and security reports.</td>
+            <td>United States; EU-U.S. Data Privacy Framework</td>
+          </tr>
+        </tbody>
+      </table>
+      <p>
+        Where data is transferred outside the EU/EEA, we rely on the European Commission's adequacy decisions (such as
+        the EU-U.S. Data Privacy Framework) or standard contractual clauses.
+      </p>
+      <p>
+        We may also disclose data when the law requires it, or to protect people or the Service from harm, such as
+        reporting abuse to a hosting or domain provider.
+      </p>
+
+      <h2 id="retention">5. How long we keep data</h2>
+      <ul>
+        <li>Account data: while your account exists.</li>
+        <li>Your content: until you delete it or your account. Each app keeps its last 10 releases.</li>
+        <li>Runtime, build and request logs: 14 days.</li>
+        <li>Database backups of the Service: 7 days.</li>
+        <li>
+          Audit log: 1 year.
+        </li>
+        <li>Billing records: as long as accounting and tax law requires.</li>
+        <li>
+          Deleted apps: their files, runtime and data are removed 30 days after deletion, and backup copies of an app's
+          database expire within a further 35 days. Until removal, a pull request preview deleted because its pull
+          request was closed comes back if the pull request is reopened.
+        </li>
+      </ul>
+
+      <h2 id="rights">6. Your rights</h2>
+      <p>
+        Under the GDPR and similar laws, you can ask us to give you a copy of your personal data, correct it, delete it,
+        restrict or object to its processing, or give it to you in a portable format. Email
+        <a href="mailto:privacy@easier.sh">privacy@easier.sh</a>. We'll answer within one month.
+      </p>
+      <p>
+        You can delete your apps yourself at any time. To delete your account, email us at the address above.
+      </p>
+      <p>
+        If someone signed in to an app on Easier and wants their data removed from that app, they should contact the
+        app's owner. We'll help forward the request if needed.
+      </p>
+      <p>
+        You can also complain to a data protection authority, for example
+        Poland's President of the Personal Data Protection Office (Prezes Urzędu Ochrony Danych Osobowych, UODO), or the
+        one where you live.
+      </p>
+
+      <h2 id="security">7. Security</h2>
+      <p>
+        Every app runs isolated from the others, on its own address and domain separate from <code>easier.sh</code>.
+        Sessions use host-only, HTTP-only cookies. Tokens are stored as hashes, and secrets are encrypted and redacted
+        from logs. Data is encrypted in transit and at rest. The source code is public, and we take vulnerability reports
+        through our <a href="https://github.com/Siemko/easier/security/policy">security policy</a>.
+      </p>
+
+      <h2 id="children">8. Children</h2>
+      <p>
+        The Service isn't meant for children under 16, and we don't knowingly
+        collect their data.
+      </p>
+
+      <h2 id="changes">9. Changes</h2>
+      <p>
+        We'll post changes to this policy here. If they're material, we'll also email account holders before they take
+        effect.
+      </p>
+    </main>
+
+    <footer>
+      <div class="wrap">
+        <a class="logo" href="/"><span class="dot"></span> easier.sh</a>
+        <span><a href="/terms">Terms</a> · <a href="/privacy">Privacy</a> ·
+          <a href="https://github.com/Siemko/easier">github.com/Siemko/easier</a></span>
+      </div>
+    </footer>
+  </body>
+</html>
