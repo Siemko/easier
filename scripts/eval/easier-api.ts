@@ -112,15 +112,29 @@ export interface ProbeResult {
 
 const MAX_REDIRECTS = 10;
 
+/** Without `appId`, any control-plane URL (as before); with it, only the sign-in of that app. */
+export function bearerAllowed(url: URL, appId: string | undefined): boolean {
+  if (appId === undefined) return true;
+  return url.pathname === "/auth/authorize" && url.searchParams.get("app") === appId;
+}
+
 /**
  * GETs `url` like a browser: follows redirects by hand with a cookie jar per host, so a private app's IAP sends it to
  * the control plane's `/auth/authorize`, which, given the eval token as a bearer (the same credential the agents use),
  * redirects back to the app's `/__easier/callback` with a code; the IAP then sets its session cookie. The token is
- * sent to the control plane's origin only, never to an app.
+ * sent to the control plane's origin only, never to an app. A bearer skips the sign-in consent page, so with `appId`
+ * the token goes only to `/auth/authorize?app=<appId>`: an app being probed can't redirect the probe to another
+ * app's sign-in and learn the account's identity there without asking.
  */
 export async function probeUrl(
   url: string,
-  options: { readonly apiUrl: string; readonly token: string; readonly fetchImpl?: typeof fetch; readonly timeoutMs?: number },
+  options: {
+    readonly apiUrl: string;
+    readonly token: string;
+    readonly appId?: string;
+    readonly fetchImpl?: typeof fetch;
+    readonly timeoutMs?: number;
+  },
 ): Promise<ProbeResult> {
   const doFetch = options.fetchImpl ?? fetch;
   const apiOrigin = new URL(options.apiUrl).origin;
@@ -133,7 +147,9 @@ export async function probeUrl(
     if (cookies && cookies.size > 0) {
       headers["Cookie"] = [...cookies].map(([k, v]) => `${k}=${v}`).join("; ");
     }
-    if (current.origin === apiOrigin) headers["Authorization"] = `Bearer ${options.token}`;
+    if (current.origin === apiOrigin && bearerAllowed(current, options.appId)) {
+      headers["Authorization"] = `Bearer ${options.token}`;
+    }
     let res: Response;
     try {
       res = await doFetch(current, {

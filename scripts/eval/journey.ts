@@ -250,7 +250,7 @@ export class Journey {
 
   /** GETs `path` of the app as the owner (signing in through the IAP like a browser). */
   probe(app: App, path: string, token = this.token): Promise<ProbeResult> {
-    return probeUrl(checkUrl(app.url, path), { apiUrl: this.apiUrl, token, timeoutMs: REQUEST_TIMEOUT_MS });
+    return probeUrl(checkUrl(app.url, path), { apiUrl: this.apiUrl, token, appId: app.id, timeoutMs: REQUEST_TIMEOUT_MS });
   }
 
   /** Polls until the app serves `path` with a 200 whose body includes `expected` (an IAP route update takes moments). */

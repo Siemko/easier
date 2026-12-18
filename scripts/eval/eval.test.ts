@@ -1095,3 +1095,14 @@ describe("public output and detection (council round 3)", () => {
     expect(body.length).toBeLessThan(DETAIL_MAX + 3000);
   });
 });
+
+describe("probeUrl's bearer (it skips the sign-in consent page)", () => {
+  test("without appId it goes to any control-plane URL; with appId only to that app's /auth/authorize", async () => {
+    const { bearerAllowed } = await import("./easier-api.ts");
+    const authorize = (app: string) => new URL(`https://api.example/auth/authorize?app=${app}&return_to=%2F&state=s`);
+    expect(bearerAllowed(authorize("app_other"), undefined)).toBe(true);
+    expect(bearerAllowed(authorize("app_mine"), "app_mine")).toBe(true);
+    expect(bearerAllowed(authorize("app_other"), "app_mine")).toBe(false);
+    expect(bearerAllowed(new URL("https://api.example/v1/me"), "app_mine")).toBe(false);
+  });
+});

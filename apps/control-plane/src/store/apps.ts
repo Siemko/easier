@@ -84,7 +84,12 @@ export function appHostname(slug: string, appDomain: string): string {
 
 /** A new app (or a rename) asked for a name set aside for Easier's own pages (`RESERVED_SLUGS`). */
 export const reservedNameError = (slug: string): DomainError =>
-  new DomainError("name_reserved", 400, `The name '${slug}' is reserved. Pick another name.`);
+  new DomainError(
+    "name_reserved",
+    400,
+    `The name '${slug}' is reserved. Pick another name: \`easier deploy --name <name>\`, \`name = "<name>"\` in easier.toml, ` +
+      `or the name field of the request.`,
+  );
 
 /** What a deleted app's hold on its name says to its owner (`Apps.nameHold`): the 409 of a create or rename. */
 export function heldNameMessage(slug: string, hold: "review" | "preview" | null): string {

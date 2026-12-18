@@ -36,7 +36,11 @@ describe("reserved app names over the API", () => {
     for (const body of [{ name: "login" }, { slug: "Auth" }, { name: "sign in" }, { name: "API" }]) {
       const res = await api("POST", "/v1/apps", body);
       expect(res.status).toBe(400);
-      expect(await res.json()).toMatchObject({ error: "name_reserved" });
+      const json = (await res.json()) as { error: string; message: string };
+      expect(json).toMatchObject({ error: "name_reserved" });
+      // The CLI and MCP default the name to the directory (`api/`, `docs/`, …): say how to pick another.
+      expect(json.message).toContain("--name");
+      expect(json.message).toContain("easier.toml");
     }
     expect(await store.apps.getBySlug("login")).toBeNull();
     expect((await api("POST", "/v1/apps", { name: "login-helper" })).status).toBe(201);
