@@ -189,8 +189,10 @@ func TestConcurrentLargeResponsesNeverExceedThePool(t *testing.T) {
 	if peak.Load() > pool {
 		t.Fatalf("the response pool held %d bytes, over its %d", peak.Load(), int64(pool))
 	}
-	if ok == 0 || refused == 0 {
-		t.Errorf("%d served, %d refused: expected some of each (3 MiB x 3 = 9 MiB each into a 24 MiB pool)", ok, refused)
+	// Twelve responses of 9 MiB can't all fit a 24 MiB pool. How many are served depends on how the reads interleave (in
+	// lockstep they can all stall at 2 MiB each, and all be refused), so only the refusals are required.
+	if refused == 0 {
+		t.Errorf("%d served, %d refused: expected some refused (3 MiB x 3 = 9 MiB each into a 24 MiB pool)", ok, refused)
 	}
 	if n := l.srv.responses.inUse(); n != 0 {
 		t.Errorf("%d bytes leaked", n)
@@ -697,7 +699,15 @@ func TestSameSiteWritesWithAnyCookieAreRefused(t *testing.T) {
 		{"same-site GET with an app cookie", "GET", map[string]string{"Sec-Fetch-Site": "same-site"}, "theme=dark", 200},
 		{"same-origin POST with an app cookie", "POST", map[string]string{"Sec-Fetch-Site": "same-origin"}, "theme=dark", 200},
 		{"cross-site POST with an app cookie only (browser's SameSite rules decide)", "POST", map[string]string{"Sec-Fetch-Site": "cross-site"}, "theme=dark", 200},
-		{"no Sec-Fetch-Site, sibling Origin, app cookie only (the Origin rule is unchanged)", "POST", map[string]string{"Origin": "https://evil.localhost"}, "theme=dark", 200},
+		// Safari before 16.4 sends no Sec-Fetch-Site: the Origin rule covers the app's own cookies, not only the session.
+		{"no Sec-Fetch-Site, sibling Origin, app cookie only", "POST", map[string]string{"Origin": "https://evil.localhost"}, "theme=dark", 403},
+		{"no Sec-Fetch-Site, Origin null, app cookie only", "POST", map[string]string{"Origin": "null"}, "theme=dark", 403},
+		{"no Sec-Fetch-Site, sibling Origin, app cookie only, PATCH", "PATCH", map[string]string{"Origin": "https://evil.localhost"}, "a=1; b=2", 403},
+		{"no Sec-Fetch-Site, sibling Origin, app cookie only, WebSocket", "GET", map[string]string{"Origin": "https://evil.localhost", "Connection": "Upgrade", "Upgrade": "websocket"}, "sid=x", 403},
+		{"no Sec-Fetch-Site, own Origin, app cookie", "POST", map[string]string{"Origin": "https://{host}"}, "theme=dark", 200},
+		{"no Sec-Fetch-Site, no Origin, app cookie", "POST", nil, "theme=dark", 200},
+		{"no Sec-Fetch-Site, sibling Origin, no cookie at all (curl)", "POST", map[string]string{"Origin": "https://evil.localhost"}, "", 200},
+		{"no Sec-Fetch-Site, sibling Origin, app cookie only, GET is safe", "GET", map[string]string{"Origin": "https://evil.localhost"}, "theme=dark", 200},
 		{"curl with a cookie", "POST", nil, "theme=dark", 200},
 	}
 	for tier, build := range tierFixtures(t) {
@@ -706,7 +716,7 @@ func TestSameSiteWritesWithAnyCookieAreRefused(t *testing.T) {
 				l, be, host := build()
 				req := newReq(c.method, host, "/api", "")
 				for k, v := range c.hdr {
-					req.Header.Set(k, v)
+					req.Header.Set(k, strings.ReplaceAll(v, "{host}", host))
 				}
 				if c.cookie != "" {
 					req.Header.Set("Cookie", c.cookie)
@@ -734,6 +744,13 @@ func TestOptOutAlsoCoversAppCookies(t *testing.T) {
 	req.Header.Set("Cookie", "theme=dark")
 	if rec := l.do(req); rec.Code != http.StatusOK {
 		t.Fatalf("with allow_cross_site_requests: got %d", rec.Code)
+	}
+	// The Origin fallback (no Sec-Fetch-Site) is the app's to opt out of too.
+	req = newReq("POST", "o.localhost", "/api", "")
+	req.Header.Set("Origin", "https://evil.localhost")
+	req.Header.Set("Cookie", "theme=dark")
+	if rec := l.do(req); rec.Code != http.StatusOK {
+		t.Fatalf("with allow_cross_site_requests, Origin rule: got %d", rec.Code)
 	}
 }
 

@@ -1389,10 +1389,12 @@ Resources:
             # Go's soft memory limit: ~80% of the task's 1024 MB (Memory above), so the collector works harder before the
             # task is OOM-killed (which would take every app down). What the IAP holds for Lambda traffic is bounded by
             # two pools, charged as bytes arrive: request bodies (EASIER_REQUEST_BUFFER_MB, default 192) and Lambda
-            # responses (EASIER_RESPONSE_BUFFER_MB, default 256), with the in-flight caps (EASIER_APP_MAX_INFLIGHT 20,
-            # EASIER_OWNER_MAX_INFLIGHT 32, EASIER_LAMBDA_MAX_INFLIGHT 64). Per task, in MiB: ~120 baseline (an
-            # allowance) + 192 + 256 = 568, ~230 under this limit for uncollected garbage and growing buffers; 64
-            # invocations x an 8 MiB SDK buffer would be 512, more than the response pool, which refuses first.
+            # responses (EASIER_RESPONSE_BUFFER_MB, default 256), each with a share for one app and one for all of an
+            # owner's apps (40%/50% and 30%/50%), and the in-flight caps (EASIER_APP_MAX_INFLIGHT 20,
+            # EASIER_OWNER_MAX_INFLIGHT 32, EASIER_LAMBDA_MAX_INFLIGHT 150). Per task, in MiB: ~120 baseline (an
+            # allowance) + 192 + 256 = 568, ~230 under this limit for uncollected garbage and growing buffers. The
+            # response pool, not the in-flight cap, bounds the response buffers: 150 invocations x an 8 MiB SDK
+            # buffer would be 1200, but the pool refuses a response as it is read, so at most 256 are held.
             # Raise the pools only together with Memory and this limit (pools + baseline <= ~75% of GOMEMLIMIT);
             # docs/05-security-and-isolation.md section 5.
             - Name: GOMEMLIMIT

@@ -20,12 +20,12 @@ import (
 //     own session, its CSRF token's twin) are just as ambient as the proxy's, and a same-site request can only come
 //     from another app of the domain (a cross-site one is the browser's own SameSite rules' to decide: sign-in flows
 //     that post back cross-site, such as Apple's form_post, rely on cookies the app sets for them), or
-//   - it carries the proxy's session cookie, Sec-Fetch-Site is absent (an older browser, or not a browser) and Origin
-//     is present but isn't the app's own origin. (`Origin: null`, from sandboxed frames and some redirects, isn't
-//     either.)
+//   - it carries any Cookie header at all (the proxy's session or the app's own), Sec-Fetch-Site is absent (an older
+//     browser: Safari before 16.4 sends none; or not a browser) and Origin is present but isn't the app's own origin.
+//     (`Origin: null`, from sandboxed frames and some redirects, isn't either.)
 //
-// A request without either header (curl, a server-to-server client) passes: it has no ambient browser credentials to
-// abuse. Webhook and cron routes are decided before this check and never reach it (they don't use the session). An app
+// A request without either header (curl, a server-to-server client), or one without cookies, passes: it has no ambient
+// browser credentials to abuse. Webhook and cron routes are decided before this check and never reach it (they don't use the session). An app
 // that serves other apps of the domain on purpose opts out with `[security] allow_cross_site_requests = true`.
 
 // crossSiteRefusedMessage is the 403 body: it names the opt-out.
@@ -65,18 +65,19 @@ func (s *Server) crossSiteRefused(r *http.Request) bool {
 	}
 	_, err := r.Cookie(s.cookieName())
 	hasSession := err == nil
+	hasAnyCookie := hasSession || strings.TrimSpace(strings.Join(r.Header.Values("Cookie"), "")) != ""
 	switch strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))) {
 	case "same-site":
-		return hasSession || strings.TrimSpace(strings.Join(r.Header.Values("Cookie"), "")) != ""
+		return hasAnyCookie
 	case "cross-site":
 		return hasSession
 	case "same-origin", "none":
 		return false
 	}
-	if !hasSession {
+	if !hasSession && !hasAnyCookie {
 		return false
 	}
-	// No (or an unknown) Sec-Fetch-Site: judge by Origin.
+	// No (or an unknown) Sec-Fetch-Site (Safari before 16.4 sends none): judge by Origin, for any cookie.
 	origin := r.Header.Get("Origin")
 	if origin == "" {
 		return false

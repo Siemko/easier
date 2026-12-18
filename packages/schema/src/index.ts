@@ -76,32 +76,47 @@ export function gatePathKey(path: string): string {
 }
 
 /**
- * Webhook and cron paths that are the same gate once folded (`/Hooks/Events` and `/hooks/events`, `/x` and `/x/`, a
- * webhook and a cron on one path). The proxy used to take the first rule's spelling with the second's method and
- * verifier, so each gate path is allowed once. Reported on the later rule's path.
+ * Webhook and cron paths the proxy can't tell apart without mixing up the rules. The proxy compares a request's path
+ * folded to lower case and without a trailing `/` (`gatePathKey`), then requires the request to spell it as configured:
+ *
+ * - the same key spelled differently (`/Hooks/Events` and `/hooks/events`, `/x` and `/x/`): the proxy would bind a request
+ *   to one rule and refuse the other's spelling, so one of the two could never be reached. Refused, for two webhooks
+ *   or two crons as much as for a webhook and a cron.
+ * - a webhook and a cron on one path, however spelled: a cron is recognised by its path alone (the gate for crons runs
+ *   first and answers any method), so the webhook's requests would be taken for the cron's and refused its signature.
+ *
+ * Not refused: the *identical* path in several webhook rules (the proxy binds a request to the first rule that lists
+ * its method, as `[[webhooks]]` rules with other methods or verifiers on one path always did) and the identical path in
+ * several crons (two schedules for one endpoint). Reported on the later rule's path.
  */
 function gatePathCollisions(manifest: {
   readonly webhooks?: ReadonlyArray<{ readonly path: string }>;
   readonly crons?: ReadonlyArray<{ readonly path: string }>;
 }): ReadonlyArray<{ readonly path: ReadonlyArray<PropertyKey>; readonly message: string }> {
-  const first = new Map<string, string>();
-  const issues: Array<{ path: ReadonlyArray<PropertyKey>; message: string }> = [];
-  const rules = [
-    ...(manifest.webhooks ?? []).map((rule, i) => ({ kind: "webhooks", i, path: rule.path })),
-    ...(manifest.crons ?? []).map((rule, i) => ({ kind: "crons", i, path: rule.path })),
+  type Rule = { readonly kind: "webhooks" | "crons"; readonly i: number; readonly path: string };
+  const rules: Rule[] = [
+    ...(manifest.webhooks ?? []).map((rule, i) => ({ kind: "webhooks" as const, i, path: rule.path })),
+    ...(manifest.crons ?? []).map((rule, i) => ({ kind: "crons" as const, i, path: rule.path })),
   ];
+  const byKey = new Map<string, Rule[]>();
+  const issues: Array<{ path: ReadonlyArray<PropertyKey>; message: string }> = [];
   for (const rule of rules) {
     if (gatePathProblem(rule.path) !== null) continue; // reported on its own
     const key = gatePathKey(rule.path);
-    const label = `${rule.kind}[${rule.i}]`;
-    const earlier = first.get(key);
-    if (earlier === undefined) {
-      first.set(key, `${label}.path ${JSON.stringify(rule.path)}`);
-      continue;
-    }
+    const earlier = byKey.get(key) ?? [];
+    byKey.set(key, [...earlier, rule]);
+    // The first earlier rule it can't share a path with: of the other kind, or spelled differently.
+    const other = earlier.find((e) => e.kind !== rule.kind) ?? earlier.find((e) => e.path !== rule.path);
+    if (other === undefined) continue;
+    const named = `${other.kind}[${other.i}].path ${JSON.stringify(other.path)}`;
+    // Messages keep the "Expected a path that <problem>, actual <path>" shape that manifest-problems.ts rewrites.
+    const problem =
+      other.kind !== rule.kind
+        ? `is also the path of ${named} (the same once case and a trailing / are ignored): a path is either a webhook's or a cron's, so give one of them another path`
+        : `differs only in letter case or a trailing / from ${named}: use one spelling of it in both (requests must use it exactly as written)`;
     issues.push({
       path: [rule.kind, rule.i, "path"],
-      message: `Expected a path that is used by only one webhook or cron (it is the same path as ${earlier} once letters are folded to lower case and a trailing / is dropped: the proxy would take one rule's spelling with the other's methods and signature check), actual ${JSON.stringify(rule.path)}`,
+      message: `Expected a path that ${problem}, actual ${JSON.stringify(rule.path)}`,
     });
   }
   return issues;

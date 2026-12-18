@@ -219,8 +219,12 @@ func TestDetachedInvocationContextHasADeadline(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("got %d", rec.Code)
 	}
-	if !gotDeadline || left <= 14*time.Minute || left > lambdaInvokeTimeout {
+	if !gotDeadline || left <= lambdaInvokeTimeout-time.Minute || left > lambdaInvokeTimeout {
 		t.Fatalf("invocation context: deadline %v, %v left; want about %v", gotDeadline, left, lambdaInvokeTimeout)
+	}
+	// The functions time out at 60 s: the detached deadline is that plus a margin, not Lambda's 15 minute maximum.
+	if lambdaInvokeTimeout < lambdaFunctionTimeout+time.Minute || lambdaInvokeTimeout > 3*time.Minute {
+		t.Fatalf("detached deadline %v for functions that time out at %v", lambdaInvokeTimeout, lambdaFunctionTimeout)
 	}
 }
 
@@ -656,25 +660,25 @@ func TestLimitsCanBeDisabled(t *testing.T) {
 	if _, ok := s.ownerLimiter.acquire("o"); !ok {
 		t.Fatal("owner limiter refused with limits off")
 	}
-	if err := s.requests.reserve("a", 1<<40); err != nil {
+	if err := s.requests.reserve("a", "o", 1<<40); err != nil {
 		t.Fatal("request pool refused with limits off")
 	}
-	if err := s.responses.reserve("a", 1<<40); err != nil {
+	if err := s.responses.reserve("a", "o", 1<<40); err != nil {
 		t.Fatal("response pool refused with limits off")
 	}
 	d := NewServer(Config{}, state.NewStore(), nil)
-	if d.limiter.max != 20 || d.ownerLimiter.max != 32 || d.lambdaLimiter.max != 64 {
+	if d.limiter.max != 20 || d.ownerLimiter.max != 32 || d.lambdaLimiter.max != 150 {
 		t.Fatalf("defaults: %d per app, %d per owner, %d per task", d.limiter.max, d.ownerLimiter.max, d.lambdaLimiter.max)
 	}
-	if d.requests.max != 192<<20 || d.requests.appMax != 192<<20*40/100 {
-		t.Fatalf("request pool: %d bytes, %d per app share", d.requests.max, d.requests.appMax)
+	if d.requests.max != 192<<20 || d.requests.appMax != 192<<20*40/100 || d.requests.ownerMax != 192<<20*50/100 {
+		t.Fatalf("request pool: %d bytes, %d per app share, %d per owner share", d.requests.max, d.requests.appMax, d.requests.ownerMax)
 	}
-	if d.responses.max != 256<<20 || d.responses.appMax != 256<<20*30/100 {
-		t.Fatalf("response pool: %d bytes, %d per app share", d.responses.max, d.responses.appMax)
+	if d.responses.max != 256<<20 || d.responses.appMax != 256<<20*30/100 || d.responses.ownerMax != 256<<20*50/100 {
+		t.Fatalf("response pool: %d bytes, %d per app share, %d per owner share", d.responses.max, d.responses.appMax, d.responses.ownerMax)
 	}
-	off := NewServer(Config{RequestBufferAppPercent: -1, ResponseBufferAppPercent: -1}, state.NewStore(), nil)
-	if off.requests.appMax != 0 || off.responses.appMax != 0 {
-		t.Fatalf("per-app share with it turned off: %d, %d", off.requests.appMax, off.responses.appMax)
+	off := NewServer(Config{RequestBufferAppPercent: -1, ResponseBufferAppPercent: -1, RequestBufferOwnerPercent: -1, ResponseBufferOwnerPercent: -1}, state.NewStore(), nil)
+	if off.requests.appMax != 0 || off.responses.appMax != 0 || off.requests.ownerMax != 0 || off.responses.ownerMax != 0 {
+		t.Fatalf("shares with them turned off: %d, %d, %d, %d", off.requests.appMax, off.responses.appMax, off.requests.ownerMax, off.responses.ownerMax)
 	}
 }
 

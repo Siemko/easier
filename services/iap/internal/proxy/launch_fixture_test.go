@@ -205,6 +205,14 @@ func newLaunch(t *testing.T, cfg Config, lam *lambdaRecorder, routes []state.Rou
 	st := state.NewStore()
 	st.ApplySnapshot(state.Snapshot{EnvID: "test", Routes: routes, ACLs: acls})
 	kr, _ := iapcrypto.NewKeyring("test-key")
+	// The tests of the global budgets turn the per-app share off (noShare); the apps they use have one owner, whose share
+	// would otherwise stand in for it.
+	if cfg.RequestBufferAppPercent == noShare && cfg.RequestBufferOwnerPercent == 0 {
+		cfg.RequestBufferOwnerPercent = noShare
+	}
+	if cfg.ResponseBufferAppPercent == noShare && cfg.ResponseBufferOwnerPercent == 0 {
+		cfg.ResponseBufferOwnerPercent = noShare
+	}
 	cfg.EnvID = "test"
 	cfg.SecureCookies = true
 	cfg.CronSecret = cronSecretForTests

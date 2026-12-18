@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"path"
+	"slices"
 	"strings"
 	"unicode"
 
@@ -20,7 +21,8 @@ import (
 // request on another route. So:
 //
 //  1. every request path is fully percent-decoded (to a fixed point; one that is still changing after two rounds is
-//     refused), and refused when any form of it carries an encoded backslash, a NUL or a dot segment, for every app;
+//     refused), and refused when any form of it carries an encoded backslash, a NUL or a dot segment (also one that
+//     only becomes `.`, `..` or empty once the segment's `;params` are removed: `..;x`, `.;x`, `;x`), for every app;
 //     and, for an app that declares webhooks or crons, an encoded slash too;
 //  2. a request whose canonical (decoded, cleaned, case-folded) path equals a webhook's or cron's configured path
 //     must satisfy that gate, and must arrive at the app in exactly the configured path's form: any other spelling of
@@ -114,10 +116,19 @@ func hasHiddenSeparator(s string, slashes bool) bool {
 	return slashes && strings.Contains(lower, "%2f")
 }
 
+// hasDotSegment reports whether s has a `.` or `..` segment, as written or once the segment's `;params` are removed
+// (Tomcat's and Spring's reading of `..;x` is `..`, and of `;x` an empty segment): `..;x`, `.;x` and `;x` pass the plain
+// check and are dot segments or doubled slashes to a framework that strips parameters before it resolves them. A segment
+// that was empty to begin with (`//`) is not one of these.
 func hasDotSegment(s string) bool {
 	for _, seg := range strings.Split(s, "/") {
 		if seg == "." || seg == ".." {
 			return true
+		}
+		if j := strings.IndexByte(seg, ';'); j >= 0 {
+			if bare := seg[:j]; bare == "" || bare == "." || bare == ".." {
+				return true
+			}
 		}
 	}
 	return false
@@ -196,12 +207,15 @@ func isNameByte(c byte) bool {
 // path followed by any character that isn't part of a name (isNameByte: /hooks/stripe;v=1, /hooks/stripe.json,
 // /hooks/stripe/sub, /hooks/stripe,x, /hooks/stripe%20, /hooks/stripe%0A once decoded). A gate on "/" is a near miss only
 // for ";" (every path starts with "/", and /.well-known/… is nothing to do with it).
+//
+// A path that is exactly one of the gates' own is never a near miss of another: with POST-only webhooks on /hooks and
+// /hooks/stripe, a GET handshake of /hooks/stripe is the second gate's own request, not something under the first.
 func nearMiss(canon string, keys []string) bool {
+	if slices.Contains(keys, canon) {
+		return false
+	}
 	bare := stripPathParams(canon)
 	for _, key := range keys {
-		if canon == key {
-			continue
-		}
 		if key == "/" {
 			if bare == key || strings.HasPrefix(canon, "/;") {
 				return true

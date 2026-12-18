@@ -343,7 +343,7 @@ for (const engine of ["sqlite", "postgres"] as const)
           used: 5,
           max: 15,
         });
-        const many = Array.from({ length: 6 }, (_, i) => ({ ...CLEANUP, name: `c${i}`, path: `/__cron/c${i}` }));
+        const many = Array.from({ length: 6 }, (_, i) => ({ ...CLEANUP, name: `c${i}` }));
         expect((await h.deploy(many)).body).toMatchObject({
           error: "quota_exceeded",
           limit: "scheduled_crons",

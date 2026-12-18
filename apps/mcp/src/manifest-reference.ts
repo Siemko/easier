@@ -51,9 +51,10 @@ sender's delivery id, e.g. GitHub's \`X-GitHub-Delivery\`). \`slack-signing\` al
 **Paths are matched exactly.** A webhook's or cron's \`path\` starts with \`/\` and uses only ASCII letters, digits and
 \`- . _ ~ /\`: no spaces, accents or \`%\` escapes, no \`//\`, no \`.\` or \`..\` segment. A trailing \`/\` is allowed
 (\`path = "/webhooks/stripe/"\`, as Django wants it) and then belongs to the path: requests must carry it. A deploy with
-any other path is refused, because no request could ever match it, and so is one where two webhooks or crons have the
-same path once case and a trailing \`/\` are ignored (\`/Hooks/Events\` and \`/hooks/events\`): list the methods of one path
-in one \`[[webhooks]]\` rule. A request's path is compared after decoding and case-folding, and must then use the path
+any other path is refused, because no request could ever match it. So are two webhooks, or two crons, whose paths differ
+only in case or a trailing \`/\` (\`/Hooks/Events\` and \`/hooks/events\`: use one spelling), and a webhook and a cron on one
+path (a cron is recognised by its path alone, so the webhook would never be reached). The identical path in several
+rules is fine: two schedules for one endpoint, or \`[[webhooks]]\` rules for one path with other methods. A request's path is compared after decoding and case-folding, and must then use the path
 exactly as written: \`/Hooks/Github\`, \`/hooks/github/\`, \`//hooks/github\` and encoded spellings (\`/hooks/%67ithub\`) get
 400, never reach the app, and aren't checked as if they were the real route. Configure the path the sender really
 calls. A path that *continues* a gated one, so that a framework may read it as the same route, gets 400 too (the
@@ -61,7 +62,7 @@ message says the path is reserved): the gated path followed by anything that isn
 (\`/hooks/github;v=1\`, \`/hooks/github.json\`, \`/hooks/github/anything\`, \`/hooks/github,x\`, \`/hooks/github%20\`), also
 once \`;params\` are removed from its segments (\`/hooks;v=1/github.json\`). Keep other routes of the app out from under a
 webhook's or cron's path; \`/hooks/github-events\` or \`/hooks/github2\` are different names and fine. Requests with \`..\`
-segments, an encoded backslash (\`%5C\`) or NUL get 400 for every path of every app; an app that declares webhooks or crons
+segments (also \`..;x\`, \`.;x\` and \`;x\`, which frameworks that strip \`;params\` read as \`..\`, \`.\` and an empty segment), an encoded backslash (\`%5C\`) or NUL get 400 for every path of every app; an app that declares webhooks or crons
 also refuses an encoded slash (\`%2F\`, also doubly encoded), which an app without them can use freely (\`/files/a%2Fb\`,
 \`/wiki/AC%2FDC\`).
 
@@ -81,8 +82,9 @@ checks for \`webhook\` or \`cron\`.
 **Cross-site requests.** Apps share one domain, so to a browser another app's page is "same site". A request with any
 method but GET, HEAD or OPTIONS (compared case-insensitively), or a WebSocket upgrade, that comes from another site gets
 403, with a message that names this setting, when
-- it carries the viewer's Easier session and \`Sec-Fetch-Site\` is \`same-site\` or \`cross-site\`, or \`Sec-Fetch-Site\` is
-  missing and \`Origin\` isn't the app's own;
+- it carries the viewer's Easier session and \`Sec-Fetch-Site\` is \`same-site\` or \`cross-site\`;
+- it carries any cookie, \`Sec-Fetch-Site\` is missing (Safari before 16.4 sends none) and \`Origin\` is present but isn't the
+  app's own;
 - it carries any other cookie (an app's own session or CSRF cookie, say) and \`Sec-Fetch-Site\` is \`same-site\`, which for
   a browser means another app of this domain. (A \`cross-site\` request with only the app's own cookies isn't refused: the
   browser's \`SameSite\` rules decide, and sign-in flows such as Apple's form post rely on it.)

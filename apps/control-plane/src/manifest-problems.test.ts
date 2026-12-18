@@ -53,23 +53,39 @@ describe("invalid easier.toml: one plain line per field (#75)", () => {
     expect(() => parseManifest(manifest('[[webhooks]]\npath = "/webhooks/stripe/"\nmethods = ["POST"]\n'))).not.toThrow();
   });
 
-  test("two webhook or cron paths that are one gate once folded are refused, naming both", () => {
+  test("two webhook or cron paths that differ only in case or a trailing / are refused, saying what to do", () => {
     const hooks = problemsOf(
       '[[webhooks]]\npath = "/Hooks/Events"\nmethods = ["GET"]\n[[webhooks]]\npath = "/hooks/events"\nmethods = ["POST"]\n',
     );
-    expect(hooks).toHaveLength(1);
-    expect(hooks[0]).toStartWith('webhooks[1].path is "/hooks/events"; it is used by only one webhook or cron');
-    expect(hooks[0]).toContain('webhooks[0].path "/Hooks/Events"');
-    expect(hooks[0]).not.toContain("starts with /");
+    expect(hooks).toEqual([
+      'webhooks[1].path is "/hooks/events"; it differs only in letter case or a trailing / from webhooks[0].path "/Hooks/Events": use one spelling of it in both (requests must use it exactly as written).',
+    ]);
+    const crons = problemsOf(
+      '[[crons]]\nname = "a"\nschedule = "@daily"\npath = "/cron/d"\n[[crons]]\nname = "b"\nschedule = "@hourly"\npath = "/cron/d/"\n',
+    );
+    expect(crons).toHaveLength(1);
+    expect(crons[0]).toStartWith('crons[1].path is "/cron/d/"; it differs only in letter case or a trailing / from crons[0].path "/cron/d"');
+    expect(crons[0]).not.toMatch(/method|signature/);
+  });
+
+  test("a webhook and a cron can't share a path, however spelled", () => {
     const mixed = problemsOf(
       '[[webhooks]]\npath = "/jobs/run"\nmethods = ["POST"]\n[[crons]]\nname = "j"\nschedule = "@daily"\npath = "/jobs/run/"\n',
     );
     expect(mixed).toHaveLength(1);
-    expect(mixed[0]).toStartWith('crons[0].path is "/jobs/run/"; it is used by only one webhook or cron');
-    expect(mixed[0]).toContain('webhooks[0].path "/jobs/run"');
-    expect(
-      () => parseManifest(manifest('[[webhooks]]\npath = "/hooks/a"\nmethods = ["POST"]\n[[webhooks]]\npath = "/hooks/b"\nmethods = ["POST"]\n')),
-    ).not.toThrow();
+    expect(mixed[0]).toStartWith('crons[0].path is "/jobs/run/"; it is also the path of webhooks[0].path "/jobs/run"');
+    expect(mixed[0]).toContain("give one of them another path");
+    expect(mixed[0]).not.toContain("starts with /");
+    expect(problemsOf('[[webhooks]]\npath = "/jobs/run"\nmethods = ["POST"]\n[[crons]]\nname = "j"\nschedule = "@daily"\npath = "/jobs/run"\n')).toHaveLength(1);
+  });
+
+  test("the identical path in several rules of one kind deploys", () => {
+    const deploys = (toml: string) => expect(() => parseManifest(manifest(toml))).not.toThrow();
+    deploys('[[webhooks]]\npath = "/hooks/a"\nmethods = ["POST"]\n[[webhooks]]\npath = "/hooks/b"\nmethods = ["POST"]\n');
+    deploys('[[webhooks]]\npath = "/hooks/a"\nmethods = ["GET"]\n[[webhooks]]\npath = "/hooks/a"\nmethods = ["POST"]\n');
+    deploys(
+      '[[crons]]\nname = "a"\nschedule = "@daily"\npath = "/__cron/x"\n[[crons]]\nname = "b"\nschedule = "@hourly"\npath = "/__cron/x"\n',
+    );
   });
 
   test("[crons] as one table instead of a list of [[crons]] says to use double brackets", () => {

@@ -12,8 +12,11 @@ const GATE_PATH_ISSUE = /^Expected a path that (.*), actual /s;
 const PATH_RULE =
   'A webhook or cron path starts with /, uses only ASCII letters, digits and - . _ ~ / (e.g. "/hooks/github"), and has no // and no . or .. segment; a trailing / is allowed and then part of the path (requests must use it).';
 
-/** The start of the schema's message for a gate path used twice (`gatePathCollisions`): no need for the path rules. */
-const GATE_PATH_COLLISION = "is used by only one webhook or cron";
+/**
+ * The start of the schema's message for two gate paths the proxy can't tell apart (`gatePathCollisions`: spelled
+ * differently, or one a webhook's and one a cron's): the message says what to do, with no need for the path rules.
+ */
+const GATE_PATH_COLLISION = /^(differs only in|is also the path of) /;
 
 /** What each field takes, by its path with list indexes as `[]` (`crons[].path`). */
 const FIELD_HELP: Readonly<Record<string, string>> = {
@@ -112,7 +115,7 @@ export function manifestProblems(error: ParseResult.ParseError): string[] {
     const where = label || "easier.toml";
     const what = entry.missing ? "is missing" : entry.actual !== null ? `is ${entry.actual}` : "isn't valid";
     if (entry.pathProblem !== null) {
-      const rule = entry.pathProblem.startsWith(GATE_PATH_COLLISION) ? "" : ` ${PATH_RULE}`;
+      const rule = GATE_PATH_COLLISION.test(entry.pathProblem) ? "" : ` ${PATH_RULE}`;
       lines.push(`${where} ${what}; it ${entry.pathProblem}.${rule}`);
       continue;
     }

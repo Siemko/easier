@@ -61,7 +61,7 @@ type Config struct {
 	// above it, 429. 0: 32; < 0: no cap.
 	MaxInFlightPerOwner int
 	// MaxLambdaInFlight caps all apps' Lambda invocations in flight on this task (EASIER_LAMBDA_MAX_INFLIGHT): above
-	// it, 503. 0: 64; < 0: no cap.
+	// it, 503. 0: 150; < 0: no cap.
 	MaxLambdaInFlight int
 	// RequestBufferBytes is the pool for request bodies held in memory (EASIER_REQUEST_BUFFER_MB): a request that would
 	// exceed it gets 503. 0: 192 MiB; < 0: no pool. See limits.go.
@@ -69,12 +69,18 @@ type Config struct {
 	// RequestBufferAppPercent is the share of that pool one app may hold (EASIER_REQUEST_BUFFER_APP_PERCENT): above it,
 	// 429 for that app only. 0: 40; < 0 or >= 100: no per-app share.
 	RequestBufferAppPercent int
+	// RequestBufferOwnerPercent is the share all the apps of one owner may hold together
+	// (EASIER_REQUEST_BUFFER_OWNER_PERCENT): above it, 429 for that owner's apps only. 0: 50; < 0 or >= 100: no share.
+	RequestBufferOwnerPercent int
 	// ResponseBufferBytes is the pool for Lambda responses held in memory (EASIER_RESPONSE_BUFFER_MB): a response that
 	// would exceed it is answered 503. 0: 256 MiB; < 0: no pool.
 	ResponseBufferBytes int64
 	// ResponseBufferAppPercent is the share of that pool one app may hold (EASIER_RESPONSE_BUFFER_APP_PERCENT). 0: 30;
 	// < 0 or >= 100: no per-app share.
 	ResponseBufferAppPercent int
+	// ResponseBufferOwnerPercent is the share all the apps of one owner may hold together
+	// (EASIER_RESPONSE_BUFFER_OWNER_PERCENT). 0: 50; < 0 or >= 100: no share.
+	ResponseBufferOwnerPercent int
 	// SyncStaleAfter is how long without contact from the control plane the IAP serves non-public apps from its
 	// cached state (EASIER_SYNC_STALE_AFTER). 0: 10 minutes; < 0: never fail closed. See stale.go.
 	SyncStaleAfter time.Duration
@@ -151,9 +157,10 @@ type Server struct {
 	bodyIdle, bodyTotal time.Duration
 	// Whether the last staleness check found the control plane silent past the deadline (stale.go).
 	stale atomic.Bool
-	// The clock and logger of those lines (tests replace them).
-	now  func() time.Time
-	logf func(format string, args ...any)
+	// The clock and logger of those lines (tests replace them), and the rate limit of the refusal lines (refuselog.go).
+	now      func() time.Time
+	logf     func(format string, args ...any)
+	refusals refusalLog
 }
 
 // NewServer builds the IAP handler. An empty CronSecret or ConnectorSecret
@@ -180,12 +187,14 @@ func NewServer(cfg Config, store *state.Store, keyring *iapcrypto.Keyring) *Serv
 		limiter:            newAppLimiter(limitOrDefault(cfg.MaxInFlightPerApp, defaultMaxInFlightPerApp)),
 		ownerLimiter:       newAppLimiter(limitOrDefault(cfg.MaxInFlightPerOwner, defaultMaxInFlightPerOwner)),
 		lambdaLimiter:      newAppLimiter(limitOrDefault(cfg.MaxLambdaInFlight, defaultMaxLambdaInFlight)),
-		requests:           newByteBudget(limitOrDefault(cfg.RequestBufferBytes, defaultRequestBufferBytes), limitOrDefault(cfg.RequestBufferAppPercent, defaultRequestAppPercent)),
-		responses:          newByteBudget(limitOrDefault(cfg.ResponseBufferBytes, defaultResponseBufferBytes), limitOrDefault(cfg.ResponseBufferAppPercent, defaultResponseAppPercent)),
-		bodyIdle:           bodyIdleTimeout,
-		bodyTotal:          bodyTotalTimeout,
-		now:                time.Now,
-		logf:               log.Printf,
+		requests: newByteBudget("request", limitOrDefault(cfg.RequestBufferBytes, defaultRequestBufferBytes),
+			limitOrDefault(cfg.RequestBufferAppPercent, defaultRequestAppPercent), limitOrDefault(cfg.RequestBufferOwnerPercent, defaultRequestOwnerPercent)),
+		responses: newByteBudget("response", limitOrDefault(cfg.ResponseBufferBytes, defaultResponseBufferBytes),
+			limitOrDefault(cfg.ResponseBufferAppPercent, defaultResponseAppPercent), limitOrDefault(cfg.ResponseBufferOwnerPercent, defaultResponseOwnerPercent)),
+		bodyIdle:  bodyIdleTimeout,
+		bodyTotal: bodyTotalTimeout,
+		now:       time.Now,
+		logf:      log.Printf,
 	}
 	if cfg.ControlPlaneURL != "" && cfg.ControlPlaneURL != "none" {
 		srv.waker = newWaker(cfg.ControlPlaneURL, cfg.EnvID, cfg.DataPlaneToken)
@@ -381,14 +390,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case wh.methodOK:
 			whRule := wh.rule
-			releaseBody, err := s.verifyWebhook(w, r, route.AppID, whRule)
+			releaseBody, err := s.verifyWebhook(w, r, route, whRule)
 			defer releaseBody()
 			if err != nil {
 				switch {
 				case errors.Is(err, errSecretsUnavailable):
 					http.Error(w, "webhook verification temporarily unavailable", http.StatusServiceUnavailable)
 				case isBodyBudgetError(err):
-					busyBody(w, err)
+					s.refuseBody(w, route, s.requests, err)
 				case errors.Is(err, errBodyReadTimed):
 					w.Header().Set(undeliveredHeader, "1")
 					http.Error(w, "request body too slow", http.StatusRequestTimeout)
@@ -565,7 +574,7 @@ func (s *Server) dispatchApp(w http.ResponseWriter, r *http.Request, route state
 // charge stay held until it returns. Its response is charged to the response pool as it is read from Lambda.
 func (s *Server) dispatchLambda(w http.ResponseWriter, r *http.Request, route state.RouteRecord) {
 	// The body is held in memory (as a JSON event) for the whole invocation: counted against the pool meanwhile.
-	body, held, err := s.bufferBody(w, r, route.AppID, maxLambdaBody)
+	body, held, err := s.bufferBody(w, r, route, maxLambdaBody)
 	defer held.release()
 	switch {
 	case errors.Is(err, errBodyTooLarge):
@@ -573,7 +582,7 @@ func (s *Server) dispatchLambda(w http.ResponseWriter, r *http.Request, route st
 		http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
 		return
 	case isBodyBudgetError(err):
-		busyBody(w, err)
+		s.refuseBody(w, route, s.requests, err)
 		return
 	case errors.Is(err, errBodyReadTimed):
 		w.Header().Set(undeliveredHeader, "1")
@@ -587,14 +596,17 @@ func (s *Server) dispatchLambda(w http.ResponseWriter, r *http.Request, route st
 	// At most MaxInFlightPerApp invocations of an app at once, MaxInFlightPerOwner of an owner's apps, and
 	// MaxLambdaInFlight of all of them. Cheap, immediate refusals first; the SQLite queue (which waits) before the task's
 	// slot, so that requests queued for a database don't hold task slots others could use.
+	owner := ownerKey(route)
 	releaseApp, ok := s.limiter.acquire(route.AppID)
 	if !ok {
+		s.logRefusal(http.StatusTooManyRequests, causeAppCap, route.AppID, owner, s.inFlightDetail(route.AppID, owner))
 		tooManyRequests(w, "too many concurrent requests to this app, retry shortly")
 		return
 	}
 	defer releaseApp()
-	releaseOwner, ok := s.ownerLimiter.acquire(ownerKey(route))
+	releaseOwner, ok := s.ownerLimiter.acquire(owner)
 	if !ok {
+		s.logRefusal(http.StatusTooManyRequests, causeOwnerCap, route.AppID, owner, s.inFlightDetail(route.AppID, owner))
 		tooManyRequests(w, "too many concurrent requests to this owner's apps, retry shortly")
 		return
 	}
@@ -603,6 +615,7 @@ func (s *Server) dispatchLambda(w http.ResponseWriter, r *http.Request, route st
 	if route.DBEngine == "sqlite" {
 		release, err := s.runtime.AcquireSQLiteSlot(r.Context(), route.AppID)
 		if err != nil {
+			s.logRefusal(http.StatusServiceUnavailable, causeSQLiteQueue, route.AppID, owner, nil)
 			w.Header().Set(undeliveredHeader, "1")
 			w.Header().Set("Retry-After", "2")
 			http.Error(w, "app busy (sqlite queue timeout)", http.StatusServiceUnavailable)
@@ -613,6 +626,7 @@ func (s *Server) dispatchLambda(w http.ResponseWriter, r *http.Request, route st
 
 	releaseTask, ok := s.lambdaLimiter.acquire("")
 	if !ok {
+		s.logRefusal(http.StatusServiceUnavailable, causeTaskCap, route.AppID, owner, s.inFlightDetail(route.AppID, owner))
 		busyBody(w, errBodyBudget)
 		return
 	}
@@ -622,19 +636,26 @@ func (s *Server) dispatchLambda(w http.ResponseWriter, r *http.Request, route st
 	// (the buffer's capacity is charged already; the encoded forms are as long as the body, not as the buffer), and
 	// refuse here, before invoking, when it doesn't fit.
 	if err := held.growTo(int64(cap(body)) + (lambdaBodyCost-1)*int64(len(body))); err != nil {
-		busyBody(w, err)
+		s.refuseBody(w, route, s.requests, err)
 		return
 	}
 
 	// The response is charged as it is read from Lambda (a ChargingHTTPClient reads the charger from the context), then
 	// topped up when it has been read.
-	response := s.newResponseCharge(route.AppID)
+	response := s.newResponseCharge(route)
 	defer response.release()
 	var refused refusal
+	// refuse remembers why the response was refused and, the first time, logs it with who holds the pool right now (the
+	// charge is given back as the invocation unwinds, so a line written afterwards would show an empty pool).
+	refuse := func(err error) {
+		if refused.set(err) {
+			s.logRefusal(http.StatusServiceUnavailable, poolCause(s.responses, err), route.AppID, owner, s.responses.holders)
+		}
+	}
 	charger := func(n int) error {
 		err := response.grow(int64(n) * lambdaResponseReadCost)
 		if err != nil {
-			refused.set(err)
+			refuse(err)
 		}
 		return err
 	}
@@ -643,7 +664,7 @@ func (s *Server) dispatchLambda(w http.ResponseWriter, r *http.Request, route st
 			// The request isn't needed any more: its charge makes room for the response's.
 			held.release()
 			if err := response.growTo(int64(payloadBytes) * lambdaResponseCost); err != nil {
-				refused.set(err)
+				refuse(err)
 				return nil, false
 			}
 			return response.release, true
@@ -668,11 +689,10 @@ func (s *Server) dispatchLambda(w http.ResponseWriter, r *http.Request, route st
 	case errors.Is(err, iapruntime.ErrResponseBudget):
 		// The app has run: not marked undelivered, no Retry-After, and a message that doesn't invite a retry (it would
 		// run the app again).
-		cause := refused.get()
-		log.Printf("[iap] lambda response for %s doesn't fit the memory budget: %v", route.AppID, cause)
+		cause := refused.get() // logged when it happened
 		w.Header().Set("Cache-Control", "no-store")
-		if errors.Is(cause, errBodyAppShare) {
-			http.Error(w, "the app ran, but its response is more than this app may hold in memory right now: the response was dropped, and the request was processed (don't repeat it blindly)", http.StatusServiceUnavailable)
+		if errors.Is(cause, errBodyAppShare) || errors.Is(cause, errBodyOwnerShare) {
+			http.Error(w, "the app ran, but its response is more than this app (or its owner's apps together) may hold in memory right now: the response was dropped, and the request was processed (don't repeat it blindly)", http.StatusServiceUnavailable)
 			return
 		}
 		http.Error(w, "the app ran, but its response couldn't be held in memory: the response was dropped, and the request was processed (don't repeat it blindly)", http.StatusServiceUnavailable)
@@ -688,12 +708,15 @@ type refusal struct {
 	err error
 }
 
-func (f *refusal) set(err error) {
+// set remembers err when it is the first, and reports whether it was.
+func (f *refusal) set(err error) bool {
 	f.mu.Lock()
-	if f.err == nil {
-		f.err = err
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return false
 	}
-	f.mu.Unlock()
+	f.err = err
+	return true
 }
 
 func (f *refusal) get() error {
@@ -719,7 +742,26 @@ func tooManyRequests(w http.ResponseWriter, msg string) {
 }
 
 func isBodyBudgetError(err error) bool {
-	return errors.Is(err, errBodyBudget) || errors.Is(err, errBodyAppShare)
+	return errors.Is(err, errBodyBudget) || errors.Is(err, errBodyAppShare) || errors.Is(err, errBodyOwnerShare)
+}
+
+// refuseBody logs and answers a request that a pool turned away: 429 over the app's or owner's share, 503 over the whole.
+func (s *Server) refuseBody(w http.ResponseWriter, route state.RouteRecord, pool *byteBudget, cause error) {
+	status := http.StatusServiceUnavailable
+	if errors.Is(cause, errBodyAppShare) || errors.Is(cause, errBodyOwnerShare) {
+		status = http.StatusTooManyRequests
+	}
+	s.logRefusal(status, poolCause(pool, cause), route.AppID, ownerKey(route), pool.holders)
+	busyBody(w, cause)
+}
+
+// inFlightDetail describes the in-flight counts a cap refusal is about, computed when its line is written.
+func (s *Server) inFlightDetail(appID, owner string) func() string {
+	return func() string {
+		return fmt.Sprintf("in flight: app %d of %d, owner %d of %d, task %d of %d",
+			s.limiter.count(appID), s.limiter.max, s.ownerLimiter.count(owner), s.ownerLimiter.max,
+			s.lambdaLimiter.count(""), s.lambdaLimiter.max)
+	}
 }
 
 // nearMissRefused answers a request to a gated route's own path in another spelling (pathgate.go).
@@ -743,14 +785,18 @@ func isBodylessRead(r *http.Request) bool {
 	return r.ContentLength == 0 && (r.Body == nil || r.Body == http.NoBody)
 }
 
-// busyBody answers a request that doesn't fit the memory budget right now: 429 when it is the app's own share that is
-// used up (the other apps are unaffected), 503 when the whole budget is.
+// busyBody answers a request that doesn't fit the memory budget right now: 429 when it is the app's own share or its
+// owner's that is used up (the other apps and owners are unaffected), 503 when the whole budget is.
 func busyBody(w http.ResponseWriter, cause error) {
 	w.Header().Set(undeliveredHeader, "1")
 	w.Header().Set("Retry-After", "1")
 	w.Header().Set("Cache-Control", "no-store")
 	if errors.Is(cause, errBodyAppShare) {
 		http.Error(w, "too much of this app's requests in flight, retry shortly", http.StatusTooManyRequests)
+		return
+	}
+	if errors.Is(cause, errBodyOwnerShare) {
+		http.Error(w, "too much of this owner's requests in flight, retry shortly", http.StatusTooManyRequests)
 		return
 	}
 	http.Error(w, "server busy, retry shortly", http.StatusServiceUnavailable)
@@ -826,12 +872,13 @@ var errSecretsUnavailable = errors.New("secrets unavailable")
 
 // verifyWebhook checks the rule's signature over the body. The body is buffered (at most 5 MB, counted against the
 // body budget until the returned release is called, which is never nil: call it when the request is done).
-func (s *Server) verifyWebhook(w http.ResponseWriter, r *http.Request, appID string, rule state.WebhookRule) (func(), error) {
+func (s *Server) verifyWebhook(w http.ResponseWriter, r *http.Request, route state.RouteRecord, rule state.WebhookRule) (func(), error) {
+	appID := route.AppID
 	if rule.Verify == nil {
 		return func() {}, fmt.Errorf("webhook verification config is required")
 	}
 	const maxWebhookBody = 5 << 20 // 5 MB cap (RFC-002 §7)
-	body, held, err := s.bufferBody(w, r, appID, maxWebhookBody)
+	body, held, err := s.bufferBody(w, r, route, maxWebhookBody)
 	release := held.release
 	if err != nil {
 		if isBodyBudgetError(err) || errors.Is(err, errBodyReadTimed) {
