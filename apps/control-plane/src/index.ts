@@ -2,6 +2,9 @@ import { join, resolve } from "node:path";
 import { ContainerRuntime, loadContainerRuntimeConfig } from "./container-runtime.ts";
 import { LambdaRuntime, loadLambdaRuntimeConfig } from "./lambda-runtime.ts";
 import { LIMITS } from "./limits.ts";
+import { AppPurger, appPurgeEnabled, appPurgeEnv } from "./app-purge.ts";
+import { AuditRetention, auditRetentionDaysFromEnv } from "./audit-retention.ts";
+import { startSweep } from "./sweep.ts";
 import { ReleasePruner, s3ReleaseArtifacts, startReleaseSweep } from "./release-pruning.ts";
 import { S3Client } from "@aws-sdk/client-s3";
 import { CostTagger } from "./cost-tagger.ts";
@@ -14,7 +17,7 @@ import { WeeklyFunnelEmail } from "./funnel-email.ts";
 import { Billing, BillingLoop } from "./billing.ts";
 import { parsePolarConfig } from "./billing-config.ts";
 import { createPolarApi } from "./polar.ts";
-import { createContainerAws, createCostTagAws, createRuntimeAws } from "./runtime-aws.ts";
+import { createAppPurgeAws, createContainerAws, createCostTagAws, createRuntimeAws } from "./runtime-aws.ts";
 import { parseGithubAppConfig } from "./github-app.ts";
 import { E2E_EMAIL, E2E_VIEWER_EMAIL, syncE2eAccountsFromEnv } from "./e2e-account.ts";
 import { EVAL_EMAIL, syncEvalAccountFromEnv } from "./eval-account.ts";
@@ -78,7 +81,11 @@ if (import.meta.main) {
   let lambdaConfig: ReturnType<typeof loadLambdaRuntimeConfig>;
   let containerConfig: ReturnType<typeof loadContainerRuntimeConfig>;
   let cronConfig: ReturnType<typeof loadCronSchedulerConfig>;
+  let appPurge: boolean;
+  let auditRetentionDays: number;
   try {
+    appPurge = appPurgeEnabled(process.env);
+    auditRetentionDays = auditRetentionDaysFromEnv(process.env);
     lambdaConfig = loadLambdaRuntimeConfig(process.env);
     containerConfig = loadContainerRuntimeConfig(process.env, lambdaConfig);
     cronConfig = loadCronSchedulerConfig(process.env, cronSecretFromEnv());
@@ -202,6 +209,30 @@ if (import.meta.main) {
     ),
   );
 
+  // Data retention (docs/operations/data-retention.md): audit events older than a year are deleted, and the runtime data
+  // of apps deleted more than 30 days ago is purged (off until the data plane's AppDataPurge permissions are in).
+  const auditRetention = new AuditRetention(store.db, { retentionDays: auditRetentionDays });
+  const stopAuditRetention = startSweep("audit-retention", () => auditRetention.prune(), 60 * 60_000);
+  console.log(
+    auditRetentionDays > 0
+      ? `audit events are kept ${auditRetentionDays} days`
+      : "audit retention is off (EASIER_AUDIT_RETENTION_DAYS=0)",
+  );
+  const appPurger = appPurge
+    ? new AppPurger(store, {
+        aws: lambdaConfig ? createAppPurgeAws(lambdaConfig) : null,
+        env: lambdaConfig
+          ? appPurgeEnv(lambdaConfig, containerConfig, process.env["EASIER_APP_PURGE_WIPE_IMAGE"] || undefined)
+          : null,
+      })
+    : undefined;
+  const stopAppPurge = appPurger ? startSweep("app-purge", () => appPurger.purgeAll(), 60 * 60_000) : undefined;
+  console.log(
+    appPurger
+      ? "deleted apps' data is purged after 30 days"
+      : "purging deleted apps' data is off (EASIER_APP_PURGE unset)",
+  );
+
   const server = Bun.serve({
     port,
     fetch: handler,
@@ -219,6 +250,8 @@ if (import.meta.main) {
     console.log(`easier control-plane received ${signal}, shutting down`);
     clearInterval(authCleanupTimer);
     stopReleaseSweep();
+    stopAuditRetention();
+    stopAppPurge?.();
     try {
       // Every step is time-bounded so the task exits well within ECS's stop timeout (30s by default).
       // 1. Close IAP streams first so they reconnect right away, to a task that is not draining.

@@ -165,7 +165,17 @@ export class PrPreviews {
       await this.quotas?.lock(tx, owner.id);
       if ((await this.apps.getById(key.parentAppId, tx))?.operator_quarantined) return { kind: "deleted" };
 
-      if (row.preview_app_id) {
+      // A preview deleted by its PR's close that was purged since (30 days later, app-purge.ts) can't come back: its
+      // data is gone. The reopened PR starts a new preview, as one with no preview yet does.
+      let previewAppId = row.preview_app_id;
+      if (previewAppId && row.deleted_by_close) {
+        const old = await this.apps.getById(previewAppId, tx);
+        if (old?.state === "deleted" && (old.purge_started_at ?? 0) > 0) {
+          await tx.run(`UPDATE pr_previews SET preview_app_id = '', deleted_by_close = 0 ${this.where}`, ...this.keyArgs(key));
+          previewAppId = "";
+        }
+      }
+      if (previewAppId) {
         const app = await this.apps.getById(row.preview_app_id, tx);
         if (!app) return { kind: "deleted" };
         if (app.state !== "deleted") {

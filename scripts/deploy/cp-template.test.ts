@@ -718,3 +718,102 @@ describe("static builds (docs/operations/lambda.md#static-sites-with-a-build-scr
     expect(template).not.toContain("StaticBuildsNeedAllowlist");
   });
 });
+
+describe("data retention: purging deleted apps' AWS resources (docs/operations/data-retention.md)", () => {
+  type Statement = {
+    Sid: string;
+    Effect: string;
+    Action: string | string[];
+    Resource: string | string[];
+    Condition?: Record<string, Record<string, unknown>>;
+  };
+  const policy = () => {
+    const doc = Bun.YAML.parse(dataPlane) as {
+      Resources: Record<string, { Condition?: string; Properties: { PolicyDocument: { Statement: Statement[] } } }>;
+    };
+    return doc.Resources["AppDataPurgePolicy"]!;
+  };
+  const actions = (st: Statement) => ([] as string[]).concat(st.Action);
+  const resources = (st: Statement) => ([] as string[]).concat(st.Resource);
+
+  // A CI change set leaves new parameters out: their defaults must change nothing (no IAM change CI can't make).
+  test("off by default in both stacks: nothing is created, the role's properties are today's, the task has no variable", () => {
+    for (const text of [dataPlane, template]) {
+      expect(text).toContain('  AppDataPurge:\n    Type: String\n    Default: disabled\n');
+    }
+    expect(dataPlane).toContain('  EnableAppDataPurge: !Equals [!Ref AppDataPurge, "enabled"]\n');
+    expect(policy().Condition).toBe("EnableAppDataPurge");
+    // Disabled, the property resolves to nothing: the role is as it was.
+    expect(resource(dataPlane, "ControlPlaneRole")).toContain(
+      "      ManagedPolicyArns: !If\n        - EnableAppDataPurge\n        - [!Ref AppDataPurgePolicy]\n        - !Ref AWS::NoValue\n",
+    );
+    expect(template).toContain(
+      '            - !If\n              - EnableAppDataPurge\n              - Name: EASIER_APP_PURGE\n                Value: "enabled"\n              - !Ref AWS::NoValue\n',
+    );
+    // The purge's deletes are the environment role's: this stack's task role gets no new permission for it.
+    expect(resource(template, "CpTaskRole")).not.toMatch(/DeleteFunction|DeleteRole|DeleteLogGroup|DeleteAccessPoint|BatchDeleteImage|AppDataPurge/);
+  });
+
+  test("the role may delete only this environment's app resources, by name or by the tags the control plane puts on them", () => {
+    const statements = policy().Properties.PolicyDocument.Statement;
+    expect(statements.map((st) => st.Sid)).toEqual([
+      "PurgeAppFunctions",
+      "PurgeAppRoles",
+      "PurgeAppLogGroups",
+      "PurgeAppServices",
+      "PurgeAppTaskDefinitions",
+      "RunAppWipeTasks",
+      "TagAppWipeTasksOnCreate",
+      "PurgeAppAccessPoints",
+      "PurgeAppDiscoveryServices",
+      "PurgeAppImages",
+    ]);
+    expect(statements.every((st) => st.Effect === "Allow")).toBe(true);
+    expect(statements.flatMap(actions).sort()).toEqual([
+      "ecr:BatchDeleteImage",
+      "ecs:DeleteService",
+      "ecs:DeleteTaskDefinitions",
+      "ecs:DeregisterTaskDefinition",
+      "ecs:RunTask",
+      "ecs:TagResource",
+      "elasticfilesystem:DeleteAccessPoint",
+      "iam:DeleteRole",
+      "iam:DeleteRolePolicy",
+      "lambda:DeleteFunction",
+      "logs:DeleteLogGroup",
+      "servicediscovery:DeleteService",
+    ]);
+    const by = (sid: string) => statements.find((st) => st.Sid === sid)!;
+    // Never "*" and never a wildcard action; names carry the environment id.
+    for (const st of statements) {
+      expect(resources(st)).not.toContain("*");
+      for (const action of actions(st)) expect(action).not.toContain("*");
+    }
+    for (const sid of ["PurgeAppFunctions", "PurgeAppRoles", "PurgeAppLogGroups", "PurgeAppServices", "PurgeAppTaskDefinitions", "RunAppWipeTasks", "TagAppWipeTasksOnCreate"]) {
+      for (const r of resources(by(sid))) expect(r).toContain("${EnvId}");
+    }
+    expect(resources(by("PurgeAppFunctions"))).toEqual(["arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:easier-${EnvId}-app-*"]);
+    // Roles: only those the control plane made (tagged), and only app roles by name.
+    expect(by("PurgeAppRoles").Condition).toEqual({ StringEquals: { "aws:ResourceTag/easier:managed": "true" } });
+    expect(resources(by("PurgeAppRoles"))).toEqual(["arn:aws:iam::${AWS::AccountId}:role/easier-${EnvId}-app-*"]);
+    // Access points and discovery services have no name to scope by: only ones tagged with an app.
+    for (const sid of ["PurgeAppAccessPoints", "PurgeAppDiscoveryServices"]) {
+      expect(by(sid).Condition).toEqual({ Null: { "aws:ResourceTag/easier-app-id": "false" } });
+    }
+    // Only the wipe task definitions can be run, in the environment's cluster; its task is tagged only as RunTask creates it.
+    expect(resources(by("RunAppWipeTasks"))).toEqual(["arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/easier-${EnvId}-app-*-wipe:*"]);
+    expect(by("RunAppWipeTasks").Condition).toEqual({ ArnEquals: { "ecs:cluster": "EnvEcsCluster.Arn" } });
+    expect(by("TagAppWipeTasksOnCreate").Condition).toEqual({ StringEquals: { "ecs:CreateAction": "RunTask" } });
+    expect(by("PurgeAppServices").Condition).toEqual({ ArnEquals: { "ecs:cluster": "EnvEcsCluster.Arn" } });
+    expect(resources(by("PurgeAppImages"))).toEqual(["AppsEcrRepository.Arn"]);
+    // Not in the role's own inline policy (which shares 10,240 characters with the rest): a policy of its own.
+    expect(resource(dataPlane, "ControlPlaneRole")).not.toContain("DeleteFunction");
+  });
+
+  test("the wipe task's family is what the control plane registers (app-purge.ts), within the role's existing task-definition scope", () => {
+    const grant = resource(dataPlane, "ControlPlaneRole");
+    // RegisterAppTaskDefinitions: easier-<env>-app-*:* covers `easier-<env>-app-<id>-wipe`, tagged and small.
+    expect(grant).toContain('Resource: !Sub "arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/easier-${EnvId}-app-*:*"');
+    expect(grant).toContain("                    aws:RequestTag/easier-app-id: \"false\"\n");
+  });
+});

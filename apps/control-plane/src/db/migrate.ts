@@ -963,6 +963,27 @@ async function migrateSchema(db: DbAdapter, options: { readonly defaultEnvId: st
     }
   }
 
+  // Data retention (docs/operations/data-retention.md). A deleted app's runtime data is purged 30 days after its
+  // deletion (app-purge.ts): `purge_started_at` is when its purge began (from then on it can't be restored: the
+  // restore paths refuse it) and `purged_at` when everything was removed (0: not yet). `app_purges` is the purge's
+  // progress: the steps done (a retry resumes after them), the backoff after a failure, and which control-plane task
+  // works on the app until when. Audit events older than the retention period are deleted oldest first (audit-retention.ts).
+  await ensureColumn(db, "apps", "purge_started_at", "BIGINT NOT NULL DEFAULT 0");
+  await ensureColumn(db, "apps", "purged_at", "BIGINT NOT NULL DEFAULT 0");
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS app_purges (
+      app_id TEXT PRIMARY KEY REFERENCES apps(id) ON DELETE CASCADE,
+      done_json TEXT NOT NULL DEFAULT '[]',
+      attempts INTEGER NOT NULL DEFAULT 0,
+      retry_at BIGINT NOT NULL DEFAULT 0,
+      lease_owner TEXT NOT NULL DEFAULT '',
+      lease_until BIGINT NOT NULL DEFAULT 0,
+      last_error TEXT NOT NULL DEFAULT '',
+      updated_at BIGINT NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS audit_events_created_idx ON audit_events (created_at);
+  `);
+
   // Rows created before env scoping defaulted to 'local'; adopt them into this deployment's environment.
   if (options.defaultEnvId !== "local") {
     await db.run("UPDATE apps SET env_id = ? WHERE env_id = 'local'", options.defaultEnvId);

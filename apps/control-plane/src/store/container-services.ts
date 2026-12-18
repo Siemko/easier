@@ -437,7 +437,10 @@ export class ContainerServices {
   /** Apps whose service needs a reconcile pass now (and nobody else is on it). */
   async due(now: number): Promise<string[]> {
     const rows = await this.db.all<{ app_id: string }>(
-      "SELECT app_id FROM container_services WHERE retry_at <= ? AND lease_until < ? ORDER BY retry_at",
+      // Not a deleted app whose purge began: its service, access point and the rest are being removed (app-purge.ts),
+      // and a pass must not find them missing and make them again.
+      `SELECT c.app_id FROM container_services c JOIN apps a ON a.id = c.app_id
+       WHERE c.retry_at <= ? AND c.lease_until < ? AND a.purge_started_at = 0 ORDER BY c.retry_at`,
       now,
       now,
     );

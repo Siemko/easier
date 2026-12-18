@@ -321,6 +321,17 @@ Parameters:
       easier-<EnvId>-crons, each sending its firings to the queue easier-<EnvId>-cron-runs that the control plane reads
       (docs/operations/crons.md); deploys then check crons against the plan. "disabled" creates none of it, and crons only
       run with "Run now". Before going back to "disabled", see the runbook (schedules left in the group keep firing).
+  AppDataPurge:
+    Type: String
+    Default: disabled
+    AllowedValues: ["disabled", "enabled"]
+    Description: >-
+      "enabled" purges the runtime data of apps deleted more than 30 days ago once an hour (EASIER_APP_PURGE;
+      docs/operations/data-retention.md): their Lambda function, roles, log group, ECS service, task definitions, EFS data
+      and access point, Cloud Map service, images, files and secrets. The AWS deletes are made as the data plane's
+      ControlPlaneRole, which needs the data-plane stack's AppDataPurge=enabled (an admin change set) first: without it
+      AWS refuses them, the control plane logs that and retries with a growing delay, and nothing is lost. "disabled"
+      purges nothing. Audit events older than a year are deleted either way.
   CircuitBreakerRollback:
     Type: String
     Default: "true"
@@ -414,6 +425,7 @@ Conditions:
   HasRuntimeShimVersion: !Not [!Equals [!Ref RuntimeShimVersion, ""]]
   HasCronSecret: !Not [!Equals [!Ref CronSecretArn, ""]]
   EnableCronScheduler: !Equals [!Ref CronScheduler, "enabled"]
+  EnableAppDataPurge: !Equals [!Ref AppDataPurge, "enabled"]
   # The execution role reads the RDS password from the instance's creation on (the copy task needs it before the
   # switch); the control-plane container gets it once DATABASE_URL points at RDS.
   HasTaskSecrets: !Or [!Condition HasSmokeToken, !Condition HasEvalToken, !Condition HasE2eToken, !Condition EnableLambdaRuntime, !Condition HasRds, !Condition HasGoogleOAuth, !Condition HasCronSecret, !Condition HasPolar, !Condition HasGitHubApp]
@@ -1215,6 +1227,12 @@ Resources:
               - EnableContainerRuntime
               - Name: EASIER_CLOUDMAP_ONLY_INSTANCE
                 Value: !If [CloudMapOnlyInstanceDisabled, "0", "1"]
+              - !Ref AWS::NoValue
+            # Purge of deleted apps' data 30 days after their deletion (app-purge.ts); unset: nothing is purged.
+            - !If
+              - EnableAppDataPurge
+              - Name: EASIER_APP_PURGE
+                Value: "enabled"
               - !Ref AWS::NoValue
             # Scheduled crons (cron-scheduler.ts); unset: crons only run with "Run now".
             - !If

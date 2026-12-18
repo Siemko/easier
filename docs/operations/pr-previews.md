@@ -13,8 +13,10 @@ deletes the preview at once, like the owner's delete. The clone, build and publi
 background under the generation they were queued at and do nothing once the pull request is closed or has a newer
 event, so a delayed job never brings back a closed pull request's preview; a close that lands during a publish
 deletes the preview again afterwards. Each update deploys the pull request's head commit, fetched with the App's
-installation token. Reopening the pull request restores the preview its close deleted; a preview
-the owner deleted stays deleted while the pull request is open. The preview's AWS resources follow the app-delete gaps of [Lambda](lambda.md) and [container](containers.md) apps. The dashboard's own previews are
+installation token. Reopening the pull request restores the preview its close deleted, with its data, within 30 days of
+the close; after that its runtime data is purged ([Data retention](data-retention.md)) and a reopened pull request gets a
+new, empty preview. A preview
+the owner deleted stays deleted while the pull request is open (and is purged after 30 days too). The dashboard's own previews are
 Vercel's (one deployment per pull request push); Vercel doesn't delete them when the pull request closes, its
 deployment retention policy (project settings) does. Keep Deployment Protection on for previews and Git fork
 protection on, so a fork's pull request doesn't build with the project's environment variables until someone approves
