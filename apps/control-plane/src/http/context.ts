@@ -108,6 +108,12 @@ export type Session = {
   readonly tokenKind: TokenKind;
   /** Identifies the token the request used (sign out revokes it); never the token itself. */
   readonly tokenHash: string;
+  /**
+   * The request presented the token in an `Authorization: Bearer` header (a CLI, an agent, a script) rather than as the
+   * browser's session cookie. A page of another site can make a browser send the cookie, never this header, so a bearer
+   * token is the holder acting on purpose.
+   */
+  readonly viaBearer: boolean;
   /** A `Set-Cookie` refreshing the session cookie's lifetime, when this request renewed a cookie session. */
   readonly refreshCookie?: string;
 };
@@ -289,6 +295,7 @@ export function createAppContext(
         actorType,
         tokenKind: kind,
         tokenHash,
+        viaBearer: !fromCookie,
         ...(fromCookie && renewed ? { refreshCookie: sessionCookie(raw, isProduction) } : {}),
       },
     };

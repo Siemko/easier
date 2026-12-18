@@ -984,6 +984,18 @@ async function migrateSchema(db: DbAdapter, options: { readonly defaultEnvId: st
     CREATE INDEX IF NOT EXISTS audit_events_created_idx ON audit_events (created_at);
   `);
 
+  // A person's consent to be identified to an app that is theirs to open only because it is public or open to their
+  // organization (routes/auth.ts, docs/04-auth-and-sharing.md): one row per (user, app), written when they press
+  // "Continue" on the consent page, and deleted with "sign out everywhere".
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS app_sign_in_consents (
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      app_id TEXT NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
+      consented_at BIGINT NOT NULL,
+      PRIMARY KEY (user_id, app_id)
+    );
+  `);
+
   // Rows created before env scoping defaulted to 'local'; adopt them into this deployment's environment.
   if (options.defaultEnvId !== "local") {
     await db.run("UPDATE apps SET env_id = ? WHERE env_id = 'local'", options.defaultEnvId);

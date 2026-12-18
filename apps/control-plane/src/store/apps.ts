@@ -9,6 +9,7 @@ import { compareAppIds, lockAppRow } from "./deploy-fence.ts";
 import { withActivityLocks } from "./iap-activity.ts";
 import type { Quotas } from "./quotas.ts";
 import {
+  isReservedSlug,
   makeId,
   mapAppRow,
   MAX_SLUG_LENGTH,
@@ -80,6 +81,15 @@ export function appHostname(slug: string, appDomain: string): string {
   if (!isValidHostname(hostname)) throw new DomainError("invalid_hostname", 400, `'${hostname}' is not a valid hostname`);
   return hostname;
 }
+
+/** A new app (or a rename) asked for a name set aside for Easier's own pages (`RESERVED_SLUGS`). */
+export const reservedNameError = (slug: string): DomainError =>
+  new DomainError(
+    "name_reserved",
+    400,
+    `The name '${slug}' is reserved. Pick another name: \`easier deploy --name <name>\`, \`name = "<name>"\` in easier.toml, ` +
+      `or the name field of the request.`,
+  );
 
 /** What a deleted app's hold on its name says to its owner (`Apps.nameHold`): the 409 of a create or rename. */
 export function heldNameMessage(slug: string, hold: "review" | "preview" | null): string {
@@ -260,17 +270,30 @@ export function groupGrantsByApp(rows: readonly AppGrantRow[]): Map<string, AclG
   return byApp;
 }
 
-function roleFromGrants(app: AppRecord, user: UserRecord, grants: readonly AclGrant[]): AppRole | null {
-  if (app.owner_user_id === user.id) return "owner";
+/** Why a user can open an app: it is theirs, it was shared with them (a grant), or it is open to their org or to all. */
+export type AppAccessVia = "owner" | "grant" | "org" | "public";
+
+/** A user's role on an app and how they came by it. */
+export interface AppAccess {
+  readonly role: AppRole;
+  readonly via: AppAccessVia;
+}
+
+function accessFromGrants(app: AppRecord, user: UserRecord, grants: readonly AclGrant[]): AppAccess | null {
+  if (app.owner_user_id === user.id) return { role: "owner", via: "owner" };
   for (const g of grants) {
-    if (g.principal_type === "user" && g.principal_id === user.id) return g.role;
+    if (g.principal_type === "user" && g.principal_id === user.id) return { role: g.role, via: "grant" };
     if (g.principal_type === "invite_email" && g.principal_id.toLowerCase() === user.email.toLowerCase()) {
-      return g.role;
+      return { role: g.role, via: "grant" };
     }
   }
-  if (app.visibility === "org" && app.org_domain === user.org_domain) return "user";
-  if (app.visibility === "public") return "user";
+  if (app.visibility === "org" && app.org_domain === user.org_domain) return { role: "user", via: "org" };
+  if (app.visibility === "public") return { role: "user", via: "public" };
   return null;
+}
+
+function roleFromGrants(app: AppRecord, user: UserRecord, grants: readonly AclGrant[]): AppRole | null {
+  return accessFromGrants(app, user, grants)?.role ?? null;
 }
 
 export class Apps {
@@ -454,6 +477,8 @@ export class Apps {
     if (existing && !(await this.nameReleasable(existing, owner.id, q))) {
       return { app: existing, created: false };
     }
+    // A new app (a deleted one's name is released to it) never takes a reserved name; apps that have one keep it.
+    if (isReservedSlug(slug)) throw reservedNameError(slug);
 
     const id = makeId("app");
     const shortId = randomBytes(3).toString("hex");
@@ -734,6 +759,12 @@ export class Apps {
   async roleOf(app: AppRecord, user: UserRecord, q: DbQueries = this.db): Promise<AppRole | null> {
     if (app.owner_user_id === user.id) return "owner";
     return roleFromGrants(app, user, await this.grants(app.id, q));
+  }
+
+  /** `roleOf`, and how the user came by it (see `AppAccess`). */
+  async accessOf(app: AppRecord, user: UserRecord, q: DbQueries = this.db): Promise<AppAccess | null> {
+    if (app.owner_user_id === user.id) return { role: "owner", via: "owner" };
+    return accessFromGrants(app, user, await this.grants(app.id, q));
   }
 
   async canEdit(app: AppRecord, user: UserRecord, q: DbQueries = this.db): Promise<boolean> {
@@ -1118,6 +1149,7 @@ export class Apps {
     const newSlug = slugify(newSlugRaw);
     const app = await this.getById(appId, q);
     if (!app) throw new DomainError("app_not_found", 404);
+    if (isReservedSlug(newSlug) && newSlug !== app.slug) throw reservedNameError(newSlug);
     // The owner's account lock first, then the app domains' (the lock order in store/deploy-fence.ts, as a PR preview's
     // claim takes them). The holder of the name is read under it: a deleted app of the owner gives its name up (see
     // createOrGet), unless it has a hold.
@@ -1148,9 +1180,14 @@ export class Apps {
     // has no foreign key to do that). A writer that committed first is read here, after the lock; one that comes later
     // waits for this rename to commit. An operator's quarantine and clearing hold the owner's lock, which is held here.
     await this.lockAppRowForRename(q, appId);
-    if (await this.underReview((await this.getById(appId, q)) ?? app, q)) {
+    const locked = (await this.getById(appId, q)) ?? app;
+    if (await this.underReview(locked, q)) {
       throw new DomainError("held_for_review", 409, HELD_RENAME_MESSAGE);
     }
+    // The reserved-name exception (an app keeps the reserved name it has) is judged on the name the app has now, under
+    // its row's lock: the first read above predates it, and a rename of this same app that committed since (away from
+    // the reserved name) has released it for good: this one can't take it back.
+    if (isReservedSlug(newSlug) && newSlug !== locked.slug) throw reservedNameError(newSlug);
     const hostname = appHostname(newSlug, domains.get(app.env_id)!);
     if (holder) await this.releaseName(holder, actor, "human", q, domains.get(holder.env_id)!);
     await q.run(

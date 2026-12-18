@@ -183,6 +183,69 @@ export function renderRequestAccessPage(params: {
 }
 
 /**
+ * "Continue to <app> as <email>?": asked before an app is told who the user is, unless the user owns it
+ * (routes/auth.ts, `GET /auth/authorize`). `reason` is why the user can open it, for the page's wording. `token` ties
+ * the form to the session and app; `cancelUrl` is where Cancel goes (no code is issued).
+ */
+export type ConsentReason = "public" | "org" | "grant";
+
+const CONSENT_REASON_TEXT: Record<ConsentReason, string> = {
+  public: "is open to anyone who visits it.",
+  org: "is open to everyone in your organization.",
+  grant: "was shared with you.",
+};
+
+export function renderConsentPage(params: {
+  readonly reason: ConsentReason;
+  readonly appSlug: string;
+  readonly appHost: string;
+  readonly appId: string;
+  readonly userEmail: string;
+  readonly returnTo: string;
+  readonly iapState: string;
+  readonly token: string;
+  readonly cancelUrl: string;
+}): string {
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Continue to ${escapeHtml(params.appSlug)} · Easier</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; background: #0f1117; color: #f3f4f6; display: grid; place-items: center; min-height: 100vh; margin: 0; }
+    .card { background: #181b24; border: 1px solid #2b3040; border-radius: 14px; padding: 2rem; width: min(420px, 90vw); box-sizing: border-box; box-shadow: 0 20px 50px rgba(0,0,0,0.4); }
+    h1 { margin: 0 0 0.75rem; font-size: 1.35rem; overflow-wrap: anywhere; }
+    p { color: #9ca3af; font-size: 0.93rem; line-height: 1.5; }
+    strong { color: #f3f4f6; overflow-wrap: anywhere; }
+    .actions { display: flex; gap: 0.6rem; margin-top: 1.25rem; }
+    .actions form { flex: 1; margin: 0; }
+    button, a.cancel { box-sizing: border-box; display: block; width: 100%; padding: 0.7rem; border-radius: 8px; border: 0; background: #3b82f6; color: #fff; font-weight: 600; font-size: 0.95rem; text-align: center; text-decoration: none; cursor: pointer; font-family: inherit; }
+    button:hover { background: #2563eb; }
+    a.cancel { flex: 1; background: #262b38; font-weight: 500; }
+    a.cancel:hover { background: #32394a; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1>Continue to <code>${escapeHtml(params.appHost)}</code> as ${escapeHtml(params.userEmail)}?</h1>
+    <p><strong>${escapeHtml(params.appSlug)}</strong> ${CONSENT_REASON_TEXT[params.reason]} If you continue, the app will see your email address and name.</p>
+    <div class="actions">
+      <form method="POST" action="/auth/consent">
+        <input type="hidden" name="app" value="${escapeHtml(params.appId)}" />
+        <input type="hidden" name="return_to" value="${escapeHtml(params.returnTo)}" />
+        <input type="hidden" name="iap_state" value="${escapeHtml(params.iapState)}" />
+        <input type="hidden" name="consent_token" value="${escapeHtml(params.token)}" />
+        <button type="submit">Continue</button>
+      </form>
+      <a class="cancel" href="${escapeHtml(params.cancelUrl)}">Cancel</a>
+    </div>
+  </main>
+</body>
+</html>`;
+}
+
+/**
  * The magic link's confirmation page. `otherBrowser`: the link was requested from another browser or device (or the
  * request isn't recorded): continuing signs this browser in as `email`, which is only right if the person reading
  * requested it, so the page says so plainly (a forwarded link would sign them in as whoever requested it).

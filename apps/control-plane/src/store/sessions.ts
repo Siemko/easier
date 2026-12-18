@@ -389,6 +389,8 @@ export class Sessions {
       if (!row) throw new Error(`unknown user ${userId}`);
       const kinds = options.agentTokens ? "('session', 'cli', 'agent')" : "('session', 'cli')";
       const res = await tx.run(`DELETE FROM tokens WHERE user_id = ? AND kind IN ${kinds}`, userId);
+      // What they agreed to share with public and organization-wide apps goes too: they are asked again.
+      await tx.run("DELETE FROM app_sign_in_consents WHERE user_id = ?", userId);
       const sessionVer = Number(row.session_ver);
       const event = { type: "user.revoked", user_id: userId, min_session_ver: sessionVer } as const;
       for (const envId of await listEnvIds(tx)) await appendOutboxEvent(tx, event, envId);
@@ -417,13 +419,60 @@ export class Sessions {
     return { tokens: tokens.changes, magicLinks: magicLinks.changes, authCodes: authCodes.changes };
   }
 
+  /** Whether `userId` agreed to be identified to `appId` (`recordSignInConsent`) and hasn't signed out everywhere since. */
+  async hasSignInConsent(userId: string, appId: string): Promise<boolean> {
+    const row = await this.db.get(
+      "SELECT 1 AS found FROM app_sign_in_consents WHERE user_id = ? AND app_id = ?",
+      userId,
+      appId,
+    );
+    return row !== null && row !== undefined;
+  }
+
+  /** Remembers that `userId` agreed to be identified to `appId` (idempotent). */
+  async recordSignInConsent(userId: string, appId: string, q: DbQueries = this.db): Promise<void> {
+    await q.run(
+      `INSERT INTO app_sign_in_consents (user_id, app_id, consented_at) VALUES (?, ?, ?)
+       ON CONFLICT (user_id, app_id) DO UPDATE SET consented_at = excluded.consented_at`,
+      userId,
+      appId,
+      Date.now(),
+    );
+  }
+
+  /**
+   * The consent page's "Continue": records the consent and issues the app's code in one transaction that first takes
+   * the user-row lock "sign out everywhere" takes and re-checks the session (`sessionHash`) that was validated earlier
+   * in the request: it still exists, hasn't expired and belongs to the user's current `session_ver`. A sign-out
+   * everywhere that commits first leaves nothing to record (null, no consent and no code); one that commits after
+   * waits for this transaction, then deletes the consent and voids the code (its version is the old one). So a consent
+   * POST paused past a sign-out can neither bring its consent back nor give a new session a code.
+   */
+  async consentAndCreateAuthCode(userId: string, sessionHash: string, appId: string): Promise<string | null> {
+    return this.db.transaction(async (tx) => {
+      const user = await lockUser(tx, userId);
+      if (!user) return null;
+      const session = await tx.get(
+        `SELECT 1 AS ok FROM tokens WHERE token_hash = ? AND user_id = ? AND kind <> 'service'
+           AND (expires_at = 0 OR expires_at > ?) AND (kind NOT IN ('session', 'cli') OR session_ver = ?)`,
+        sessionHash,
+        userId,
+        Date.now(),
+        user.sessionVer,
+      );
+      if (!session) return null;
+      await this.recordSignInConsent(userId, appId, tx);
+      return this.createAuthCode(appId, userId, user.sessionVer, tx);
+    });
+  }
+
   /**
    * A one-time code for an IAP callback (single use, 30 seconds); only its hash is stored. `sessionVer` is the
    * version of the session that authorized it: redeeming it after a sign-out-everywhere fails.
    */
-  async createAuthCode(appId: string, userId: string, sessionVer: number): Promise<string> {
+  async createAuthCode(appId: string, userId: string, sessionVer: number, q: DbQueries = this.db): Promise<string> {
     const code = `code_${randomBytes(20).toString("hex")}`;
-    await this.db.run(
+    await q.run(
       "INSERT INTO auth_codes (code_hash, app_id, user_id, expires_at, session_ver) VALUES (?, ?, ?, ?, ?)",
       hashSecret(code),
       appId,

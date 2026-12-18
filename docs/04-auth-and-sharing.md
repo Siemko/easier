@@ -81,6 +81,26 @@ When an owner removes a user from an app, or SCIM offboards an employee:
 - The Control Plane increments the app's `acl_epoch` (and/or adds the user ID to a pushed revocation bloom/set synced to all Data Plane IAPs within seconds).
 - The IAP checks the cached ACL epoch on every request; stale sessions are immediately rejected without waiting for cookie expiry.
 
+### Consent Before an App Learns Who You Are
+The Auth Broker's session cookie is `SameSite=Lax`, so it rides a top-level navigation from *any* site to `/auth/authorize`. Without a check, a page of any site could send a visitor with a live Easier session there and have the app they name handed their email address and name (the `X-Easier-User-*` headers) without the visitor doing anything. That holds however the visitor came by the app: it can be **public**, open to their **organization**, or shared with them **by email** (an owner can share with any address, with no acceptance and no notice, so a list of addresses would otherwise show which of them visit).
+
+So, with a browser session, everyone **except the app's owner** is asked once per app. `GET /auth/authorize` renders a consent page unless the user owns the app or has already agreed:
+
+> **Continue to `kpi.easierapps.online` as `ada@acme.com`?** *kpi* is open to anyone who visits it / is open to everyone in your organization / was shared with you. If you continue, the app will see your email address and name. [Continue] [Cancel]
+
+- The wording follows why the user can open the app: public, organization-wide, or shared with them (a grant by user or invited email).
+- **Continue** is a `POST /auth/consent`. It is refused unless `Origin` is the Control Plane's own origin **and** the form carries a token derived from the user's session and that app (a page on another site has neither). It then records the consent and issues the code, redirecting to the app's callback exactly as the GET would have. The consent and the code are written in **one transaction** that takes the user-row lock "sign out everywhere" takes and re-checks the session (it still exists, hasn't expired, belongs to the user's current `session_ver`). A POST paused past a sign-out everywhere therefore records nothing and issues no code (HTTP 401): the consent can't be brought back, and a fresh session isn't given a code silently.
+- **Cancel** is a plain link back to the app's `return_to` with no code, so the IAP serves the anonymous view of a public app. Any other app has no anonymous view, so its Cancel goes to the dashboard.
+- The consent is remembered per (user, app) in `app_sign_in_consents`, so a returning user is not asked again. "Sign out everywhere" deletes the user's consents.
+- The page is never framed (`X-Frame-Options: DENY`) and its form may only redirect to the app's callback origin (CSP `form-action`).
+- Signing in on the app's own sign-in page (email link or Google) is itself the user's act and is not interrupted by this page.
+- **Bearer tokens skip it.** A request that presents its token in an `Authorization: Bearer` header (the CLI, the MCP server, an agent token, the eval harness and the end-to-end journey's `probeUrl`) is the holder acting on purpose: a page of another site can make a browser send the cookie, never that header. Only cookie sign-ins are asked. The check is `Session.viaBearer` (`http/context.ts`, `authenticate`).
+
+`return_to` is always cleaned (`cleanReturnTo`): it must be a path in the app, else it becomes `/`. The rules are on the **path**: it starts with a single `/` (also once percent-decoded, up to four times), has no `.`/`..` segment, and no backslash or control character, raw or percent-encoded. Ordinary escapes pass in the path and the query (`/search?q=50%25+off`, `/p/caf%E9`, `/files?path=C%3A%5CUsers`); an encoded backslash inside the query string is harmless and allowed. A raw backslash or control character anywhere is refused.
+
+### Reserved App Names
+Apps share one parent domain (`easierapps.online`), so an app called `login` or `auth` could pose as part of the sign-in flow. These names can't be given to a new app or to a renamed one (`name_reserved`, HTTP 400): `www`, `api`, `app`, `apps`, `auth`, `login`, `signin`, `sign-in`, `signup`, `sign-up`, `log-in`, `logout`, `log-out`, `register`, `verify`, `password`, `reset`, `account`, `accounts`, `admin`, `dashboard`, `console`, `support`, `help`, `status`, `docs`, `mail`, `email`, `billing`, `security`, `abuse`, `oauth`, `sso`, `id`, `identity`, `easier`, `static`, `assets`, `cdn`. Apps that already have one keep it; once such an app is renamed away the name is released for good (a rename of the same app that was already in flight can't take it back: the exception is judged under the app's row lock).
+
 ### "Request Access" Flow
 Just like Google Docs: when an authenticated colleague opens a private app link they don't have access to, they see a clean screen: *"You need access to `q3-sprint-board`. [Request access]"*. Clicking it notifies the app Owner (email / Slack / Dashboard) with 1-click **Approve as User** or **Approve as Editor**.
 

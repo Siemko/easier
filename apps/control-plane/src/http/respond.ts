@@ -123,8 +123,14 @@ export function readSessionCookie(req: Request, secure: boolean): string | undef
  *
  * `SameSite=Lax`, not Strict: apps (on their own site, easierapps.online) send signed-in users to the API's
  * `/auth/authorize` with a top-level navigation, which must carry the session so they aren't asked to sign in at every
- * app. Lax sends it on cross-site top-level GETs only; that GET just redirects a code to the app's stored hostname, and
- * cookie-authenticated mutations still need an allowed `Origin` (server.ts, `isTrustedFormOrigin`).
+ * app. Lax sends it on cross-site top-level GETs only, so any page can send a visitor there. That GET therefore asks
+ * first, for everyone but the app's owner (public, organization-wide and shared apps alike: an owner can share with
+ * any address, unasked): the app is sent their email address and name with the code, which a link alone must not be
+ * able to cause. It renders a consent page, and only its POST (our own `Origin`, plus a token of this session and
+ * app) records the consent per user and app and issues the code, in one transaction that re-checks the session
+ * (routes/auth.ts, `/auth/consent`). A bearer token (CLI, agent, eval harness) is not asked: no page can make a browser
+ * send one. Otherwise the GET just redirects a code to the app's stored hostname, and cookie-authenticated mutations
+ * still need an allowed `Origin` (server.ts, `isTrustedFormOrigin`).
  */
 export function sessionCookie(token: string, secure: boolean): string {
   const maxAge = Math.floor(SESSION_TTL_MS / 1000);

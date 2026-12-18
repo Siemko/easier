@@ -189,6 +189,55 @@ export function releasedSlug(app: { readonly short_id: string; readonly id: stri
   return `released--${part(app.short_id, 8)}-${part(app.id, 22)}`;
 }
 
+/**
+ * Names nobody can give a new app (or rename one to): they would read as part of the sign-in flow or the service on
+ * the app domain (`login.easierapps.online`, `auth.…`), where people type their email address. Apps that already have
+ * one keep it; `createOrGet` still answers with them, and a rename to the name an app has is not a change.
+ */
+export const RESERVED_SLUGS: ReadonlySet<string> = new Set([
+  "www",
+  "api",
+  "app",
+  "apps",
+  "auth",
+  "login",
+  "signin",
+  "sign-in",
+  "signup",
+  "sign-up",
+  "log-in",
+  "logout",
+  "log-out",
+  "register",
+  "verify",
+  "password",
+  "reset",
+  "account",
+  "accounts",
+  "admin",
+  "dashboard",
+  "console",
+  "support",
+  "help",
+  "status",
+  "docs",
+  "mail",
+  "email",
+  "billing",
+  "security",
+  "abuse",
+  "oauth",
+  "sso",
+  "id",
+  "identity",
+  "easier",
+  "static",
+  "assets",
+  "cdn",
+]);
+
+export const isReservedSlug = (slug: string): boolean => RESERVED_SLUGS.has(slug);
+
 export function slugify(input: string): string {
   const cleaned = input
     .toLowerCase()
