@@ -29,8 +29,9 @@ import { isNotFound } from "./tags.ts";
 /**
  * What the wipe task runs: empties the app's access point, never the directory itself.
  *
- * - Only directories are made writable (`find -type d ! -perm -u+wx … chmod u+rwx`): a file is unlinked by its directory's
- *   permission, so a read-only directory (0555, e.g. a Go module cache) is the only thing that blocks the delete. A
+ * - Only directories are made writable (`find -type d ! -perm -u+rwx … chmod u+rwx`): a file is unlinked by its directory's
+ *   permission, so a directory the owner can't read, write or enter (0555, e.g. a Go module cache, or 0300, which can't be
+ *   listed) is the only thing that blocks the delete; the test is `u+rwx`, not `u+wx`, for the unlistable case. A
  *   `chmod -R` would send a SETATTR for every entry before anything is deleted, which on a volume with 150k entries
  *   outlasts the wipe's timeout on every retry. `chmod` runs when `find` reaches the directory, before it reads it.
  * - BusyBox `find -delete` can exit 0 after unlink failures, so the last test makes the task exit non-zero while anything
@@ -40,7 +41,7 @@ import { isNotFound } from "./tags.ts";
 export const WIPE_COMMAND = [
   "sh",
   "-c",
-  'find /data -type d ! -perm -u+wx -exec chmod u+rwx {} \\; ; find /data -mindepth 1 -delete; out=$(ls -A /data) || exit 1; [ -z "$out" ]',
+  'find /data -type d ! -perm -u+rwx -exec chmod u+rwx {} \\; ; find /data -mindepth 1 -delete; out=$(ls -A /data) || exit 1; [ -z "$out" ]',
 ] as const;
 export const DEFAULT_WIPE_IMAGE = "public.ecr.aws/docker/library/busybox:1.37.0";
 /** How long a wipe task may run, from `RunTask`: it walks and deletes every entry of the app's volume. */

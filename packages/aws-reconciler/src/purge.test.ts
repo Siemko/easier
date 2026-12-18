@@ -463,7 +463,7 @@ describe("wiping an app's EFS access point", () => {
     // `find -delete` can exit 0 after unlink failures).
     expect(register.containerDefinitions[0].command).toEqual([...WIPE_COMMAND]);
     expect(WIPE_COMMAND[2]).toBe(
-      'find /data -type d ! -perm -u+wx -exec chmod u+rwx {} \\; ; find /data -mindepth 1 -delete; out=$(ls -A /data) || exit 1; [ -z "$out" ]',
+      'find /data -type d ! -perm -u+rwx -exec chmod u+rwx {} \\; ; find /data -mindepth 1 -delete; out=$(ls -A /data) || exit 1; [ -z "$out" ]',
     );
     // Not a recursive chmod (a SETATTR for every entry before anything is deleted), and an `ls` failure is not "empty".
     expect(WIPE_COMMAND[2]).not.toContain("chmod -R");
