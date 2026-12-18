@@ -116,7 +116,7 @@ Every App is bounded by hard ceilings configured at the Environment level:
 
 - *Concurrency.* Lambda and container apps may have 20 requests in flight each (per IAP task: two tasks allow 40). It also bounds how much of the account's shared Lambda concurrency one app can use; there is no reserved concurrency per function (the account limit couldn't cover hundreds of apps). WebSocket upgrades (open as long as their page) and the IAP's own `/__easier/` endpoints don't count; static sites aren't capped (their files stream from S3 without buffering).
 - *Bodies.* A Lambda request is buffered whole (the body, its base64 form, the JSON event), so while it is held the IAP charges **4×** its size to the 128 MB budget; a webhook body (read to check its signature, at most 5 MB) is charged 1×. A body must arrive within 30 s. A Lambda body over 6 MB gets `413` (it used to be cut off silently). Container apps' bodies are streamed and aren't counted.
-- *Memory.* The IAP container runs with `GOMEMLIMIT=400MiB` (80% of its 512 MB), set in `infra/byoc/cloudformation/easier-dataplane.yaml`.
+- *Memory.* The IAP runs as two tasks of 1024 MB, each with `GOMEMLIMIT=800MiB` (80%), set in `infra/byoc/cloudformation/easier-dataplane.yaml`; the per-app cap is per task, so an app gets up to 40 requests in flight across both.
 - *A silent control plane.* After 10 minutes without contact from the control plane the IAP stops serving apps that aren't public (503); see [IAP sync](operations/iap-sync.md#when-the-control-plane-is-unreachable).
 
 *Important:* Because the IAP authenticates requests *before* forwarding or waking compute, unauthenticated bots on the internet cannot wake apps or exhaust app budgets.
