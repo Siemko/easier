@@ -9,6 +9,7 @@ const LIST = [
   "www", "api", "app", "apps", "auth", "login", "signin", "sign-in", "signup", "account", "accounts", "admin",
   "dashboard", "console", "support", "help", "status", "docs", "mail", "email", "billing", "security", "abuse",
   "oauth", "sso", "id", "identity", "easier", "static", "assets", "cdn",
+  "logout", "log-out", "register", "sign-up", "log-in", "verify", "password", "reset",
 ];
 
 let dir: string;

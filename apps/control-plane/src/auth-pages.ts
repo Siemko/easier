@@ -183,11 +183,20 @@ export function renderRequestAccessPage(params: {
 }
 
 /**
- * "Continue to <app> as <email>?": asked before an app that is public (or open to the user's organization) is told who
- * the user is, unless the user owns it or it was shared with them (routes/auth.ts, `GET /auth/authorize`). `token` ties
+ * "Continue to <app> as <email>?": asked before an app is told who the user is, unless the user owns it
+ * (routes/auth.ts, `GET /auth/authorize`). `reason` is why the user can open it, for the page's wording. `token` ties
  * the form to the session and app; `cancelUrl` is where Cancel goes (no code is issued).
  */
+export type ConsentReason = "public" | "org" | "grant";
+
+const CONSENT_REASON_TEXT: Record<ConsentReason, string> = {
+  public: "is open to anyone who visits it.",
+  org: "is open to everyone in your organization.",
+  grant: "was shared with you.",
+};
+
 export function renderConsentPage(params: {
+  readonly reason: ConsentReason;
   readonly appSlug: string;
   readonly appHost: string;
   readonly appId: string;
@@ -220,7 +229,7 @@ export function renderConsentPage(params: {
 <body>
   <main class="card">
     <h1>Continue to <code>${escapeHtml(params.appHost)}</code> as ${escapeHtml(params.userEmail)}?</h1>
-    <p><strong>${escapeHtml(params.appSlug)}</strong> is open to anyone who visits it. If you continue, the app will see your email address and name.</p>
+    <p><strong>${escapeHtml(params.appSlug)}</strong> ${CONSENT_REASON_TEXT[params.reason]} If you continue, the app will see your email address and name.</p>
     <div class="actions">
       <form method="POST" action="/auth/consent">
         <input type="hidden" name="app" value="${escapeHtml(params.appId)}" />

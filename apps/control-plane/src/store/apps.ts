@@ -265,25 +265,25 @@ export function groupGrantsByApp(rows: readonly AppGrantRow[]): Map<string, AclG
   return byApp;
 }
 
-/**
- * How a user came by their role on an app: `explicit` when the app was shared with them on purpose (they own it, or a
- * grant names them), not `explicit` when they have it only because the app is public or open to their organization.
- */
+/** Why a user can open an app: it is theirs, it was shared with them (a grant), or it is open to their org or to all. */
+export type AppAccessVia = "owner" | "grant" | "org" | "public";
+
+/** A user's role on an app and how they came by it. */
 export interface AppAccess {
   readonly role: AppRole;
-  readonly explicit: boolean;
+  readonly via: AppAccessVia;
 }
 
 function accessFromGrants(app: AppRecord, user: UserRecord, grants: readonly AclGrant[]): AppAccess | null {
-  if (app.owner_user_id === user.id) return { role: "owner", explicit: true };
+  if (app.owner_user_id === user.id) return { role: "owner", via: "owner" };
   for (const g of grants) {
-    if (g.principal_type === "user" && g.principal_id === user.id) return { role: g.role, explicit: true };
+    if (g.principal_type === "user" && g.principal_id === user.id) return { role: g.role, via: "grant" };
     if (g.principal_type === "invite_email" && g.principal_id.toLowerCase() === user.email.toLowerCase()) {
-      return { role: g.role, explicit: true };
+      return { role: g.role, via: "grant" };
     }
   }
-  if (app.visibility === "org" && app.org_domain === user.org_domain) return { role: "user", explicit: false };
-  if (app.visibility === "public") return { role: "user", explicit: false };
+  if (app.visibility === "org" && app.org_domain === user.org_domain) return { role: "user", via: "org" };
+  if (app.visibility === "public") return { role: "user", via: "public" };
   return null;
 }
 
@@ -756,9 +756,9 @@ export class Apps {
     return roleFromGrants(app, user, await this.grants(app.id, q));
   }
 
-  /** `roleOf`, and whether the user was given the app on purpose (see `AppAccess`). */
+  /** `roleOf`, and how the user came by it (see `AppAccess`). */
   async accessOf(app: AppRecord, user: UserRecord, q: DbQueries = this.db): Promise<AppAccess | null> {
-    if (app.owner_user_id === user.id) return { role: "owner", explicit: true };
+    if (app.owner_user_id === user.id) return { role: "owner", via: "owner" };
     return accessFromGrants(app, user, await this.grants(app.id, q));
   }
 
@@ -1175,9 +1175,14 @@ export class Apps {
     // has no foreign key to do that). A writer that committed first is read here, after the lock; one that comes later
     // waits for this rename to commit. An operator's quarantine and clearing hold the owner's lock, which is held here.
     await this.lockAppRowForRename(q, appId);
-    if (await this.underReview((await this.getById(appId, q)) ?? app, q)) {
+    const locked = (await this.getById(appId, q)) ?? app;
+    if (await this.underReview(locked, q)) {
       throw new DomainError("held_for_review", 409, HELD_RENAME_MESSAGE);
     }
+    // The reserved-name exception (an app keeps the reserved name it has) is judged on the name the app has now, under
+    // its row's lock: the first read above predates it, and a rename of this same app that committed since (away from
+    // the reserved name) has released it for good: this one can't take it back.
+    if (isReservedSlug(newSlug) && newSlug !== locked.slug) throw reservedNameError(newSlug);
     const hostname = appHostname(newSlug, domains.get(app.env_id)!);
     if (holder) await this.releaseName(holder, actor, "human", q, domains.get(holder.env_id)!);
     await q.run(

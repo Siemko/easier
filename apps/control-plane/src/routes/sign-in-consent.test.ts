@@ -214,7 +214,7 @@ describe("GET /auth/authorize asks before identifying a user to a public or org-
     expect((await authorize(await browserOf(outsider), app)).status).toBe(403);
   });
 
-  test("owners and people the app was shared with are not asked, public or not", async () => {
+  test("only the owner is not asked: an email share or a grant needs consent too, with its own wording", async () => {
     const { owner, app } = await publicApp();
     expect((await authorize(await browserOf(owner), app)).status).toBe(302);
 
@@ -224,13 +224,107 @@ describe("GET /auth/authorize asks before identifying a user to a public or org-
       // By email before they have an account (an invitation), and by user once they have one.
       await store.apps.updateSharing(shared.id, owner, { upsertGrant: { email: "Invited@Acme.com", role: "user" } });
       const invited = await store.users.upsert("invited@acme.com");
-      expect((await authorize(await browserOf(invited), shared)).status).toBe(302);
-
       const granted = await store.users.upsert("granted@acme.com");
       await store.apps.updateSharing(shared.id, owner, { upsertGrant: { email: granted.email, role: "editor" } });
-      expect((await authorize(await browserOf(granted), shared)).status).toBe(302);
+      for (const person of [invited, granted]) {
+        const cookie = await browserOf(person);
+        const res = await authorize(cookie, shared);
+        expect(res.status).toBe(200);
+        const html = await res.text();
+        expect(html).toContain("was shared with you.");
+        expect(html).not.toContain("anyone who visits it");
+        // Continue works once, and is remembered.
+        expect((await agree(cookie, html)).status).toBe(302);
+        expect((await authorize(cookie, shared)).status).toBe(302);
+      }
     }
-    expect(await codes()).toBe(5);
+    // One silent code for the owner; four visits of a person (two apps, two people each) give two codes: the Continue
+    // and the silent visit after it.
+    expect(await codes()).toBe(1 + 4 * 2);
+  });
+
+  test("the page says why the app is open to you: public, your organization, or shared with you", async () => {
+    const { app: publicOne } = await publicApp();
+    const visitor = await store.users.upsert("victim@acme.com");
+    const cookie = await browserOf(visitor);
+    const publicHtml = await (await authorize(cookie, publicOne)).text();
+    expect(publicHtml).toContain("is open to anyone who visits it.");
+
+    const boss = await store.users.upsert("boss@acme.com");
+    const { app: orgApp } = await store.apps.createOrGet(boss, "team-board");
+    await store.db.run("UPDATE apps SET visibility = 'org', org_domain = ? WHERE id = ?", boss.org_domain, orgApp.id);
+    const orgHtml = await (await authorize(cookie, orgApp)).text();
+    expect(orgHtml).toContain("is open to everyone in your organization.");
+    expect(orgHtml).not.toContain("anyone who visits it");
+  });
+
+  test("a bearer token (CLI, agent, the eval harness) is the holder acting on purpose: no consent page, any role", async () => {
+    const owner = await store.users.upsert("boss@acme.com");
+    const { app } = await store.apps.createOrGet(owner, "team-board");
+    await store.db.run("UPDATE apps SET visibility = 'org', org_domain = ? WHERE id = ?", owner.org_domain, app.id);
+    const shared = (await store.apps.createOrGet(owner, "shared-board")).app;
+    const viewer = await store.users.upsert("viewer@acme.com");
+    await store.apps.updateSharing(shared.id, owner, { upsertGrant: { email: viewer.email, role: "user" } });
+    const publicOne = (await publicApp()).app;
+
+    for (const kind of ["cli", "agent"] as const) {
+      const { token } = await store.sessions.createToken(viewer.id, kind);
+      for (const target of [app, shared, publicOne]) {
+        const res = await handle(
+          new Request(`${API}/auth/authorize?app=${target.id}&return_to=%2Fx`, { headers: { Authorization: `Bearer ${token}` } }),
+        );
+        expect(res.status).toBe(302);
+        expect(new URL(res.headers.get("location")!).pathname).toBe("/__easier/callback");
+      }
+    }
+    // A bearer token alone, not a remembered consent: nothing was recorded for them.
+    expect(await store.sessions.hasSignInConsent(viewer.id, app.id)).toBe(false);
+    // A bad token is no credential at all (the sign-in page), and a cookie in the same request is not consulted.
+    const bad = await handle(
+      new Request(`${API}/auth/authorize?app=${app.id}`, { headers: { Authorization: "Bearer nope" } }),
+    );
+    expect(bad.status).toBe(200);
+    expect(bad.headers.get("location")).toBeNull();
+  });
+
+  test("the same browser session, by cookie, is asked: the cookie is what any site can make a browser send", async () => {
+    const owner = await store.users.upsert("boss@acme.com");
+    const { app } = await store.apps.createOrGet(owner, "team-board");
+    await store.db.run("UPDATE apps SET visibility = 'org', org_domain = ? WHERE id = ?", owner.org_domain, app.id);
+    const colleague = await store.users.upsert("peer@acme.com");
+    const cookie = await browserOf(colleague);
+    expect((await authorize(cookie, app)).status).toBe(200);
+  });
+
+  test("sign out everywhere between the checks and the write: the consent POST records nothing and issues no code", async () => {
+    const { app } = await publicApp();
+    const visitor = await store.users.upsert("victim@acme.com");
+    const cookie = await browserOf(visitor);
+    const page = await (await authorize(cookie, app)).text();
+
+    // The POST has validated the session and the token; now the user signs out everywhere, then the POST goes on.
+    const accessOf = store.apps.accessOf.bind(store.apps);
+    let signedOut = false;
+    store.apps.accessOf = async (...args) => {
+      const access = await accessOf(...args);
+      if (!signedOut) {
+        signedOut = true;
+        await store.sessions.signOutEverywhere(visitor.id);
+      }
+      return access;
+    };
+    const res = await agree(cookie, page);
+    store.apps.accessOf = accessOf;
+
+    expect(signedOut).toBe(true);
+    expect(res.status).toBe(401);
+    expect(res.headers.get("location")).toBeNull();
+    expect(await codes()).toBe(0);
+    expect(await store.sessions.hasSignInConsent(visitor.id, app.id)).toBe(false);
+    // A fresh session is asked again, and gets no code silently.
+    const fresh = await browserOf((await store.users.getByEmail("victim@acme.com"))!);
+    expect((await authorize(fresh, app)).status).toBe(200);
+    expect(await codes()).toBe(0);
   });
 
   test("a private app is still asked for access, not for consent; its consent POST can't be used to get in", async () => {
@@ -267,6 +361,15 @@ describe("return_to", () => {
     ["/a/b/c?x=1&y=%2F#frag", "/a/b/c?x=1&y=%2F#frag"],
     ["/x/..y/.z/a.b", "/x/..y/.z/a.b"],
     ["/search?q=a%20b", "/search?q=a%20b"],
+    // Ordinary deep links: escapes in the path and the query, an encoded backslash in the query, a stray `%`.
+    ["/search?q=50%25+off", "/search?q=50%25+off"],
+    ["/p/caf%E9", "/p/caf%E9"],
+    ["/p/caf%C3%A9", "/p/caf%C3%A9"],
+    ["/files?path=C%3A%5CUsers", "/files?path=C%3A%5CUsers"],
+    ["/ok?next=%5C", "/ok?next=%5C"],
+    ["/ok?next=%255C#a%5Cb", "/ok?next=%255C#a%5Cb"],
+    ["/a%20b/c%2Bd", "/a%20b/c%2Bd"],
+    ["/100%", "/100%"],
     // Not a path of the app.
     ["", "/"],
     ["board", "/"],
@@ -279,7 +382,11 @@ describe("return_to", () => {
     ["/%5cevil.example", "/"],
     ["/%255Cevil.example", "/"],
     ["/x/../%5Cevil.example", "/"],
-    ["/ok?next=%5C", "/"],
+    ["/%5Cevil", "/"],
+    ["/%255Cevil", "/"],
+    ["/%25255Cevil", "/"],
+    ["/ok%5Cpath?x=1", "/"],
+    ["/ok?x=a\\b", "/"],
     // Control characters.
     ["/x\ny", "/"],
     ["/x\ty", "/"],
@@ -287,9 +394,13 @@ describe("return_to", () => {
     ["/x\u007f", "/"],
     ["/x%0d%0aSet-Cookie:a=b", "/"],
     ["/x%00", "/"],
+    ["/%09/evil", "/"],
+    ["/%2509/evil", "/"],
     // `//` once decoded.
     ["/%2Fevil.example", "/"],
     ["/%252Fevil.example", "/"],
+    ["/%2F%2Fevil", "/"],
+    ["/%252F%252Fevil", "/"],
     // Dot segments, raw or encoded.
     ["/..", "/"],
     ["/.", "/"],
@@ -299,8 +410,7 @@ describe("return_to", () => {
     ["/a/%2E/b", "/"],
     ["/a/..%2Fb", "/"],
     ["/a/%252e%252e/b", "/"],
-    // Not decodable.
-    ["/100%", "/"],
+    // Too long.
     ["/x".padEnd(3000, "a"), "/"],
   ];
   test.each(cases)("%j becomes %j", (raw, expected) => {

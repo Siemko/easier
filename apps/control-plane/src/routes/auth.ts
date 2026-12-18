@@ -2,6 +2,7 @@ import {
   renderAuthNoticePage,
   renderCheckInboxPage,
   renderConsentPage,
+  type ConsentReason,
   renderLoginPage,
   renderLogoutPage,
   renderMagicConfirmPage,
@@ -38,29 +39,34 @@ export const cleanIapState = (raw: unknown): string =>
 /** The longest `return_to` we pass on (the IAP's callback URL carries it). */
 const MAX_RETURN_TO_LENGTH = 2048;
 
+/** Decodes every `%XX` to the character of that byte, leniently: `%E9` alone (not valid UTF-8) and a stray `%` stay. */
+const decodePercentBytes = (text: string): string =>
+  text.replace(/%([0-9a-fA-F]{2})/g, (_, hex: string) => String.fromCharCode(Number.parseInt(hex, 16)));
+
+/** A control character, or a backslash (browsers read it as a slash in a path). */
+const UNSAFE_PATH_CHARS = /[\\\u0000-\u001f\u007f]/;
+
 /**
- * A path in the app (the IAP accepts nothing else either), else `/`. Unsafe: not starting with a single `/`; a backslash
- * (browsers read it as a slash) or a control character, raw or percent-encoded (also encoded twice); a `//` start once
- * decoded; a `.` or `..` segment, which could lead out of the path the IAP checked.
+ * A path in the app, with its query and fragment (the IAP accepts nothing else either), else `/`. The rules are about
+ * the path: it must start with a single `/` (also once decoded, up to four times, which covers `%255C`), have no `.` or `..`
+ * segment (which could lead out of the path the IAP checked), and no backslash or control character, raw or encoded.
+ * Ordinary escapes (`%25`, `%E9`, `%3A%5C` in a query) pass: an encoded backslash in the query string stays inside the
+ * query. A raw control character or backslash anywhere is refused (a header must not carry one). The value is later
+ * put in a URL parameter and redirected to on the app's own origin, so what passes can only name a path there.
  */
 export const cleanReturnTo = (raw: unknown): string => {
   if (typeof raw !== "string" || raw.length > MAX_RETURN_TO_LENGTH) return "/";
   if (!raw.startsWith("/") || raw.startsWith("//")) return "/";
-  let text = raw;
-  // Three rounds of decoding cover `%255C`; a malformed escape is no path of ours.
-  for (let round = 0; round < 3; round++) {
-    if (/[\\\u0000-\u001f\u007f]/.test(text)) return "/";
-    const path = text.split(/[?#]/, 1)[0]!;
-    if (path.startsWith("//") || path.split("/").some((segment) => segment === "." || segment === "..")) return "/";
-    let decoded: string;
-    try {
-      decoded = decodeURIComponent(text);
-    } catch {
-      return "/";
-    }
-    if (decoded === text) return raw;
-    text = decoded;
+  if (UNSAFE_PATH_CHARS.test(raw)) return "/";
+  let path = raw.split(/[?#]/, 1)[0]!;
+  for (let round = 0; round < 4; round++) {
+    if (UNSAFE_PATH_CHARS.test(path) || path.startsWith("//")) return "/";
+    if (path.split("/").some((segment) => segment === "." || segment === "..")) return "/";
+    const decoded = decodePercentBytes(path);
+    if (decoded === path) return raw;
+    path = decoded;
   }
+  // Still changing after four decodings: no honest link is encoded that deep.
   return "/";
 };
 
@@ -166,15 +172,23 @@ export function registerAuthRoutes(router: AppRouter, ctx: AppContext): void {
       : `${config.webOrigin}/`;
 
   /**
-   * The consent page: an app that is the user's to open only because it is public or open to their organization may
-   * not learn who they are (their email address and name, sent with every request) because a link sent them here.
-   * The form is tied to this session and this app (`consentToken`); Cancel leaves without a code.
+   * The consent page: an app other than the user's own may not learn who they are (their email address and name, sent
+   * with every request) because a link sent them here, whether it is public, open to their organization or was shared
+   * with them (an owner can share with any address, unasked). The form is tied to this session and this app
+   * (`consentToken`); Cancel leaves without a code.
    */
   const consentToken = (session: Session, app: AppRecord) => hashSecret(`sign-in-consent\0${session.tokenHash}\0${app.id}`);
-  const consentPage = (session: Session, app: AppRecord, returnTo: string, iapState: string) => {
+  const consentPage = (
+    session: Session,
+    app: AppRecord,
+    reason: ConsentReason,
+    returnTo: string,
+    iapState: string,
+  ) => {
     const appOrigin = ctx.appUrl(app.hostname);
     return htmlResponse(
       renderConsentPage({
+        reason,
         appSlug: app.slug,
         appHost: app.hostname,
         appId: app.id,
@@ -191,12 +205,9 @@ export function registerAuthRoutes(router: AppRouter, ctx: AppContext): void {
     );
   };
 
-  /** The one-time code for `user`'s session, and the redirect to the app's callback with it. */
-  const redirectWithCode = async (app: AppRecord, user: UserRecord, returnTo: string, iapState: string) => {
-    // Bound to the version this session was validated at: void once the user signs out everywhere.
-    const code = await store.sessions.createAuthCode(app.id, user.id, user.session_ver);
-    return ctx.issueCallbackRedirect(app.hostname, code, returnTo, { iapState });
-  };
+  /** The redirect to the app's callback with `code`. */
+  const redirectWithCode = (app: AppRecord, code: string, returnTo: string, iapState: string) =>
+    ctx.issueCallbackRedirect(app.hostname, code, returnTo, { iapState });
 
   // Browser flows (auth broker for the IAPs)
   router.get("/auth/authorize", "public", async ({ req, url }) => {
@@ -210,12 +221,15 @@ export function registerAuthRoutes(router: AppRouter, ctx: AppContext): void {
     const access = await store.apps.accessOf(app, session.user);
     if (!access) return requestAccessPage(app, session.user);
     // The session cookie rides any top-level navigation to this URL (SameSite=Lax), from any site, so a link alone
-    // must not identify the user to an app they can open only because it is public or open to their organization.
-    // Owners and people the app was shared with have it on purpose: no prompt.
-    if (!access.explicit && !(await store.sessions.hasSignInConsent(session.user.id, app.id))) {
-      return consentPage(session, app, returnTo, iapState);
+    // must not identify the user to an app, however they came by it: an owner can share with any address without
+    // asking (no acceptance, no notice). Only the owner is not asked. A bearer token (a CLI, an agent, the eval
+    // harness) is the holder acting on purpose: a page of another site can't make a browser send one.
+    if (access.via !== "owner" && !session.viaBearer && !(await store.sessions.hasSignInConsent(session.user.id, app.id))) {
+      return consentPage(session, app, access.via, returnTo, iapState);
     }
-    return redirectWithCode(app, session.user, returnTo, iapState);
+    // Bound to the version this session was validated at: void once the user signs out everywhere.
+    const code = await store.sessions.createAuthCode(app.id, session.user.id, session.user.session_ver);
+    return redirectWithCode(app, code, returnTo, iapState);
   });
 
   // "Continue" of the consent page. A POST from our own origin carrying the token of this session and app: a page of
@@ -231,8 +245,14 @@ export function registerAuthRoutes(router: AppRouter, ctx: AppContext): void {
     }
     const access = await store.apps.accessOf(app, session.user);
     if (!access) return requestAccessPage(app, session.user);
-    if (!access.explicit) await store.sessions.recordSignInConsent(session.user.id, app.id);
-    return redirectWithCode(app, session.user, cleanReturnTo(form.get("return_to")), cleanIapState(form.get("iap_state")));
+    // The consent and the code are written in one transaction that re-checks this session: a sign-out everywhere
+    // between the checks above and here leaves neither (see `consentAndCreateAuthCode`).
+    const code =
+      access.via === "owner"
+        ? await store.sessions.createAuthCode(app.id, session.user.id, session.user.session_ver)
+        : await store.sessions.consentAndCreateAuthCode(session.user.id, session.tokenHash, app.id);
+    if (!code) return htmlResponse("<h1>Your session ended</h1><p>Sign in again to continue.</p>", 401);
+    return redirectWithCode(app, code, cleanReturnTo(form.get("return_to")), cleanIapState(form.get("iap_state")));
   });
 
   router.post("/auth/authorize", "public", async ({ req }) => {
