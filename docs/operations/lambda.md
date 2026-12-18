@@ -644,7 +644,10 @@ Follow-ups (known gaps):
 - Secrets are Lambda environment variables: readable by anyone allowed `lambda:GetFunction*` in the account and
   limited to 4 KB in total. Move them to Secrets Manager, read by the function's role (the permissions boundary
   already allows `easier/<env>/apps/<app-id>/*`).
-- No per-app reserved concurrency: one app can use the account's whole Lambda concurrency.
+- No per-app reserved concurrency (the account limit couldn't cover hundreds of apps). The IAP caps each app at 20
+  requests in flight per IAP task (429 above it, `EASIER_APP_MAX_INFLIGHT`), which bounds how much of the account's
+  Lambda concurrency one app takes through the IAP; scheduled crons and Run now go through the IAP too.
+  See [Cost, Resource & DoS Guardrails](../05-security-and-isolation.md#5-cost-resource--dos-guardrails).
 - Old Lambda versions of a live app are never deleted (needs `lambda:DeleteFunction` on qualified ARNs and a
   keep-active-plus-last-N policy). A **deleted** app's function (with all its versions), execution role, log group and
   images are removed 30 days after its deletion ([Data retention](data-retention.md); with `AppDataPurge` enabled, an

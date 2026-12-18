@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -49,16 +50,32 @@ type apigwV2Response struct {
 	IsBase64Encoded bool              `json:"isBase64Encoded"`
 }
 
-// InvokeLambdaHTTP translates an authenticated HTTP request into an API Gateway HTTP API v2.0
-// event (native wire format for AWS Lambda Web Adapter), invokes the dedicated per-app
-// Firecracker microVM directly, and writes the HTTP response back to w.
+// MaxLambdaBody is the largest request body forwarded to a Lambda (its synchronous payload cap is 6 MB).
+const MaxLambdaBody = 6 << 20
+
+// ErrBodyTooLarge: the request body is over MaxLambdaBody.
+var ErrBodyTooLarge = errors.New("request body too large")
+
+// InvokeLambdaHTTP reads the request body (refusing one over MaxLambdaBody with ErrBodyTooLarge instead of silently
+// truncating it) and invokes the app; see InvokeLambdaHTTPBody.
 func InvokeLambdaHTTP(ctx context.Context, client LambdaInvoker, lambdaArn string, w http.ResponseWriter, r *http.Request) error {
-	const maxBody = 6 << 20 // 6 MB AWS Lambda synchronous payload cap
-	rawBody, err := io.ReadAll(io.LimitReader(r.Body, maxBody))
+	rawBody, err := io.ReadAll(io.LimitReader(r.Body, MaxLambdaBody+1))
 	if err != nil {
 		return err
 	}
+	if len(rawBody) > MaxLambdaBody {
+		return ErrBodyTooLarge
+	}
+	return InvokeLambdaHTTPBody(ctx, client, lambdaArn, w, r, rawBody)
+}
 
+// InvokeLambdaHTTPBody translates an authenticated HTTP request (whose body the caller already read, as rawBody) into
+// an API Gateway HTTP API v2.0 event (native wire format for AWS Lambda Web Adapter), invokes the dedicated per-app
+// Firecracker microVM directly, and writes the HTTP response back to w.
+//
+// The event's path is the request's escaped path, exactly as the client sent it: the app sees the same spelling the
+// IAP's webhook and cron gates matched (a decoded path would let `%65` or `%2F` read differently on the two sides).
+func InvokeLambdaHTTPBody(ctx context.Context, client LambdaInvoker, lambdaArn string, w http.ResponseWriter, r *http.Request, rawBody []byte) error {
 	headers := make(map[string]string, len(r.Header))
 	for k, vals := range r.Header {
 		if len(vals) > 0 {
@@ -66,11 +83,12 @@ func InvokeLambdaHTTP(ctx context.Context, client LambdaInvoker, lambdaArn strin
 		}
 	}
 	headers["host"] = r.Host
+	escapedPath := r.URL.EscapedPath()
 
 	reqPayload := apigwV2Request{
 		Version:         "2.0",
 		RouteKey:        "$default",
-		RawPath:         r.URL.Path,
+		RawPath:         escapedPath,
 		RawQueryString:  r.URL.RawQuery,
 		Headers:         headers,
 		Body:            base64.StdEncoding.EncodeToString(rawBody),
@@ -78,7 +96,7 @@ func InvokeLambdaHTTP(ctx context.Context, client LambdaInvoker, lambdaArn strin
 		RequestContext: apigwV2Context{
 			HTTP: apigwV2HTTP{
 				Method:   r.Method,
-				Path:     r.URL.Path,
+				Path:     escapedPath,
 				Protocol: r.Proto,
 				SourceIP: r.RemoteAddr,
 			},

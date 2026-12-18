@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Siemko/easier/services/iap/internal/activity"
@@ -52,6 +53,14 @@ type Config struct {
 	Activity *activity.Tracker
 	// NoSharePromo leaves the "Shared with Easier" line off the IAP's own pages (EASIER_SHARE_PROMO=off).
 	NoSharePromo bool
+	// MaxInFlightPerApp caps one app's requests in flight (EASIER_APP_MAX_INFLIGHT): above it, 429. 0: 20; < 0: no cap.
+	MaxInFlightPerApp int
+	// BodyBudgetBytes is the budget for request bodies held in memory at once (EASIER_BODY_BUFFER_MB): a request that
+	// would exceed it gets 503. 0: 128 MB; < 0: no budget. See limits.go.
+	BodyBudgetBytes int64
+	// SyncStaleAfter is how long without contact from the control plane the IAP serves non-public apps from its
+	// cached state (EASIER_SYNC_STALE_AFTER). 0: 10 minutes; < 0: never fail closed. See stale.go.
+	SyncStaleAfter time.Duration
 }
 
 // StripUntrustedEasierHeaders removes any client-supplied X-Easier-* or X_Easier_* headers
@@ -114,6 +123,11 @@ type Server struct {
 	waker *waker
 	// Container dials failing soon after a route became running, logged once per transition.
 	earlyDials earlyDials
+	// Load limits (limits.go): requests in flight per app, request bodies buffered in memory.
+	limiter *appLimiter
+	bodies  *byteBudget
+	// Whether the last staleness check found the control plane silent past the deadline (stale.go).
+	stale atomic.Bool
 	// The clock and logger of those lines (tests replace them).
 	now  func() time.Time
 	logf func(format string, args ...any)
@@ -140,6 +154,8 @@ func NewServer(cfg Config, store *state.Store, keyring *iapcrypto.Keyring) *Serv
 		runtime:            iapruntime.NewManager(cfg.StorageDir, cfg.S3Bucket, cfg.S3Client),
 		connectorTransport: newConnectorTransport(cfg.AllowPrivateProxy),
 		containers:         newContainerPools(),
+		limiter:            newAppLimiter(limitOrDefault(cfg.MaxInFlightPerApp, defaultMaxInFlightPerApp)),
+		bodies:             &byteBudget{max: limitOrDefault(cfg.BodyBudgetBytes, defaultBodyBudgetBytes)},
 		now:                time.Now,
 		logf:               log.Printf,
 	}
@@ -147,6 +163,17 @@ func NewServer(cfg Config, store *state.Store, keyring *iapcrypto.Keyring) *Serv
 		srv.waker = newWaker(cfg.ControlPlaneURL, cfg.EnvID, cfg.DataPlaneToken)
 	}
 	return srv
+}
+
+// limitOrDefault: 0 is the default, a negative value turns the limit off (returned as 0, which means unlimited).
+func limitOrDefault[T int | int64](v T, def T) T {
+	switch {
+	case v < 0:
+		return 0
+	case v == 0:
+		return def
+	}
+	return v
 }
 
 // Close stops all locally managed app processes and releases idle upstream
@@ -210,10 +237,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"ok":      true,
-			"service": "easier-iap",
-		})
+		// Always 200 once ready, stale or not (stale.go: a failing check would only make ECS restart a healthy task).
+		body := map[string]any{"ok": true, "service": "easier-iap"}
+		if s.cfg.ControlPlaneURL != "" && s.cfg.ControlPlaneURL != "none" {
+			body["sync"] = s.syncHealth()
+		}
+		_ = json.NewEncoder(w).Encode(body)
 		return
 	}
 
@@ -251,6 +280,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Every path an app is served is canonicalised once (pathgate.go): refused here when it hides a slash, a backslash,
+	// a NUL or a dot segment behind percent-encoding, and compared with the webhook and cron rules in that form.
+	canon, err := canonicalPath(r.URL.EscapedPath())
+	if err != nil {
+		w.Header().Set(undeliveredHeader, "1")
+		http.Error(w, "invalid request path", http.StatusBadRequest)
+		return
+	}
+
 	if r.URL.Path == "/__easier/callback" {
 		s.handleCallback(w, r, route)
 		return
@@ -266,20 +304,44 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Secure:   s.cfg.SecureCookies,
 			SameSite: http.SameSiteLaxMode,
 		})
-		http.Redirect(w, r, "/", http.StatusFound)
+		redirectTo(w, "/")
 		return
 	}
 
 	acl, _ := s.store.ACLForApp(route.AppID)
+	public := acl.Visibility == "public"
 	reportURL := ""
-	if acl.Visibility == "public" {
+	if public {
 		reportURL = s.reportAbuseURL(route.AppID)
 	}
 
-	cleanPath := path.Clean("/" + r.URL.Path)
+	// The control plane has been silent past the deadline: what the IAP knows of who may see an app is out of date,
+	// so only public apps (whose access doesn't depend on it) are served; webhooks and crons count as the app (stale.go).
+	if !public && s.syncStale() {
+		staleUnavailable(w)
+		return
+	}
+
+	// At most MaxInFlightPerApp requests of an app at once, on the tiers that cost shared capacity (Lambda, container).
+	// Not the IAP's own /__easier/ endpoints, nor WebSocket upgrades, which stay open as long as their page (limits.go).
+	if s.limitedTier(route) && !strings.HasPrefix(path.Clean("/"+r.URL.Path), "/__easier/") && !isWebSocketUpgrade(r) {
+		release, ok := s.limiter.acquire(route.AppID)
+		if !ok {
+			w.Header().Set(undeliveredHeader, "1")
+			w.Header().Set("Retry-After", "1")
+			w.Header().Set("Cache-Control", "no-store")
+			http.Error(w, "too many concurrent requests to this app, retry shortly", http.StatusTooManyRequests)
+			return
+		}
+		defer release()
+	}
 
 	// 1. Proxy-layer Cron Gate (RFC-002 §7)
-	if cronRule, matched := matchCron(route.Crons, cleanPath); matched {
+	if cronRule, matched := matchCron(route.Crons, canon); matched {
+		if !exactForm(r, cronRule.Path) {
+			nearMissRefused(w)
+			return
+		}
 		if !s.verifyCronSignature(cronSig, route.AppID, cronRule.Path) {
 			http.Error(w, "invalid or missing cron signature", http.StatusUnauthorized)
 			return
@@ -294,10 +356,20 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 2. Proxy-layer Webhook Gate (RFC-002 §7 — verifies HMAC/Slack BEFORE waking app compute!)
-	if whRule, matched := matchWebhook(route.Webhooks, r.Method, cleanPath); matched {
-		if err := s.verifyWebhook(r, route.AppID, whRule); err != nil {
+	if whRule, matched := matchWebhook(route.Webhooks, r.Method, canon); matched {
+		if !exactForm(r, whRule.Path) {
+			nearMissRefused(w)
+			return
+		}
+		releaseBody, err := s.verifyWebhook(w, r, route.AppID, whRule)
+		defer releaseBody()
+		if err != nil {
 			if errors.Is(err, errSecretsUnavailable) {
 				http.Error(w, "webhook verification temporarily unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			if errors.Is(err, errBodyBudget) {
+				busyBody(w)
 				return
 			}
 			http.Error(w, "webhook verification failed", http.StatusUnauthorized)
@@ -308,6 +380,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		rw := newReportHeaderWriter(w, reportURL)
 		defer rw.finalize()
 		s.dispatchApp(rw, r, route, activity.Webhook, true)
+		return
+	}
+
+	// Credentialed cross-site writes and WebSocket upgrades (another app of the domain, same site to a browser) are
+	// refused unless the app opted out (crosssite.go).
+	if !route.AllowCrossSiteRequests && s.crossSiteRefused(r) {
+		w.Header().Set(undeliveredHeader, "1")
+		http.Error(w, "cross-site request refused", http.StatusForbidden)
 		return
 	}
 
@@ -370,6 +450,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Inject trusted X-Easier-* identity headers & Ed25519 assertion JWT
 	r.Header.Set("X-Easier-App-Id", route.AppID)
 	r.Header.Set("X-Easier-User-Role", userRole)
+	// Every forwarded request says what it is (a client-sent value was stripped above): webhook and cron are set by
+	// their gates, a person with a session is a user, anyone else of a public app is anonymous.
+	if authedValid {
+		r.Header.Set("X-Easier-Actor-Type", "user")
+	} else {
+		r.Header.Set("X-Easier-Actor-Type", "anonymous")
+	}
 	if authedValid {
 		r.Header.Set("X-Easier-User-Id", userID)
 		r.Header.Set("X-Easier-User-Email", userEmail)
@@ -400,6 +487,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (s *Server) dispatchApp(w http.ResponseWriter, r *http.Request, route state.RouteRecord, class activity.Class, authenticated bool) {
 	// From here the request is the app's: the IAP has read its own cookies, which never reach app code.
 	stripIAPCookies(r.Header)
+	s.normalizeForwardedHeaders(r)
 	if route.RuntimeTier == "container" {
 		// A request to a sleeping app never reaches it: an accepted wake counts as its request (the control plane
 		// records it), a refused one doesn't.
@@ -420,7 +508,26 @@ func (s *Server) dispatchApp(w http.ResponseWriter, r *http.Request, route state
 			}
 			defer release()
 		}
-		if err := iapruntime.InvokeLambdaHTTP(r.Context(), s.cfg.LambdaClient, route.LambdaArn, w, r); err != nil {
+		// The body is held in memory (as a JSON event) for the whole invocation: counted against the budget meanwhile.
+		body, releaseBody, err := s.bufferBody(w, r, maxLambdaBody, lambdaBodyCost)
+		defer releaseBody()
+		switch {
+		case errors.Is(err, errBodyTooLarge):
+			w.Header().Set(undeliveredHeader, "1")
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		case errors.Is(err, errBodyBudget):
+			busyBody(w)
+			return
+		case errors.Is(err, errBodyReadTimed):
+			w.Header().Set(undeliveredHeader, "1")
+			http.Error(w, "request body too slow", http.StatusRequestTimeout)
+			return
+		case err != nil:
+			http.Error(w, "failed reading request body", http.StatusBadRequest)
+			return
+		}
+		if err := iapruntime.InvokeLambdaHTTPBody(r.Context(), s.cfg.LambdaClient, route.LambdaArn, w, r, body); err != nil {
 			log.Printf("[iap] lambda invocation failed for %s: %v", route.AppID, err)
 			http.Error(w, "upstream service unavailable", http.StatusBadGateway)
 		}
@@ -437,9 +544,30 @@ func (s *Server) dispatchApp(w http.ResponseWriter, r *http.Request, route state
 	s.serveStaticRelease(w, r, route)
 }
 
-func matchWebhook(rules []state.WebhookRule, method, path string) (state.WebhookRule, bool) {
+// limitedTier: the tiers whose requests cost shared capacity and are capped per app.
+func (s *Server) limitedTier(route state.RouteRecord) bool {
+	return route.RuntimeTier == "container" || (route.LambdaArn != "" && s.cfg.LambdaClient != nil)
+}
+
+// nearMissRefused answers a request whose path is a gated route's in another spelling (pathgate.go).
+func nearMissRefused(w http.ResponseWriter) {
+	w.Header().Set(undeliveredHeader, "1")
+	http.Error(w, "the path of this webhook or cron is case- and encoding-sensitive: use it exactly as configured", http.StatusBadRequest)
+}
+
+// busyBody answers a request whose body doesn't fit the body budget right now.
+func busyBody(w http.ResponseWriter) {
+	w.Header().Set(undeliveredHeader, "1")
+	w.Header().Set("Retry-After", "1")
+	w.Header().Set("Cache-Control", "no-store")
+	http.Error(w, "server busy, retry shortly", http.StatusServiceUnavailable)
+}
+
+// matchWebhook and matchCron take the request's canonical path (canonicalPath) and compare it with the rules' paths
+// in the same form: decoded, cleaned and case-folded.
+func matchWebhook(rules []state.WebhookRule, method, canon string) (state.WebhookRule, bool) {
 	for _, rule := range rules {
-		if rule.Path != path {
+		if gateKey(rule.Path) != canon {
 			continue
 		}
 		for _, m := range rule.Methods {
@@ -451,9 +579,9 @@ func matchWebhook(rules []state.WebhookRule, method, path string) (state.Webhook
 	return state.WebhookRule{}, false
 }
 
-func matchCron(rules []state.CronRule, path string) (state.CronRule, bool) {
+func matchCron(rules []state.CronRule, canon string) (state.CronRule, bool) {
 	for _, rule := range rules {
-		if rule.Path == path {
+		if gateKey(rule.Path) == canon {
 			return rule, true
 		}
 	}
@@ -462,19 +590,28 @@ func matchCron(rules []state.CronRule, path string) (state.CronRule, bool) {
 
 var errSecretsUnavailable = errors.New("secrets unavailable")
 
-func (s *Server) verifyWebhook(r *http.Request, appID string, rule state.WebhookRule) error {
+// verifyWebhook checks the rule's signature over the body. The body is buffered (at most 5 MB, counted against the
+// body budget until the returned release is called, which is never nil: call it when the request is done).
+func (s *Server) verifyWebhook(w http.ResponseWriter, r *http.Request, appID string, rule state.WebhookRule) (func(), error) {
 	if rule.Verify == nil {
-		return fmt.Errorf("webhook verification config is required")
+		return func() {}, fmt.Errorf("webhook verification config is required")
 	}
 	const maxWebhookBody = 5 << 20 // 5 MB cap (RFC-002 §7)
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxWebhookBody+1))
+	body, release, err := s.bufferBody(w, r, maxWebhookBody, 1)
 	if err != nil {
-		return fmt.Errorf("failed reading body")
-	}
-	if len(body) > maxWebhookBody {
-		return fmt.Errorf("body exceeds 5MB limit")
+		if errors.Is(err, errBodyBudget) {
+			return release, err
+		}
+		if errors.Is(err, errBodyTooLarge) {
+			return release, fmt.Errorf("body exceeds 5MB limit")
+		}
+		return release, fmt.Errorf("failed reading body")
 	}
 	r.Body = io.NopCloser(bytes.NewReader(body))
+	return release, s.verifyWebhookBody(r, appID, rule, body)
+}
+
+func (s *Server) verifyWebhookBody(r *http.Request, appID string, rule state.WebhookRule, body []byte) error {
 
 	secrets, err := s.cfg.Secrets.AppSecrets(r.Context(), appID)
 	if err != nil {
@@ -757,24 +894,10 @@ func (s *Server) proxyDynamicRelease(w http.ResponseWriter, r *http.Request, rou
 	rp.ServeHTTP(w, r)
 }
 
-func isSafeReturnTo(returnTo string) bool {
-	if !strings.HasPrefix(returnTo, "/") || strings.HasPrefix(returnTo, "//") || strings.HasPrefix(returnTo, "/\\") {
-		return false
-	}
-	for i := 0; i < len(returnTo); i++ {
-		if returnTo[i] < 0x20 || returnTo[i] == 0x7f {
-			return false
-		}
-	}
-	return true
-}
-
 func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request, route state.RouteRecord) {
 	code := r.URL.Query().Get("code")
-	returnTo := r.URL.Query().Get("return_to")
-	if !isSafeReturnTo(returnTo) {
-		returnTo = "/"
-	}
+	// The cleaned, validated path to return to, or "/": what is redirected to is what was checked (returnto.go).
+	returnTo := sanitizeReturnTo(r.URL.Query().Get("return_to"))
 	if code == "" {
 		http.Error(w, "missing auth code", http.StatusBadRequest)
 		return
@@ -843,7 +966,7 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request, route st
 		Secure:   s.cfg.SecureCookies,
 		SameSite: http.SameSiteLaxMode,
 	})
-	http.Redirect(w, r, returnTo, http.StatusFound)
+	redirectTo(w, returnTo)
 }
 
 func (s *Server) serveStaticRelease(w http.ResponseWriter, r *http.Request, route state.RouteRecord) {

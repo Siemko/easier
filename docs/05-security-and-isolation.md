@@ -91,7 +91,9 @@ Easier mitigates this at the browser layer:
    - `Permissions-Policy` disabling camera/mic/geolocation unless declared.
 2. **Optional Provenance Trust Bar:** Enterprise Environments can enable a lightweight, top-level shadow-DOM or framed provenance indicator (or reserved `/__easier/info` badge) informing employees: *"Internal app deployed by Jane Doe (`jane@acme.com`) · Not an official IT login page · [Report]"*.
 3. **Separate App Domain:** Apps are never hosted on the company's primary corporate SSO or marketing domain (`acme.com` or `sso.acme.com`)—always a dedicated sandboxed domain (e.g., `*.acme-apps.internal` or `*.apps.acme.com` with PSL/cookie isolation).
-4. **The control plane's own API** (`api.easier.sh`) sends `X-Content-Type-Options: nosniff` and `Cache-Control: no-store` on every response a route doesn't set them on (answers are per person and some carry a raw token), and in production `Strict-Transport-Security: max-age=63072000; includeSubDomains` (the site's HSTS doesn't cover `api.`). Its HTML pages add a CSP, `X-Frame-Options: DENY` and `Referrer-Policy: same-origin` (`apps/control-plane/src/http/respond.ts`).
+4. **Cross-site requests with the viewer's session are refused.** Every app is a subdomain of one app domain that isn't on the Public Suffix List (yet), so a browser treats `evil.apps.example` and `victim.apps.example` as the same site, and SameSite cookies don't keep the victim's session off a POST or a WebSocket opened from the first. The IAP answers 403 to a POST, PUT, PATCH or DELETE, or a WebSocket upgrade, that carries the proxy's session cookie and has `Sec-Fetch-Site: same-site` or `cross-site` (or, without that header, an `Origin` that isn't the app's own). Webhooks and crons don't use the session and are exempt; an app opts out with `[security] allow_cross_site_requests = true` in `easier.toml` ([manifest](manifest.md)).
+5. **Apps are told the truth about the request.** The IAP overwrites `X-Forwarded-Host` (with the host the request was addressed to) and `X-Forwarded-Proto` (`https`), drops the `Forwarded` header, and sets `X-Easier-Actor-Type` (`user`, `anonymous`, `webhook` or `cron`) on every request. `X-Forwarded-For` arrives as the ALB left it: the ALB appends the address it saw connect, so only the **last** entry is trustworthy (a trusted-proxy count of 1); earlier entries are whatever the client sent.
+6. **The control plane's own API** (`api.easier.sh`) sends `X-Content-Type-Options: nosniff` and `Cache-Control: no-store` on every response a route doesn't set them on (answers are per person and some carry a raw token), and in production `Strict-Transport-Security: max-age=63072000; includeSubDomains` (the site's HSTS doesn't cover `api.`). Its HTML pages add a CSP, `X-Frame-Options: DENY` and `Referrer-Policy: same-origin` (`apps/control-plane/src/http/respond.ts`).
 
 ---
 
@@ -101,13 +103,21 @@ Every App is bounded by hard ceilings configured at the Environment level:
 
 | Guardrail | Default (Hosted Free/Team) | Default (BYOC Org) | Action on Breach |
 | --- | --- | --- | --- |
-| **Max Concurrency** | 10 concurrent reqs | 25 concurrent reqs | Return HTTP `429 Too Many Requests` at IAP |
+| **Max Concurrency** | 20 requests in flight per app, per IAP task | 20 (`EASIER_APP_MAX_INFLIGHT` on the IAP) | Return HTTP `429 Too Many Requests` with `Retry-After` at the IAP, before the request is read |
+| **Buffered Request Bodies** | 128 MB held in memory at once, across all apps, per IAP task | 128 MB (`EASIER_BODY_BUFFER_MB`) | Return HTTP `503` with `Retry-After` for the request that would exceed it |
 | **Request Timeout** | 30s (HTTP) / 15m (Job) | 60s (HTTP) / 15m (Job) | Terminate request cleanly |
 | **Storage Quota** | 1 GB DB + 5 GB Files | 5 GB DB + 25 GB Files | Reject writes + alert owner |
 | **Monthly Spend Soft Limit** | $5 | $10 | Notify owner (email/Slack) |
 | **Monthly Spend Hard Limit** | $20 | $25 | Auto-sleep app + notify owner & admin |
 | **Idle Auto-Sleep** | 15 minutes | 15 minutes | Scale compute to 0 |
 | **Stale Auto-Archive** | 90 days unused | 90 days unused | Archive DB/files to S3 Glacier, release compute, keep 1-click restore |
+
+**What the IAP enforces.** The IAP is one small task shared by every app, so the first two rows protect the other apps as much as the one that is busy:
+
+- *Concurrency.* Lambda and container apps may have 20 requests in flight each (per IAP task: two tasks allow 40). It also bounds how much of the account's shared Lambda concurrency one app can use; there is no reserved concurrency per function (the account limit couldn't cover hundreds of apps). WebSocket upgrades (open as long as their page) and the IAP's own `/__easier/` endpoints don't count; static sites aren't capped (their files stream from S3 without buffering).
+- *Bodies.* A Lambda request is buffered whole (the body, its base64 form, the JSON event), so while it is held the IAP charges **4×** its size to the 128 MB budget; a webhook body (read to check its signature, at most 5 MB) is charged 1×. A body must arrive within 30 s. A Lambda body over 6 MB gets `413` (it used to be cut off silently). Container apps' bodies are streamed and aren't counted.
+- *Memory.* The IAP container runs with `GOMEMLIMIT=400MiB` (80% of its 512 MB), set in `infra/byoc/cloudformation/easier-dataplane.yaml`.
+- *A silent control plane.* After 10 minutes without contact from the control plane the IAP stops serving apps that aren't public (503); see [IAP sync](operations/iap-sync.md#when-the-control-plane-is-unreachable).
 
 *Important:* Because the IAP authenticates requests *before* forwarding or waking compute, unauthenticated bots on the internet cannot wake apps or exhaust app budgets.
 

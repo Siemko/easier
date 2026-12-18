@@ -106,7 +106,8 @@ export const MANIFEST_REFERENCE_HINT =
   "The easier.toml reference: the MCP tool get_manifest_reference, or https://github.com/Siemko/easier/blob/main/docs/manifest.md.";
 
 const KNOWN: Readonly<Record<string, readonly string[]>> = {
-  "": ["name", "env", "runtime", "resources", "storage", "build", "static", "connectors", "webhooks", "crons"],
+  "": ["name", "env", "runtime", "resources", "storage", "build", "static", "connectors", "webhooks", "crons", "security"],
+  security: ["allow_cross_site_requests"],
   resources: ["memory", "idle_timeout", "warm_schedule", "timezone"],
   storage: ["database", "files"],
   static: ["spa_fallback", "output"],
@@ -186,7 +187,7 @@ export function unknownManifestKeys(manifest: unknown): string[] {
     }
   };
   check(manifest, "", "");
-  for (const scope of ["resources", "storage", "static"] as const) {
+  for (const scope of ["resources", "storage", "static", "security"] as const) {
     const table = manifest[scope];
     if (isTable(table)) check(table, scope, scope);
   }

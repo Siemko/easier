@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Siemko/easier/services/iap/internal/state"
@@ -16,6 +17,11 @@ import (
 const (
 	initialBackoff = 500 * time.Millisecond
 	maxBackoff     = 5 * time.Second
+	// DefaultIdleTimeout: the control plane sends a ": keepalive" comment every 15 s (apps/control-plane/src/sse.ts,
+	// KEEPALIVE_MS), so a stream that has delivered nothing for three of those intervals is dead (a half-open TCP
+	// connection, a load balancer that dropped it silently): the client closes it and reconnects. Without a read
+	// deadline such a stream would block forever and the IAP would serve its last state indefinitely.
+	DefaultIdleTimeout = 45 * time.Second
 )
 
 // Options describe this IAP to the control plane.
@@ -27,6 +33,9 @@ type Options struct {
 	OnConnected func()
 	// Reconnect ends the current stream, so the next connection registers the IAP again.
 	Reconnect <-chan struct{}
+	// IdleTimeout is how long a stream may deliver nothing (no event, no keepalive) before it is closed and
+	// reopened (0: DefaultIdleTimeout).
+	IdleTimeout time.Duration
 }
 
 func RunLoop(ctx context.Context, controlPlaneURL, envID, bearerToken string, store *state.Store, opts Options) {
@@ -95,7 +104,28 @@ func statusError(code int) error {
 
 // streamOnce consumes one SSE connection. connected reports whether the
 // control plane accepted the stream (HTTP 200), regardless of how it ended.
-func streamOnce(ctx context.Context, controlPlaneURL, envID, bearerToken string, store *state.Store, opts Options) (connected bool, err error) {
+func streamOnce(parent context.Context, controlPlaneURL, envID, bearerToken string, store *state.Store, opts Options) (connected bool, err error) {
+	idle := opts.IdleTimeout
+	if idle <= 0 {
+		idle = DefaultIdleTimeout
+	}
+	// The watchdog covers the whole attempt, connecting included: it cancels the request when nothing has arrived for
+	// `idle` (every line read re-arms it).
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	var idled atomic.Bool
+	watchdog := time.AfterFunc(idle, func() {
+		idled.Store(true)
+		cancel()
+	})
+	defer watchdog.Stop()
+	idleErr := func(err error) error {
+		if idled.Load() && parent.Err() == nil {
+			return fmt.Errorf("no data (not even a keepalive) from the control plane for %v", idle)
+		}
+		return err
+	}
+
 	endpoint := fmt.Sprintf("%s/v1/dataplane/environments/%s/stream", strings.TrimRight(controlPlaneURL, "/"), envID)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -111,7 +141,7 @@ func streamOnce(ctx context.Context, controlPlaneURL, envID, bearerToken string,
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return false, err
+		return false, idleErr(err)
 	}
 	defer resp.Body.Close()
 
@@ -144,6 +174,10 @@ func streamOnce(ctx context.Context, controlPlaneURL, envID, bearerToken string,
 	}
 
 	for scanner.Scan() {
+		// Anything the stream delivers, a keepalive comment included, is contact: re-arm the watchdog and record it
+		// for the proxy's staleness deadline.
+		watchdog.Reset(idle)
+		store.Touch()
 		line := scanner.Text()
 		if line == "" {
 			flush()
@@ -159,5 +193,8 @@ func streamOnce(ctx context.Context, controlPlaneURL, envID, bearerToken string,
 		}
 	}
 	flush()
-	return true, scanner.Err()
+	if err := scanner.Err(); err != nil {
+		return true, idleErr(err)
+	}
+	return true, idleErr(nil)
 }

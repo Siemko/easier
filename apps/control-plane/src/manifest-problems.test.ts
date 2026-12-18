@@ -98,6 +98,20 @@ describe("unknownManifestKeys", () => {
     ]);
   });
 
+  test("knows the [security] table and names a misspelt key in it", () => {
+    expect(unknownManifestKeys({ security: { allow_cross_site_requests: true } })).toEqual([]);
+    expect(unknownManifestKeys({ security: { allow_cross_site_request: true } })).toEqual([
+      "`security.allow_cross_site_request` isn't an easier.toml key, so it was ignored; did you mean `allow_cross_site_requests`?",
+    ]);
+  });
+
+  test("reads [security] allow_cross_site_requests from the manifest", () => {
+    expect(parseManifest(manifest("[security]\nallow_cross_site_requests = true\n"))?.security).toEqual({
+      allow_cross_site_requests: true,
+    });
+    expect(problemsOf('[security]\nallow_cross_site_requests = "yes"\n')[0]).toContain("allow_cross_site_requests");
+  });
+
   test("looks inside a webhook's verify table and each connector", () => {
     expect(
       unknownManifestKeys({

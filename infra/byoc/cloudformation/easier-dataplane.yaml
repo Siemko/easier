@@ -1386,6 +1386,12 @@ Resources:
               Value: !If [HasHttpsCert, "true", "false"]
             - Name: EASIER_LOCAL_RUNTIME
               Value: "false"
+            # Go's soft memory limit: ~80% of the task's 512 MB (Memory above), so the collector works harder before the
+            # task is OOM-killed (which would take every app down). The per-app in-flight cap and the body-buffer budget
+            # (EASIER_APP_MAX_INFLIGHT, EASIER_BODY_BUFFER_MB; defaults 20 and 128) keep the live heap under it. Raise
+            # both with Memory.
+            - Name: GOMEMLIMIT
+              Value: "400MiB"
           Secrets:
             - Name: EASIER_IAP_MASTER_SECRET
               ValueFrom: !Sub "${IapSecrets}:master_secret::"

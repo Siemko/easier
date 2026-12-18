@@ -77,3 +77,29 @@ func TestInvokeLambdaHTTPInvokesTheQualifiedVersionArn(t *testing.T) {
 		t.Fatalf("invoked %q, want %q", fake.functionName, arn)
 	}
 }
+
+// The event carries the path as the client sent it (escaped), the form the IAP's gates matched.
+func TestInvokeLambdaHTTPSendsTheEscapedPath(t *testing.T) {
+	fake := &fakeLambda{}
+	req := httptest.NewRequest(http.MethodGet, "https://tool.easierapps.online/files/a%20b/caf%C3%A9%2525", nil)
+	if err := InvokeLambdaHTTP(context.Background(), fake, "arn:aws:lambda:eu-west-1:1:function:app", httptest.NewRecorder(), req); err != nil {
+		t.Fatal(err)
+	}
+	const want = "/files/a%20b/caf%C3%A9%2525"
+	if fake.lastReq.RawPath != want || fake.lastReq.RequestContext.HTTP.Path != want {
+		t.Fatalf("rawPath=%q http.path=%q, want %q", fake.lastReq.RawPath, fake.lastReq.RequestContext.HTTP.Path, want)
+	}
+}
+
+func TestInvokeLambdaHTTPRefusesAnOversizedBodyInsteadOfTruncatingIt(t *testing.T) {
+	fake := &fakeLambda{}
+	body := strings.NewReader(strings.Repeat("x", MaxLambdaBody+1))
+	req := httptest.NewRequest(http.MethodPost, "https://tool.easierapps.online/", body)
+	err := InvokeLambdaHTTP(context.Background(), fake, "arn:aws:lambda:eu-west-1:1:function:app", httptest.NewRecorder(), req)
+	if err != ErrBodyTooLarge {
+		t.Fatalf("err = %v", err)
+	}
+	if fake.functionName != "" {
+		t.Fatal("an oversized body was sent to Lambda")
+	}
+}

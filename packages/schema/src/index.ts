@@ -99,6 +99,15 @@ export const EasierManifest = Schema.Struct({
   connectors: Schema.optional(Schema.Record({ key: Schema.String, value: ConnectorBindingConfig })),
   webhooks: Schema.optional(Schema.Array(WebhookRule)),
   crons: Schema.optional(Schema.Array(CronRule)),
+  security: Schema.optional(
+    Schema.Struct({
+      /**
+       * Opt out of the IAP's refusal of cross-site requests that carry the viewer's session: a POST/PUT/PATCH/DELETE
+       * or WebSocket upgrade from another app of the domain (docs/05-security-and-isolation.md).
+       */
+      allow_cross_site_requests: Schema.optional(Schema.Boolean),
+    }),
+  ),
 });
 export type EasierManifest = typeof EasierManifest.Type;
 
@@ -135,6 +144,8 @@ export const IapRouteRecord = Schema.Struct({
   serving_token: Schema.optional(Schema.String),
   webhooks: Schema.optional(Schema.Array(WebhookRule)),
   crons: Schema.optional(Schema.Array(CronRule)),
+  /** The manifest's `[security] allow_cross_site_requests = true` (absent: false). */
+  allow_cross_site_requests: Schema.optional(Schema.Boolean),
 });
 export type IapRouteRecord = typeof IapRouteRecord.Type;
 

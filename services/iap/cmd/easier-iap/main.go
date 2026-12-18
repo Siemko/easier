@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -73,6 +74,34 @@ func sharePromoOff(v string) bool {
 		return true
 	}
 	return false
+}
+
+// envInt reads a whole-number setting; unset or malformed (logged) is fallback.
+func envInt(key string, fallback int64) int64 {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		log.Printf("ignoring %s=%q: not a whole number", key, v)
+		return fallback
+	}
+	return n
+}
+
+// envDuration reads a duration setting ("10m", "90s"); unset or malformed (logged) is fallback.
+func envDuration(key string, fallback time.Duration) time.Duration {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		log.Printf("ignoring %s=%q: not a duration like 10m", key, v)
+		return fallback
+	}
+	return d
 }
 
 func main() {
@@ -182,7 +211,13 @@ func main() {
 		AllowPrivateProxy: devMode,
 		Activity:          tracker,
 		NoSharePromo:      sharePromoOff(os.Getenv("EASIER_SHARE_PROMO")),
+		// Load limits and the sync staleness deadline (docs/05-security-and-isolation.md §5, docs/operations/iap-sync.md).
+		// 0 (unset) is the default; a negative value turns the limit off.
+		MaxInFlightPerApp: int(envInt("EASIER_APP_MAX_INFLIGHT", 0)),
+		BodyBudgetBytes:   envInt("EASIER_BODY_BUFFER_MB", 0) * (1 << 20),
+		SyncStaleAfter:    envDuration("EASIER_SYNC_STALE_AFTER", 0),
 	}, st, kr)
+	go srv.WatchSync(syncCtx)
 
 	httpSrv := &http.Server{
 		Addr:              ":" + port,

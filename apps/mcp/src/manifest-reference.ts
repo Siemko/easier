@@ -32,6 +32,10 @@ methods = ["POST"]               # any of "GET", "POST", "PUT", "PATCH", "DELETE
 # Optional: Easier checks the signature before the app sees the request, and refuses it otherwise.
 verify = { type = "hmac-sha256", header = "X-Hub-Signature-256", secret_env = "GITHUB_WEBHOOK_SECRET", prefix = "sha256=" }
 # or: verify = { type = "slack-signing", secret_env = "SLACK_SIGNING_SECRET" }
+
+# Optional. Easier refuses writes and WebSocket upgrades that carry a viewer's session but come from another site.
+[security]
+allow_cross_site_requests = false # the default; true only if other apps' pages call this app with the viewer's session
 \`\`\`
 
 **Crons.** A job's request is a POST with the header \`X-Easier-Actor-Type: cron\`; answer below 400 for success. A
@@ -43,6 +47,23 @@ Run now. Plans limit how many crons are scheduled and how often (\`get_usage\`).
 \`easier env set\`; agents can't. Until it is set, Easier refuses requests to that path. \`hmac-sha256\` signs the body
 only, with no time in it, so a captured request can be sent again and still pass: handle each delivery once (keep the
 sender's delivery id, e.g. GitHub's \`X-GitHub-Delivery\`). \`slack-signing\` also refuses requests over 5 minutes old.
+
+**Paths are matched exactly.** A webhook's or cron's \`path\` is compared after decoding and case-folding, and a request
+must then use the path exactly as written: \`/Hooks/Github\`, \`/hooks/github/\`, \`//hooks/github\` and encoded spellings
+(\`/hooks/%67ithub\`) get 400, never reach the app, and aren't checked as if they were the real route. Configure the path
+the sender really calls. For every path of every app, requests containing \`..\` segments or an encoded slash or
+backslash (\`%2F\`, \`%5C\`, also doubly encoded) or NUL get 400.
+
+**Who is calling.** Every request the app receives carries \`X-Easier-Actor-Type\`: \`user\` (a signed-in person),
+\`anonymous\` (a visitor of a public app), \`webhook\` or \`cron\` (a request that passed its gate). Easier sets it; a value
+sent by the client is dropped, so handlers can rely on it: a route that must only run for a signed webhook or cron
+checks for \`webhook\` or \`cron\`.
+
+**Cross-site requests.** Apps share one domain, so to a browser another app's page is "same site". A POST, PUT, PATCH or
+DELETE, or a WebSocket upgrade, that carries the viewer's Easier session and is sent from another site gets 403:
+\`Sec-Fetch-Site\` is \`same-site\` or \`cross-site\`, or it is missing and \`Origin\` isn't the app's own. Webhooks and crons
+don't use the session and are exempt. Set \`allow_cross_site_requests = true\` only for an app that other apps' pages are
+meant to call with the viewer's session.
 
 **Not here.** Runtime and database are detected from the files (a server file, a \`requirements.txt\`, SQLite use).
 Config the app reads goes in \`.env.schema\`, not in this file: declare a key \`# @sensitive=false\` on the line above
