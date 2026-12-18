@@ -249,7 +249,7 @@ Restoring an app's data from AWS Backup (daily, kept 35 days):
 Always on (4b.1), a container app costs about $11 per month at 0.25 vCPU / 512 MiB, $20 at 0.5 vCPU / 1 GB and $35 at
 1 vCPU / 2 GB (eu-west-1, ARM, including the sidecar and the public IPv4 address), plus EFS storage.
 
-Follow-ups (known gaps): apps never sleep yet (4b.2); secrets are task
+Follow-ups (known gaps): secrets are task
 definition environment variables (readable with `ecs:DescribeTaskDefinition` in the account, 4 KB in total); task
 definition revisions of a live app are never deregistered (one per deploy, config change, rollback and restore);
 a steady app's pass lists the service's STOPPED tasks too (it could skip that call while steady, halving its ECS

@@ -7,7 +7,8 @@ import type { DbAdapter, PostgresAdapter } from "../db/adapter.ts";
 import { createControlPlaneHandler } from "../server.ts";
 import { IapSseHub } from "../sse.ts";
 import { ControlPlaneStore } from "../store/index.ts";
-import { StalledReaderCheck } from "./health.ts";
+import pkg from "../../package.json" with { type: "json" };
+import { controlPlaneVersion, StalledReaderCheck } from "./health.ts";
 
 const databaseUrl = process.env["EASIER_TEST_DATABASE_URL"];
 
@@ -202,6 +203,18 @@ describe("StalledReaderCheck", () => {
   });
 });
 
+describe("controlPlaneVersion", () => {
+  test("is the image's EASIER_VERSION (set by the Deploy workflow from cp_version)", () => {
+    expect(controlPlaneVersion({ EASIER_VERSION: "0.1.65" })).toBe("0.1.65");
+  });
+
+  test("falls back to package.json's version when it is unset or empty (a local run, a build without the arg)", () => {
+    expect(controlPlaneVersion({})).toBe(pkg.version);
+    expect(controlPlaneVersion({ EASIER_VERSION: "" })).toBe(pkg.version);
+    expect(controlPlaneVersion({ EASIER_VERSION: "  " })).toBe(pkg.version);
+  });
+});
+
 describe("GET /healthz", () => {
   async function setup(databaseUrl?: string) {
     const dir = mkdtempSync(join(tmpdir(), "easier-health-test-"));
@@ -255,7 +268,10 @@ describe("GET /healthz", () => {
     const store = await setup();
     const { sse, hangReads } = hubOver(store.db);
     const healthz = client(store, sse);
-    expect(await healthz()).toMatchObject({ status: 200, body: { ok: true, db: "sqlite" } });
+    expect(await healthz()).toMatchObject({
+      status: 200,
+      body: { ok: true, db: "sqlite", version: controlPlaneVersion() },
+    });
     await quietly(async () => {
       await sse.start();
       hangReads();

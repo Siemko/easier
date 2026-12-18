@@ -3,6 +3,16 @@ import type { DbAdapter } from "../db/adapter.ts";
 import type { AppContext, AppRouter } from "../http/context.ts";
 import { jsonResponse } from "../http/respond.ts";
 
+/**
+ * The version this control plane reports (`/healthz`, `/v1/meta`): the image's `EASIER_VERSION`, which the Deploy
+ * workflow sets from `cp_version` when it builds the image (so an image-only rollback reports the version it runs),
+ * else `package.json`'s (a local run).
+ */
+export function controlPlaneVersion(env: Record<string, string | undefined> = process.env): string {
+  const baked = env["EASIER_VERSION"]?.trim();
+  return baked ? baked : pkg.version;
+}
+
 /** How long the database must keep answering while the outbox reader stays stalled before `/healthz` fails. */
 export const STALLED_READER_UNHEALTHY_MS = 3 * 60_000;
 /** The probe's limit for connecting and answering, well inside the ALB's 5 s health check timeout. */
@@ -139,6 +149,7 @@ export class StalledReaderCheck {
 }
 
 export function registerHealthRoutes(router: AppRouter, { store, sse, config }: AppContext): void {
+  const version = controlPlaneVersion();
   const stalledReader = new StalledReaderCheck({
     isStalled: () => sse.isStalled(),
     probe: outboxProbe(store.db),
@@ -149,7 +160,7 @@ export function registerHealthRoutes(router: AppRouter, { store, sse, config }: 
   router.get("/healthz", "public", async () => {
     const health = {
       service: "easier-control-plane",
-      version: pkg.version,
+      version,
       db: store.db.kind,
       iap_subscribers: sse.subscriberCount(),
     };
@@ -166,7 +177,7 @@ export function registerHealthRoutes(router: AppRouter, { store, sse, config }: 
   router.get("/v1/meta", "public", async () =>
     jsonResponse({
       service: "easier-control-plane",
-      version: pkg.version,
+      version,
       app_domain: await store.apps.appDomainFor(store.defaultEnvId),
       iap_port: config.iapPort,
     }),

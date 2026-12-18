@@ -18,8 +18,10 @@ payments come before the announcement.
 **Done so far (vs. the original phases below):** static, serverless (Lambda) and container (ECS Fargate + EFS,
 SQLite, sleep and wake) runtimes; the IAP with Google-Doc sharing and proxy-verified webhooks; the CLI and MCP server
 on npm; agent tokens with human approval; secrets by humans only; per-environment data-plane tokens; the audit log
-and kill switch; CI deploys and alarms. Not yet: Google/SSO sign-in, scheduled crons, GitHub deploys in production,
-custom domains, spend caps, Postgres, eject, Terraform for BYOC.
+and kill switch; CI deploys and alarms; Google sign-in ([operations](operations/google-sign-in.md)); scheduled crons
+(on in production since 2026-12-18, [operations](operations/crons.md)); GitHub push deploys and PR previews
+([operations](operations/github-app.md)). Not yet: SSO (SAML/OIDC for companies), custom domains, spend caps,
+Postgres, eject, Terraform for BYOC.
 
 ## 1. Phased Delivery Plan (original specification)
 

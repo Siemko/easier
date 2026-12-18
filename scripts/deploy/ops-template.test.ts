@@ -57,4 +57,34 @@ describe("ops stack template", () => {
     // The SourceArn names the budget the stack creates.
     expect(block("MonthlyBudget")).toContain('BudgetName: !Sub "easier-${EnvId}-monthly"');
   });
+
+  describe("the alerts role's trust", () => {
+    const subjects = () =>
+      block("GitHubAlertsRole")
+        .split("\n")
+        .filter((l) => l.trim().startsWith('- !Sub "${GitHubSubjectPrefix}:'))
+        .map((l) => l.trim().slice('- !Sub "'.length, -1));
+    const onMain = "refs/heads/${DeployBranch}";
+    const wf = (name: string) => `job_workflow_ref:\${GitHubRepository}/.github/workflows/${name}@${onMain}`;
+
+    test("accepts exactly the smoke and deploy workflows on main (no environment) and the e2e journey in its environment", () => {
+      expect(subjects()).toEqual([
+        `\${GitHubSubjectPrefix}:ref:${onMain}:${wf("smoke.yml")}`,
+        `\${GitHubSubjectPrefix}:ref:${onMain}:${wf("deploy.yml")}`,
+        `\${GitHubSubjectPrefix}:environment:e2e-journey:${wf("e2e-journey.yml")}`,
+      ]);
+    });
+
+    test("the journey's subject matches its alert job: the e2e-journey environment, main, the alerts role", async () => {
+      const workflow = await Bun.file(new URL("../../.github/workflows/e2e-journey.yml", import.meta.url)).text();
+      const alert = workflow.slice(workflow.indexOf("\n  alert:\n"));
+      expect(alert).toContain("environment: e2e-journey");
+      expect(alert).toContain("id-token: write");
+      expect(alert).toContain("github.ref == 'refs/heads/main'");
+      expect(alert).toContain("needs.journey.result == 'failure'");
+      expect(alert).toContain("role-to-assume: arn:aws:iam::378529104742:role/easier-hosted-dev-github-alerts");
+      // Only the alert job may mint an OIDC token: the job that runs the journey with the tokens must not.
+      expect(workflow.slice(0, workflow.indexOf("\n  alert:\n"))).not.toContain("id-token");
+    });
+  });
 });

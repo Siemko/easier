@@ -20,6 +20,9 @@ COPY apps/control-plane apps/control-plane
 # Operator scripts run as one-off tasks of the control plane's task definition (docs/operations).
 COPY scripts/ops scripts/ops
 
+# The version `/healthz` reports (the Deploy workflow passes cp_version); a local build reports package.json's.
+ARG EASIER_VERSION=
+ENV EASIER_VERSION=$EASIER_VERSION
 ENV CONTROL_PLANE_PORT=4000
 ENV EASIER_DEV_DIR=/tmp/easier-dev
 USER bun
