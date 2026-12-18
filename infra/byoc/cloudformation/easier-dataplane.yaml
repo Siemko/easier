@@ -1598,7 +1598,10 @@ Resources:
                 aws:ResourceTag/easier-app-id: "false"
           # The role's own policy lets a new Cloud Map service carry easier-app-id and easier:managed only. The control plane
           # also tags it easier:env when its purge is on (the deny below needs it); that is this policy's, so the role's own
-          # policy stays as it was while AppDataPurge is disabled.
+          # policy stays as it was while AppDataPurge is disabled. TagResource has no resource type and no condition that
+          # tells a creation from a later call, so this also lets the role tag an existing service: the deny below is a guard
+          # against mistakes, and the purge itself checks a service's namespace (GetService, allowed by ReadAppDiscoveryServices)
+          # before deleting it.
           - Sid: TagAppDiscoveryServicesWithEnv
             Effect: Allow
             Action: servicediscovery:TagResource
@@ -1628,10 +1631,14 @@ Resources:
                 aws:ResourceTag/easier:env: "false"
               StringNotEquals:
                 aws:ResourceTag/easier:env: !Ref EnvId
-          # Images are tagged <app id>-<release id>; the repository's policy can't restrict the tag.
+          # Images are tagged <app id>-<release id>; the repository's policy can't restrict the tag. ListImages finds the tags
+          # of the app that were never recorded (a build whose start response was lost): the purge deletes every tag that
+          # starts with `<app id>-`, by exact tag. Both are scoped to the apps repository alone (not the runtime shim's).
           - Sid: PurgeAppImages
             Effect: Allow
-            Action: ecr:BatchDeleteImage
+            Action:
+              - ecr:BatchDeleteImage
+              - ecr:ListImages
             Resource: !GetAtt AppsEcrRepository.Arn
 
   ControlPlaneRole:

@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { rmSync } from "node:fs";
 import { join } from "node:path";
-import { DEFAULT_WIPE_IMAGE, type PurgeStep } from "@easier/aws-reconciler";
+import { DEFAULT_WIPE_IMAGE, DEFAULT_WIPE_TIMEOUT_MS, type PurgeStep } from "@easier/aws-reconciler";
 import type { ContainerRuntimeConfig } from "./container-runtime.ts";
 import type { DbQueries } from "./db/adapter.ts";
 import type { LambdaRuntimeConfig } from "./lambda-runtime.ts";
@@ -16,7 +16,9 @@ import type { AppRecord, ControlPlaneStore } from "./store/index.ts";
  *
  * Every step is idempotent and the ones done are recorded (`app_purges.done_json`), so a purge that failed (a denied
  * permission, tasks still stopping, AWS down) is retried from where it stopped, with a backoff, and never crashes the
- * pass. Apps under review (an operator's hold, a content flag, an open abuse report) are not purged until released.
+ * pass. Apps under review (an operator's hold, a content flag, an open abuse report) are not purged until released: the
+ * check is made when the purge is claimed and again before every step, so a hold put on an app whose purge already began
+ * pauses it (no failure recorded; the app stays unrestorable, `purge_started_at` stays set) until it is released.
  *
  * One task purges an app at a time, and a task that lost its lease stops: every write of progress is conditioned on the
  * lease being the task's own (`PurgeLeaseLost`), so two tasks never both carry on, and `app.purged` is written once.
@@ -48,6 +50,8 @@ export interface AppPurgeEnv {
     readonly executionRoleArn: string;
     readonly accountId: string;
     readonly wipeImage: string;
+    /** The Cloud Map namespace of the environment's container apps: a service of another one is never deleted. */
+    readonly namespaceId: string;
   };
 }
 
@@ -74,6 +78,7 @@ export function appPurgeEnv(input: {
             executionRoleArn: container.executionRoleArn,
             accountId: container.accountId,
             wipeImage: input.wipeImage ?? DEFAULT_WIPE_IMAGE,
+            namespaceId: container.namespaceId,
           }
         : null,
   };
@@ -94,14 +99,17 @@ export interface AppPurgerOptions {
   readonly log?: (line: string) => void;
   /** Apps taken per pass (default 10). */
   readonly batch?: number;
-  /** How long a pass holds an app (default 15 minutes: a wipe may take 5). */
+  /** How long the wipe task may run, from `RunTask` (default 30 minutes). */
+  readonly wipeTimeoutMs?: number;
+  /** How long a pass holds an app (default: the wipe's timeout and 15 minutes more; it is renewed before every step). */
   readonly leaseMs?: number;
   /** Retry delay after the first failure, doubling per failure up to `maxBackoffMs` (default 10 minutes, 6 hours). */
   readonly backoffMs?: number;
   readonly maxBackoffMs?: number;
 }
 
-export type PurgeOutcome = "purged" | "failed" | "busy" | "ineligible";
+/** `held`: put under review after its purge began; paused, not failed. */
+export type PurgeOutcome = "purged" | "failed" | "busy" | "ineligible" | "held";
 
 const MINUTE = 60_000;
 
@@ -120,6 +128,14 @@ export class PurgeLeaseLost extends Error {
   }
 }
 
+/** The app came under review (a hold, a content flag, an open abuse report) after its purge was claimed: it is paused. */
+class PurgeHeld extends Error {
+  constructor(readonly appId: string) {
+    super(`${appId} is held for review`);
+    this.name = "PurgeHeld";
+  }
+}
+
 /** The apps whose deletion is held for review: kept in the state they were (see `Apps.nameHold`). */
 const NOT_HELD = `a.operator_quarantined = 0 AND a.content_flagged_at = 0
   AND NOT EXISTS (SELECT 1 FROM abuse_reports r WHERE r.app_id = a.id AND r.status = 'open')`;
@@ -130,6 +146,7 @@ export class AppPurger {
   private readonly log: (line: string) => void;
   private readonly batch: number;
   private readonly leaseMs: number;
+  private readonly wipeTimeoutMs: number;
   private readonly backoffMs: number;
   private readonly maxBackoffMs: number;
   private readonly owner = `purge-${randomBytes(4).toString("hex")}`;
@@ -142,21 +159,22 @@ export class AppPurger {
     this.now = options.now ?? Date.now;
     this.log = options.log ?? ((line) => console.warn(line));
     this.batch = options.batch ?? 10;
-    this.leaseMs = options.leaseMs ?? 15 * MINUTE;
+    this.wipeTimeoutMs = options.wipeTimeoutMs ?? DEFAULT_WIPE_TIMEOUT_MS;
+    this.leaseMs = options.leaseMs ?? this.wipeTimeoutMs + 15 * MINUTE;
     this.backoffMs = options.backoffMs ?? 10 * MINUTE;
     this.maxBackoffMs = options.maxBackoffMs ?? 6 * 60 * MINUTE;
   }
 
   /**
-   * The deleted apps whose grace period is over and which aren't purged, held, in backoff or being purged by another
-   * task, those deleted longest ago first. An app deleted before deletion times were recorded (`deleted_at` 0) is
+   * The deleted apps whose grace period is over and which aren't purged, held (a purge that began is paused too), in
+   * backoff or being purged by another task, those deleted longest ago first. An app deleted before deletion times were recorded (`deleted_at` 0) is
    * never selected: its age is unknown.
    */
   async candidates(now = this.now()): Promise<string[]> {
     const rows = await this.store.db.all<{ id: string }>(
       `SELECT a.id FROM apps a LEFT JOIN app_purges p ON p.app_id = a.id
        WHERE a.env_id = ? AND a.state = 'deleted' AND a.purged_at = 0 AND a.deleted_at > 0 AND a.deleted_at <= ?
-         AND (a.purge_started_at > 0 OR (${NOT_HELD}))
+         AND (${NOT_HELD})
          AND COALESCE(p.retry_at, 0) <= ? AND COALESCE(p.lease_until, 0) < ?
        ORDER BY a.deleted_at, a.id LIMIT ?`,
       this.store.defaultEnvId,
@@ -170,7 +188,7 @@ export class AppPurger {
 
   /** One pass: purges the apps due. Never throws for an app's failure (it is recorded and retried later). */
   async purgeAll(now = this.now()): Promise<Record<PurgeOutcome, number>> {
-    const total: Record<PurgeOutcome, number> = { purged: 0, failed: 0, busy: 0, ineligible: 0 };
+    const total: Record<PurgeOutcome, number> = { purged: 0, failed: 0, busy: 0, ineligible: 0, held: 0 };
     for (const id of await this.candidates(now)) total[await this.purgeApp(id)]++;
     return total;
   }
@@ -188,12 +206,20 @@ export class AppPurger {
         for (const step of await this.plan(app)) {
           if (done.has(step.key)) continue;
           await this.renewLease(appId, lease);
+          // Re-checked before each step (every step but the last deletes something): evidence put under hold stays.
+          if (!(await this.notHeld(appId))) throw new PurgeHeld(appId);
           await step.run();
           done.add(step.key);
           await this.owned(this.store.db, appId, lease, "done_json = ?, updated_at = ?", JSON.stringify([...done]), this.now());
         }
       } catch (err) {
         if (err instanceof PurgeLeaseLost) throw err;
+        if (err instanceof PurgeHeld) {
+          // Paused, not failed: no attempt or error is recorded; the app is picked up again once it is released.
+          await this.owned(this.store.db, appId, lease, "lease_owner = '', lease_until = 0, updated_at = ?", this.now());
+          this.log(`[app-purge] paused purging ${app.slug} (${appId}): it is held for review`);
+          return "held";
+        }
         await this.fail(app, err, lease);
         return "failed";
       }
@@ -224,7 +250,7 @@ export class AppPurger {
 
   /**
    * Takes the app's lease and marks its purge as begun, in one transaction. The app's row is updated only while it is
-   * deleted with its grace period over (and not held, unless the purge already began): a restore that committed first
+   * deleted with its grace period over and not held (also when its purge already began): a restore that committed first
    * leaves nothing to update, and once this commits every restore path refuses the app.
    */
   private async claim(appId: string, lease: string): Promise<"claimed" | "busy" | "ineligible"> {
@@ -243,7 +269,7 @@ export class AppPurger {
       const started = await tx.run(
         `UPDATE apps AS a SET purge_started_at = CASE WHEN a.purge_started_at = 0 THEN ? ELSE a.purge_started_at END
          WHERE a.id = ? AND a.state = 'deleted' AND a.purged_at = 0 AND a.deleted_at > 0 AND a.deleted_at <= ?
-           AND (a.purge_started_at > 0 OR (${NOT_HELD}))`,
+           AND (${NOT_HELD})`,
         now,
         appId,
         now - this.graceMs,
@@ -251,6 +277,8 @@ export class AppPurger {
       if (started.changes !== 1) {
         // Restored, held or purged meanwhile: nothing to purge (the lease row goes with it unless it is needed).
         await tx.run("DELETE FROM app_purges WHERE app_id = ? AND done_json = '[]'", appId);
+        // A purge with steps done keeps its row: its lease is let go, so it is taken up again as soon as it is eligible.
+        await tx.run("UPDATE app_purges SET lease_owner = '', lease_until = 0 WHERE app_id = ?", appId);
         return "ineligible";
       }
       return "claimed";
@@ -264,6 +292,11 @@ export class AppPurger {
   private async owned(db: DbQueries, appId: string, lease: string, set: string, ...values: unknown[]): Promise<void> {
     const res = await db.run(`UPDATE app_purges SET ${set} WHERE app_id = ? AND lease_owner = ?`, ...values, appId, lease);
     if (res.changes !== 1) throw new PurgeLeaseLost(appId);
+  }
+
+  /** Whether the app is free of every hold (see `NOT_HELD`). */
+  private async notHeld(appId: string): Promise<boolean> {
+    return (await this.store.db.get(`SELECT 1 AS x FROM apps a WHERE a.id = ? AND ${NOT_HELD}`, appId)) !== null;
   }
 
   private async renewLease(appId: string, lease: string): Promise<void> {
@@ -350,6 +383,9 @@ export class AppPurger {
           key: "ecs-service",
           run: async () => aws.purge(app.id, { kind: "ecs-service", cluster: need().cluster, serviceName: name }),
         });
+        // The service is gone and its tasks stopped: the slot it may still hold (a maintenance hold keeps it) is released,
+        // or it would count against the environment's and the owner's capacity for good.
+        steps.push({ key: "release-capacity", run: () => this.store.containerServices.releaseCapacity(app.id) });
         if (svc.access_point_id) {
           steps.push({
             key: "wipe-access-point",
@@ -367,12 +403,19 @@ export class AppPurger {
                 accessPointId: svc.access_point_id,
                 subnets: c.subnets,
                 securityGroups: c.securityGroups,
+                timeoutMs: this.wipeTimeoutMs,
               });
             },
           });
           aws1("access-point", { kind: "access-point", accessPointId: svc.access_point_id });
         }
-        if (svc.discovery_service_arn) aws1("discovery-service", { kind: "discovery-service", serviceArn: svc.discovery_service_arn });
+        if (svc.discovery_service_arn) {
+          steps.push({
+            key: "discovery-service",
+            run: async () =>
+              aws.purge(app.id, { kind: "discovery-service", serviceArn: svc.discovery_service_arn, namespaceId: need().namespaceId }),
+          });
+        }
         // The families are listed in ECS, not taken from the revisions recorded here: a revision registered just before a
         // crash was never recorded and still holds the app's secrets; the wipe task's family is `<name>-wipe`.
         aws1("task-definitions", { kind: "task-definitions", families: [name, `${name}-wipe`] });
@@ -384,14 +427,19 @@ export class AppPurger {
       }
       if (svc || fn) aws1("log-group", { kind: "log-group", logGroupName: `/easier/${env.envId}/apps/${app.id}` });
       if (env.ecrRepository) {
-        // Images are tagged `<app id>-<release id>` (LambdaRuntime.imageUri); static releases have none.
+        // Images are tagged `<app id>-<release id>` (LambdaRuntime.imageUri); static releases have none. The recorded
+        // releases' tags are deleted, and so is every other tag of the app in the repository: a build CodeBuild accepted
+        // whose response was lost has its release discarded (deploy.ts) and still pushes an image.
         const releases = await db.all<{ id: string }>(
           "SELECT id FROM releases WHERE app_id = ? AND (runtime_tier IS NULL OR runtime_tier != 'static')",
           app.id,
         );
-        if (releases.length > 0) {
-          aws1("images", { kind: "images", repositoryName: env.ecrRepository, tags: releases.map((r) => `${app.id}-${r.id}`) });
-        }
+        aws1("images", {
+          kind: "images",
+          repositoryName: env.ecrRepository,
+          tags: releases.map((r) => `${app.id}-${r.id}`),
+          tagPrefix: `${app.id}-`,
+        });
       }
     }
     if (env?.dataBucket) {
@@ -408,13 +456,26 @@ export class AppPurger {
   }
 
   /**
-   * Clears the app's runtime output, configuration values and error texts (which can carry either) from the database,
-   * keeping the rows: releases, builds and services stay as the record of what existed. Idempotent. Nothing writes these
+   * Clears the app's runtime output, configuration values, tokens and error texts (which can carry either) from the
+   * database, keeping the rows: releases, builds and services stay as the record of what existed. Idempotent. Nothing writes these
    * columns for a deleted app once its service is gone (the runtimes skip deleted apps).
    */
   private async scrubDatabase(appId: string): Promise<void> {
     const db = this.store.db;
-    await db.run("UPDATE apps SET env_config_json = '{}' WHERE id = ?", appId);
+    // `container_token` is the sidecar's serving token, the same as `container_task_defs.token` below.
+    await db.run("UPDATE apps SET env_config_json = '{}', container_token = '' WHERE id = ?", appId);
+    // The schema's stored default values (a `.env.schema` line `KEY=value`), on the app and on each of its releases: the
+    // names, types and sensitivity flags stay.
+    const schemas = [
+      ...(await db.all<{ id: string; env_schema_json: string | null }>("SELECT id, env_schema_json FROM apps WHERE id = ?", appId)).map((r) => ({ table: "apps", ...r })),
+      ...(await db.all<{ id: string; env_schema_json: string | null }>("SELECT id, env_schema_json FROM releases WHERE app_id = ?", appId)).map((r) => ({ table: "releases", ...r })),
+    ];
+    for (const row of schemas) {
+      const stripped = withoutSchemaDefaults(row.env_schema_json);
+      if (stripped !== row.env_schema_json) {
+        await db.run(`UPDATE ${row.table} SET env_schema_json = ? WHERE id = ?`, stripped, row.id);
+      }
+    }
     await db.run("UPDATE container_services SET log_tail = '', diagnostics_json = '', last_error = '' WHERE app_id = ?", appId);
     // The sidecar's credential that was baked into each revision (the revisions themselves are deleted).
     await db.run("UPDATE container_task_defs SET token = '' WHERE app_id = ?", appId);
@@ -422,5 +483,23 @@ export class AppPurger {
     await db.run("UPDATE release_builds SET log_tail = '', error = '' WHERE app_id = ?", appId);
     await db.run("UPDATE cron_runs SET detail = '' WHERE app_id = ?", appId);
     await db.run("UPDATE cron_schedules SET last_error = '' WHERE app_id = ?", appId);
+  }
+}
+
+/** `env_schema_json` without its entries' `defaultValue`s (anything that isn't a parsable schema is left as it is). */
+export function withoutSchemaDefaults(json: string | null): string | null {
+  if (!json) return json;
+  try {
+    const schema = JSON.parse(json) as { entries?: Record<string, unknown>[] };
+    if (!Array.isArray(schema.entries) || !schema.entries.some((e) => e && "defaultValue" in e)) return json;
+    return JSON.stringify({
+      ...schema,
+      entries: schema.entries.map((e) => {
+        const { defaultValue: _dropped, ...kept } = e ?? {};
+        return kept;
+      }),
+    });
+  } catch {
+    return json;
   }
 }

@@ -775,6 +775,7 @@ describe("data retention: purging deleted apps' AWS resources (docs/operations/d
     expect(statements.filter((st) => st.Effect !== "Allow").map((st) => st.Sid)).toEqual(["DenyPurgeOfOtherEnvironments"]);
     expect(statements.filter((st) => st.Effect === "Allow").flatMap(actions).sort()).toEqual([
       "ecr:BatchDeleteImage",
+      "ecr:ListImages",
       "ecs:DeleteService",
       "ecs:DeleteTaskDefinitions",
       "ecs:DeregisterTaskDefinition",
@@ -842,7 +843,14 @@ describe("data retention: purging deleted apps' AWS resources (docs/operations/d
     expect(by("RunAppWipeTasks").Condition).toEqual({ ArnEquals: { "ecs:cluster": "EnvEcsCluster.Arn" } });
     expect(by("TagAppWipeTasksOnCreate").Condition).toEqual({ StringEquals: { "ecs:CreateAction": "RunTask" } });
     expect(by("PurgeAppServices").Condition).toEqual({ ArnEquals: { "ecs:cluster": "EnvEcsCluster.Arn" } });
+    // Deleting by tag and finding the app's orphaned tags (ListImages): both on the apps repository only.
+    expect(actions(by("PurgeAppImages")).sort()).toEqual(["ecr:BatchDeleteImage", "ecr:ListImages"]);
     expect(resources(by("PurgeAppImages"))).toEqual(["AppsEcrRepository.Arn"]);
+    // The purge checks a Cloud Map service's namespace (GetService) before deleting it: the role already may read the
+    // app services it made (no new statement), and that read is scoped to tagged services like the delete.
+    const role = resource(dataPlane, "ControlPlaneRole");
+    expect(role).toContain("Sid: ReadAppDiscoveryServices");
+    expect(role).toMatch(/- servicediscovery:GetService\n/);
     // Not in the role's own inline policy (which shares 10,240 characters with the rest): a policy of its own.
     expect(resource(dataPlane, "ControlPlaneRole")).not.toContain("DeleteFunction");
   });

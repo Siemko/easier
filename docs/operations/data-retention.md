@@ -19,7 +19,11 @@ in the database keep them apart). It takes the apps with `state = 'deleted'`, `d
 
 **Not purged:** an app under review: an operator's hold (`operator_quarantined`), an unresolved content flag or an open
 abuse report (the same holds that keep a deleted app's name, `Apps.nameHold`). It is purged after the hold is released.
-A purge that already began carries on.
+**A hold also pauses a purge that already began.** The condition is checked when the purge is claimed and again before
+every step (each deletes something), so evidence put under review after the first step stays where it is: the pass stops
+at once, records **no** failure (no attempt, no backoff, no `app.purge.failed`), lets go of its lease and logs
+`[app-purge] paused purging <slug>`. `purge_started_at` stays set, so the app is still unrestorable; the steps done are
+kept, and the next pass after the release carries on from them. A held app is never selected.
 
 **The purge's steps**, in this order, each idempotent (what is gone already counts as done) and recorded in
 `app_purges.done_json`, so a retry resumes after the last one done:
@@ -27,18 +31,19 @@ A purge that already began carries on.
 | Step | What | When |
 | --- | --- | --- |
 | `ecs-service` | `DeleteService` (forced), then fails until none of its tasks is still running | container apps |
-| `wipe-access-point` | a one-off Fargate task (family `easier-<env>-app-<id>-wipe`, busybox: `chmod -R u+rwX /data; find /data -mindepth 1 -delete; [ -z "$(ls -A /data)" ]`) mounts the app's own access point as its own task role and empties it; EFS can't be emptied through its API. The `chmod` makes read-only directories (a Go module cache, say) deletable, and the last test makes the task exit non-zero if anything is left (BusyBox `find -delete` can exit 0 after failing to remove something) | container apps with an access point |
+| `release-capacity` | gives the app's container capacity slot back (`container_services.capacity_reserved = 0`): a deleted app under a maintenance hold keeps its slot otherwise, and it counts against the environment's and the owner's limits for good (in a small environment it blocks other apps' reservations). Done only once the step above confirmed the tasks stopped | container apps |
+| `wipe-access-point` | a one-off Fargate task (family `easier-<env>-app-<id>-wipe`, busybox) mounts the app's own access point as its own task role and empties it; EFS can't be emptied through its API. The command is `find /data -type d ! -perm -u+wx -exec chmod u+rwx {} \; ; find /data -mindepth 1 -delete; out=$(ls -A /data) \|\| exit 1; [ -z "$out" ]`: only **directories** are made writable (a read-only one, a Go module cache say, blocks deleting what is in it; a read-only file doesn't, and a `chmod -R` would send a SETATTR for every entry before anything is deleted, which on a volume of about 150k entries is slower than the wipe's time limit on every retry), then everything is deleted, and the last test makes the task exit non-zero if anything is left (BusyBox `find -delete` can exit 0 after failing to remove something) **or if `ls` itself fails** (an EFS I/O error prints nothing, which is not "empty"). The task is stopped when it hasn't finished **30 minutes after `RunTask`** (the lease is 45 minutes, so no other task takes the app meanwhile); what it deleted stays deleted, so a retry continues. A wipe that failed or timed out has its `-wipe` task definition revision deregistered at once (best effort, a failure is logged), so retries don't pile up ACTIVE revisions | container apps with an access point |
 | `access-point` | `DeleteAccessPoint` (only after the wipe task exited 0; the empty directory `/app-data/<app id>` stays) | same |
-| `discovery-service` | Cloud Map service `app-<short id>` | container apps |
+| `discovery-service` | Cloud Map service `app-<short id>`: looked up first (`GetService`) and **refused unless its `NamespaceId` is this environment's namespace** (`EASIER_CONTAINER_NAMESPACE_ID`; the error says `refusing to delete the Cloud Map service …`); a service that is gone is done | container apps |
 | `task-definitions` | **every** revision of the app's task definition families, `easier-<env>-app-<short id>` and its `-wipe` (found with `ListTaskDefinitions`, ACTIVE then INACTIVE, the family name matched exactly, not the revisions recorded in the database): ACTIVE ones are deregistered, then everything INACTIVE is deleted, 10 at a time. A revision registered just before a crash and never recorded still holds the app's secrets, and is found; one already deleted (a retry) isn't listed any more | container apps |
 | `task-role` | the role `easier-<env>-app-<short id>-ecs` and its inline policy | container apps |
 | `lambda-function` | `DeleteFunction` without a qualifier: the function, all its versions and aliases | apps that had a function |
 | `lambda-role` | the role `easier-<env>-app-<short id>` and its inline policy | same |
 | `log-group` | `/easier/<env>/apps/<app id>` | either of the above |
-| `images` | the app's images `<app id>-<release id>` in the apps repository (server releases only) | |
+| `images` | the app's images in the apps repository, by exact tag: those of the releases recorded (`<app id>-<release id>`, server releases only) **and** every tag the repository lists (`ListImages`, all pages) that starts with `<app id>-`. The second finds an image no release records: when CodeBuild accepts a build but its response is lost, `deploy.ts` discards the release and the build pushes `<app id>-<release id>` anyway. The dash is part of the prefix, so `app_1-` never matches `app_12-`. The step is in every app's plan where the AWS runtime and the repository are configured | the AWS runtime |
 | `objects`, `control-documents` | `apps/<app id>/` (files, database backups, releases) and `control/apps/<app id>/` (secrets and configuration) in the data bucket (`EASIER_S3_BUCKET`, whether or not the AWS runtime is configured) | with a data bucket |
 | `local-storage` | `<storage dir>/apps/<app id>` of the control plane: everything of a local runtime (its `data/app.db`, logs, releases, secrets and configuration without a bucket) | always |
-| `database` | the control plane's own copies of what the app printed or was configured with are emptied, the rows kept: `apps.env_config_json`, `container_services.log_tail`, `diagnostics_json` and `last_error`, `lambda_functions.last_error`, `release_builds.log_tail` and `error`, `cron_runs.detail`, `cron_schedules.last_error`, and the sidecar token in `container_task_defs` | always |
+| `database` | the control plane's own copies of what the app printed or was configured with are emptied, the rows kept: `apps.env_config_json`, `container_services.log_tail`, `diagnostics_json` and `last_error`, `lambda_functions.last_error`, `release_builds.log_tail` and `error`, `cron_runs.detail`, `cron_schedules.last_error`, the sidecar token in `container_task_defs` **and `apps.container_token`** (the same serving token), and the stored **default values** in `env_schema_json` on the app and on each of its releases (the schema stays: names, types, sensitivity flags, descriptions). Other per-app columns were checked and hold no token, credential, configuration value or app output: `env_keys_set_json` (key names), the manifests, `git_repo_url`, `github_app_links`, `approval_requests.payload_json` (emails and roles), `release_builds.output_key` (an S3 key). `abuse_reports` and `apps.content_flag_summary` are evidence of a report and kept | always |
 
 Then `apps.purged_at` is set, `app.purged` is audited (with the steps) and the progress row is deleted. The app's own row
 stays (id, owner, name tombstone, release metadata, the audit events until they expire): billing and abuse handling need
@@ -55,7 +60,7 @@ tasks, AWS unavailable) leaves the app unpurged and unrestorable, records `attem
 (10 minutes, doubling per failure up to 6 hours), logs `[app-purge] purging <slug> (<id>) failed …` and audits
 `app.purge.failed` (once per distinct error). The access point is never deleted before the wipe task exited 0.
 
-**One task at a time, enforced on every write.** A task takes the app's lease (15 minutes, renewed before every AWS step) and
+**One task at a time, enforced on every write.** A task takes the app's lease (45 minutes: the wipe's 30 plus 15; renewed before every step) and
 every write of its progress (`done_json`, a failure, the completion that sets `purged_at` and audits `app.purged`) is
 conditioned on the lease still being its own. A task that finds it was taken over (a step ran longer than the lease)
 stops at once and records nothing (`[app-purge] stopped purging …`); the other carries on after the steps recorded, so
@@ -86,7 +91,8 @@ aws-reconciler (`purgeAppResource`). The data-plane stack's **`AppDataPurge=enab
 | `PurgeAppDiscoveryServices` | `servicediscovery:DeleteService` | Cloud Map services tagged with an `easier-app-id` |
 | `TagAppDiscoveryServicesWithEnv` | `servicediscovery:TagResource` | new services, only with the tags `easier-app-id`, `easier:managed` and `easier:env=<env>` (the role's own policy allows the first two) |
 | `DenyPurgeOfOtherEnvironments` | **Deny** both deletes above | access points and Cloud Map services tagged `easier:env` with another environment's id |
-| `PurgeAppImages` | `ecr:BatchDeleteImage` | the apps repository |
+| `PurgeAppImages` | `ecr:BatchDeleteImage`, `ecr:ListImages` | the apps repository (not the runtime shim's) |
+| *(the role's own `ReadAppDiscoveryServices`)* | `servicediscovery:GetService` | Cloud Map services tagged with an `easier-app-id`: the purge's namespace check needs nothing new |
 
 **What scopes the access point and Cloud Map deletes.** Neither action can be scoped by name, file system or namespace (an
 access point's ARN has no file system, a Cloud Map service's no namespace, and `DeleteAccessPoint` and `DeleteService`
@@ -100,25 +106,41 @@ to add the tag to an existing Cloud Map service with the role's permissions (its
 creation), so those stay tag-scoped only. The tag is also writable by the environment role (`CostTagAppAccessPoints`), so
 it guards against mistakes and misconfigured environments, not against a compromised role.
 
+**The tagging grant is not creation-only.** `servicediscovery:TagResource` has no resource type and no condition key that
+tells a new service from an existing one, so `TagAppDiscoveryServicesWithEnv` also lets the role tag (and so retag the
+`easier:env` of) an existing service, which would defeat the deny above. That is why the purge doesn't rely on the deny
+alone for Cloud Map: it calls `GetService` first and deletes only a service whose `NamespaceId` is this environment's
+namespace. The namespace is set at creation and can't be changed, so it is the check that holds.
+
 Nothing else is new: registering the wipe task definition, passing the app's roles to it, describing and stopping its
 task and deleting the app's S3 objects are covered by `RegisterAppTaskDefinitions`, `PassAppRolesToEcsTasks`,
-`InspectAndStopAppTasks` and `ManageEnvDataBucket`. The control-plane stack's task role gets nothing. The wipe task pulls
+`InspectAndStopAppTasks` and `ManageEnvDataBucket`, and the Cloud Map namespace check by the role's existing
+`ReadAppDiscoveryServices`. The control-plane stack's task role gets nothing. The wipe task pulls
 `public.ecr.aws/docker/library/busybox:1.37.0` (public subnet, public IP, like every app task); another image can be set
 with `EASIER_APP_PURGE_WIPE_IMAGE` in the task definition.
 
 Because the data-plane change is IAM, an admin makes it (CI's service role can't). The purge **degrades safely until
 then, for the AWS steps**: with the control plane's `AppDataPurge=enabled` and the permissions missing, AWS answers
 AccessDenied, the control plane logs `… apply the data plane's AppDataPurge change set of this release`, the app stays
-unpurged, and the purge retries (growing delays, up to every 6 hours) until the permissions are in. **Not every step is
-refused**: deleting the app's S3 objects (`apps/<id>/`, `control/apps/<id>/`) needs nothing new, so a purge that starts
-before the data-plane change deletes a static app's files and secrets at once, and a container or Lambda app's S3 data
-(its AWS steps follow and fail), and from then on that app can no longer be restored (the purge has begun). That is why
-the data plane comes first, below.
+unpurged, and the purge retries (growing delays, up to every 6 hours) until the permissions are in.
+
+**What is and isn't lost in the meantime.** The plan runs the AWS steps (service, wipe, task definitions, roles, log group,
+images) **before** the S3 steps, so the first AccessDenied stops an app's purge with its S3 objects untouched. In an
+environment with the AWS runtime configured (the hosted one) every app's plan has at least the `images` step, and
+`ecr:ListImages` is one of the new permissions, so **no** app loses S3 data before the data-plane change. S3 data
+(`apps/<id>/`, `control/apps/<id>/`: files, backups, secrets, configuration) is deleted without any new permission only
+for an app whose plan has no AWS step: a deployment with a data bucket and **no** AWS runtime or no apps repository
+configured. What every claimed app does lose is its restorability: the purge's claim sets `purge_started_at` (10 apps per
+pass, then the same ones retried), so each becomes unrestorable at once even though its resources are still there. That is
+why the data plane comes first, below.
 
 ### Enabling it
 
-1. **Deploy the release normally** (the Deploy workflow, `both`). Both templates gain `AppDataPurge` defaulting to
-   `disabled`: the change sets contain no IAM change and CI accepts them. The migration adds `apps.purge_started_at`,
+1. **Take a database snapshot first, then deploy the release normally** (the Deploy workflow, `both`). The snapshot goes
+   before the deploy, not later: the audit retention starts with the new control plane, 5 minutes after the rollout, and
+   deletes every event older than a year (the first pass can be a large backlog, 100 batches of 1,000), and deleted events
+   are recoverable only from the database's own snapshots ([Control-plane database](database.md)). Both templates gain
+   `AppDataPurge` defaulting to `disabled`: the change sets contain no IAM change and CI accepts them. The migration adds `apps.purge_started_at`,
    `apps.purged_at`, the `app_purges` table and an index on `audit_events.created_at`. **The audit retention starts with
    the new control plane** (first pass 5 minutes after it starts; below). Purging stays off.
 2. **Admin change set on the data-plane stack, first**, with `AppDataPurge=enabled`, keeping every other parameter, with the
@@ -159,10 +181,10 @@ the data plane comes first, below.
 3. **Then the change set on the control-plane stack** with `AppDataPurge=enabled` (any parameter-only change set: it adds one
    environment variable, `EASIER_APP_PURGE=enabled`, so a new task definition and service rollout, no IAM), keeping every
    other parameter. **The order matters**: the control plane's purge starts within minutes of its rollout. Enabled before
-   step 2, it already deletes the S3 data (files, backups, secrets and configuration) of the apps due, through the permissions
-   it has had all along, and marks each as purged-in-progress (unrestorable), while every AWS step answers AccessDenied
-   until step 2 is applied: apps half purged, retried for hours. Enabled after step 2, each app is purged in the order
-   above with nothing refused. Also with step 3, new Cloud Map services get the `easier:env` tag the deny needs; if new
+   step 2, every app it claims (10 per pass) is marked purge-begun, hence **unrestorable**, and stops at its first AWS step
+   with AccessDenied, S3 untouched (see above: only a deployment without the AWS runtime deletes S3 data at once); it is
+   retried for hours, and a PR preview whose PR reopens meanwhile gets a new preview instead of its old data. Enabled after
+   step 2, each app is purged in the order above with nothing refused. Also with step 3, new Cloud Map services get the `easier:env` tag the deny needs; if new
    container apps stop starting with `AccessDenied … servicediscovery:TagResource`, step 2 isn't applied.
 
    Apps deleted more than 30 days ago (the backlog) are then purged, 10 per pass, oldest first: they are what the
@@ -211,9 +233,13 @@ the data plane comes first, below.
    `[app-purge] … failed` and `app.purge.failed` say what to fix (below). If the first apps purged were the backlog, look
    at one of them the same way.
 
-**Rolling back.** Set the control-plane stack's `AppDataPurge=disabled`: nothing more is purged. Apps already purged stay
-purged (nothing restores them). The data-plane parameter can stay enabled, or be set to `disabled` by another admin change
-set (it detaches and deletes the policy).
+**Rolling back.** In this order: **first** set the control-plane stack's `AppDataPurge=disabled` and **wait for its rollout
+to finish** (the old tasks stop, `EASIER_APP_PURGE` is gone): nothing more is purged, and new Cloud Map services are no
+longer tagged `easier:env`. **Only then**, if wanted, set the data plane's `AppDataPurge=disabled` with another admin
+change set (it detaches and deletes the policy). The other way round, while `EASIER_APP_PURGE` is still on, creating a
+Cloud Map service fails with AccessDenied on `servicediscovery:TagResource` (the control plane still sends the
+`easier:env` tag, which only the detached policy allowed) and container apps can't start. Apps already purged stay purged
+(nothing restores them), as do apps whose purge began.
 
 ### Purging or checking one app by hand
 
@@ -227,6 +253,38 @@ set `deleted_at` to it (the next pass takes it); `deleted_at` is also what moves
 set `deleted_at` to a date more than 30 days ago (this is what the drill does). A failure's retry can be hastened with
 `UPDATE app_purges SET retry_at = 0 WHERE app_id = '<id>'`.
 
+**A step that can never succeed** (an access point someone deleted whose wipe task can't mount it, a role an admin
+tagged differently, a function in another account) keeps the app at that step for good, retried every 6 hours. Once you
+have checked by hand that its resource is gone, or decided it is to stay, skip the step by adding its key (the first
+column of the steps' table, as in `done_json`: `ecs-service`, `release-capacity`, `wipe-access-point`, `access-point`,
+`discovery-service`, `task-definitions`, `task-role`, `lambda-function`, `lambda-role`, `log-group`, `images`, `objects`,
+`control-documents`, `local-storage`, `database`) to the app's `done_json`:
+
+```sql
+-- add one key; keep the others (read done_json first, as above). Not while a pass may be working on the app (its lease).
+UPDATE app_purges SET done_json = '["ecs-service","wipe-access-point","access-point"]', retry_at = 0
+ WHERE app_id = '<id>' AND lease_until < <now in ms>;
+```
+
+**This is dangerous.** A skipped step is recorded as done, and `app.purged` lists it as done: the resource and its data
+stay, and nothing will ever look at them again. Never skip `wipe-access-point` while the access point still exists (the
+`access-point` step then deletes it over the data), nor `objects` / `control-documents` / `database` for the sake of
+getting past an unrelated failure. Note the skip in the incident record.
+
+**A deleted app held by an operator.** A hold keeps a deleted app out of the purge until it is released, including one whose
+purge had begun. `scripts/ops/abuse.ts resume` (the API's `operatorResumeApp`) answers 404 for a deleted app, so the
+operator hold is released by hand, from a one-off task, as [abuse.md](abuse.md#a-deleted-apps-held-name) describes (a
+content flag and an open report are closed with `clear-flag` and `resolve` there):
+
+```sql
+UPDATE apps SET operator_quarantined = 0, quarantine_reason = ''
+ WHERE id = '<app-id>' AND state = 'deleted' AND operator_quarantined = 1;
+```
+
+Check that exactly one row changed. `state` stays `deleted` (this is not a resume: nothing is started). The next pass (within
+the hour; `UPDATE app_purges SET retry_at = 0 …` if it is in a backoff) purges it, or carries on after the steps it had
+done. The release is not audited by itself: note it in the incident record.
+
 | Log line / `last_error` | Cause and fix |
 | --- | --- |
 | `… AccessDenied … not authorized to perform: <action>` and "apply the data plane's AppDataPurge change set of this release" | the data-plane stack's `AppDataPurge` isn't enabled yet, or its policy comes from an older template than the control plane runs and lacks the action named (`ecs:DeregisterTaskDefinition` and `ecs:ListTaskDefinitions` are granted on `*` since this release: before, a task-definition ARN could never match them): step 2 again, with the template of the running release |
@@ -235,7 +293,10 @@ set `deleted_at` to a date more than 30 days ago (this is what the drill does). 
 | `N task(s) of … are still stopping` | ECS is still stopping the service's tasks; retried in 10+ minutes, no action needed |
 | `the wipe task failed (exit N): …`, `ECS did not start the wipe task: …`, `the wipe task did not finish in time` | the one-off task couldn't mount or empty the access point (exit 1 with files left: something it couldn't remove), or pull its image (check egress to `public.ecr.aws`, or set `EASIER_APP_PURGE_WIPE_IMAGE`); its stopped task shows the reason (`aws ecs list-tasks --cluster easier-<env> --desired-status STOPPED`, then `describe-tasks`) |
 | `the app has a container service but the container runtime isn't configured here` | this control plane has `ContainerRuntime` off but the app has a container service: enable it, or the data stays |
-| `ECS could not delete N task definition revision(s): <reason>` | ECS refused to delete a revision that is neither gone nor being deleted; the next attempt lists the family again and deregisters what is still ACTIVE |
+| `ECS could not delete N task definition revision(s): <reason>` | ECS refused to delete a revision that is neither gone nor being deleted (only the reasons `MISSING`, `DELETE_IN_PROGRESS` and the messages `does not exist` / `unable to describe` / `already being deleted` count as gone: `… must be deregistered before it can be deleted` is a refusal); the next attempt lists the family again and deregisters what is still ACTIVE |
+| `N revision(s) of the task definition family … are still there after deleting them` | after its deletes the step lists the family's ACTIVE and INACTIVE revisions again and is done only when none is left: one was refused or registered meanwhile; retried, no action needed (a revision that stays means ECS keeps refusing it: look at `aws ecs list-task-definitions --family-prefix …`) |
+| `refusing to delete the Cloud Map service …: it is in the namespace X, not this environment's Y` | the service the app's row names belongs to another namespace (another environment's, or retagged): nothing was deleted. Find out why the row points at it; skip the step by hand only when you are sure it is not this app's |
+| `S3 refused to delete N object(s) under …: <Code> (<message>)` | DeleteObjects answered 200 with errors; the first error's code is kept (`AccessDenied` logs the permission hint and sets `access_denied` in the `app.purge.failed` audit event) |
 | `refusing to delete objects under …` | a bug: the prefix guard refused an app's prefix; nothing was deleted |
 
 ### What a purge does not remove
@@ -255,8 +316,27 @@ LIMIT 1000)`, at most 100 batches per pass (a big backlog is worked off over sev
 through an index on `created_at`. Events of an app under review (above) are kept until it is released. The period is
 `AUDIT_RETENTION_DAYS` (365) in the code, set by the **control-plane stack's `AuditRetentionDays` parameter** (default `365`,
 passed as `EASIER_AUDIT_RETENTION_DAYS`; `0` turns retention off: nothing more is deleted, the emergency brake). It is not an
-IAM change, so CI applies it (a parameter-only change set); change it from 365 only together with the privacy policy. The
-task takes it at its next start, so a change set for it rolls the control plane out.
+IAM change, so no admin service role is needed. Change it from 365 only together with the privacy policy. The task takes it
+at its next start, so a change set for it rolls the control plane out.
+
+**The off switch is a hand-made change set.** The Deploy workflow has no input for template parameters (it keeps every
+parameter's previous value), so `AuditRetentionDays=0` is not something it can apply. Make a parameter-only change set
+with `scripts/deploy/cfn-update.ts` from an admin's machine. It needs **an admin's own AWS credentials** (the `private`
+profile), not CI's role: `--use-previous-template`, which changes parameters only, is refused to the GitHub deploy role
+(its `CreateChangeSet` requires a template URL in the artifact bucket). The service role it passes is the ordinary
+`easier-hosted-dev-cfn`, not the admin one, because nothing in IAM changes (`cfn-update.ts` refuses a change set that
+touches IAM). The stack must already run a template with the parameter (this release's):
+
+```bash
+AWS_PROFILE=private AWS_REGION=eu-west-1 bun scripts/deploy/cfn-update.ts --stack easier-hosted-dev-cp \
+  --role-arn arn:aws:iam::378529104742:role/easier-hosted-dev-cfn \
+  --use-previous-template --set AuditRetentionDays=0
+```
+
+Every other parameter keeps its value; the control plane restarts with `EASIER_AUDIT_RETENTION_DAYS=0` (check the log line
+`audit retention is off`). Setting it back is the same command with `--set AuditRetentionDays=365`.
+The other runbooks pass `--template-url …/templates/ci/<live commit sha>/easier-control-plane.yaml` instead of
+`--use-previous-template`; it works the same, with the same admin credentials.
 
 What reads `audit_events`, and what it loses once events are gone:
 
@@ -276,5 +356,6 @@ To see what the next pass takes:
 ops bun -e 'const sql = new Bun.SQL(process.env.DATABASE_URL); console.log(await sql`SELECT COUNT(*) FROM audit_events WHERE created_at < ${new Date(Date.now() - 365*86400000).toISOString()}`); process.exit(0)'
 ```
 
-Deleted events are not recoverable except from the database's own snapshots: take one before the first pass on an
-environment with a long history if the events might be needed ([Control-plane database](database.md)).
+Deleted events are not recoverable except from the database's own snapshots. Take one **before the deploy of the release
+that adds this** (step 1 of "Enabling it"): the first pass runs 5 minutes after the rollout, not at a time you choose
+([Control-plane database](database.md)).

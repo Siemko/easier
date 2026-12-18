@@ -468,6 +468,18 @@ export class ContainerServices {
     await this.db.run("INSERT INTO runtime_capacity (env_id) VALUES (?) ON CONFLICT (env_id) DO NOTHING", envId);
   }
 
+  /**
+   * Gives the app's capacity slot back (and clears the anonymous-wake mark that goes with it), whatever else holds it: for
+   * an app whose service is gone for good (app-purge.ts), where a maintenance hold would keep the slot forever.
+   */
+  async releaseCapacity(appId: string): Promise<void> {
+    await this.db.run(
+      "UPDATE container_services SET capacity_reserved = 0, woken_anonymously = 0, updated_at = ? WHERE app_id = ? AND capacity_reserved = 1",
+      Date.now(),
+      appId,
+    );
+  }
+
   /** reserveCapacity inside the caller's transaction (after prepareReservation), so more can commit with it. */
   async reserveInTx(
     tx: DbQueries,

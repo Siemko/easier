@@ -45,6 +45,7 @@ const ENV: AppPurgeEnv = {
     executionRoleArn: "arn:aws:iam::123456789012:role/EasierAppTaskExecRole-test",
     accountId: "123456789012",
     wipeImage: "public.ecr.aws/docker/library/busybox:1.37.0",
+    namespaceId: "ns-1",
   },
 };
 
@@ -286,7 +287,7 @@ export function dataRetentionCases(label: string, open: () => ControlPlaneStore)
       { kind: "lambda-function", functionName: name },
       { kind: "role", roleName: name, policyNames: ["easier-app-logs"] },
       { kind: "log-group", logGroupName: `/easier/test/apps/${app.id}` },
-      { kind: "images", repositoryName: "easier-test/apps", tags: [`${app.id}-${release.id}`] },
+      { kind: "images", repositoryName: "easier-test/apps", tags: [`${app.id}-${release.id}`], tagPrefix: `${app.id}-` },
       { kind: "objects", bucketName: "easier-test-data", prefix: `apps/${app.id}/` },
       { kind: "objects", bucketName: "easier-test-data", prefix: `control/apps/${app.id}/` },
     ]);
@@ -307,6 +308,19 @@ export function dataRetentionCases(label: string, open: () => ControlPlaneStore)
     expect(aws.of(app.id)).toHaveLength(6);
   });
 
+  test("the images step also covers an app with no recorded release: an orphaned build's image is found by the app's tag prefix", async () => {
+    const { aws, purger, create, del, lambdaRows } = await setup();
+    const app = await del(await create("serverless"), 31 * DAY);
+    await lambdaRows(app);
+    expect(await purger.purgeApp(app.id)).toBe("purged");
+    expect(aws.of(app.id).find((s) => s.kind === "images")).toEqual({
+      kind: "images",
+      repositoryName: "easier-test/apps",
+      tags: [],
+      tagPrefix: `${app.id}-`,
+    });
+  });
+
   test("a container app's service goes first, its data is wiped before its access point is deleted, the log group last", async () => {
     const { store, aws, purger, create, del, containerRows } = await setup();
     const app = await del(await create("container"), 40 * DAY);
@@ -322,6 +336,7 @@ export function dataRetentionCases(label: string, open: () => ControlPlaneStore)
       "task-definitions",
       "role",
       "log-group",
+      "images",
       "objects",
       "objects",
     ]);
@@ -335,7 +350,10 @@ export function dataRetentionCases(label: string, open: () => ControlPlaneStore)
       taskRoleArn: `arn:aws:iam::123456789012:role/${name}-ecs`,
       image: "public.ecr.aws/docker/library/busybox:1.37.0",
     });
+    expect(steps[1]).toMatchObject({ timeoutMs: 30 * 60_000 });
     expect(steps[2]).toEqual({ kind: "access-point", accessPointId: "fsap-1" });
+    // Only the environment's own Cloud Map namespace may hold the service it deletes.
+    expect(steps[3]).toMatchObject({ kind: "discovery-service", namespaceId: "ns-1" });
     expect(steps[4]).toMatchObject({ kind: "task-definitions" });
     // The families are listed in ECS at that step (not the recorded revisions): the app's and its wipe task's.
     expect(steps[4]).toEqual({ kind: "task-definitions", families: [name, `${name}-wipe`] });
@@ -381,7 +399,7 @@ export function dataRetentionCases(label: string, open: () => ControlPlaneStore)
     aws.fail = null;
     expect(await purger.candidates(later)).toContain(app.id);
     expect(await purger.purgeApp(app.id)).toBe("purged");
-    expect(aws.of(app.id).map((s) => s.kind)).toEqual(["lambda-function", "role", "role", "log-group", "objects", "objects"]);
+    expect(aws.of(app.id).map((s) => s.kind)).toEqual(["lambda-function", "role", "role", "log-group", "images", "objects", "objects"]);
     expect((await store.apps.getById(app.id))!.purged_at).toBe(later);
   });
 
@@ -417,7 +435,7 @@ export function dataRetentionCases(label: string, open: () => ControlPlaneStore)
     expect(await purger.purgeApp(app.id)).toBe("purged");
   });
 
-  test("apps held for review are not purged until released; a purge that began carries on", async () => {
+  test("apps held for review are not purged until released", async () => {
     const { store, purger, create, del } = await setup();
     const held = await del(await create(), 60 * DAY);
     const flagged = await del(await create(), 60 * DAY);
@@ -440,6 +458,89 @@ export function dataRetentionCases(label: string, open: () => ControlPlaneStore)
     }
     await store.db.run("UPDATE apps SET operator_quarantined = 0 WHERE id = ?", held.id);
     expect(await purger.candidates(NOW)).toContain(held.id);
+  });
+
+  test("a hold put on an app whose purge began pauses it: nothing more is deleted, no failure is recorded, and it stays unrestorable until released", async () => {
+    const { store, aws, logs, purger, owner, create, del, lambdaRows, at } = await setup();
+    // Held before the next attempt: not selected, nothing asked of AWS, the purge that began is kept.
+    const early = await del(await create("serverless"), 31 * DAY);
+    await lambdaRows(early);
+    aws.fail = (step) => (step.kind === "role" ? new Error("IAM is busy") : null);
+    expect(await purger.purgeApp(early.id)).toBe("failed");
+    aws.fail = null;
+    await store.db.run("UPDATE apps SET operator_quarantined = 1 WHERE id = ?", early.id);
+    const retryAt = NOW + 10 * 60_000;
+    at(retryAt);
+    expect(await purger.candidates(retryAt)).not.toContain(early.id);
+    expect(await purger.purgeApp(early.id)).toBe("ineligible");
+    expect(aws.of(early.id).map((s) => s.kind)).toEqual(["lambda-function", "role"]);
+    expect((await store.apps.getById(early.id))!).toMatchObject({ purge_started_at: NOW, purged_at: 0 });
+    await expect(store.apps.setState(early.id, "active", owner.email, "git", store.db, ["deleted"])).rejects.toMatchObject({ status: 404 });
+    // Released: it carries on after the step done.
+    await store.db.run("UPDATE apps SET operator_quarantined = 0 WHERE id = ?", early.id);
+    expect(await purger.candidates(retryAt)).toContain(early.id);
+    expect(await purger.purgeApp(early.id)).toBe("purged");
+    expect(aws.of(early.id).map((s) => s.kind)).toEqual(["lambda-function", "role", "role", "log-group", "images", "objects", "objects"]);
+
+    // Held during an attempt (a content flag, an abuse report, an operator): it stops before the next step.
+    at(NOW);
+    const mid = await del(await create("serverless"), 31 * DAY);
+    await lambdaRows(mid);
+    let held = false;
+    aws.during = async (step) => {
+      if (step.kind !== "role" || held) return;
+      held = true;
+      await store.db.run(
+        `INSERT INTO abuse_reports (id, app_id, app_slug, reporter_email, reason, details, status, created_at)
+         VALUES (?, ?, ?, 'r@acme.com', 'phishing', 'd', 'open', ?)`,
+        unique("rep"),
+        mid.id,
+        mid.slug,
+        new Date(NOW).toISOString(),
+      );
+    };
+    expect(await purger.purgeApp(mid.id)).toBe("held");
+    expect(aws.of(mid.id).map((s) => s.kind)).toEqual(["lambda-function", "role"]);
+    const row = (await store.db.get<{ attempts: number; last_error: string; lease_until: number; done_json: string }>(
+      "SELECT * FROM app_purges WHERE app_id = ?",
+      mid.id,
+    ))!;
+    // A pause is not a failure: nothing recorded, no backoff, the lease let go, the steps done kept.
+    expect(Number(row.attempts)).toBe(0);
+    expect(row.last_error).toBe("");
+    expect(Number(row.lease_until)).toBe(0);
+    expect(JSON.parse(row.done_json)).toEqual(["lambda-function", "lambda-role"]);
+    expect(await auditOf(store, mid.id, "app.purge.failed")).toHaveLength(0);
+    expect(logs.join("\n")).toContain(`paused purging ${mid.slug}`);
+    expect((await store.apps.getById(mid.id))!).toMatchObject({ purge_started_at: NOW, purged_at: 0 });
+    expect(await purger.candidates(NOW)).not.toContain(mid.id);
+    expect(await purger.purgeApp(mid.id)).toBe("ineligible");
+    // Resolved: the rest is done, once.
+    await store.db.run("UPDATE abuse_reports SET status = 'resolved' WHERE app_id = ?", mid.id);
+    expect(await purger.purgeApp(mid.id)).toBe("purged");
+    expect(aws.of(mid.id).map((s) => s.kind)).toEqual(["lambda-function", "role", "log-group", "images", "objects", "objects"]);
+  });
+
+  test("a deleted container app gives its capacity slot back once its service is gone, even under a maintenance hold", async () => {
+    const { store, aws, purger, create, del, containerRows, at } = await setup();
+    const reserved = async (id: string) =>
+      Number((await store.db.get<{ r: number }>("SELECT capacity_reserved AS r FROM container_services WHERE app_id = ?", id))!.r);
+    const app = await del(await create("container"), 40 * DAY);
+    await containerRows(app);
+    await store.db.run("UPDATE container_services SET capacity_reserved = 1, woken_anonymously = 1, maintenance_hold = 1 WHERE app_id = ?", app.id);
+    // The service isn't confirmed gone yet: the slot is kept.
+    aws.fail = (step) => (step.kind === "ecs-service" ? new Error("1 task(s) are still stopping") : null);
+    expect(await purger.purgeApp(app.id)).toBe("failed");
+    expect(await reserved(app.id)).toBe(1);
+    aws.fail = null;
+    at(NOW + 10 * 60_000);
+    expect(await purger.purgeApp(app.id)).toBe("purged");
+    expect(await store.db.get("SELECT capacity_reserved, woken_anonymously FROM container_services WHERE app_id = ?", app.id)).toEqual({
+      capacity_reserved: 0,
+      woken_anonymously: 0,
+    });
+    // Another app in the environment can reserve what it held.
+    expect(await store.db.get("SELECT 1 AS x FROM container_services WHERE capacity_reserved = 1 AND app_id = ?", app.id)).toBeNull();
   });
 
   test("a container app is refused, not half purged, where the container runtime isn't configured", async () => {
@@ -538,7 +639,7 @@ export function dataRetentionCases(label: string, open: () => ControlPlaneStore)
     expect(secondOutcome).toBe("purged");
     // The first task did the function and the role (which it was in), then wrote nothing and ran no step after; the second
     // resumed after what the first had recorded (the function), so the role was done twice and nothing else was.
-    expect(aws.of(app.id).map((s) => s.kind)).toEqual(["lambda-function", "role", "role", "log-group", "objects", "objects"]);
+    expect(aws.of(app.id).map((s) => s.kind)).toEqual(["lambda-function", "role", "role", "log-group", "images", "objects", "objects"]);
     expect(await auditOf(store, app.id, "app.purged")).toHaveLength(1);
     expect(await auditOf(store, app.id, "app.purge.failed")).toHaveLength(0);
     expect((await store.apps.getById(app.id))!.purged_at).toBe(NOW + 2 * 60_000);
@@ -598,7 +699,7 @@ export function dataRetentionCases(label: string, open: () => ControlPlaneStore)
       at(now() + 50_000);
     };
     expect(await purger.purgeApp(app.id)).toBe("purged");
-    expect(leases.length).toBe(5);
+    expect(leases.length).toBe(6);
     for (const l of leases) expect(l.until).toBe(l.at + 60_000);
   });
 
@@ -657,6 +758,16 @@ export function dataRetentionCases(label: string, open: () => ControlPlaneStore)
     await lambdaRows(app);
     const release = await store.releases.create(app, owner, { "index.js": new Uint8Array(8).fill(65) }, { actorType: "human" });
     await store.db.run("UPDATE apps SET env_config_json = ? WHERE id = ?", JSON.stringify({ API_KEY: "hunter2" }), app.id);
+    const schema = JSON.stringify({
+      defaultSensitive: true,
+      defaultRequired: false,
+      entries: [
+        { key: "API_URL", type: "url", sensitive: false, required: true, buildArg: false, defaultValue: "https://internal.example/hunter2", description: "base url" },
+        { key: "API_KEY", type: "string", sensitive: true, required: true, buildArg: false },
+      ],
+    });
+    await store.db.run("UPDATE apps SET env_schema_json = ?, container_token = 'serving-token-abc' WHERE id = ?", schema, app.id);
+    await store.db.run("UPDATE releases SET env_schema_json = ? WHERE id = ?", schema, release.id);
     await store.db.run(
       "UPDATE container_services SET log_tail = 'GET /secret/token-abc', diagnostics_json = '{\"env\":\"hunter2\"}', last_error = 'crash: hunter2' WHERE app_id = ?",
       app.id,
@@ -692,6 +803,20 @@ export function dataRetentionCases(label: string, open: () => ControlPlaneStore)
     });
     expect((await store.db.get<{ v: string }>("SELECT detail AS v FROM cron_runs WHERE app_id = ?", app.id))!.v).toBe("");
     expect((await store.db.all("SELECT token FROM container_task_defs WHERE app_id = ?", app.id)).every((r) => (r as { token: string }).token === "")).toBe(true);
+    expect((await store.db.get<{ v: string }>("SELECT container_token AS v FROM apps WHERE id = ?", app.id))!.v).toBe("");
+    // The schema keeps its names, types, flags and descriptions on the app and on the release; the defaults are gone.
+    const kept = {
+      defaultSensitive: true,
+      defaultRequired: false,
+      entries: [
+        { key: "API_URL", type: "url", sensitive: false, required: true, buildArg: false, description: "base url" },
+        { key: "API_KEY", type: "string", sensitive: true, required: true, buildArg: false },
+      ],
+    };
+    expect(JSON.parse((await store.db.get<{ v: string }>("SELECT env_schema_json AS v FROM apps WHERE id = ?", app.id))!.v)).toEqual(kept);
+    const releaseSchema = (await store.db.get<{ v: string }>("SELECT env_schema_json AS v FROM releases WHERE id = ?", release.id))!.v;
+    expect(JSON.parse(releaseSchema)).toEqual(kept);
+    expect(releaseSchema).not.toContain("hunter2");
     // The rows are all still there: releases and their metadata stay.
     expect(await store.releases.get(app.id, release.id)).not.toBeNull();
     expect((await store.apps.getById(app.id))!.purged_at).toBe(NOW);
