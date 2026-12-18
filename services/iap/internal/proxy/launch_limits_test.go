@@ -144,24 +144,95 @@ func TestPerAppLimitCannotBeBypassedWithEasierPathsOrUpgradeHeaders(t *testing.T
 	}
 }
 
-func TestPerAppSlotIsReleasedWhenTheRequestIsCancelled(t *testing.T) {
-	l, lam := twoLambdaApps(t, Config{MaxInFlightPerApp: 1})
-	lam.gate("arn:app_a") // never opened
+// A client that disconnects doesn't stop its function: Lambda keeps running it, so the slots (the app's, the owner's,
+// the task's) and the request's charge stay held until the invocation returns. (They used to be freed on a
+// disconnect: 60 aborted requests ran 60 functions with the caps at 2 and 3.)
+func TestSlotsAreHeldUntilTheInvocationReturnsEvenIfTheClientLeaves(t *testing.T) {
+	l, lam := twoLambdaApps(t, Config{MaxInFlightPerApp: 1, MaxLambdaInFlight: 3, MaxInFlightPerOwner: 2})
+	gate := lam.gate("arn:app_a")
+	defer func() {
+		select {
+		case <-gate:
+		default:
+			close(gate)
+		}
+	}()
 
 	ctx, cancel := context.WithCancel(context.Background())
-	ch := l.doAsync(newReq(http.MethodGet, "a.localhost", "/", "").WithContext(ctx))
+	ch := l.doAsync(newReq(http.MethodPost, "a.localhost", "/", "payload").WithContext(ctx))
 	waitFor(t, "request in flight", func() bool { return l.srv.limiter.count("app_a") == 1 })
-	if rec := l.do(newReq(http.MethodGet, "a.localhost", "/", "")); rec.Code != http.StatusTooManyRequests {
-		t.Fatalf("while held: got %d, want 429", rec.Code)
+	cancel() // the client is gone; the function is still running
+
+	time.Sleep(100 * time.Millisecond)
+	select {
+	case <-ch:
+		t.Fatal("the handler returned while the invocation was still running")
+	default:
 	}
-	cancel()
+	if n := l.srv.limiter.count("app_a"); n != 1 {
+		t.Fatalf("the app's slot was freed (%d held) while its function runs", n)
+	}
+	if n := l.srv.lambdaLimiter.count(""); n != 1 {
+		t.Fatalf("the task's slot was freed (%d held) while the function runs", n)
+	}
+	if l.srv.requests.inUse() == 0 {
+		t.Error("the request's charge was released while the function runs")
+	}
+	if rec := l.do(newReq(http.MethodGet, "a.localhost", "/", "")); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("a new request while the function runs: got %d, want 429", rec.Code)
+	}
+	// Aborting again and again doesn't run more functions: the cap holds.
+	for i := 0; i < 5; i++ {
+		c2, cancel2 := context.WithCancel(context.Background())
+		cancel2()
+		if rec := l.do(newReq(http.MethodGet, "a.localhost", "/", "").WithContext(c2)); rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("aborted request %d: got %d, want 429", i, rec.Code)
+		}
+	}
+	if n := len(lam.seen()); n != 1 {
+		t.Fatalf("%d functions ran, want 1", n)
+	}
+
+	close(gate)
 	result(t, ch)
-	waitFor(t, "slot released after cancel", func() bool { return l.srv.limiter.count("app_a") == 0 })
+	waitFor(t, "slots released once the invocation returned", func() bool {
+		return l.srv.limiter.count("app_a") == 0 && l.srv.lambdaLimiter.count("") == 0 && l.srv.requests.inUse() == 0
+	})
+	if rec := l.do(newReq(http.MethodGet, "a.localhost", "/", "")); rec.Code != http.StatusOK {
+		t.Fatalf("after the invocation returned: got %d, want 200", rec.Code)
+	}
+}
+
+// The invocation's context is detached from the client but not unbounded, and still carries the request's values.
+func TestDetachedInvocationContextHasADeadline(t *testing.T) {
+	var gotDeadline bool
+	var left time.Duration
+	l := newLaunch(t, Config{}, nil, []state.RouteRecord{lambdaRoute("app_a", "a.localhost")}, []state.ACLRecord{acl("app_a", "public")})
+	l.srv.cfg.LambdaClient = lambdaFunc(func(ctx context.Context, in *lambda.InvokeInput) (*lambda.InvokeOutput, error) {
+		d, ok := ctx.Deadline()
+		gotDeadline, left = ok, time.Until(d)
+		return &lambda.InvokeOutput{Payload: []byte(`{"statusCode":200,"body":"ok"}`)}, nil
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	rec := l.do(newReq(http.MethodGet, "a.localhost", "/", "").WithContext(ctx))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("got %d", rec.Code)
+	}
+	if !gotDeadline || left <= 14*time.Minute || left > lambdaInvokeTimeout {
+		t.Fatalf("invocation context: deadline %v, %v left; want about %v", gotDeadline, left, lambdaInvokeTimeout)
+	}
+}
+
+type lambdaFunc func(ctx context.Context, in *lambda.InvokeInput) (*lambda.InvokeOutput, error)
+
+func (f lambdaFunc) Invoke(ctx context.Context, in *lambda.InvokeInput, _ ...func(*lambda.Options)) (*lambda.InvokeOutput, error) {
+	return f(ctx, in)
 }
 
 func TestPerAppSlotIsReleasedOnErrors(t *testing.T) {
 	// A Lambda that fails: 502, and the slots (and the body budget) come back.
-	l := newLaunch(t, Config{MaxInFlightPerApp: 1, MaxLambdaInFlight: 1, BodyBudgetBytes: 1 << 20, BodyBudgetAppPercent: noShare}, nil,
+	l := newLaunch(t, Config{MaxInFlightPerApp: 1, MaxLambdaInFlight: 1, RequestBufferBytes: 1 << 20, RequestBufferAppPercent: noShare}, nil,
 		[]state.RouteRecord{lambdaRoute("app_a", "a.localhost")}, []state.ACLRecord{acl("app_a", "public")})
 	l.srv.cfg.LambdaClient = failingLambda{}
 	for i := 0; i < 3; i++ {
@@ -176,7 +247,7 @@ func TestPerAppSlotIsReleasedOnErrors(t *testing.T) {
 	if n := l.srv.lambdaLimiter.count(""); n != 0 {
 		t.Errorf("%d task slot(s) leaked", n)
 	}
-	if n := l.srv.bodies.inUse(); n != 0 {
+	if n := l.srv.requests.inUse(); n != 0 {
 		t.Errorf("%d budget bytes leaked", n)
 	}
 }
@@ -254,7 +325,7 @@ func TestSlowBodiesDontHoldInvocationSlots(t *testing.T) {
 	}
 	slow(hookPath, true)
 	slow("/upload", false)
-	waitFor(t, "both bodies being read", func() bool { return l.srv.bodies.inUseBy("app_a") >= 2*1000 })
+	waitFor(t, "both bodies being read", func() bool { return l.srv.requests.inUseBy("app_a") >= 2*1000 })
 	if n := l.srv.limiter.count("app_a") + l.srv.lambdaLimiter.count(""); n != 0 {
 		t.Fatalf("clients still sending their bodies hold %d slot(s)", n)
 	}
@@ -263,18 +334,19 @@ func TestSlowBodiesDontHoldInvocationSlots(t *testing.T) {
 	}
 }
 
-// lambdaCharge is what a declared-length Lambda body of n bytes holds once it is read: its buffer (n plus the slack
-// that lets the last Read see EOF, never grown past it) times lambdaBodyCost.
-func lambdaCharge(n int) int64 { return int64(lambdaBodyCost) * int64(n+512) }
+// lambdaCharge is what a declared-length Lambda body of n bytes holds while it is invoked: its buffer (n plus the slack
+// that lets the last Read see EOF, never grown past it), charged 1x as it was received, plus the encoded forms
+// (lambdaBodyCost-1 times its length) charged when the request is about to be invoked.
+func lambdaCharge(n int) int64 { return int64(n+512) + int64(lambdaBodyCost-1)*int64(n) }
 
 func TestBodyBudgetAnswers503AndIsReleased(t *testing.T) {
 	// Budget 5 MB; a 1 MB Lambda body is charged 4× while it is held.
-	l, lam := twoLambdaApps(t, Config{BodyBudgetBytes: 5 << 20, BodyBudgetAppPercent: noShare})
+	l, lam := twoLambdaApps(t, Config{RequestBufferBytes: 5 << 20, RequestBufferAppPercent: noShare})
 	gate := lam.gate("arn:app_a")
 	body := strings.Repeat("x", 1<<20)
 
 	first := l.doAsync(newReq(http.MethodPost, "a.localhost", "/upload", body))
-	waitFor(t, "first body held by Lambda", func() bool { return l.srv.bodies.inUse() == lambdaCharge(1<<20) && len(lam.seen()) == 1 })
+	waitFor(t, "first body held by Lambda", func() bool { return l.srv.requests.inUse() == lambdaCharge(1<<20) && len(lam.seen()) == 1 })
 
 	over := l.do(newReq(http.MethodPost, "a.localhost", "/upload", body))
 	if over.Code != http.StatusServiceUnavailable || over.Header().Get("Retry-After") == "" {
@@ -292,20 +364,20 @@ func TestBodyBudgetAnswers503AndIsReleased(t *testing.T) {
 	if rec := result(t, first); rec.Code != http.StatusOK {
 		t.Fatalf("first: got %d", rec.Code)
 	}
-	waitFor(t, "budget released", func() bool { return l.srv.bodies.inUse() == 0 })
+	waitFor(t, "budget released", func() bool { return l.srv.requests.inUse() == 0 })
 	if rec := l.do(newReq(http.MethodPost, "a.localhost", "/upload", body)); rec.Code != http.StatusOK {
 		t.Fatalf("after release: got %d", rec.Code)
 	}
 }
 
 func TestBodyBudgetCountsBodiesOfUnknownLengthWhileBuffering(t *testing.T) {
-	l, lam := twoLambdaApps(t, Config{BodyBudgetBytes: 1 << 20, BodyBudgetAppPercent: noShare})
+	l, lam := twoLambdaApps(t, Config{RequestBufferBytes: 1 << 20, RequestBufferAppPercent: noShare})
 	req := httptest.NewRequest(http.MethodPost, "http://a.localhost/upload", io.NopCloser(strings.NewReader(strings.Repeat("y", 600<<10))))
 	req.ContentLength = -1 // chunked
 	if rec := l.do(req); rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("got %d, want 503 (a 600 KB body needs a 1 MB buffer, charged 4×)", rec.Code)
 	}
-	if n := l.srv.bodies.inUse(); n != 0 {
+	if n := l.srv.requests.inUse(); n != 0 {
 		t.Errorf("%d budget bytes leaked", n)
 	}
 	if len(lam.seen()) != 0 {
@@ -324,7 +396,7 @@ func TestBodyBudgetCountsBodiesOfUnknownLengthWhileBuffering(t *testing.T) {
 // A chunked body is charged what the buffer that holds it takes (capacity, which doubles as it grows), not a fixed
 // amount per read: 3 MB of chunked body sits in a 4 MiB buffer, and a Lambda body costs lambdaBodyCost per byte of that.
 func TestChunkedBodiesAreChargedTheirCapacityTimesTheMultiplier(t *testing.T) {
-	l, lam := twoLambdaApps(t, Config{BodyBudgetBytes: 1 << 30, BodyBudgetAppPercent: noShare})
+	l, lam := twoLambdaApps(t, Config{RequestBufferBytes: 1 << 30, RequestBufferAppPercent: noShare})
 	gate := lam.gate("arn:app_a")
 	const size = 3_000_000
 	req := httptest.NewRequest(http.MethodPost, "http://a.localhost/upload", io.NopCloser(strings.NewReader(strings.Repeat("c", size))))
@@ -333,18 +405,18 @@ func TestChunkedBodiesAreChargedTheirCapacityTimesTheMultiplier(t *testing.T) {
 	waitFor(t, "body held by Lambda", func() bool { return len(lam.seen()) == 1 })
 
 	const capacity = 4 << 20 // 4 KiB doubled to the first power of two over 3,000,000
-	if got, want := l.srv.bodies.inUse(), int64(lambdaBodyCost)*capacity; got != want {
-		t.Errorf("charged %d, want %d (4 × a %d byte buffer)", got, want, capacity)
+	if got, want := l.srv.requests.inUse(), int64(capacity)+int64(lambdaBodyCost-1)*size; got != want {
+		t.Errorf("charged %d, want %d (a %d byte buffer, plus %d × the body's length)", got, want, capacity, lambdaBodyCost-1)
 	}
-	if got := l.srv.bodies.inUse(); got < int64(lambdaBodyCost)*size {
+	if got := l.srv.requests.inUse(); got < int64(lambdaBodyCost)*size {
 		t.Errorf("charged %d for a %d byte body at %d×: less than what is held", got, size, lambdaBodyCost)
 	}
 	close(gate)
 	result(t, done)
-	waitFor(t, "released", func() bool { return l.srv.bodies.inUse() == 0 })
+	waitFor(t, "released", func() bool { return l.srv.requests.inUse() == 0 })
 
 	// A webhook body is charged 1×, its buffer being all it takes.
-	wh := newLaunch(t, Config{BodyBudgetBytes: 1 << 30, BodyBudgetAppPercent: noShare}, newLambdaRecorder(),
+	wh := newLaunch(t, Config{RequestBufferBytes: 1 << 30, RequestBufferAppPercent: noShare}, newLambdaRecorder(),
 		[]state.RouteRecord{lambdaRoute("app_a", "a.localhost")}, []state.ACLRecord{acl("app_a", "public")})
 	var peak int64
 	pr, pw := io.Pipe()
@@ -353,7 +425,7 @@ func TestChunkedBodiesAreChargedTheirCapacityTimesTheMultiplier(t *testing.T) {
 	hook.Header.Set("X-Hub-Signature-256", hmacSig("x"))
 	ch := wh.doAsync(hook)
 	_, _ = pw.Write([]byte(strings.Repeat("h", 100_000)))
-	waitFor(t, "webhook body being read", func() bool { peak = wh.srv.bodies.inUse(); return peak >= 100_000 })
+	waitFor(t, "webhook body being read", func() bool { peak = wh.srv.requests.inUse(); return peak >= 100_000 })
 	if peak != 128<<10 {
 		t.Errorf("a 100 KB webhook body charged %d, want its 128 KiB buffer", peak)
 	}
@@ -364,7 +436,7 @@ func TestChunkedBodiesAreChargedTheirCapacityTimesTheMultiplier(t *testing.T) {
 // A declared Content-Length reserves nothing: six idle requests declaring 32 MB each used to take the whole budget
 // and every other app's POSTs and webhooks got 503.
 func TestIdleUploadsDontHoldTheBudget(t *testing.T) {
-	l, lam := twoLambdaApps(t, Config{BodyBudgetBytes: 128 << 20})
+	l, lam := twoLambdaApps(t, Config{RequestBufferBytes: 128 << 20})
 	const idlers = 40
 	writers := make([]*io.PipeWriter, 0, idlers)
 	for i := 0; i < idlers; i++ {
@@ -379,9 +451,9 @@ func TestIdleUploadsDontHoldTheBudget(t *testing.T) {
 			pw.CloseWithError(errors.New("done"))
 		}
 	})
-	waitFor(t, "idle uploads started", func() bool { return l.srv.bodies.inUse() > 0 })
+	waitFor(t, "idle uploads started", func() bool { return l.srv.requests.inUse() > 0 })
 	time.Sleep(50 * time.Millisecond)
-	if held := l.srv.bodies.inUse(); held > int64(idlers)*lambdaBodyCost*bodyInitialCap {
+	if held := l.srv.requests.inUse(); held > int64(idlers)*lambdaBodyCost*bodyInitialCap {
 		t.Fatalf("%d idle uploads hold %d bytes of budget, want at most their first %d-byte buffers × %d", idlers, held, bodyInitialCap, lambdaBodyCost)
 	}
 	// Other apps' POSTs and webhooks are unaffected.
@@ -401,14 +473,14 @@ const lambdaMaxDeclared = 4 << 20
 // One app can hold only its share of the budget (a quarter by default): over it that app is answered 429, the others
 // are unaffected.
 func TestOneAppCantTakeMoreThanItsShareOfTheBudget(t *testing.T) {
-	l, lam := twoLambdaApps(t, Config{BodyBudgetBytes: 40 << 20, BodyBudgetAppPercent: 25})
-	if got := l.srv.bodies.appMax; got != 10<<20 {
+	l, lam := twoLambdaApps(t, Config{RequestBufferBytes: 40 << 20, RequestBufferAppPercent: 25})
+	if got := l.srv.requests.appMax; got != 10<<20 {
 		t.Fatalf("app share = %d, want 10 MiB", got)
 	}
 	gate := lam.gate("arn:app_a")
 	body := strings.Repeat("x", 1_500_000) // 4× a 1.5 MB buffer = 6 MB each
 	first := l.doAsync(newReq(http.MethodPost, "a.localhost", "/upload", body))
-	waitFor(t, "first body held", func() bool { return l.srv.bodies.inUseBy("app_a") == lambdaCharge(1_500_000) })
+	waitFor(t, "first body held", func() bool { return l.srv.requests.inUseBy("app_a") == lambdaCharge(1_500_000) })
 
 	over := l.do(newReq(http.MethodPost, "a.localhost", "/upload", body))
 	if over.Code != http.StatusTooManyRequests || over.Header().Get("Retry-After") == "" || over.Header().Get(undeliveredHeader) != "1" {
@@ -420,17 +492,17 @@ func TestOneAppCantTakeMoreThanItsShareOfTheBudget(t *testing.T) {
 	}
 	close(gate)
 	result(t, first)
-	waitFor(t, "released", func() bool { return l.srv.bodies.inUse() == 0 && l.srv.bodies.inUseBy("app_a") == 0 })
+	waitFor(t, "released", func() bool { return l.srv.requests.inUse() == 0 && l.srv.requests.inUseBy("app_a") == 0 })
 }
 
 func TestBodyBudgetIsReleasedWhenReadingFails(t *testing.T) {
-	l, lam := twoLambdaApps(t, Config{BodyBudgetBytes: 8 << 20})
+	l, lam := twoLambdaApps(t, Config{RequestBufferBytes: 8 << 20})
 	req := httptest.NewRequest(http.MethodPost, "http://a.localhost/upload", io.NopCloser(io.MultiReader(strings.NewReader("abc"), errReader{})))
 	req.ContentLength = 1 << 20
 	if rec := l.do(req); rec.Code != http.StatusBadRequest {
 		t.Fatalf("got %d, want 400", rec.Code)
 	}
-	if n := l.srv.bodies.inUse(); n != 0 {
+	if n := l.srv.requests.inUse(); n != 0 {
 		t.Errorf("%d budget bytes leaked after a failed read", n)
 	}
 	if len(lam.seen()) != 0 {
@@ -439,7 +511,7 @@ func TestBodyBudgetIsReleasedWhenReadingFails(t *testing.T) {
 }
 
 func TestLambdaBodyOverTheCapIsRefusedNotTruncated(t *testing.T) {
-	l, lam := twoLambdaApps(t, Config{BodyBudgetBytes: -1})
+	l, lam := twoLambdaApps(t, Config{RequestBufferBytes: -1})
 	big := strings.Repeat("z", lambdaMaxDeclared+1)
 	rec := l.do(newReq(http.MethodPost, "a.localhost", "/", big))
 	if rec.Code != http.StatusRequestEntityTooLarge {
@@ -461,7 +533,7 @@ func TestLambdaBodyOverTheCapIsRefusedNotTruncated(t *testing.T) {
 // The event carries the body base64-encoded (4/3) next to the headers and must fit Lambda's 6 MB synchronous payload:
 // the accepted body size follows from that (4 MiB), and an event that still doesn't fit is a 413 before invoking.
 func TestLambdaEventOverThePayloadLimitIsRefusedBeforeInvoking(t *testing.T) {
-	l, lam := twoLambdaApps(t, Config{BodyBudgetBytes: -1})
+	l, lam := twoLambdaApps(t, Config{RequestBufferBytes: -1})
 	// A 5 MiB upload (a ~7 MB event) is over the body limit.
 	if rec := l.do(newReq(http.MethodPost, "a.localhost", "/", strings.Repeat("u", 5<<20))); rec.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("5 MiB: got %d, want 413", rec.Code)
@@ -483,7 +555,7 @@ func TestLambdaEventOverThePayloadLimitIsRefusedBeforeInvoking(t *testing.T) {
 	if len(lam.seen()) != 1 {
 		t.Error("an event over Lambda's payload limit was sent")
 	}
-	if n := l.srv.bodies.inUse() + int64(l.srv.limiter.count("app_a")); n != 0 {
+	if n := l.srv.requests.inUse() + int64(l.srv.limiter.count("app_a")); n != 0 {
 		t.Errorf("%d budget bytes / slots leaked", n)
 	}
 }
@@ -491,7 +563,7 @@ func TestLambdaEventOverThePayloadLimitIsRefusedBeforeInvoking(t *testing.T) {
 // The response Lambda returns is buffered too (payload, parsed body, decoded body): charged to the budget while it is
 // written, and a response that doesn't fit is a 503 of the IAP's: the app has already run, so it isn't "undelivered".
 func TestLambdaResponsesAreChargedToTheBudget(t *testing.T) {
-	l, lam := twoLambdaApps(t, Config{BodyBudgetBytes: 8 << 20, BodyBudgetAppPercent: noShare})
+	l, lam := twoLambdaApps(t, Config{ResponseBufferBytes: 8 << 20, ResponseBufferAppPercent: noShare})
 	lam.replyBytes = 3 << 20 // a 3 MiB payload × 3 = 9 MiB
 	rec := l.do(newReq(http.MethodGet, "a.localhost", "/big", ""))
 	if rec.Code != http.StatusServiceUnavailable {
@@ -503,7 +575,7 @@ func TestLambdaResponsesAreChargedToTheBudget(t *testing.T) {
 	if len(lam.seen()) != 1 {
 		t.Fatalf("%d invocations, want 1", len(lam.seen()))
 	}
-	if n := l.srv.bodies.inUse(); n != 0 {
+	if n := l.srv.requests.inUse() + l.srv.responses.inUse(); n != 0 {
 		t.Errorf("%d budget bytes leaked", n)
 	}
 
@@ -512,19 +584,21 @@ func TestLambdaResponsesAreChargedToTheBudget(t *testing.T) {
 	if rec.Code != http.StatusOK || rec.Body.Len() != 1<<20 {
 		t.Fatalf("response within the budget: got %d with %d bytes", rec.Code, rec.Body.Len())
 	}
-	if n := l.srv.bodies.inUse(); n != 0 {
+	if n := l.srv.requests.inUse() + l.srv.responses.inUse(); n != 0 {
 		t.Errorf("%d budget bytes leaked after the response was written", n)
 	}
 }
 
 func TestAnAppsResponsesCountAgainstItsShareToo(t *testing.T) {
-	l, lam := twoLambdaApps(t, Config{BodyBudgetBytes: 40 << 20, BodyBudgetAppPercent: 25}) // 10 MiB per app
-	lam.replyBytes = 4 << 20                                                                // × 3 = 12 MiB
-	if rec := l.do(newReq(http.MethodGet, "a.localhost", "/big", "")); rec.Code != http.StatusTooManyRequests {
-		t.Fatalf("response over the app's share: got %d, want 429", rec.Code)
+	l, lam := twoLambdaApps(t, Config{ResponseBufferBytes: 40 << 20, ResponseBufferAppPercent: 25}) // 10 MiB per app
+	lam.replyBytes = 4 << 20                                                                        // × 3 = 12 MiB
+	// The function ran, so a response over the app's share is a 503 that doesn't invite a retry (no Retry-After).
+	rec := l.do(newReq(http.MethodGet, "a.localhost", "/big", ""))
+	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") != "" || strings.Contains(strings.ToLower(rec.Body.String()), "try again") || strings.Contains(strings.ToLower(rec.Body.String()), "retry shortly") {
+		t.Fatalf("response over the app's share: got %d %v %q, want 503 without a retry invitation", rec.Code, rec.Header(), rec.Body.String())
 	}
-	if rec := l.do(newReq(http.MethodGet, "b.localhost", "/small", "")); rec.Code != http.StatusTooManyRequests {
-		// b's response is as big: it is over its share the same way. Both are the apps' own, not the global budget's.
+	if rec := l.do(newReq(http.MethodGet, "b.localhost", "/small", "")); rec.Code != http.StatusServiceUnavailable {
+		// b's response is as big: it is over its share the same way.
 		t.Fatalf("got %d", rec.Code)
 	}
 	lam.replyBytes = 1 << 20
@@ -535,7 +609,7 @@ func TestAnAppsResponsesCountAgainstItsShareToo(t *testing.T) {
 
 func TestWebhookBodiesAreCountedAgainstTheBudget(t *testing.T) {
 	// A 3 MB webhook body (charged 1×) doesn't fit a 2 MB budget; refused before any signature work.
-	l := newLaunch(t, Config{BodyBudgetBytes: 2 << 20, BodyBudgetAppPercent: noShare}, newLambdaRecorder(),
+	l := newLaunch(t, Config{RequestBufferBytes: 2 << 20, RequestBufferAppPercent: noShare}, newLambdaRecorder(),
 		[]state.RouteRecord{lambdaRoute("app_a", "a.localhost")}, []state.ACLRecord{acl("app_a", "public")})
 	body := strings.Repeat("w", 3<<20)
 	req := newReq(http.MethodPost, "a.localhost", hookPath, body)
@@ -543,14 +617,14 @@ func TestWebhookBodiesAreCountedAgainstTheBudget(t *testing.T) {
 	if rec := l.do(req); rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("got %d, want 503", rec.Code)
 	}
-	if n := l.srv.bodies.inUse(); n != 0 {
+	if n := l.srv.requests.inUse(); n != 0 {
 		t.Errorf("%d budget bytes leaked", n)
 	}
 }
 
 func TestContainerWebhookBodiesStillUseTheBudgetButNoSlots(t *testing.T) {
 	c := newContainerRecorder(t)
-	l := newLaunch(t, Config{BodyBudgetBytes: 2 << 20, BodyBudgetAppPercent: noShare, MaxInFlightPerApp: 1}, nil,
+	l := newLaunch(t, Config{RequestBufferBytes: 2 << 20, RequestBufferAppPercent: noShare, MaxInFlightPerApp: 1}, nil,
 		[]state.RouteRecord{containerRoute("app_c", "c-app.localhost", c.srv.Listener.Addr().String())},
 		[]state.ACLRecord{acl("app_c", "public")})
 	big := strings.Repeat("w", 3<<20)
@@ -564,13 +638,13 @@ func TestContainerWebhookBodiesStillUseTheBudgetButNoSlots(t *testing.T) {
 	if rec := l.do(ok); rec.Code != http.StatusOK {
 		t.Fatalf("small webhook: got %d", rec.Code)
 	}
-	if n := l.srv.bodies.inUse(); n != 0 {
+	if n := l.srv.requests.inUse(); n != 0 {
 		t.Errorf("%d budget bytes leaked", n)
 	}
 }
 
 func TestLimitsCanBeDisabled(t *testing.T) {
-	s := NewServer(Config{MaxInFlightPerApp: -1, MaxLambdaInFlight: -1, BodyBudgetBytes: -1}, state.NewStore(), nil)
+	s := NewServer(Config{MaxInFlightPerApp: -1, MaxInFlightPerOwner: -1, MaxLambdaInFlight: -1, RequestBufferBytes: -1, ResponseBufferBytes: -1}, state.NewStore(), nil)
 	for i := 0; i < 1000; i++ {
 		if _, ok := s.limiter.acquire("a"); !ok {
 			t.Fatal("limiter refused with limits off")
@@ -579,16 +653,28 @@ func TestLimitsCanBeDisabled(t *testing.T) {
 			t.Fatal("task limiter refused with limits off")
 		}
 	}
-	if err := s.bodies.reserve("a", 1<<40); err != nil {
-		t.Fatal("budget refused with limits off")
+	if _, ok := s.ownerLimiter.acquire("o"); !ok {
+		t.Fatal("owner limiter refused with limits off")
+	}
+	if err := s.requests.reserve("a", 1<<40); err != nil {
+		t.Fatal("request pool refused with limits off")
+	}
+	if err := s.responses.reserve("a", 1<<40); err != nil {
+		t.Fatal("response pool refused with limits off")
 	}
 	d := NewServer(Config{}, state.NewStore(), nil)
-	if d.limiter.max != 20 || d.lambdaLimiter.max != 150 || d.bodies.max != 128<<20 || d.bodies.appMax != 32<<20 {
-		t.Fatalf("defaults: %d per app, %d per task, %d bytes, %d per app share", d.limiter.max, d.lambdaLimiter.max, d.bodies.max, d.bodies.appMax)
+	if d.limiter.max != 20 || d.ownerLimiter.max != 32 || d.lambdaLimiter.max != 64 {
+		t.Fatalf("defaults: %d per app, %d per owner, %d per task", d.limiter.max, d.ownerLimiter.max, d.lambdaLimiter.max)
 	}
-	off := NewServer(Config{BodyBudgetAppPercent: -1}, state.NewStore(), nil)
-	if off.bodies.appMax != 0 {
-		t.Fatalf("per-app share with it turned off: %d", off.bodies.appMax)
+	if d.requests.max != 192<<20 || d.requests.appMax != 192<<20*40/100 {
+		t.Fatalf("request pool: %d bytes, %d per app share", d.requests.max, d.requests.appMax)
+	}
+	if d.responses.max != 256<<20 || d.responses.appMax != 256<<20*30/100 {
+		t.Fatalf("response pool: %d bytes, %d per app share", d.responses.max, d.responses.appMax)
+	}
+	off := NewServer(Config{RequestBufferAppPercent: -1, ResponseBufferAppPercent: -1}, state.NewStore(), nil)
+	if off.requests.appMax != 0 || off.responses.appMax != 0 {
+		t.Fatalf("per-app share with it turned off: %d, %d", off.requests.appMax, off.responses.appMax)
 	}
 }
 
@@ -642,7 +728,7 @@ func TestAStalledUploadGetsItsTimeoutPromptly(t *testing.T) {
 	if resp.Header.Get("Connection") != "close" && !resp.Close {
 		t.Errorf("the connection should be closed after a timed-out upload: %v", resp.Header)
 	}
-	waitFor(t, "budget released", func() bool { return l.srv.bodies.inUse() == 0 })
+	waitFor(t, "budget released", func() bool { return l.srv.requests.inUse() == 0 })
 	if len(lam.seen()) != 0 {
 		t.Error("a stalled upload reached Lambda")
 	}

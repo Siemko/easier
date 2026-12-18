@@ -18,8 +18,10 @@ import (
 	iapcrypto "github.com/Siemko/easier/services/iap/internal/crypto"
 	"github.com/Siemko/easier/services/iap/internal/docs"
 	"github.com/Siemko/easier/services/iap/internal/proxy"
+	iapruntime "github.com/Siemko/easier/services/iap/internal/runtime"
 	"github.com/Siemko/easier/services/iap/internal/state"
 	iapsync "github.com/Siemko/easier/services/iap/internal/sync"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -141,7 +143,14 @@ func main() {
 			log.Fatalf("failed loading AWS config for S3 bucket %s: %v", s3Bucket, err)
 		}
 		s3Client = s3.NewFromConfig(awsCfg)
-		lambdaClient = lambda.NewFromConfig(awsCfg)
+		// Lambda responses are read through a client that charges them to the response pool as they arrive, so a large
+		// response is refused while it is read, not after the SDK has buffered it (internal/proxy/limits.go).
+		var inner iapruntime.HTTPDoer = awsCfg.HTTPClient
+		if awsCfg.HTTPClient == nil {
+			inner = awshttp.NewBuildableClient()
+		}
+		chargingClient := iapruntime.NewChargingHTTPClient(inner)
+		lambdaClient = lambda.NewFromConfig(awsCfg, func(o *lambda.Options) { o.HTTPClient = chargingClient })
 		log.Printf("easier-iap AWS backends enabled (s3=%s, lambda=enabled)", s3Bucket)
 	}
 
@@ -213,11 +222,14 @@ func main() {
 		NoSharePromo:      sharePromoOff(os.Getenv("EASIER_SHARE_PROMO")),
 		// Load limits and the sync staleness deadline (docs/05-security-and-isolation.md §5, docs/operations/iap-sync.md).
 		// 0 (unset) is the default; a negative value turns the limit off.
-		MaxInFlightPerApp:    int(envInt("EASIER_APP_MAX_INFLIGHT", 0)),
-		MaxLambdaInFlight:    int(envInt("EASIER_LAMBDA_MAX_INFLIGHT", 0)),
-		BodyBudgetBytes:      envInt("EASIER_BODY_BUFFER_MB", 0) * (1 << 20),
-		BodyBudgetAppPercent: int(envInt("EASIER_BODY_BUFFER_APP_PERCENT", 0)),
-		SyncStaleAfter:       envDuration("EASIER_SYNC_STALE_AFTER", 0),
+		MaxInFlightPerApp:        int(envInt("EASIER_APP_MAX_INFLIGHT", 0)),
+		MaxInFlightPerOwner:      int(envInt("EASIER_OWNER_MAX_INFLIGHT", 0)),
+		MaxLambdaInFlight:        int(envInt("EASIER_LAMBDA_MAX_INFLIGHT", 0)),
+		RequestBufferBytes:       envInt("EASIER_REQUEST_BUFFER_MB", 0) * (1 << 20),
+		RequestBufferAppPercent:  int(envInt("EASIER_REQUEST_BUFFER_APP_PERCENT", 0)),
+		ResponseBufferBytes:      envInt("EASIER_RESPONSE_BUFFER_MB", 0) * (1 << 20),
+		ResponseBufferAppPercent: int(envInt("EASIER_RESPONSE_BUFFER_APP_PERCENT", 0)),
+		SyncStaleAfter:           envDuration("EASIER_SYNC_STALE_AFTER", 0),
 	}, st, kr)
 	go srv.WatchSync(syncCtx)
 

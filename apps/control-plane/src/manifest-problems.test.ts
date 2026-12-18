@@ -47,8 +47,29 @@ describe("invalid easier.toml: one plain line per field (#75)", () => {
     expect(problemsOf('[[crons]]\nname = "d"\nschedule = "@daily"\npath = "cron/d"\n')[0]).toStartWith(
       'crons[0].path is "cron/d"; it must start with /.',
     );
-    expect(problemsOf('[[webhooks]]\npath = "/hooks/x/"\nmethods = ["POST"]\n')[0]).toContain("must not end with /");
+    expect(problemsOf('[[webhooks]]\npath = "/hooks//x"\nmethods = ["POST"]\n')[0]).toContain("must not contain //");
     expect(() => parseManifest(manifest('[[webhooks]]\npath = "/hooks/x"\nmethods = ["POST"]\n'))).not.toThrow();
+    // A trailing slash is allowed (Django's path('webhooks/stripe/')): the proxy then wants exactly that form.
+    expect(() => parseManifest(manifest('[[webhooks]]\npath = "/webhooks/stripe/"\nmethods = ["POST"]\n'))).not.toThrow();
+  });
+
+  test("two webhook or cron paths that are one gate once folded are refused, naming both", () => {
+    const hooks = problemsOf(
+      '[[webhooks]]\npath = "/Hooks/Events"\nmethods = ["GET"]\n[[webhooks]]\npath = "/hooks/events"\nmethods = ["POST"]\n',
+    );
+    expect(hooks).toHaveLength(1);
+    expect(hooks[0]).toStartWith('webhooks[1].path is "/hooks/events"; it is used by only one webhook or cron');
+    expect(hooks[0]).toContain('webhooks[0].path "/Hooks/Events"');
+    expect(hooks[0]).not.toContain("starts with /");
+    const mixed = problemsOf(
+      '[[webhooks]]\npath = "/jobs/run"\nmethods = ["POST"]\n[[crons]]\nname = "j"\nschedule = "@daily"\npath = "/jobs/run/"\n',
+    );
+    expect(mixed).toHaveLength(1);
+    expect(mixed[0]).toStartWith('crons[0].path is "/jobs/run/"; it is used by only one webhook or cron');
+    expect(mixed[0]).toContain('webhooks[0].path "/jobs/run"');
+    expect(
+      () => parseManifest(manifest('[[webhooks]]\npath = "/hooks/a"\nmethods = ["POST"]\n[[webhooks]]\npath = "/hooks/b"\nmethods = ["POST"]\n')),
+    ).not.toThrow();
   });
 
   test("[crons] as one table instead of a list of [[crons]] says to use double brackets", () => {

@@ -12,34 +12,65 @@ import (
 
 // Load limits. The IAP is two small tasks (1024 MB each, GOMEMLIMIT 800 MiB) shared by every app of the environment,
 // and a Lambda request is buffered whole (body, its base64 form, the JSON event, the response and its decoded form), so
-// three limits keep one app from taking the others down:
+// these limits keep one app from taking the others down, and the heap under GOMEMLIMIT:
 //
-//   - a per-app cap on Lambda invocations in flight (default 20 per task; EASIER_APP_MAX_INFLIGHT): above it a request
-//     is answered 429 with Retry-After. It bounds how much of the account's shared Lambda concurrency one app can use,
-//     without reserving concurrency per function (the account limit couldn't cover hundreds of apps). A slot is taken
-//     once the request body has been read, never while a client is still sending it, and is held until the response
-//     has been written. A global cap on Lambda invocations in flight (default 150 per task; EASIER_LAMBDA_MAX_INFLIGHT)
-//     answers 503 above it;
-//   - a global budget for bytes held in memory (default 128 MB; EASIER_BODY_BUFFER_MB): request bodies and Lambda
-//     responses. Bytes are charged as they arrive, by the memory actually allocated for them, never up front on the
-//     strength of a Content-Length header. A request that would take the budget past its limit is answered 503 with
-//     Retry-After;
-//   - one app's share of that budget (default 25%; EASIER_BODY_BUFFER_APP_PERCENT): an app over its share is answered
-//     429 and the others are unaffected.
+//   - Lambda invocations in flight, counted per task: per app (default 20; EASIER_APP_MAX_INFLIGHT, 429), per owner
+//     (the account that owns the app; default 32; EASIER_OWNER_MAX_INFLIGHT, 429) and in all (default 64;
+//     EASIER_LAMBDA_MAX_INFLIGHT, 503). They bound how much of the account's shared Lambda concurrency one app or
+//     owner can use, without reserving concurrency per function (the account limit couldn't cover hundreds of apps).
+//     The slots are taken once the request body has been read, never while a client is still sending it, and held until
+//     the invocation has returned and its response has been written: a client that disconnects doesn't free them, as
+//     the function keeps running (the invocation isn't cancelled with the client);
+//   - two pools of bytes held in memory, separate so that uploads can't starve responses:
+//     the request pool (default 192 MiB; EASIER_REQUEST_BUFFER_MB) holds request bodies, charged 1x while they are
+//     received (and 1x for a webhook's body, read to verify its signature) and topped up to 4x (lambdaBodyCost) when
+//     the request is about to be invoked: refused then, before invoking, when that doesn't fit;
+//     the response pool (default 256 MiB; EASIER_RESPONSE_BUFFER_MB) holds Lambda responses, charged as they are read
+//     from Lambda (see runtime/lambda_charge.go) and topped up to 3x the payload (lambdaResponseCost) when it has been
+//     read. A response that doesn't fit is answered 503, without Retry-After: the function has already run.
+//     A request that finds its pool full is answered 503 with Retry-After;
+//   - one app's share of each pool (default 40% of the request pool, 30% of the response pool;
+//     EASIER_REQUEST_BUFFER_APP_PERCENT, EASIER_RESPONSE_BUFFER_APP_PERCENT): an app over its share is answered 429 (its
+//     response 503) and the others are unaffected. 40% of 192 MiB is 76.8 MiB: five concurrent 3 MB uploads of one app
+//     (5 x 4 x 3 MB = 60 MB charged at invoke) fit.
+//
+// Bytes are charged as they arrive, by the memory actually allocated for them, never up front on the strength of a
+// Content-Length header (or of the size Lambda says its response is).
+//
+// Memory arithmetic (per task, MiB). GOMEMLIMIT 800. Baseline (runtime, connections, the state store, the SDK): about 120,
+// an allowance, not a measurement. Every byte the IAP holds for a Lambda request or response is charged to a pool, so what
+// is held is bounded by the pools, not by the number of requests: 192 (requests) + 256 (responses) + 120 = 568, leaving
+// ~230 (29%) for the garbage the collector hasn't collected yet and for the copies a growing buffer briefly keeps
+// (the response reader's buffer doubles: a 4 MiB one is copied into an 8 MiB one). The in-flight cap bounds how many of
+// those responses can be growing at once: at most 64 x 8 MiB = 512 is ever an SDK buffer, and the pool refuses that
+// much long before (it holds 256: an average of 4 MiB, 128 MiB of payload, per invocation in flight); a response of
+// Lambda's 6 MiB maximum is charged 18 (3x), so 14 of them fit at once. The old 150 x 8 MiB = 1200 was above GOMEMLIMIT
+// on its own.
 //
 // Container apps' bodies and responses are streamed, not buffered, and a streaming response (SSE, long-poll, token
-// streaming) lives as long as its viewer stays: neither the per-app nor the global cap applies to them, and only what
-// the IAP itself reads into memory on that tier (a webhook's body, to verify its signature) is charged to the budget.
+// streaming) lives as long as its viewer stays: none of the caps applies to them, and only what the IAP itself reads into
+// memory on that tier (a webhook's body, to verify its signature) is charged to the request pool.
 const (
-	defaultMaxInFlightPerApp = 20
-	defaultMaxLambdaInFlight = 150
-	defaultBodyBudgetBytes   = 128 << 20
-	defaultAppSharePercent   = 25
-	// lambdaBodyCost: the raw body, its base64 form (4/3), the JSON event (4/3 plus headers) and the SDK's copy.
+	defaultMaxInFlightPerApp   = 20
+	defaultMaxInFlightPerOwner = 32
+	defaultMaxLambdaInFlight   = 64
+	defaultRequestBufferBytes  = 192 << 20
+	defaultRequestAppPercent   = 40
+	defaultResponseBufferBytes = 256 << 20
+	defaultResponseAppPercent  = 30
+	// lambdaBodyCost: what a request body of n bytes takes while it is invoked: the raw body, its base64 form (4/3), the
+	// JSON event (4/3 plus headers) and the SDK's copy. The buffer the body is received into is charged 1x as it grows
+	// (by capacity); when the request is about to be invoked the charge is topped up to the buffer plus
+	// (lambdaBodyCost-1) x the body's length.
 	lambdaBodyCost = 4
+	// lambdaResponseReadCost: what each byte of a Lambda response takes while it is read: the buffer it is read into
+	// grows by doubling, so it is at most twice what has been read.
+	lambdaResponseReadCost = 2
 	// lambdaResponseCost: what a Lambda response takes while it is written, per byte of the payload Lambda returned:
 	// the payload itself, the JSON-parsed body string, and (base64) the decoded body, 3/4 of it.
 	lambdaResponseCost = 3
+	// lambdaInvokeTimeout bounds an invocation that is no longer tied to its client's request (Lambda's own maximum).
+	lambdaInvokeTimeout = 15 * time.Minute
 	// bodyIdleTimeout bounds how long a buffered body may go without a byte arriving, bodyTotalTimeout how long it may
 	// take altogether: a client dripping bytes would otherwise hold its share of the budget indefinitely, as
 	// http.Server has no read timeout. The total cap is generous (a 6 MB body over a slow mobile uplink).
@@ -160,7 +191,7 @@ func (b *byteBudget) inUseBy(appID string) int64 {
 	return b.perApp[appID]
 }
 
-// charge is one holder's charge on the budget: grow takes more, release gives all of it back (idempotent).
+// charge is one holder's charge on a pool: grow takes more, release gives all of it back (idempotent).
 type charge struct {
 	b     *byteBudget
 	appID string
@@ -168,7 +199,13 @@ type charge struct {
 	n     int64
 }
 
-func (s *Server) newCharge(appID string) *charge { return &charge{b: s.bodies, appID: appID} }
+func (s *Server) newRequestCharge(appID string) *charge {
+	return &charge{b: s.requests, appID: appID}
+}
+
+func (s *Server) newResponseCharge(appID string) *charge {
+	return &charge{b: s.responses, appID: appID}
+}
 
 func (c *charge) grow(n int64) error {
 	if err := c.b.reserve(c.appID, n); err != nil {
@@ -180,6 +217,23 @@ func (c *charge) grow(n int64) error {
 	return nil
 }
 
+// growTo takes what is missing for the charge to be total (nothing when it already is).
+func (c *charge) growTo(total int64) error {
+	c.mu.Lock()
+	missing := total - c.n
+	c.mu.Unlock()
+	if missing <= 0 {
+		return nil
+	}
+	return c.grow(missing)
+}
+
+func (c *charge) held() int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.n
+}
+
 func (c *charge) release() {
 	c.mu.Lock()
 	n := c.n
@@ -188,8 +242,9 @@ func (c *charge) release() {
 	c.b.release(c.appID, n)
 }
 
-// bufferBody reads the request body (at most limit bytes) into memory for appID, charging cost times the memory held
-// to the budget as it arrives: release gives the charge back and is always non-nil. A body over limit is
+// bufferBody reads the request body (at most limit bytes) into memory for appID, charging the memory held to the
+// request pool as it arrives (1x: a Lambda request is topped up to lambdaBodyCost when it is about to be invoked). The
+// returned charge is always non-nil: release it when the request is done. A body over limit is
 // errBodyTooLarge (refused up front when the Content-Length says so, before a byte is read), one that doesn't fit the
 // budget errBodyBudget or errBodyAppShare, one that stops arriving for bodyIdleTimeout or takes longer than
 // bodyTotalTimeout errBodyReadTimed.
@@ -200,16 +255,15 @@ func (c *charge) release() {
 //
 // After an error the response carries Connection: close, so the server doesn't try to read the rest of the body, and a
 // read deadline that expired stays expired.
-func (s *Server) bufferBody(w http.ResponseWriter, r *http.Request, appID string, limit, cost int64) (body []byte, release func(), err error) {
-	held := s.newCharge(appID)
-	release = held.release
-	fail := func(err error) ([]byte, func(), error) {
+func (s *Server) bufferBody(w http.ResponseWriter, r *http.Request, appID string, limit int64) (body []byte, held *charge, err error) {
+	held = s.newRequestCharge(appID)
+	fail := func(err error) ([]byte, *charge, error) {
 		w.Header().Set("Connection", "close")
 		held.release()
-		return nil, release, err
+		return nil, held, err
 	}
 	if r.Body == nil || r.Body == http.NoBody {
-		return nil, release, nil
+		return nil, held, nil
 	}
 	if r.ContentLength > limit {
 		return fail(errBodyTooLarge)
@@ -256,7 +310,7 @@ func (s *Server) bufferBody(w http.ResponseWriter, r *http.Request, appID string
 				// Longer than declared or than the limit (net/http prevents the first): too large.
 				return fail(errBodyTooLarge)
 			}
-			if err := held.grow(int64(newCap-cap(buf)) * cost); err != nil {
+			if err := held.grow(int64(newCap - cap(buf))); err != nil {
 				return fail(err)
 			}
 			grown := make([]byte, len(buf), newCap)
@@ -274,7 +328,7 @@ func (s *Server) bufferBody(w http.ResponseWriter, r *http.Request, appID string
 				// background read that watches for the client going away while the app answers).
 				_ = rc.SetReadDeadline(time.Time{})
 			}
-			return buf, release, nil
+			return buf, held, nil
 		}
 		if readErr != nil {
 			if isTimeout(readErr) {

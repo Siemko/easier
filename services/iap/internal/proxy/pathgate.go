@@ -26,8 +26,9 @@ import (
 //     must satisfy that gate, and must arrive at the app in exactly the configured path's form: any other spelling of
 //     it (/Hooks/Stripe, /hooks/stripe/, //hooks/stripe, /hooks/%73tripe) is refused with 400. The IAP doesn't
 //     rewrite the path for the app: a sender that spells the path differently gets an error it can see;
-//  3. a canonical path that is a gated path followed by `;`, `.` or `/` and anything (/hooks/stripe;v=1,
-//     /hooks/stripe.json, /hooks/stripe/sub), or that is one once the `;params` of its segments are removed, is a
+//  3. a canonical path that is a gated path followed by anything that isn't part of a name (not a letter, digit, `_`,
+//     `~` or `-`: `;`, `.`, `/`, `,`, `:`, a space, a newline … /hooks/stripe;v=1, /hooks/stripe.json, /hooks/stripe/sub),
+//     or whose `;params`-stripped form is the gated path or starts with it in that way (/hooks;v=1/stripe.json), is a
 //     near miss of that gate too, and refused with 400: a framework may route it to the gated handler.
 //
 // Requests with dot segments, encoded backslashes or NULs are refused for every app, gated route or not. Browsers
@@ -36,8 +37,9 @@ import (
 // is legitimate on an app without gates, where nothing can be reached through it that isn't reachable anyway.
 //
 // A gated path is validated when the manifest is deployed (packages/schema: leading /, letters, digits and -._~/ only,
-// no //, no dot segments, no trailing / except "/" itself), so for a validated path the canonical form is the path
-// folded to lower case. A path from a manifest deployed before that validation can be unreachable (a space, a %XX,
+// no //, no dot segments; one trailing / is allowed, and is part of the exact form the request must use), so for a
+// validated path the canonical form is the path folded to lower case without its trailing /. Two rules whose paths have
+// the same canonical form are refused at deploy. A path from a manifest deployed before that validation can be unreachable (a space, a %XX,
 // a non-ASCII letter: the request's escaped form never equals it); it still gates its canonical form, so such a
 // request is answered 400, never forwarded unsigned.
 
@@ -181,33 +183,38 @@ func stripPathParams(canon string) string {
 	return strings.Join(segs, "/")
 }
 
-// nearMiss reports whether a canonical request path that isn't a gate's own path reads as one to a framework: the
-// gated path followed by `;`, `.` or `/` and anything (/hooks/stripe;v=1, /hooks/stripe.json, /hooks/stripe/sub), or
-// the gated path once the `;params` of its segments are removed. A gate on "/" is a near miss only for ";" (every
-// path starts with "/", and /.well-known/… is nothing to do with it).
+// isNameByte: a byte that continues a name in a path segment (a route /hooks/stripe2 or /hooks/stripe-events is a
+// different route from /hooks/stripe). Any other byte after a gate's path is a separator or a decoration a framework
+// may strip: `;` `.` `/` `,` `:` `@` `!` space, tab, newline, `%`, anything non-ASCII.
+func isNameByte(c byte) bool {
+	return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || c == '_' || c == '~' || c == '-'
+}
+
+// nearMiss reports whether a canonical request path that isn't a gate's own path reads as one to a framework. The same
+// two checks are made of the canonical path and of the path with the `;params` of its segments removed (Tomcat's and
+// Spring's reading of /hooks;v=1/events.json is /hooks/events.json): either form equal to a gate's path, or a gate's
+// path followed by any character that isn't part of a name (isNameByte: /hooks/stripe;v=1, /hooks/stripe.json,
+// /hooks/stripe/sub, /hooks/stripe,x, /hooks/stripe%20, /hooks/stripe%0A once decoded). A gate on "/" is a near miss only
+// for ";" (every path starts with "/", and /.well-known/… is nothing to do with it).
 func nearMiss(canon string, keys []string) bool {
 	bare := stripPathParams(canon)
 	for _, key := range keys {
 		if canon == key {
 			continue
 		}
-		if bare == key {
-			return true
-		}
 		if key == "/" {
-			if strings.HasPrefix(canon, "/;") {
+			if bare == key || strings.HasPrefix(canon, "/;") {
 				return true
 			}
 			continue
 		}
-		if len(canon) > len(key) && strings.HasPrefix(canon, key) {
-			switch canon[len(key)] {
-			case ';', '.', '/':
+		for _, form := range [2]string{canon, bare} {
+			if form == key {
 				return true
 			}
-		}
-		if len(bare) > len(key) && strings.HasPrefix(bare, key+"/") {
-			return true
+			if len(form) > len(key) && strings.HasPrefix(form, key) && !isNameByte(form[len(key)]) {
+				return true
+			}
 		}
 	}
 	return false

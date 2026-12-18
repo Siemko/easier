@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -56,15 +57,24 @@ type Config struct {
 	// MaxInFlightPerApp caps one app's Lambda invocations in flight (EASIER_APP_MAX_INFLIGHT): above it, 429. 0: 20;
 	// < 0: no cap. Container apps are not capped. See limits.go.
 	MaxInFlightPerApp int
+	// MaxInFlightPerOwner caps the Lambda invocations in flight of all the apps of one owner (EASIER_OWNER_MAX_INFLIGHT):
+	// above it, 429. 0: 32; < 0: no cap.
+	MaxInFlightPerOwner int
 	// MaxLambdaInFlight caps all apps' Lambda invocations in flight on this task (EASIER_LAMBDA_MAX_INFLIGHT): above
-	// it, 503. 0: 150; < 0: no cap.
+	// it, 503. 0: 64; < 0: no cap.
 	MaxLambdaInFlight int
-	// BodyBudgetBytes is the budget for bytes held in memory at once, request bodies and Lambda responses
-	// (EASIER_BODY_BUFFER_MB): a request that would exceed it gets 503. 0: 128 MB; < 0: no budget. See limits.go.
-	BodyBudgetBytes int64
-	// BodyBudgetAppPercent is the share of that budget one app may hold (EASIER_BODY_BUFFER_APP_PERCENT): above it,
-	// 429 for that app only. 0: 25; < 0 or >= 100: no per-app share.
-	BodyBudgetAppPercent int
+	// RequestBufferBytes is the pool for request bodies held in memory (EASIER_REQUEST_BUFFER_MB): a request that would
+	// exceed it gets 503. 0: 192 MiB; < 0: no pool. See limits.go.
+	RequestBufferBytes int64
+	// RequestBufferAppPercent is the share of that pool one app may hold (EASIER_REQUEST_BUFFER_APP_PERCENT): above it,
+	// 429 for that app only. 0: 40; < 0 or >= 100: no per-app share.
+	RequestBufferAppPercent int
+	// ResponseBufferBytes is the pool for Lambda responses held in memory (EASIER_RESPONSE_BUFFER_MB): a response that
+	// would exceed it is answered 503. 0: 256 MiB; < 0: no pool.
+	ResponseBufferBytes int64
+	// ResponseBufferAppPercent is the share of that pool one app may hold (EASIER_RESPONSE_BUFFER_APP_PERCENT). 0: 30;
+	// < 0 or >= 100: no per-app share.
+	ResponseBufferAppPercent int
 	// SyncStaleAfter is how long without contact from the control plane the IAP serves non-public apps from its
 	// cached state (EASIER_SYNC_STALE_AFTER). 0: 10 minutes; < 0: never fail closed. See stale.go.
 	SyncStaleAfter time.Duration
@@ -130,10 +140,13 @@ type Server struct {
 	waker *waker
 	// Container dials failing soon after a route became running, logged once per transition.
 	earlyDials earlyDials
-	// Load limits (limits.go): Lambda invocations in flight per app and in all, bytes buffered in memory.
+	// Load limits (limits.go): Lambda invocations in flight per app, per owner and in all; request bodies and Lambda
+	// responses buffered in memory (two pools).
 	limiter       *appLimiter
+	ownerLimiter  *appLimiter
 	lambdaLimiter *appLimiter
-	bodies        *byteBudget
+	requests      *byteBudget
+	responses     *byteBudget
 	// How long a buffered body may go without a byte, and take altogether (tests shorten them).
 	bodyIdle, bodyTotal time.Duration
 	// Whether the last staleness check found the control plane silent past the deadline (stale.go).
@@ -165,8 +178,10 @@ func NewServer(cfg Config, store *state.Store, keyring *iapcrypto.Keyring) *Serv
 		connectorTransport: newConnectorTransport(cfg.AllowPrivateProxy),
 		containers:         newContainerPools(),
 		limiter:            newAppLimiter(limitOrDefault(cfg.MaxInFlightPerApp, defaultMaxInFlightPerApp)),
+		ownerLimiter:       newAppLimiter(limitOrDefault(cfg.MaxInFlightPerOwner, defaultMaxInFlightPerOwner)),
 		lambdaLimiter:      newAppLimiter(limitOrDefault(cfg.MaxLambdaInFlight, defaultMaxLambdaInFlight)),
-		bodies:             newByteBudget(limitOrDefault(cfg.BodyBudgetBytes, defaultBodyBudgetBytes), limitOrDefault(cfg.BodyBudgetAppPercent, defaultAppSharePercent)),
+		requests:           newByteBudget(limitOrDefault(cfg.RequestBufferBytes, defaultRequestBufferBytes), limitOrDefault(cfg.RequestBufferAppPercent, defaultRequestAppPercent)),
+		responses:          newByteBudget(limitOrDefault(cfg.ResponseBufferBytes, defaultResponseBufferBytes), limitOrDefault(cfg.ResponseBufferAppPercent, defaultResponseAppPercent)),
 		bodyIdle:           bodyIdleTimeout,
 		bodyTotal:          bodyTotalTimeout,
 		now:                time.Now,
@@ -363,41 +378,50 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			nearMissRefused(w)
 			return
 		}
-		// A method the rule doesn't list is never the app's to answer as an anonymous visitor: the path is the webhook's.
-		if !wh.methodOK {
+		switch {
+		case wh.methodOK:
+			whRule := wh.rule
+			releaseBody, err := s.verifyWebhook(w, r, route.AppID, whRule)
+			defer releaseBody()
+			if err != nil {
+				switch {
+				case errors.Is(err, errSecretsUnavailable):
+					http.Error(w, "webhook verification temporarily unavailable", http.StatusServiceUnavailable)
+				case isBodyBudgetError(err):
+					busyBody(w, err)
+				case errors.Is(err, errBodyReadTimed):
+					w.Header().Set(undeliveredHeader, "1")
+					http.Error(w, "request body too slow", http.StatusRequestTimeout)
+				default:
+					http.Error(w, "webhook verification failed", http.StatusUnauthorized)
+				}
+				return
+			}
+			r.Header.Set("X-Easier-App-Id", route.AppID)
+			r.Header.Set("X-Easier-Actor-Type", "webhook")
+			rw := newReportHeaderWriter(w, reportURL)
+			defer rw.finalize()
+			s.dispatchApp(rw, r, route, activity.Webhook, true)
+			return
+		case isBodylessRead(r):
+			// A body-less GET or HEAD the rule doesn't list is the provider's handshake (Meta, Dropbox, Strava, X's CRC
+			// check verify the URL with an unsigned GET before sending signed POSTs): it carries nothing to verify and
+			// can't change anything, so it is served as any other request to the app would be (an anonymous visitor of a
+			// public app; the sign-in flow of a private one), never as a webhook. Method-override middleware only
+			// overrides a POST, so such a request can't become one.
+		default:
+			// Any other method the rule doesn't list is never the app's to answer as an anonymous visitor: the path is
+			// the webhook's.
 			w.Header().Set(undeliveredHeader, "1")
 			w.Header().Set("Allow", strings.Join(wh.allowed, ", "))
 			http.Error(w, "method not allowed on this webhook", http.StatusMethodNotAllowed)
 			return
 		}
-		whRule := wh.rule
-		releaseBody, err := s.verifyWebhook(w, r, route.AppID, whRule)
-		defer releaseBody()
-		if err != nil {
-			switch {
-			case errors.Is(err, errSecretsUnavailable):
-				http.Error(w, "webhook verification temporarily unavailable", http.StatusServiceUnavailable)
-			case isBodyBudgetError(err):
-				busyBody(w, err)
-			case errors.Is(err, errBodyReadTimed):
-				w.Header().Set(undeliveredHeader, "1")
-				http.Error(w, "request body too slow", http.StatusRequestTimeout)
-			default:
-				http.Error(w, "webhook verification failed", http.StatusUnauthorized)
-			}
-			return
-		}
-		r.Header.Set("X-Easier-App-Id", route.AppID)
-		r.Header.Set("X-Easier-Actor-Type", "webhook")
-		rw := newReportHeaderWriter(w, reportURL)
-		defer rw.finalize()
-		s.dispatchApp(rw, r, route, activity.Webhook, true)
-		return
 	}
 
 	// A path that reads as a gated one to a framework without being it (pathgate.go) never reaches the app.
 	if nearMiss(canon, gateKeys(route)) {
-		nearMissRefused(w)
+		reservedPathRefused(w)
 		return
 	}
 
@@ -534,13 +558,15 @@ func (s *Server) dispatchApp(w http.ResponseWriter, r *http.Request, route state
 }
 
 // dispatchLambda invokes the app's Lambda with the request, bounding what that holds (limits.go): the body is read
-// first, charged to the byte budget as it arrives, with no slot taken (a client that is slow to send holds neither a
-// slot of the app's nor of the task's); then the app's slot and the task's are taken for the invocation and the
-// writing of its response, whose payload is charged to the byte budget too.
+// first, charged to the request pool as it arrives (1x), with no slot taken (a client that is slow to send holds neither
+// a slot of the app's nor of the task's); then the slots are taken (the app's, the owner's, the SQLite queue's, the
+// task's), the body's charge is topped up to what the invocation holds, and the app is invoked. The invocation isn't tied
+// to the client: once dispatched the function runs to its end whether the client stays or not, so the slots and the
+// charge stay held until it returns. Its response is charged to the response pool as it is read from Lambda.
 func (s *Server) dispatchLambda(w http.ResponseWriter, r *http.Request, route state.RouteRecord) {
-	// The body is held in memory (as a JSON event) for the whole invocation: counted against the budget meanwhile.
-	body, releaseBody, err := s.bufferBody(w, r, route.AppID, maxLambdaBody, lambdaBodyCost)
-	defer releaseBody()
+	// The body is held in memory (as a JSON event) for the whole invocation: counted against the pool meanwhile.
+	body, held, err := s.bufferBody(w, r, route.AppID, maxLambdaBody)
+	defer held.release()
 	switch {
 	case errors.Is(err, errBodyTooLarge):
 		w.Header().Set(undeliveredHeader, "1")
@@ -558,26 +584,26 @@ func (s *Server) dispatchLambda(w http.ResponseWriter, r *http.Request, route st
 		return
 	}
 
-	// At most MaxInFlightPerApp invocations of an app at once, and MaxLambdaInFlight of all of them.
+	// At most MaxInFlightPerApp invocations of an app at once, MaxInFlightPerOwner of an owner's apps, and
+	// MaxLambdaInFlight of all of them. Cheap, immediate refusals first; the SQLite queue (which waits) before the task's
+	// slot, so that requests queued for a database don't hold task slots others could use.
 	releaseApp, ok := s.limiter.acquire(route.AppID)
 	if !ok {
-		w.Header().Set(undeliveredHeader, "1")
-		w.Header().Set("Retry-After", "1")
-		w.Header().Set("Cache-Control", "no-store")
-		http.Error(w, "too many concurrent requests to this app, retry shortly", http.StatusTooManyRequests)
+		tooManyRequests(w, "too many concurrent requests to this app, retry shortly")
 		return
 	}
 	defer releaseApp()
-	releaseTask, ok := s.lambdaLimiter.acquire("")
+	releaseOwner, ok := s.ownerLimiter.acquire(ownerKey(route))
 	if !ok {
-		busyBody(w, errBodyBudget)
+		tooManyRequests(w, "too many concurrent requests to this owner's apps, retry shortly")
 		return
 	}
-	defer releaseTask()
+	defer releaseOwner()
 
 	if route.DBEngine == "sqlite" {
 		release, err := s.runtime.AcquireSQLiteSlot(r.Context(), route.AppID)
 		if err != nil {
+			w.Header().Set(undeliveredHeader, "1")
 			w.Header().Set("Retry-After", "2")
 			http.Error(w, "app busy (sqlite queue timeout)", http.StatusServiceUnavailable)
 			return
@@ -585,48 +611,136 @@ func (s *Server) dispatchLambda(w http.ResponseWriter, r *http.Request, route st
 		defer release()
 	}
 
-	var admitErr error
+	releaseTask, ok := s.lambdaLimiter.acquire("")
+	if !ok {
+		busyBody(w, errBodyBudget)
+		return
+	}
+	defer releaseTask()
+
+	// The body is about to be turned into an event (base64, JSON, the SDK's copy): charge the rest of what that holds
+	// (the buffer's capacity is charged already; the encoded forms are as long as the body, not as the buffer), and
+	// refuse here, before invoking, when it doesn't fit.
+	if err := held.growTo(int64(cap(body)) + (lambdaBodyCost-1)*int64(len(body))); err != nil {
+		busyBody(w, err)
+		return
+	}
+
+	// The response is charged as it is read from Lambda (a ChargingHTTPClient reads the charger from the context), then
+	// topped up when it has been read.
+	response := s.newResponseCharge(route.AppID)
+	defer response.release()
+	var refused refusal
+	charger := func(n int) error {
+		err := response.grow(int64(n) * lambdaResponseReadCost)
+		if err != nil {
+			refused.set(err)
+		}
+		return err
+	}
 	opts := iapruntime.InvokeOptions{
 		AdmitResponse: func(payloadBytes int) (func(), bool) {
 			// The request isn't needed any more: its charge makes room for the response's.
-			releaseBody()
-			held := s.newCharge(route.AppID)
-			if admitErr = held.grow(int64(payloadBytes) * lambdaResponseCost); admitErr != nil {
+			held.release()
+			if err := response.growTo(int64(payloadBytes) * lambdaResponseCost); err != nil {
+				refused.set(err)
 				return nil, false
 			}
-			return held.release, true
+			return response.release, true
 		},
 		WriteTimeout: lambdaWriteTimeout,
 	}
-	err = iapruntime.InvokeLambdaHTTPBodyWith(r.Context(), s.cfg.LambdaClient, route.LambdaArn, w, r, body, opts)
+
+	// Once dispatched, the function runs to its end whether the client stays or not: Lambda would keep running it after
+	// a cancelled call anyway, and freeing the slots (and the charge) on a disconnect would let a client that aborts in
+	// a loop run any number of functions at once. So the invocation's context is the request's without its cancellation
+	// (its values are kept), under a deadline of Lambda's own maximum.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), lambdaInvokeTimeout)
+	defer cancel()
+	ctx = iapruntime.WithResponseCharger(ctx, charger)
+
+	err = iapruntime.InvokeLambdaHTTPBodyWith(ctx, s.cfg.LambdaClient, route.LambdaArn, w, r, body, opts)
 	switch {
 	case err == nil:
 	case errors.Is(err, iapruntime.ErrPayloadTooLarge):
 		w.Header().Set(undeliveredHeader, "1")
 		http.Error(w, "request too large for this app: the body, once encoded, doesn't fit a Lambda invocation (about 4 MB of body)", http.StatusRequestEntityTooLarge)
 	case errors.Is(err, iapruntime.ErrResponseBudget):
-		// The app has run: not marked undelivered, and no Retry-After (a retry would run it again).
-		log.Printf("[iap] lambda response for %s doesn't fit the memory budget: %v", route.AppID, admitErr)
+		// The app has run: not marked undelivered, no Retry-After, and a message that doesn't invite a retry (it would
+		// run the app again).
+		cause := refused.get()
+		log.Printf("[iap] lambda response for %s doesn't fit the memory budget: %v", route.AppID, cause)
 		w.Header().Set("Cache-Control", "no-store")
-		if errors.Is(admitErr, errBodyAppShare) {
-			http.Error(w, "this app's responses are using more memory than its share right now: try again", http.StatusTooManyRequests)
+		if errors.Is(cause, errBodyAppShare) {
+			http.Error(w, "the app ran, but its response is more than this app may hold in memory right now: the response was dropped, and the request was processed (don't repeat it blindly)", http.StatusServiceUnavailable)
 			return
 		}
-		http.Error(w, "server busy: the response couldn't be held in memory right now", http.StatusServiceUnavailable)
+		http.Error(w, "the app ran, but its response couldn't be held in memory: the response was dropped, and the request was processed (don't repeat it blindly)", http.StatusServiceUnavailable)
 	default:
 		log.Printf("[iap] lambda invocation failed for %s: %v", route.AppID, err)
 		http.Error(w, "upstream service unavailable", http.StatusBadGateway)
 	}
 }
 
+// refusal remembers why a response was refused (the charger runs on the SDK's read, the handler reads it afterwards).
+type refusal struct {
+	mu  sync.Mutex
+	err error
+}
+
+func (f *refusal) set(err error) {
+	f.mu.Lock()
+	if f.err == nil {
+		f.err = err
+	}
+	f.mu.Unlock()
+}
+
+func (f *refusal) get() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.err
+}
+
+// ownerKey is what a route's owner is counted as: the owner's email, lower-cased (an app without one counts alone).
+func ownerKey(route state.RouteRecord) string {
+	if o := strings.ToLower(strings.TrimSpace(route.OwnerEmail)); o != "" {
+		return "owner:" + o
+	}
+	return "app:" + route.AppID
+}
+
+// tooManyRequests answers 429 for a cap on invocations in flight: the request wasn't delivered, and may be retried.
+func tooManyRequests(w http.ResponseWriter, msg string) {
+	w.Header().Set(undeliveredHeader, "1")
+	w.Header().Set("Retry-After", "1")
+	w.Header().Set("Cache-Control", "no-store")
+	http.Error(w, msg, http.StatusTooManyRequests)
+}
+
 func isBodyBudgetError(err error) bool {
 	return errors.Is(err, errBodyBudget) || errors.Is(err, errBodyAppShare)
 }
 
-// nearMissRefused answers a request whose path is a gated route's in another spelling (pathgate.go).
+// nearMissRefused answers a request to a gated route's own path in another spelling (pathgate.go).
 func nearMissRefused(w http.ResponseWriter) {
 	w.Header().Set(undeliveredHeader, "1")
 	http.Error(w, "the path of this webhook or cron is case- and encoding-sensitive: use it exactly as configured", http.StatusBadRequest)
+}
+
+// reservedPathRefused answers a request to a path that reads as a gated route's (pathgate.go): one under it, or one a
+// framework may take for it.
+func reservedPathRefused(w http.ResponseWriter) {
+	w.Header().Set(undeliveredHeader, "1")
+	http.Error(w, "this path is reserved: paths under a webhook or cron path (and spellings of it) belong to that webhook or cron, so no other route of the app can use them", http.StatusBadRequest)
+}
+
+// isBodylessRead: a GET or HEAD that carries no body.
+func isBodylessRead(r *http.Request) bool {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return false
+	}
+	return r.ContentLength == 0 && (r.Body == nil || r.Body == http.NoBody)
 }
 
 // busyBody answers a request that doesn't fit the memory budget right now: 429 when it is the app's own share that is
@@ -644,34 +758,59 @@ func busyBody(w http.ResponseWriter, cause error) {
 
 // webhookMatch is what the request's path and method say about the route's webhook rules.
 type webhookMatch struct {
-	// pathMatched: the canonical path is a rule's path (in any method); path is that rule's path as configured.
+	// pathMatched: the canonical path is a rule's path (in any method).
 	pathMatched bool
-	path        string
-	// methodOK: a rule of that path lists the request's method (rule); allowed is every method the rules of the path list.
+	// path, rule: the one rule the request is bound to, with its own spelling of the path, methods and verifier: the
+	// first rule of that path that lists the request's method (methodOK), else the first rule of that path.
+	path string
+	rule state.WebhookRule
+	// methodOK: the selected rule lists the request's method; allowed is every method the rules of the path list.
 	methodOK bool
-	rule     state.WebhookRule
 	allowed  []string
 }
 
 // matchWebhook and matchCron take the request's canonical path (canonicalPath) and compare it with the rules' paths
 // in the same form: decoded, cleaned and case-folded. HEAD is a GET's.
+//
+// Rules whose paths fold to the same key (a deploy refuses them, but an older manifest may hold them) are never mixed:
+// the request is bound to one rule, and its exact spelling, its methods and its verifier are that rule's.
 func matchWebhook(rules []state.WebhookRule, method, canon string) webhookMatch {
 	var m webhookMatch
-	for _, rule := range rules {
+	var first *state.WebhookRule
+	for i := range rules {
+		rule := &rules[i]
 		if gateKey(rule.Path) != canon {
 			continue
 		}
-		if !m.pathMatched {
-			m.pathMatched, m.path = true, rule.Path
+		if first == nil {
+			first = rule
 		}
 		for _, allowed := range rule.Methods {
-			m.allowed = append(m.allowed, strings.ToUpper(allowed))
+			up := strings.ToUpper(allowed)
+			if !containsString(m.allowed, up) {
+				m.allowed = append(m.allowed, up)
+			}
 			if !m.methodOK && (strings.EqualFold(allowed, method) || (method == http.MethodHead && strings.EqualFold(allowed, http.MethodGet))) {
-				m.methodOK, m.rule = true, rule
+				m.methodOK, m.rule, m.path = true, *rule, rule.Path
 			}
 		}
 	}
+	if first != nil {
+		m.pathMatched = true
+		if !m.methodOK {
+			m.rule, m.path = *first, first.Path
+		}
+	}
 	return m
+}
+
+func containsString(list []string, v string) bool {
+	for _, s := range list {
+		if s == v {
+			return true
+		}
+	}
+	return false
 }
 
 func matchCron(rules []state.CronRule, canon string) (state.CronRule, bool) {
@@ -692,7 +831,8 @@ func (s *Server) verifyWebhook(w http.ResponseWriter, r *http.Request, appID str
 		return func() {}, fmt.Errorf("webhook verification config is required")
 	}
 	const maxWebhookBody = 5 << 20 // 5 MB cap (RFC-002 §7)
-	body, release, err := s.bufferBody(w, r, appID, maxWebhookBody, 1)
+	body, held, err := s.bufferBody(w, r, appID, maxWebhookBody)
+	release := held.release
 	if err != nil {
 		if isBodyBudgetError(err) || errors.Is(err, errBodyReadTimed) {
 			return release, err

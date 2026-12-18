@@ -65,15 +65,17 @@ var ErrBodyTooLarge = errors.New("request body too large")
 // ErrPayloadTooLarge: the invocation event (the body base64-encoded, plus headers) is over MaxInvokePayload.
 var ErrPayloadTooLarge = errors.New("request too large for a Lambda invocation")
 
-// ErrResponseBudget: the response Lambda returned doesn't fit the IAP's memory budget right now. The app has already
-// run: the request was delivered.
+// ErrResponseBudget: the response Lambda returned doesn't fit the IAP's memory budget right now, whether it was refused
+// while it was read (ChargingHTTPClient) or once read (InvokeOptions.AdmitResponse). The app has already run: the
+// request was delivered, and must not be retried because of this.
 var ErrResponseBudget = errors.New("lambda response doesn't fit the response budget")
 
 // InvokeOptions are how the caller bounds what an invocation holds. The zero value bounds nothing.
 type InvokeOptions struct {
 	// AdmitResponse is called when Lambda has answered, with the size of the payload it returned, before that payload
 	// is parsed. ok = false refuses the response (ErrResponseBudget); otherwise release is called when the response
-	// has been written or abandoned. nil: always admitted.
+	// has been written or abandoned. nil: always admitted. (The payload has been read by then; to bound that read too,
+	// the client is a ChargingHTTPClient and the context carries a ResponseCharger.)
 	AdmitResponse func(payloadBytes int) (release func(), ok bool)
 	// WriteTimeout is how long writing the (buffered) response to the client may take; a client that reads slower
 	// has the connection cut instead of holding the response in memory. 0: no deadline.
@@ -151,6 +153,10 @@ func InvokeLambdaHTTPBodyWith(ctx context.Context, client LambdaInvoker, lambdaA
 		Payload:      payloadBytes,
 	})
 	if err != nil {
+		// The response was refused while it was read (ChargingHTTPClient): the function ran.
+		if errors.Is(err, ErrResponseBudget) {
+			return ErrResponseBudget
+		}
 		return fmt.Errorf("lambda invoke failed: %w", err)
 	}
 	if out.FunctionError != nil && *out.FunctionError != "" {

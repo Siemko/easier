@@ -15,34 +15,31 @@ import (
 // sanitizeReturnTo returns the Location to redirect to for a callback's return_to: an absolute path on the app,
 // cleaned, or "/" when the value isn't one. A value is refused when it
 //   - doesn't start with a single "/" (so no scheme, no host, no `//`),
-//   - carries a backslash, raw or percent-encoded (once or twice), or a control character, anywhere,
-//   - has a path that, decoded to a fixed point, starts with `//`, holds an encoded control character or a dot segment.
+//   - carries a raw backslash or a raw control character anywhere (a header can't carry them, and a browser reads a
+//     backslash as a slash in the path),
+//   - has a path (the part before `?` or `#`) that, decoded to a fixed point, carries a backslash (so also an encoded
+//     one, once or twice), starts with `//`, holds a control character or has a dot segment.
+//
+// Only the path is judged that way: the query and the fragment are the app's own data and never change where the
+// browser goes, so an encoded backslash is fine there (`/files?path=C%3A%5CUsers`), as the control plane allows it.
 func sanitizeReturnTo(returnTo string) string {
 	if !strings.HasPrefix(returnTo, "/") || strings.HasPrefix(returnTo, "//") {
 		return "/"
 	}
-	forms, ok := decodedForms(returnTo)
-	if !ok {
+	if strings.Contains(returnTo, "\\") || hasControl(returnTo) {
 		return "/"
-	}
-	for _, f := range forms {
-		if strings.Contains(f, "\\") {
-			return "/"
-		}
-	}
-	for i := 0; i < len(returnTo); i++ {
-		if returnTo[i] < 0x20 || returnTo[i] == 0x7f {
-			return "/"
-		}
 	}
 
 	p, rest := returnTo, ""
 	if i := strings.IndexAny(returnTo, "?#"); i >= 0 {
 		p, rest = returnTo[:i], returnTo[i:]
 	}
-	pathForms, _ := decodedForms(p)
+	pathForms, ok := decodedForms(p)
+	if !ok {
+		return "/"
+	}
 	for _, f := range pathForms {
-		if strings.HasPrefix(f, "//") || hasDotSegment(f) || hasControl(f) {
+		if strings.HasPrefix(f, "//") || strings.Contains(f, "\\") || hasDotSegment(f) || hasControl(f) {
 			return "/"
 		}
 	}

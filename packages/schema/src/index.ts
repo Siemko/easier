@@ -52,7 +52,8 @@ export const WebhookVerify = Schema.Union(
  * percent-encode (a space, `café`, `%41`) can therefore never be satisfied, and every request to it is refused.
  *
  * A path is one the IAP can match exactly: it starts with `/`; it has only ASCII letters, digits and `-._~/`; no `//`;
- * no `.` or `..` segment; no trailing `/` unless it is exactly `/`.
+ * no `.` or `..` segment. A trailing `/` is allowed (Django's `path('webhooks/stripe/')`): it is part of the exact form
+ * the request must use, and the paths with and without it are the same gate (`gatePathKey`).
  */
 export function gatePathProblem(path: string): string | null {
   if (!path.startsWith("/")) return "must start with /";
@@ -61,8 +62,49 @@ export function gatePathProblem(path: string): string | null {
   }
   if (path.includes("//")) return "must not contain //";
   if (path.split("/").some((segment) => segment === "." || segment === "..")) return "must not contain . or .. segments";
-  if (path.length > 1 && path.endsWith("/")) return "must not end with / (except the path / itself)";
   return null;
+}
+
+/**
+ * The form in which the IAP compares a webhook's or cron's path with a request's: folded to lower case, without a
+ * trailing `/` (services/iap/internal/proxy/pathgate.go, `gateKey`). Two rules with the same key are one gate to the
+ * proxy, so a deploy refuses them. Only meaningful for a path `gatePathProblem` accepts.
+ */
+export function gatePathKey(path: string): string {
+  const folded = path.toLowerCase();
+  return folded.length > 1 && folded.endsWith("/") ? folded.slice(0, -1) : folded;
+}
+
+/**
+ * Webhook and cron paths that are the same gate once folded (`/Hooks/Events` and `/hooks/events`, `/x` and `/x/`, a
+ * webhook and a cron on one path). The proxy used to take the first rule's spelling with the second's method and
+ * verifier, so each gate path is allowed once. Reported on the later rule's path.
+ */
+function gatePathCollisions(manifest: {
+  readonly webhooks?: ReadonlyArray<{ readonly path: string }>;
+  readonly crons?: ReadonlyArray<{ readonly path: string }>;
+}): ReadonlyArray<{ readonly path: ReadonlyArray<PropertyKey>; readonly message: string }> {
+  const first = new Map<string, string>();
+  const issues: Array<{ path: ReadonlyArray<PropertyKey>; message: string }> = [];
+  const rules = [
+    ...(manifest.webhooks ?? []).map((rule, i) => ({ kind: "webhooks", i, path: rule.path })),
+    ...(manifest.crons ?? []).map((rule, i) => ({ kind: "crons", i, path: rule.path })),
+  ];
+  for (const rule of rules) {
+    if (gatePathProblem(rule.path) !== null) continue; // reported on its own
+    const key = gatePathKey(rule.path);
+    const label = `${rule.kind}[${rule.i}]`;
+    const earlier = first.get(key);
+    if (earlier === undefined) {
+      first.set(key, `${label}.path ${JSON.stringify(rule.path)}`);
+      continue;
+    }
+    issues.push({
+      path: [rule.kind, rule.i, "path"],
+      message: `Expected a path that is used by only one webhook or cron (it is the same path as ${earlier} once letters are folded to lower case and a trailing / is dropped: the proxy would take one rule's spelling with the other's methods and signature check), actual ${JSON.stringify(rule.path)}`,
+    });
+  }
+  return issues;
 }
 
 /** A webhook or cron path of easier.toml, checked at deploy (`gatePathProblem`). Routes already stored aren't re-checked. */
@@ -135,13 +177,16 @@ export const EasierManifest = Schema.Struct({
   security: Schema.optional(
     Schema.Struct({
       /**
-       * Opt out of the IAP's refusal of cross-site requests that carry the viewer's session: a POST/PUT/PATCH/DELETE
-       * or WebSocket upgrade from another app of the domain (docs/05-security-and-isolation.md).
+       * Opt out of the IAP's refusal of cross-site requests that carry cookies: a POST/PUT/PATCH/DELETE or WebSocket
+       * upgrade from another app of the domain (docs/05-security-and-isolation.md).
        */
       allow_cross_site_requests: Schema.optional(Schema.Boolean),
     }),
   ),
-});
+}).pipe(Schema.filter((manifest) => {
+  const issues = gatePathCollisions(manifest);
+  return issues.length === 0 ? true : issues;
+}));
 export type EasierManifest = typeof EasierManifest.Type;
 
 export const AclGrant = Schema.Struct({
