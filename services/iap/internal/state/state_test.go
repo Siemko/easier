@@ -969,3 +969,23 @@ func TestHostClaimOrdersClaimsAcrossApps(t *testing.T) {
 		}
 	})
 }
+
+func TestLastContactTracksSnapshotsAndTouches(t *testing.T) {
+	s := NewStore()
+	if !s.LastContact().IsZero() {
+		t.Fatal("contact before anything arrived")
+	}
+	s.ApplySnapshot(Snapshot{})
+	if s.LastContact().IsZero() || time.Since(s.LastContact()) > time.Minute {
+		t.Fatalf("snapshot didn't count as contact: %v", s.LastContact())
+	}
+	at := time.Now().Add(-time.Hour)
+	s.TouchAt(at)
+	if !s.LastContact().Equal(at) {
+		t.Fatalf("TouchAt: %v", s.LastContact())
+	}
+	s.Touch()
+	if time.Since(s.LastContact()) > time.Minute {
+		t.Fatal("Touch didn't move last contact to now")
+	}
+}

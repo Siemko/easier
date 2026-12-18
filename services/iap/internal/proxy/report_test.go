@@ -83,9 +83,9 @@ func TestReportEndpointRedirectsAcrossVisibilitiesAndStates(t *testing.T) {
 	defer srv.Close()
 
 	cases := []struct {
-		name     string
-		host     string
-		wantLoc  string
+		name    string
+		host    string
+		wantLoc string
 	}{
 		{"public", "pub.localhost", "https://cp.easier.example/report?app=app_pub"},
 		{"restricted", "res.localhost", "https://cp.easier.example/report?app=app_res"},

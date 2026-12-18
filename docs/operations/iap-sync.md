@@ -74,7 +74,9 @@ revoked person still getting in, a new share not working yet, a quarantined app 
   until that task reads again. An IAP that never had a snapshot stays unhealthy meanwhile. See
   [The outbox reader is stalled](#the-outbox-reader-is-stalled).
 - **No periodic full resync.** Nothing reloads a snapshot on a timer: a healthy stream stays open indefinitely (a
-  keepalive every 15 s) and the IAP's view is only rebuilt when it (re)connects. That happens on the cases above, on
+  keepalive every 15 s; an IAP that hears nothing, not even a keepalive, for 45 s closes the stream and reconnects, so
+  a connection that died without closing is replaced within a minute) and the IAP's view is only rebuilt when it
+  (re)connects. That happens on the cases above, on
   network drops, on IAP or control-plane restarts and deploys, and when an IAP's activity report is refused as not
   registered (the IAP reconnects to register again).
 
@@ -92,6 +94,35 @@ revoked person still getting in, a new share not working yet, a quarantined app 
 | Smoke account at control-plane start | The smoke app's creation and public sharing with its `acl.upsert` and `route.upsert`; republished (read under the app's row lock) at each start until it is deployed. |
 | Container state changes (asleep, waking, running, failed …) | `route.upsert`. |
 
+## When the control plane is unreachable
+
+An IAP serves from the last state its stream delivered. It records the time of the last **contact**: a snapshot, an
+event or a keepalive, but only on a stream whose snapshot was **applied**: a stream that connects and sends keepalives
+without a snapshot taking effect (one that fails to parse, one longer than the IAP's 32 MiB line limit) is not contact,
+so reconnecting in a loop can't make old state look fresh. A snapshot over the limit is logged
+(`a line from the control plane is longer than 32 MiB`) and the IAP goes stale after its deadline. If that is older than **10 minutes** (`EASIER_SYNC_STALE_AFTER` on the IAP, a Go duration such as
+`15m`; a negative value turns the deadline off) the IAP is **stale**:
+
+- Apps that aren't public (restricted, shared, org), and their webhooks and crons, answer **503** with a short
+  "Temporarily unavailable" page (`Retry-After: 30`, `X-Easier-Undelivered: 1`). The IAP can no longer know who has been
+  revoked, what was shared or unshared, or what was deleted or quarantined, so it stops vouching for it.
+- **Public apps keep serving, as anonymous.** Who may open them doesn't depend on that state, and a control-plane
+  outage shouldn't take every public site down with it. But who holds which role does, and so does who has been
+  revoked: while stale the IAP reads no session at all for a public app, so every visitor is `anonymous` (no
+  `X-Easier-User-*` headers, no assertion, role `public`), and a user revoked during the outage can't keep their role.
+  The price: a signed-in user sees the signed-out view until the IAP hears from the control plane again, and a public
+  app that was deleted or paused during the outage keeps answering until then.
+- `/healthz` **stays 200**. Failing it would only make ECS replace a healthy task, and the new task would have no state
+  at all (it would serve nothing, public apps included). The body says what is going on:
+  `{"ok":true,"service":"easier-iap","sync":{"stale":true,"last_contact_seconds_ago":742,"stale_after_seconds":600}}`.
+  Alert on `sync.stale`, or on the log lines below, not on the health check.
+- The IAP logs `[iap] STALE: no contact from the control plane for … failing closed for apps that aren't public (503)`
+  once when it enters the state, and `[iap] sync recovered: …` once when it leaves it. It leaves it by itself, as soon
+  as the next snapshot, event or keepalive arrives.
+
+Before its first snapshot an IAP isn't stale, it is unready (`/healthz` is 503, as before). Without a control plane
+(`CONTROL_PLANE_URL=none`) nothing is ever stale.
+
 ## Signs of an out-of-date IAP
 
 - The API shows one thing and the app behaves otherwise: `GET /v1/apps/<id>/shares` lists the person (or `org` /
@@ -99,7 +130,7 @@ revoked person still getting in, a new share not working yet, a quarantined app 
   serves; a renamed app answers only on its old hostname.
 - With several IAP tasks it happens only some of the time: the ALB spreads requests over them, each with its own
   stream, possibly to different control-plane tasks, so one stale IAP looks like an intermittent problem. `hosted-dev`
-  runs one IAP task (`DesiredCount: 1`), so there a stale IAP is stale for every request.
+  runs two IAP tasks (`DesiredCount: 2`), so a stale one shows up on about half the requests.
 
 ## What to check
 
@@ -119,7 +150,8 @@ revoked person still getting in, a new share not working yet, a quarantined app 
 2. **Each IAP task's log** (`/easier/hosted-dev/iap`): `[iap-sse] connected to …` at each (re)connect (each comes with
    a fresh snapshot), `[iap-sse] stream disconnected (…), reconnecting in …` and `unexpected status 401/403 …` (the
    data-plane token or the task was refused: see [Data-plane tokens](dataplane-tokens.md)), `[iap-sse] failed to apply
-   event …`. A task whose last `connected to` is older than the change, with no disconnect since, holds a live stream
+   event …`, `no data (not even a keepalive) from the control plane for 45s` (the stream went quiet and was replaced),
+   `[iap] STALE` / `[iap] sync recovered` (see above). A task whose last `connected to` is older than the change, with no disconnect since, holds a live stream
    and should have received it. `unexpected status 503` means a control-plane task refused the stream because its
    outbox reader is stalled: search the control plane's log for `refusing new IAP streams`.
 

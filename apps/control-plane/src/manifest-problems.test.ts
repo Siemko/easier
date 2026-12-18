@@ -39,6 +39,55 @@ describe("invalid easier.toml: one plain line per field (#75)", () => {
     ]);
   });
 
+  test("a webhook or cron path the proxy could never match says why and what a path looks like", () => {
+    const hook = problemsOf('[[webhooks]]\npath = "/hooks/café"\nmethods = ["POST"]\n');
+    expect(hook).toHaveLength(1);
+    expect(hook[0]).toStartWith('webhooks[0].path is "/hooks/café"; it may only contain ASCII letters, digits and - . _ ~ /');
+    expect(hook[0]).toContain('(e.g. "/hooks/github")');
+    expect(problemsOf('[[crons]]\nname = "d"\nschedule = "@daily"\npath = "cron/d"\n')[0]).toStartWith(
+      'crons[0].path is "cron/d"; it must start with /.',
+    );
+    expect(problemsOf('[[webhooks]]\npath = "/hooks//x"\nmethods = ["POST"]\n')[0]).toContain("must not contain //");
+    expect(() => parseManifest(manifest('[[webhooks]]\npath = "/hooks/x"\nmethods = ["POST"]\n'))).not.toThrow();
+    // A trailing slash is allowed (Django's path('webhooks/stripe/')): the proxy then wants exactly that form.
+    expect(() => parseManifest(manifest('[[webhooks]]\npath = "/webhooks/stripe/"\nmethods = ["POST"]\n'))).not.toThrow();
+  });
+
+  test("two webhook or cron paths that differ only in case or a trailing / are refused, saying what to do", () => {
+    const hooks = problemsOf(
+      '[[webhooks]]\npath = "/Hooks/Events"\nmethods = ["GET"]\n[[webhooks]]\npath = "/hooks/events"\nmethods = ["POST"]\n',
+    );
+    expect(hooks).toEqual([
+      'webhooks[1].path is "/hooks/events"; it differs only in letter case or a trailing / from webhooks[0].path "/Hooks/Events": use one spelling of it in both (requests must use it exactly as written).',
+    ]);
+    const crons = problemsOf(
+      '[[crons]]\nname = "a"\nschedule = "@daily"\npath = "/cron/d"\n[[crons]]\nname = "b"\nschedule = "@hourly"\npath = "/cron/d/"\n',
+    );
+    expect(crons).toHaveLength(1);
+    expect(crons[0]).toStartWith('crons[1].path is "/cron/d/"; it differs only in letter case or a trailing / from crons[0].path "/cron/d"');
+    expect(crons[0]).not.toMatch(/method|signature/);
+  });
+
+  test("a webhook and a cron can't share a path, however spelled", () => {
+    const mixed = problemsOf(
+      '[[webhooks]]\npath = "/jobs/run"\nmethods = ["POST"]\n[[crons]]\nname = "j"\nschedule = "@daily"\npath = "/jobs/run/"\n',
+    );
+    expect(mixed).toHaveLength(1);
+    expect(mixed[0]).toStartWith('crons[0].path is "/jobs/run/"; it is also the path of webhooks[0].path "/jobs/run"');
+    expect(mixed[0]).toContain("give one of them another path");
+    expect(mixed[0]).not.toContain("starts with /");
+    expect(problemsOf('[[webhooks]]\npath = "/jobs/run"\nmethods = ["POST"]\n[[crons]]\nname = "j"\nschedule = "@daily"\npath = "/jobs/run"\n')).toHaveLength(1);
+  });
+
+  test("the identical path in several rules of one kind deploys", () => {
+    const deploys = (toml: string) => expect(() => parseManifest(manifest(toml))).not.toThrow();
+    deploys('[[webhooks]]\npath = "/hooks/a"\nmethods = ["POST"]\n[[webhooks]]\npath = "/hooks/b"\nmethods = ["POST"]\n');
+    deploys('[[webhooks]]\npath = "/hooks/a"\nmethods = ["GET"]\n[[webhooks]]\npath = "/hooks/a"\nmethods = ["POST"]\n');
+    deploys(
+      '[[crons]]\nname = "a"\nschedule = "@daily"\npath = "/__cron/x"\n[[crons]]\nname = "b"\nschedule = "@hourly"\npath = "/__cron/x"\n',
+    );
+  });
+
   test("[crons] as one table instead of a list of [[crons]] says to use double brackets", () => {
     const problems = problemsOf('[crons]\nname = "x"\nschedule = "@daily"\npath = "/x"\n');
     expect(problems).toHaveLength(1);
@@ -96,6 +145,20 @@ describe("unknownManifestKeys", () => {
       "`ram` isn't an easier.toml key, so it was ignored.",
       "`nme` isn't an easier.toml key, so it was ignored; did you mean `name`?",
     ]);
+  });
+
+  test("knows the [security] table and names a misspelt key in it", () => {
+    expect(unknownManifestKeys({ security: { allow_cross_site_requests: true } })).toEqual([]);
+    expect(unknownManifestKeys({ security: { allow_cross_site_request: true } })).toEqual([
+      "`security.allow_cross_site_request` isn't an easier.toml key, so it was ignored; did you mean `allow_cross_site_requests`?",
+    ]);
+  });
+
+  test("reads [security] allow_cross_site_requests from the manifest", () => {
+    expect(parseManifest(manifest("[security]\nallow_cross_site_requests = true\n"))?.security).toEqual({
+      allow_cross_site_requests: true,
+    });
+    expect(problemsOf('[security]\nallow_cross_site_requests = "yes"\n')[0]).toContain("allow_cross_site_requests");
   });
 
   test("looks inside a webhook's verify table and each connector", () => {

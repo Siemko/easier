@@ -45,6 +45,92 @@ export const WebhookVerify = Schema.Union(
   }),
 );
 
+/**
+ * Why a webhook's or cron's path can't be used, or null. The IAP gates these paths before the app sees the request,
+ * comparing the request's path decoded, cleaned and case-folded (services/iap/internal/proxy/pathgate.go), and the
+ * request must arrive spelled exactly as configured (else 400): a path with a character that browsers and HTTP clients
+ * percent-encode (a space, `café`, `%41`) can therefore never be satisfied, and every request to it is refused.
+ *
+ * A path is one the IAP can match exactly: it starts with `/`; it has only ASCII letters, digits and `-._~/`; no `//`;
+ * no `.` or `..` segment. A trailing `/` is allowed (Django's `path('webhooks/stripe/')`): it is part of the exact form
+ * the request must use, and the paths with and without it are the same gate (`gatePathKey`).
+ */
+export function gatePathProblem(path: string): string | null {
+  if (!path.startsWith("/")) return "must start with /";
+  if (!/^[A-Za-z0-9\-._~/]*$/.test(path)) {
+    return "may only contain ASCII letters, digits and - . _ ~ / (no spaces, no non-ASCII letters, no % escapes, no query, no `;`)";
+  }
+  if (path.includes("//")) return "must not contain //";
+  if (path.split("/").some((segment) => segment === "." || segment === "..")) return "must not contain . or .. segments";
+  return null;
+}
+
+/**
+ * The form in which the IAP compares a webhook's or cron's path with a request's: folded to lower case, without a
+ * trailing `/` (services/iap/internal/proxy/pathgate.go, `gateKey`). Two rules with the same key are one gate to the
+ * proxy, so a deploy refuses them. Only meaningful for a path `gatePathProblem` accepts.
+ */
+export function gatePathKey(path: string): string {
+  const folded = path.toLowerCase();
+  return folded.length > 1 && folded.endsWith("/") ? folded.slice(0, -1) : folded;
+}
+
+/**
+ * Webhook and cron paths the proxy can't tell apart without mixing up the rules. The proxy compares a request's path
+ * folded to lower case and without a trailing `/` (`gatePathKey`), then requires the request to spell it as configured:
+ *
+ * - the same key spelled differently (`/Hooks/Events` and `/hooks/events`, `/x` and `/x/`): the proxy would bind a request
+ *   to one rule and refuse the other's spelling, so one of the two could never be reached. Refused, for two webhooks
+ *   or two crons as much as for a webhook and a cron.
+ * - a webhook and a cron on one path, however spelled: a cron is recognised by its path alone (the gate for crons runs
+ *   first and answers any method), so the webhook's requests would be taken for the cron's and refused its signature.
+ *
+ * Not refused: the *identical* path in several webhook rules (the proxy binds a request to the first rule that lists
+ * its method, as `[[webhooks]]` rules with other methods or verifiers on one path always did) and the identical path in
+ * several crons (two schedules for one endpoint). Reported on the later rule's path.
+ */
+function gatePathCollisions(manifest: {
+  readonly webhooks?: ReadonlyArray<{ readonly path: string }>;
+  readonly crons?: ReadonlyArray<{ readonly path: string }>;
+}): ReadonlyArray<{ readonly path: ReadonlyArray<PropertyKey>; readonly message: string }> {
+  type Rule = { readonly kind: "webhooks" | "crons"; readonly i: number; readonly path: string };
+  const rules: Rule[] = [
+    ...(manifest.webhooks ?? []).map((rule, i) => ({ kind: "webhooks" as const, i, path: rule.path })),
+    ...(manifest.crons ?? []).map((rule, i) => ({ kind: "crons" as const, i, path: rule.path })),
+  ];
+  const byKey = new Map<string, Rule[]>();
+  const issues: Array<{ path: ReadonlyArray<PropertyKey>; message: string }> = [];
+  for (const rule of rules) {
+    if (gatePathProblem(rule.path) !== null) continue; // reported on its own
+    const key = gatePathKey(rule.path);
+    const earlier = byKey.get(key) ?? [];
+    byKey.set(key, [...earlier, rule]);
+    // The first earlier rule it can't share a path with: of the other kind, or spelled differently.
+    const other = earlier.find((e) => e.kind !== rule.kind) ?? earlier.find((e) => e.path !== rule.path);
+    if (other === undefined) continue;
+    const named = `${other.kind}[${other.i}].path ${JSON.stringify(other.path)}`;
+    // Messages keep the "Expected a path that <problem>, actual <path>" shape that manifest-problems.ts rewrites.
+    const problem =
+      other.kind !== rule.kind
+        ? `is also the path of ${named} (the same once case and a trailing / are ignored): a path is either a webhook's or a cron's, so give one of them another path`
+        : `differs only in letter case or a trailing / from ${named}: use one spelling of it in both (requests must use it exactly as written)`;
+    issues.push({
+      path: [rule.kind, rule.i, "path"],
+      message: `Expected a path that ${problem}, actual ${JSON.stringify(rule.path)}`,
+    });
+  }
+  return issues;
+}
+
+/** A webhook or cron path of easier.toml, checked at deploy (`gatePathProblem`). Routes already stored aren't re-checked. */
+export const GatePath = Schema.String.pipe(
+  Schema.filter((path) => {
+    const problem = gatePathProblem(path);
+    if (problem === null) return true;
+    return `Expected a path that ${problem}, actual ${JSON.stringify(path)}`;
+  }),
+);
+
 export const WebhookRule = Schema.Struct({
   path: Schema.String,
   methods: Schema.Array(Schema.Literal("GET", "POST", "PUT", "PATCH", "DELETE")),
@@ -57,6 +143,10 @@ export const CronRule = Schema.Struct({
   timezone: Schema.optional(Schema.String),
   path: Schema.String,
 });
+
+/** The rules as easier.toml declares them: with their paths checked. (`WebhookRule` and `CronRule` read stored routes.) */
+const ManifestWebhookRule = Schema.Struct({ ...WebhookRule.fields, path: GatePath });
+const ManifestCronRule = Schema.Struct({ ...CronRule.fields, path: GatePath });
 
 export const ConnectorBindingConfig = Schema.Struct({
   use: Schema.String,
@@ -97,9 +187,21 @@ export const EasierManifest = Schema.Struct({
     }),
   ),
   connectors: Schema.optional(Schema.Record({ key: Schema.String, value: ConnectorBindingConfig })),
-  webhooks: Schema.optional(Schema.Array(WebhookRule)),
-  crons: Schema.optional(Schema.Array(CronRule)),
-});
+  webhooks: Schema.optional(Schema.Array(ManifestWebhookRule)),
+  crons: Schema.optional(Schema.Array(ManifestCronRule)),
+  security: Schema.optional(
+    Schema.Struct({
+      /**
+       * Opt out of the IAP's refusal of cross-site requests that carry cookies: a POST/PUT/PATCH/DELETE or WebSocket
+       * upgrade from another app of the domain (docs/05-security-and-isolation.md).
+       */
+      allow_cross_site_requests: Schema.optional(Schema.Boolean),
+    }),
+  ),
+}).pipe(Schema.filter((manifest) => {
+  const issues = gatePathCollisions(manifest);
+  return issues.length === 0 ? true : issues;
+}));
 export type EasierManifest = typeof EasierManifest.Type;
 
 export const AclGrant = Schema.Struct({
@@ -135,6 +237,8 @@ export const IapRouteRecord = Schema.Struct({
   serving_token: Schema.optional(Schema.String),
   webhooks: Schema.optional(Schema.Array(WebhookRule)),
   crons: Schema.optional(Schema.Array(CronRule)),
+  /** The manifest's `[security] allow_cross_site_requests = true` (absent: false). */
+  allow_cross_site_requests: Schema.optional(Schema.Boolean),
 });
 export type IapRouteRecord = typeof IapRouteRecord.Type;
 

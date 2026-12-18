@@ -52,6 +52,9 @@ type RouteRecord struct {
 	ServingToken   string        `json:"serving_token,omitempty"`
 	Webhooks       []WebhookRule `json:"webhooks,omitempty"`
 	Crons          []CronRule    `json:"crons,omitempty"`
+	// AllowCrossSiteRequests is the manifest's `[security] allow_cross_site_requests = true`: the app opts out of the
+	// proxy's refusal of credentialed cross-site unsafe requests and WebSocket upgrades (see proxy/crosssite.go).
+	AllowCrossSiteRequests bool `json:"allow_cross_site_requests,omitempty"`
 	// RouteVersion is bumped by the control plane whenever the app's hostname changes, and when it is deleted or
 	// restored (from 1; 0: a control plane that doesn't send it); not by container-state changes or deploys. A
 	// route.upsert older than the route held is stale, built before the change: dropped. A newer one claims the hostname.
@@ -186,11 +189,34 @@ type Store struct {
 	invalidator SecretsInvalidator
 	// synced is set by the first snapshot and never cleared: losing the stream later keeps the last known state.
 	synced atomic.Bool
+	// lastContact is when the control plane last got through (unix nanoseconds): a snapshot, an event or a
+	// keepalive. The proxy compares it with its staleness deadline (proxy.Server.syncStale).
+	lastContact atomic.Int64
 }
 
 // Synced reports whether a snapshot from the control plane was ever applied.
 func (s *Store) Synced() bool {
 	return s.synced.Load()
+}
+
+// Touch records contact with the control plane now: the sync stream delivered something (a snapshot, an event, a
+// keepalive), so the state held is as fresh as the stream.
+func (s *Store) Touch() {
+	s.TouchAt(now())
+}
+
+// TouchAt records contact at t (Touch with the clock supplied: tests drive staleness with it).
+func (s *Store) TouchAt(t time.Time) {
+	s.lastContact.Store(t.UnixNano())
+}
+
+// LastContact is when Touch was last called (or a snapshot applied); the zero time before any.
+func (s *Store) LastContact() time.Time {
+	ns := s.lastContact.Load()
+	if ns == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, ns)
 }
 
 func NewStore() *Store {
@@ -216,6 +242,7 @@ func (s *Store) Load() *EnvState {
 func (s *Store) ApplySnapshot(snap Snapshot) {
 	inv := s.applySnapshot(snap)
 	s.synced.Store(true)
+	s.Touch()
 	if inv != nil {
 		inv.InvalidateAll()
 	}

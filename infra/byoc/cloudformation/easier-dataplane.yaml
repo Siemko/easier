@@ -1351,7 +1351,7 @@ Resources:
       RequiresCompatibilities:
         - FARGATE
       Cpu: "256"
-      Memory: "512"
+      Memory: "1024"
       RuntimePlatform:
         CpuArchitecture: ARM64
         OperatingSystemFamily: LINUX
@@ -1386,6 +1386,19 @@ Resources:
               Value: !If [HasHttpsCert, "true", "false"]
             - Name: EASIER_LOCAL_RUNTIME
               Value: "false"
+            # Go's soft memory limit: ~80% of the task's 1024 MB (Memory above), so the collector works harder before the
+            # task is OOM-killed (which would take every app down). What the IAP holds for Lambda traffic is bounded by
+            # two pools, charged as bytes arrive: request bodies (EASIER_REQUEST_BUFFER_MB, default 192) and Lambda
+            # responses (EASIER_RESPONSE_BUFFER_MB, default 256), each with a share for one app and one for all of an
+            # owner's apps (40%/50% and 30%/50%), and the in-flight caps (EASIER_APP_MAX_INFLIGHT 20,
+            # EASIER_OWNER_MAX_INFLIGHT 32, EASIER_LAMBDA_MAX_INFLIGHT 150). Per task, in MiB: ~120 baseline (an
+            # allowance) + 192 + 256 = 568, ~230 under this limit for uncollected garbage and growing buffers. The
+            # response pool, not the in-flight cap, bounds the response buffers: 150 invocations x an 8 MiB SDK
+            # buffer would be 1200, but the pool refuses a response as it is read, so at most 256 are held.
+            # Raise the pools only together with Memory and this limit (pools + baseline <= ~75% of GOMEMLIMIT);
+            # docs/05-security-and-isolation.md section 5.
+            - Name: GOMEMLIMIT
+              Value: "800MiB"
           Secrets:
             - Name: EASIER_IAP_MASTER_SECRET
               ValueFrom: !Sub "${IapSecrets}:master_secret::"
@@ -1413,7 +1426,9 @@ Resources:
       ServiceName: !Sub "easier-${EnvId}-iap"
       Cluster: !Ref EnvEcsCluster
       TaskDefinition: !Ref IapTaskDefinition
-      DesiredCount: 1
+      # Two tasks: one OOM-kill, crash or replacement doesn't take every app down, and the per-app in-flight cap
+      # (per task) doubles. Each task keeps its own sync stream (docs/operations/iap-sync.md).
+      DesiredCount: 2
       LaunchType: FARGATE
       # /healthz is 503 until the IAP's first snapshot (a refused data-plane token fails the deployment): time to sync.
       HealthCheckGracePeriodSeconds: 60

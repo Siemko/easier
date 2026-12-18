@@ -60,6 +60,7 @@ export class DataPlane {
         : {}),
       webhooks: manifest.webhooks ?? [],
       crons: manifest.crons ?? [],
+      ...(manifest.security?.allow_cross_site_requests ? { allow_cross_site_requests: true } : {}),
     };
   }
 

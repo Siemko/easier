@@ -5,6 +5,19 @@
  */
 import { ParseResult } from "effect";
 
+/** The schema's message for a webhook or cron path that can't be used: "Expected a path that <problem>, actual …". */
+const GATE_PATH_ISSUE = /^Expected a path that (.*), actual /s;
+
+/** What a webhook's or cron's path takes: the proxy matches it exactly (the form is checked in packages/schema). */
+const PATH_RULE =
+  'A webhook or cron path starts with /, uses only ASCII letters, digits and - . _ ~ / (e.g. "/hooks/github"), and has no // and no . or .. segment; a trailing / is allowed and then part of the path (requests must use it).';
+
+/**
+ * The start of the schema's message for two gate paths the proxy can't tell apart (`gatePathCollisions`: spelled
+ * differently, or one a webhook's and one a cron's): the message says what to do, with no need for the path rules.
+ */
+const GATE_PATH_COLLISION = /^(differs only in|is also the path of) /;
+
 /** What each field takes, by its path with list indexes as `[]` (`crons[].path`). */
 const FIELD_HELP: Readonly<Record<string, string>> = {
   name: 'the app\'s name, a string (e.g. name = "team-board")',
@@ -75,13 +88,18 @@ function actualOf(message: string): string | null {
  */
 export function manifestProblems(error: ParseResult.ParseError): string[] {
   const issues = ParseResult.ArrayFormatter.formatErrorSync(error);
-  const byPath = new Map<string, { path: readonly PropertyKey[]; missing: boolean; actual: string | null; onlyUndefined: boolean }>();
+  const byPath = new Map<
+    string,
+    { path: readonly PropertyKey[]; missing: boolean; actual: string | null; onlyUndefined: boolean; pathProblem: string | null }
+  >();
   for (const issue of issues) {
     const label = pathLabel(issue.path);
     const seen = byPath.get(label);
     const isUndefinedBranch = issue.message.startsWith("Expected undefined");
-    const entry = seen ?? { path: issue.path, missing: false, actual: null, onlyUndefined: true };
+    const entry = seen ?? { path: issue.path, missing: false, actual: null, onlyUndefined: true, pathProblem: null };
     if (issue._tag === "Missing") entry.missing = true;
+    // A webhook's or cron's path the IAP couldn't match (packages/schema `gatePathProblem`): say why.
+    entry.pathProblem ??= GATE_PATH_ISSUE.exec(issue.message)?.[1] ?? null;
     entry.actual ??= actualOf(issue.message);
     if (!isUndefinedBranch) entry.onlyUndefined = false;
     byPath.set(label, entry);
@@ -96,6 +114,11 @@ export function manifestProblems(error: ParseResult.ParseError): string[] {
     const help = FIELD_HELP[helpKey(entry.path)];
     const where = label || "easier.toml";
     const what = entry.missing ? "is missing" : entry.actual !== null ? `is ${entry.actual}` : "isn't valid";
+    if (entry.pathProblem !== null) {
+      const rule = GATE_PATH_COLLISION.test(entry.pathProblem) ? "" : ` ${PATH_RULE}`;
+      lines.push(`${where} ${what}; it ${entry.pathProblem}.${rule}`);
+      continue;
+    }
     lines.push(help ? `${where} ${what}; it takes ${help}.` : `${where} ${what}.`);
   }
   return lines;
@@ -106,7 +129,8 @@ export const MANIFEST_REFERENCE_HINT =
   "The easier.toml reference: the MCP tool get_manifest_reference, or https://github.com/Siemko/easier/blob/main/docs/manifest.md.";
 
 const KNOWN: Readonly<Record<string, readonly string[]>> = {
-  "": ["name", "env", "runtime", "resources", "storage", "build", "static", "connectors", "webhooks", "crons"],
+  "": ["name", "env", "runtime", "resources", "storage", "build", "static", "connectors", "webhooks", "crons", "security"],
+  security: ["allow_cross_site_requests"],
   resources: ["memory", "idle_timeout", "warm_schedule", "timezone"],
   storage: ["database", "files"],
   static: ["spa_fallback", "output"],
@@ -186,7 +210,7 @@ export function unknownManifestKeys(manifest: unknown): string[] {
     }
   };
   check(manifest, "", "");
-  for (const scope of ["resources", "storage", "static"] as const) {
+  for (const scope of ["resources", "storage", "static", "security"] as const) {
     const table = manifest[scope];
     if (isTable(table)) check(table, scope, scope);
   }
