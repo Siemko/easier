@@ -1547,13 +1547,23 @@ Resources:
             Condition:
               ArnEquals:
                 ecs:cluster: !GetAtt EnvEcsCluster.Arn
-          # A revision's environment holds the app's secrets: it is deregistered and then deleted.
+          # A revision's environment holds the app's secrets: every revision of the app's families is deregistered and then
+          # deleted. DeleteTaskDefinitions supports the task-definition resource type, so it is scoped to this environment's.
           - Sid: PurgeAppTaskDefinitions
+            Effect: Allow
+            Action: ecs:DeleteTaskDefinitions
+            Resource: !Sub "arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/easier-${EnvId}-app-*:*"
+          # ecs:DeregisterTaskDefinition and ecs:ListTaskDefinitions have no resource types and no condition keys (AWS
+          # Service Authorization Reference, Amazon Elastic Container Service): IAM never matches a resource ARN for them,
+          # so a task-definition ARN here would deny every call and the purge would stick at its task-definitions step.
+          # "*" is the only possible resource. What limits them is the purge itself (it lists and deregisters exact
+          # `easier-<env>-app-<id>[-wipe]` families), and that a deregistered revision can still be re-registered.
+          - Sid: PurgeAppTaskDefinitionsUnscoped
             Effect: Allow
             Action:
               - ecs:DeregisterTaskDefinition
-              - ecs:DeleteTaskDefinitions
-            Resource: !Sub "arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/easier-${EnvId}-app-*:*"
+              - ecs:ListTaskDefinitions
+            Resource: "*"
           # EFS data can only be removed through a mount: a one-off task of the family `easier-<env>-app-<id>-wipe`
           # (registered for the run, with RegisterAppTaskDefinitions) mounts the app's own access point, as its task role,
           # and empties it. Nothing else can be run.
@@ -1586,6 +1596,38 @@ Resources:
             Condition:
               "Null":
                 aws:ResourceTag/easier-app-id: "false"
+          # The role's own policy lets a new Cloud Map service carry easier-app-id and easier:managed only. The control plane
+          # also tags it easier:env when its purge is on (the deny below needs it); that is this policy's, so the role's own
+          # policy stays as it was while AppDataPurge is disabled.
+          - Sid: TagAppDiscoveryServicesWithEnv
+            Effect: Allow
+            Action: servicediscovery:TagResource
+            Resource: "*"
+            Condition:
+              "Null":
+                aws:RequestTag/easier-app-id: "false"
+              StringEquals:
+                aws:RequestTag/easier:env: !Ref EnvId
+              ForAllValues:StringEquals:
+                aws:TagKeys: [easier-app-id, "easier:managed", "easier:env"]
+          # Neither has a name or a parent to scope by (an access point's ARN has no file system, a Cloud Map service's no
+          # namespace, and neither action has a condition key for them), so the allows above only ask for an easier-app-id tag
+          # and another environment's (same account and region) would match. Both are tagged easier:env at creation; this
+          # refuses one tagged for a different environment. One with no easier:env tag (made before it was added to Cloud Map
+          # services, or an access point the CostTagger hasn't reached) is still tag-scoped only: it can't be told apart.
+          - Sid: DenyPurgeOfOtherEnvironments
+            Effect: Deny
+            Action:
+              - elasticfilesystem:DeleteAccessPoint
+              - servicediscovery:DeleteService
+            Resource:
+              - !Sub "arn:aws:elasticfilesystem:${AWS::Region}:${AWS::AccountId}:access-point/*"
+              - !Sub "arn:aws:servicediscovery:${AWS::Region}:${AWS::AccountId}:service/*"
+            Condition:
+              "Null":
+                aws:ResourceTag/easier:env: "false"
+              StringNotEquals:
+                aws:ResourceTag/easier:env: !Ref EnvId
           # Images are tagged <app id>-<release id>; the repository's policy can't restrict the tag.
           - Sid: PurgeAppImages
             Effect: Allow

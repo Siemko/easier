@@ -5,6 +5,7 @@ import {
   DeleteTaskDefinitionsCommand,
   DeregisterTaskDefinitionCommand,
   DescribeTasksCommand,
+  ListTaskDefinitionsCommand,
   RegisterTaskDefinitionCommand,
   RunTaskCommand,
   StopTaskCommand,
@@ -22,8 +23,17 @@ import { isNotFound } from "./tags.ts";
 // is already gone is done (`isNotFound`), so a purge that stopped halfway is simply run again. AccessDenied and every
 // other error is thrown: the caller leaves the app unpurged and retries.
 
-/** What the wipe task runs (a busybox `find`): empties the app's access point, never the directory itself. */
-export const WIPE_COMMAND = ["sh", "-c", "find /data -mindepth 1 -delete"] as const;
+/**
+ * What the wipe task runs: empties the app's access point, never the directory itself. Read-only directories (0555, e.g.
+ * a Go module cache) can't be emptied before they are made writable, and BusyBox `find -delete` can exit 0 after unlink
+ * failures: the last test makes the task exit non-zero while anything is left, so the access point is never deleted
+ * (and the step never done) over data that is still there.
+ */
+export const WIPE_COMMAND = [
+  "sh",
+  "-c",
+  'chmod -R u+rwX /data 2>/dev/null; find /data -mindepth 1 -delete; [ -z "$(ls -A /data)" ]',
+] as const;
 export const DEFAULT_WIPE_IMAGE = "public.ecr.aws/docker/library/busybox:1.37.0";
 
 export type PurgeStep =
@@ -34,8 +44,12 @@ export type PurgeStep =
   | { readonly kind: "log-group"; readonly logGroupName: string }
   /** Deletes the ECS service (forced: its tasks are stopped) and fails until none of its tasks is running. */
   | { readonly kind: "ecs-service"; readonly cluster: string; readonly serviceName: string }
-  /** Deregisters each revision, then deletes it (a revision's environment holds the app's secrets). */
-  | { readonly kind: "task-definitions"; readonly taskDefinitionArns: readonly string[] }
+  /**
+   * Every revision of these task definition families, found with ListTaskDefinitions (so one the control plane never
+   * recorded, and the wipe task's, are included): ACTIVE ones are deregistered, then everything INACTIVE is deleted (a
+   * revision's environment holds the app's secrets). The names are matched exactly.
+   */
+  | { readonly kind: "task-definitions"; readonly families: readonly string[] }
   | { readonly kind: "discovery-service"; readonly serviceArn: string }
   /** Runs a one-off task that removes everything under the app's access point (`/data` for it). */
   | {
@@ -97,7 +111,7 @@ export async function purgeStepWith(clients: PurgeClients, step: PurgeStep): Pro
     case "ecs-service":
       return deleteServiceWith(clients.ecs, step);
     case "task-definitions":
-      return deleteTaskDefinitionsWith(clients.ecs, step.taskDefinitionArns);
+      return deleteTaskDefinitionsWith(clients.ecs, step.families);
     case "discovery-service":
       return gone(() =>
         clients.sd.send(new DeleteDiscoveryServiceCommand({ Id: step.serviceArn.slice(step.serviceArn.lastIndexOf("/") + 1) })),
@@ -117,7 +131,13 @@ async function deleteServiceWith(
   ecs: AwsApi,
   step: { readonly cluster: string; readonly serviceName: string },
 ): Promise<void> {
-  await gone(() => ecs.send(new DeleteEcsServiceCommand({ cluster: step.cluster, service: step.serviceName, force: true })));
+  // ServiceNotActiveException: an earlier attempt already deleted it and it is draining (or inactive): done; the tasks
+  // are checked below all the same. Only here: for any other call that name is a real refusal.
+  try {
+    await ecs.send(new DeleteEcsServiceCommand({ cluster: step.cluster, service: step.serviceName, force: true }));
+  } catch (err) {
+    if (!isNotFound(err) && (err as { name?: string } | null)?.name !== "ServiceNotActiveException") throw err;
+  }
   // The service is draining: its tasks hold the access point open, and the wipe needs them gone (a task ECS wants
   // stopped is still there until its lastStatus is STOPPED).
   let tasks: readonly { readonly lastStatus: string }[] = [];
@@ -130,16 +150,56 @@ async function deleteServiceWith(
   if (alive > 0) throw new Error(`${alive} task(s) of ${step.serviceName} are still stopping`);
 }
 
-async function deleteTaskDefinitionsWith(ecs: AwsApi, arns: readonly string[]): Promise<void> {
-  for (const arn of arns) {
-    // Deregistering an INACTIVE revision, or one that is already deleted, is harmless.
-    await gone(() => ecs.send(new DeregisterTaskDefinitionCommand({ taskDefinition: arn })));
-  }
-  for (let i = 0; i < arns.length; i += 10) {
-    const res = await ecs.send(new DeleteTaskDefinitionsCommand({ taskDefinitions: arns.slice(i, i + 10) }));
-    // A revision that doesn't exist (any more) is reported as a failure with this reason; anything else isn't done.
-    const real = (res.failures ?? []).filter((f: { reason?: string }) => !/not.?found|missing|inactive.*deleted/i.test(f.reason ?? ""));
-    if (real.length > 0) throw new Error(`ECS could not delete ${real.length} task definition revision(s): ${real[0].reason}`);
+/** `<family>` of `arn:aws:ecs:<region>:<account>:task-definition/<family>:<revision>`. */
+function familyOf(arn: string): string {
+  const name = arn.slice(arn.lastIndexOf("/") + 1);
+  return name.slice(0, name.lastIndexOf(":") === -1 ? undefined : name.lastIndexOf(":"));
+}
+
+/**
+ * ECS has no NotFound error for a revision that is deleted (or being deleted): it answers a `ClientException` that says
+ * so. Taken as done, as is the failure reason DeleteTaskDefinitions gives for one.
+ */
+const REVISION_GONE = /unable to describe|not.?found|does not exist|missing|delete.?in.?progress|already.?deleted|deleted/i;
+
+function revisionGone(err: unknown): boolean {
+  if (isNotFound(err)) return true;
+  const e = err as { name?: string; message?: string } | null;
+  return e?.name === "ClientException" && REVISION_GONE.test(e.message ?? "");
+}
+
+async function listRevisions(ecs: AwsApi, family: string, status: "ACTIVE" | "INACTIVE"): Promise<string[]> {
+  const arns: string[] = [];
+  let nextToken: string | undefined;
+  do {
+    const res = await ecs.send(new ListTaskDefinitionsCommand({ familyPrefix: family, status, maxResults: 100, nextToken }));
+    // `familyPrefix` is a prefix match (`easier-x-app-abc` also lists `easier-x-app-abc4`): only the exact family counts.
+    for (const arn of (res.taskDefinitionArns ?? []) as string[]) if (familyOf(arn) === family) arns.push(arn);
+    nextToken = res.nextToken;
+  } while (nextToken);
+  return arns;
+}
+
+async function deleteTaskDefinitionsWith(ecs: AwsApi, families: readonly string[]): Promise<void> {
+  for (const family of families) {
+    // Enumerated, not remembered: a revision registered before a crash that never recorded it still holds the secrets,
+    // and one already deleted (an earlier attempt, a partial batch) is simply not listed any more.
+    const active = await listRevisions(ecs, family, "ACTIVE");
+    for (const arn of active) {
+      try {
+        await ecs.send(new DeregisterTaskDefinitionCommand({ taskDefinition: arn }));
+      } catch (err) {
+        if (!revisionGone(err)) throw err;
+      }
+    }
+    const inactive = new Set([...active, ...(await listRevisions(ecs, family, "INACTIVE"))]);
+    const arns = [...inactive];
+    for (let i = 0; i < arns.length; i += 10) {
+      const res = await ecs.send(new DeleteTaskDefinitionsCommand({ taskDefinitions: arns.slice(i, i + 10) }));
+      // A revision that is gone or being deleted is reported as a failure with such a reason; anything else isn't done.
+      const real = (res.failures ?? []).filter((f: { reason?: string }) => !REVISION_GONE.test(f.reason ?? ""));
+      if (real.length > 0) throw new Error(`ECS could not delete ${real.length} task definition revision(s): ${real[0].reason}`);
+    }
   }
 }
 
@@ -185,7 +245,8 @@ async function deleteObjectsWith(s3: AwsApi, step: { readonly bucketName: string
 /**
  * EFS can't be emptied through its API, only through a mount: a one-off Fargate task mounts the app's own access point
  * (as the app's task role, so it can reach nothing else) and deletes everything under it. The access point's directory
- * stays, empty. The task definition is registered for the run and removed after.
+ * stays, empty. The task definition is registered for the run; the `task-definitions` step removes its revisions (with the
+ * app's own), so a run that failed or crashed leaves nothing behind that step doesn't find.
  */
 async function wipeAccessPointWith(ecs: AwsApi, step: Extract<PurgeStep, { kind: "wipe-access-point" }>): Promise<void> {
   const tags = [
@@ -276,9 +337,5 @@ async function wipeAccessPointWith(ecs: AwsApi, step: Extract<PurgeStep, { kind:
         .catch(() => undefined);
     }
     throw err;
-  } finally {
-    // Best effort: leftovers are one revision of a family that holds no secrets.
-    await ecs.send(new DeregisterTaskDefinitionCommand({ taskDefinition: taskDefinitionArn })).catch(() => undefined);
-    await ecs.send(new DeleteTaskDefinitionsCommand({ taskDefinitions: [taskDefinitionArn] })).catch(() => undefined);
   }
 }

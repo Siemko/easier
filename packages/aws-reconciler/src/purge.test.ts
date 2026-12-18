@@ -113,18 +113,125 @@ describe("purging an app's AWS resources", () => {
     await purgeStepWith(c.all, step);
   });
 
-  test("task definition revisions are deregistered, then deleted; a failure other than 'not found' is raised", async () => {
-    const arns = ["arn:aws:ecs:eu-west-1:1:task-definition/easier-e-app-abc:1", "arn:aws:ecs:eu-west-1:1:task-definition/easier-e-app-abc:2"];
-    const ok = clients();
-    await purgeStepWith(ok.all, { kind: "task-definitions", taskDefinitionArns: arns });
-    expect(ok.names()).toEqual(["DeregisterTaskDefinitionCommand", "DeregisterTaskDefinitionCommand", "DeleteTaskDefinitionsCommand"]);
-    expect(ok.log[2]!.input).toEqual({ taskDefinitions: arns });
+  test("an ECS service that an earlier attempt already deleted (ServiceNotActiveException) is done once its tasks are STOPPED", async () => {
+    let status = "RUNNING";
+    const c = clients({
+      ecs: (command) => {
+        const name = command.constructor.name;
+        if (name === "DeleteServiceCommand") throw awsError("ServiceNotActiveException");
+        if (name === "ListTasksCommand") return { taskArns: ["arn:task/1"] };
+        if (name === "DescribeTasksCommand") return { tasks: [{ taskArn: "arn:task/1", lastStatus: status }] };
+        return {};
+      },
+    });
+    const step: PurgeStep = { kind: "ecs-service", cluster: "easier-e", serviceName: "easier-e-app-abc" };
+    // Not a failure of its own, but the tasks are still checked.
+    await expect(purgeStepWith(c.all, step)).rejects.toThrow("1 task(s) of easier-e-app-abc are still stopping");
+    status = "STOPPED";
+    await purgeStepWith(c.all, step);
+    // A service that is gone altogether is done as well; a refusal is raised.
+    const other = clients({
+      ecs: () => {
+        throw awsError("ClusterNotFoundException");
+      },
+    });
+    await purgeStepWith(other.all, step);
+    const denied = clients({
+      ecs: () => {
+        throw awsError("AccessDeniedException", "not authorized to perform: ecs:DeleteService");
+      },
+    });
+    await expect(purgeStepWith(denied.all, step)).rejects.toThrow("ecs:DeleteService");
+  });
 
-    const missing = clients({ ecs: (c) => (c.constructor.name === "DeleteTaskDefinitionsCommand" ? { failures: [{ arn: arns[0], reason: "MISSING" }] } : {}) });
-    await purgeStepWith(missing.all, { kind: "task-definitions", taskDefinitionArns: arns });
+  /** An ECS fake that lists revisions per family and status, and records what is deregistered and deleted. */
+  function taskDefinitionEcs(revisions: Record<string, { family: string; status: string }>, over: Handler = () => undefined) {
+    const arn = (family: string, rev: number) => `arn:aws:ecs:eu-west-1:1:task-definition/${family}:${rev}`;
+    const state = new Map(Object.entries(revisions));
+    const handler: Handler = (cmd) => {
+      const custom = over(cmd);
+      if (custom !== undefined) return custom;
+      const input = cmd.input;
+      switch (cmd.constructor.name) {
+        case "ListTaskDefinitionsCommand":
+          return {
+            // A prefix match, as ECS does it: the caller must filter to the exact family.
+            taskDefinitionArns: [...state.entries()]
+              .filter(([, v]) => v.family.startsWith(input.familyPrefix) && v.status === input.status)
+              .map(([k]) => k),
+          };
+        case "DeregisterTaskDefinitionCommand":
+          if (state.get(input.taskDefinition)?.status === "ACTIVE") state.get(input.taskDefinition)!.status = "INACTIVE";
+          return {};
+        case "DeleteTaskDefinitionsCommand":
+          for (const a of input.taskDefinitions) state.delete(a);
+          return {};
+        default:
+          return {};
+      }
+    };
+    return { handler, state, arn };
+  }
 
-    const refused = clients({ ecs: (c) => (c.constructor.name === "DeleteTaskDefinitionsCommand" ? { failures: [{ arn: arns[0], reason: "ACTIVE" }] } : {}) });
-    await expect(purgeStepWith(refused.all, { kind: "task-definitions", taskDefinitionArns: arns })).rejects.toThrow("ACTIVE");
+  test("task definitions: every ACTIVE revision of the app's families is deregistered, then all INACTIVE ones deleted, in batches of 10", async () => {
+    const fam = "easier-e-app-abc";
+    const rev = (n: number, status: string, family = fam) => [`arn:aws:ecs:eu-west-1:1:task-definition/${family}:${n}`, { family, status }] as const;
+    const ecs = taskDefinitionEcs(
+      Object.fromEntries([
+        ...Array.from({ length: 12 }, (_, i) => rev(i + 1, "INACTIVE")),
+        rev(13, "ACTIVE"),
+        // The wipe family, and an app whose id merely starts the same way: only the exact families are touched.
+        rev(1, "ACTIVE", `${fam}-wipe`),
+        rev(1, "ACTIVE", `${fam}4`),
+        rev(2, "INACTIVE", `${fam}4`),
+      ]),
+    );
+    const c = clients({ ecs: ecs.handler });
+    await purgeStepWith(c.all, { kind: "task-definitions", families: [fam, `${fam}-wipe`] });
+    const names = c.names();
+    // The unrecorded revisions are found by listing: none was passed in.
+    expect(names.filter((n) => n === "ListTaskDefinitionsCommand")).toHaveLength(4);
+    expect(c.log.filter((l) => l.name === "DeregisterTaskDefinitionCommand").map((l) => l.input.taskDefinition)).toEqual([
+      `arn:aws:ecs:eu-west-1:1:task-definition/${fam}:13`,
+      `arn:aws:ecs:eu-west-1:1:task-definition/${fam}-wipe:1`,
+    ]);
+    const deletes = c.log.filter((l) => l.name === "DeleteTaskDefinitionsCommand").map((l) => l.input.taskDefinitions.length);
+    // 13 revisions of the app's family (12 inactive + 1 deregistered): 10 and 3; the wipe family's one.
+    expect(deletes).toEqual([10, 3, 1]);
+    // The lookalike family is untouched; nothing of the app's is left.
+    expect([...ecs.state.keys()].sort()).toEqual([`arn:aws:ecs:eu-west-1:1:task-definition/${fam}4:1`, `arn:aws:ecs:eu-west-1:1:task-definition/${fam}4:2`].sort());
+    // Listed for ACTIVE before INACTIVE, with the family as prefix.
+    expect(c.log.find((l) => l.name === "ListTaskDefinitionsCommand")!.input).toMatchObject({ familyPrefix: fam, status: "ACTIVE" });
+  });
+
+  test("task definitions: a retry after a partial batch, revisions already deleted or being deleted, and an empty family are all done", async () => {
+    const fam = "easier-e-app-abc";
+    const a = `arn:aws:ecs:eu-west-1:1:task-definition/${fam}:1`;
+    const b = `arn:aws:ecs:eu-west-1:1:task-definition/${fam}:2`;
+    // A revision that vanished between listing and deregistering: ECS answers a ClientException, not a NotFound.
+    const racing = taskDefinitionEcs({ [a]: { family: fam, status: "ACTIVE" }, [b]: { family: fam, status: "ACTIVE" } }, (cmd) => {
+      if (cmd.constructor.name === "DeregisterTaskDefinitionCommand" && cmd.input.taskDefinition === a) {
+        throw awsError("ClientException", "Unable to describe task definition.");
+      }
+      if (cmd.constructor.name === "DeleteTaskDefinitionsCommand") return { failures: [{ arn: a, reason: "MISSING" }, { arn: b, reason: "DELETE_IN_PROGRESS" }] };
+      return undefined;
+    });
+    await purgeStepWith(clients({ ecs: racing.handler }).all, { kind: "task-definitions", families: [fam] });
+
+    const empty = clients({ ecs: taskDefinitionEcs({}).handler });
+    await purgeStepWith(empty.all, { kind: "task-definitions", families: [fam, `${fam}-wipe`] });
+    expect(empty.names().filter((n) => n.startsWith("Delete") || n.startsWith("Deregister"))).toEqual([]);
+
+    // A real refusal is raised, and so is a ClientException that isn't about a missing revision.
+    const refused = taskDefinitionEcs({ [a]: { family: fam, status: "INACTIVE" } }, (cmd) =>
+      cmd.constructor.name === "DeleteTaskDefinitionsCommand" ? { failures: [{ arn: a, reason: "ACTIVE" }] } : undefined,
+    );
+    await expect(purgeStepWith(clients({ ecs: refused.handler }).all, { kind: "task-definitions", families: [fam] })).rejects.toThrow("ACTIVE");
+    const bad = taskDefinitionEcs({ [a]: { family: fam, status: "ACTIVE" } }, (cmd) => {
+      if (cmd.constructor.name === "DeregisterTaskDefinitionCommand") throw awsError("ClientException", "Too many concurrent attempts");
+      return undefined;
+    });
+    await expect(purgeStepWith(clients({ ecs: bad.handler }).all, { kind: "task-definitions", families: [fam] })).rejects.toThrow("concurrent");
   });
 
   test("images are deleted by tag; ones already gone are fine, other failures are not", async () => {
@@ -192,7 +299,7 @@ describe("wiping an app's EFS access point", () => {
     }
   };
 
-  test("registers a task on the app's own access point and role, runs it, waits for exit 0 and removes the revision", async () => {
+  test("registers a task on the app's own access point and role, runs it and waits for exit 0", async () => {
     let polls = 0;
     const c = clients({
       ecs: ecsHandler(() => ({
@@ -206,8 +313,6 @@ describe("wiping an app's EFS access point", () => {
       "DescribeTasksCommand",
       "DescribeTasksCommand",
       "DescribeTasksCommand",
-      "DeregisterTaskDefinitionCommand",
-      "DeleteTaskDefinitionsCommand",
     ]);
     const register = c.log[0]!.input;
     expect(register.family).toBe("easier-e-app-abc-wipe");
@@ -217,7 +322,13 @@ describe("wiping an app's EFS access point", () => {
       transitEncryption: "ENABLED",
       authorizationConfig: { accessPointId: "fsap-1", iam: "ENABLED" },
     });
-    expect(register.containerDefinitions[0].command).toEqual(["sh", "-c", "find /data -mindepth 1 -delete"]);
+    // Read-only directories are made writable first, and the task exits non-zero while anything is left (BusyBox
+    // `find -delete` can exit 0 after unlink failures).
+    expect(register.containerDefinitions[0].command).toEqual([
+      "sh",
+      "-c",
+      'chmod -R u+rwX /data 2>/dev/null; find /data -mindepth 1 -delete; [ -z "$(ls -A /data)" ]',
+    ]);
     expect(register.tags).toContainEqual({ key: "easier-app-id", value: "app_1" });
     expect(c.log[1]!.input).toMatchObject({ cluster: "easier-e", launchType: "FARGATE", propagateTags: "TASK_DEFINITION" });
   });
@@ -227,7 +338,7 @@ describe("wiping an app's EFS access point", () => {
       ecs: ecsHandler(() => ({ tasks: [{ lastStatus: "STOPPED", containers: [{ name: "wipe", exitCode: 1, reason: "boom" }] }] })),
     });
     await expect(purgeStepWith(failed.all, step())).rejects.toThrow("the wipe task failed (exit 1): boom");
-    expect(failed.names().slice(-3)).toEqual(["StopTaskCommand", "DeregisterTaskDefinitionCommand", "DeleteTaskDefinitionsCommand"]);
+    expect(failed.names().slice(-1)).toEqual(["StopTaskCommand"]);
 
     const noStart = clients({
       ecs: (cmd) => (cmd.constructor.name === "RunTaskCommand" ? { tasks: [], failures: [{ reason: "RESOURCE:ENI" }] } : ecsHandler(() => ({}))(cmd)),
@@ -248,6 +359,7 @@ describe("wiping an app's EFS access point", () => {
     });
     await expect(purgeStepWith(c.all, step())).rejects.toThrow("ecs:RunTask");
     expect(c.names()).not.toContain("StopTaskCommand");
-    expect(c.names().slice(-2)).toEqual(["DeregisterTaskDefinitionCommand", "DeleteTaskDefinitionsCommand"]);
+    // The revision it registered is left for the task-definitions step (which lists the wipe family too).
+    expect(c.names()).not.toContain("DeleteTaskDefinitionsCommand");
   });
 });

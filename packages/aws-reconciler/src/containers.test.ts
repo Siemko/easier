@@ -203,6 +203,13 @@ describe("container operations", () => {
     ).rejects.toThrow("is not app-other");
   });
 
+  test("a new Cloud Map service is tagged with its app and its environment", async () => {
+    const sd = new FakeApi({ CreateService: () => ({ Service: { Id: "srv-1", Arn: "arn:srv-1" } }) });
+    await ensureDiscoveryServiceWith(sd, { appId: "app_1", name: "app-abc", namespaceId: "ns-1", envId: "prod" });
+    const tags = Object.fromEntries((sd.named("CreateService")[0]!["Tags"] as { Key: string; Value: string }[]).map((t) => [t.Key, t.Value]));
+    expect(tags).toEqual({ "easier-app-id": "app_1", "easier:managed": "true", "easier:env": "prod" });
+  });
+
   test("the ECS service is created at desired 0, without ECS rollbacks or Exec, and reused afterwards", async () => {
     let exists = false;
     const ecs = new FakeApi({

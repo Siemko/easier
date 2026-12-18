@@ -762,18 +762,23 @@ describe("data retention: purging deleted apps' AWS resources (docs/operations/d
       "PurgeAppLogGroups",
       "PurgeAppServices",
       "PurgeAppTaskDefinitions",
+      "PurgeAppTaskDefinitionsUnscoped",
       "RunAppWipeTasks",
       "TagAppWipeTasksOnCreate",
       "PurgeAppAccessPoints",
       "PurgeAppDiscoveryServices",
+      "TagAppDiscoveryServicesWithEnv",
+      "DenyPurgeOfOtherEnvironments",
       "PurgeAppImages",
     ]);
-    expect(statements.every((st) => st.Effect === "Allow")).toBe(true);
-    expect(statements.flatMap(actions).sort()).toEqual([
+    // Everything allows, but the one statement that refuses another environment's access points and services.
+    expect(statements.filter((st) => st.Effect !== "Allow").map((st) => st.Sid)).toEqual(["DenyPurgeOfOtherEnvironments"]);
+    expect(statements.filter((st) => st.Effect === "Allow").flatMap(actions).sort()).toEqual([
       "ecr:BatchDeleteImage",
       "ecs:DeleteService",
       "ecs:DeleteTaskDefinitions",
       "ecs:DeregisterTaskDefinition",
+      "ecs:ListTaskDefinitions",
       "ecs:RunTask",
       "ecs:TagResource",
       "elasticfilesystem:DeleteAccessPoint",
@@ -782,13 +787,27 @@ describe("data retention: purging deleted apps' AWS resources (docs/operations/d
       "lambda:DeleteFunction",
       "logs:DeleteLogGroup",
       "servicediscovery:DeleteService",
+      "servicediscovery:TagResource",
     ]);
     const by = (sid: string) => statements.find((st) => st.Sid === sid)!;
-    // Never "*" and never a wildcard action; names carry the environment id.
+    // Never "*" as a resource and never a wildcard action; names carry the environment id. Exactly two actions have no
+    // resource-level permissions in IAM (AWS Service Authorization Reference, Amazon ECS: no resource types, no condition
+    // keys), so a task-definition ARN would never match and "*" is the only resource that works for them. Cloud Map's
+    // TagResource also has no resource type (it is limited by its tag conditions instead).
+    const UNSCOPED = new Set(["ecs:DeregisterTaskDefinition", "ecs:ListTaskDefinitions", "servicediscovery:TagResource"]);
     for (const st of statements) {
-      expect(resources(st)).not.toContain("*");
       for (const action of actions(st)) expect(action).not.toContain("*");
+      if (actions(st).some((a) => UNSCOPED.has(a))) {
+        expect(actions(st).every((a) => UNSCOPED.has(a))).toBe(true);
+        expect(resources(st)).toEqual(["*"]);
+      } else {
+        expect(resources(st)).not.toContain("*");
+      }
     }
+    expect(actions(by("PurgeAppTaskDefinitionsUnscoped")).sort()).toEqual(["ecs:DeregisterTaskDefinition", "ecs:ListTaskDefinitions"]);
+    // DeleteTaskDefinitions does support the task-definition resource: scoped to this environment's apps.
+    expect(actions(by("PurgeAppTaskDefinitions"))).toEqual(["ecs:DeleteTaskDefinitions"]);
+    expect(resources(by("PurgeAppTaskDefinitions"))).toEqual(["arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/easier-${EnvId}-app-*:*"]);
     for (const sid of ["PurgeAppFunctions", "PurgeAppRoles", "PurgeAppLogGroups", "PurgeAppServices", "PurgeAppTaskDefinitions", "RunAppWipeTasks", "TagAppWipeTasksOnCreate"]) {
       for (const r of resources(by(sid))) expect(r).toContain("${EnvId}");
     }
@@ -796,10 +815,28 @@ describe("data retention: purging deleted apps' AWS resources (docs/operations/d
     // Roles: only those the control plane made (tagged), and only app roles by name.
     expect(by("PurgeAppRoles").Condition).toEqual({ StringEquals: { "aws:ResourceTag/easier:managed": "true" } });
     expect(resources(by("PurgeAppRoles"))).toEqual(["arn:aws:iam::${AWS::AccountId}:role/easier-${EnvId}-app-*"]);
-    // Access points and discovery services have no name to scope by: only ones tagged with an app.
+    // Access points and discovery services have no name to scope by: only ones tagged with an app ...
     for (const sid of ["PurgeAppAccessPoints", "PurgeAppDiscoveryServices"]) {
       expect(by(sid).Condition).toEqual({ Null: { "aws:ResourceTag/easier-app-id": "false" } });
     }
+    // ... and never one tagged for another environment (neither action has a name, parent or namespace key to scope by).
+    const deny = by("DenyPurgeOfOtherEnvironments");
+    expect(actions(deny).sort()).toEqual(["elasticfilesystem:DeleteAccessPoint", "servicediscovery:DeleteService"]);
+    expect(resources(deny)).toEqual([
+      "arn:aws:elasticfilesystem:${AWS::Region}:${AWS::AccountId}:access-point/*",
+      "arn:aws:servicediscovery:${AWS::Region}:${AWS::AccountId}:service/*",
+    ]);
+    expect(deny.Condition).toEqual({
+      Null: { "aws:ResourceTag/easier:env": "false" },
+      StringNotEquals: { "aws:ResourceTag/easier:env": "EnvId" },
+    });
+    // New Cloud Map services get that tag (the role's own policy allows only its two keys: this adds the third, here).
+    expect(by("TagAppDiscoveryServicesWithEnv").Condition).toEqual({
+      Null: { "aws:RequestTag/easier-app-id": "false" },
+      StringEquals: { "aws:RequestTag/easier:env": "EnvId" },
+      "ForAllValues:StringEquals": { "aws:TagKeys": ["easier-app-id", "easier:managed", "easier:env"] },
+    });
+    expect(resource(dataPlane, "ControlPlaneRole")).toContain("aws:TagKeys: [easier-app-id, \"easier:managed\"]\n");
     // Only the wipe task definitions can be run, in the environment's cluster; its task is tagged only as RunTask creates it.
     expect(resources(by("RunAppWipeTasks"))).toEqual(["arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/easier-${EnvId}-app-*-wipe:*"]);
     expect(by("RunAppWipeTasks").Condition).toEqual({ ArnEquals: { "ecs:cluster": "EnvEcsCluster.Arn" } });
@@ -808,6 +845,13 @@ describe("data retention: purging deleted apps' AWS resources (docs/operations/d
     expect(resources(by("PurgeAppImages"))).toEqual(["AppsEcrRepository.Arn"]);
     // Not in the role's own inline policy (which shares 10,240 characters with the rest): a policy of its own.
     expect(resource(dataPlane, "ControlPlaneRole")).not.toContain("DeleteFunction");
+  });
+
+  test("audit retention has an off switch in the stack: a Number parameter, default a year, 0 = off, no IAM", () => {
+    expect(template).toContain("  AuditRetentionDays:\n    Type: Number\n    Default: 365\n    MinValue: 0\n");
+    expect(template).toContain("            - Name: EASIER_AUDIT_RETENTION_DAYS\n              Value: !Ref AuditRetentionDays\n");
+    // Nothing of it in the IAM the task has (CI applies parameter-only change sets).
+    expect(resource(template, "CpTaskRole")).not.toContain("AuditRetention");
   });
 
   test("the wipe task's family is what the control plane registers (app-purge.ts), within the role's existing task-definition scope", () => {
