@@ -17,9 +17,12 @@ const DAY = 24 * 60 * 60 * 1000;
 export class FakePurgeAws implements AppPurgeAws {
   readonly calls: { readonly appId: string; readonly step: PurgeStep }[] = [];
   fail: ((step: PurgeStep) => Error | null) | null = null;
+  /** Runs during a step, before it answers (what else happens while AWS is busy: another task, the clock). */
+  during: ((step: PurgeStep) => Promise<void>) | null = null;
 
   async purge(appId: string, step: PurgeStep): Promise<void> {
     this.calls.push({ appId, step });
+    await this.during?.(step);
     const err = this.fail?.(step);
     if (err) throw err;
   }
@@ -31,6 +34,7 @@ export class FakePurgeAws implements AppPurgeAws {
 
 const ENV: AppPurgeEnv = {
   envId: "test",
+  runtime: true,
   dataBucket: "easier-test-data",
   ecrRepository: "easier-test/apps",
   container: {
@@ -224,6 +228,7 @@ export function dataRetentionCases(label: string, open: () => ControlPlaneStore)
       lambdaRows,
       containerRows,
       at: (t: number) => (now = t),
+      now: () => now,
     };
   };
 
@@ -248,7 +253,7 @@ export function dataRetentionCases(label: string, open: () => ControlPlaneStore)
   });
 
   test("a deleted app restored within the grace period is never purged; one that comes back loses nothing", async () => {
-    const { store, aws, purger, owner, create, del } = await setup();
+    const { store, aws, purger, owner, create, del, at } = await setup();
     const app = await del(await create(), PURGE_GRACE_MS - DAY);
     mkdirSync(join(store.storageDir, "apps", app.id, "data"), { recursive: true });
     writeFileSync(join(store.storageDir, "apps", app.id, "data", "app.db"), "data");
@@ -257,14 +262,15 @@ export function dataRetentionCases(label: string, open: () => ControlPlaneStore)
     await store.apps.setState(app.id, "active", owner.email, "git", store.db, ["deleted"]);
     // ... and 2 days later (the 30 days are over) it is live: not selected, and a direct purge refuses it.
     expect(await purger.candidates(NOW + 2 * DAY)).not.toContain(app.id);
-    expect(await purger.purgeApp(app.id, NOW + 2 * DAY)).toBe("ineligible");
+    at(NOW + 2 * DAY);
+    expect(await purger.purgeApp(app.id)).toBe("ineligible");
     expect(aws.of(app.id)).toEqual([]);
     expect(existsSync(join(store.storageDir, "apps", app.id, "data", "app.db"))).toBe(true);
     expect((await store.apps.getById(app.id))!).toMatchObject({ state: "active", purge_started_at: 0, purged_at: 0 });
   });
 
   test("a purge removes a Lambda app's function, role, log group, images and files, then marks it purged and audits it", async () => {
-    const { store, aws, purger, owner, create, del, lambdaRows } = await setup();
+    const { store, aws, purger, owner, create, del, lambdaRows, at } = await setup();
     const app = await del(await create("serverless"), 31 * DAY);
     await lambdaRows(app);
     const release = await store.releases.create(app, owner, { "index.js": new Uint8Array(8).fill(65) }, { actorType: "human" });
@@ -274,7 +280,7 @@ export function dataRetentionCases(label: string, open: () => ControlPlaneStore)
     writeFileSync(join(dir, "data", "app.db"), "data");
     writeFileSync(join(dir, "secrets.json"), "{}");
 
-    expect(await purger.purgeApp(app.id, NOW)).toBe("purged");
+    expect(await purger.purgeApp(app.id)).toBe("purged");
     const name = `easier-test-app-${app.short_id}`;
     expect(aws.of(app.id)).toEqual([
       { kind: "lambda-function", functionName: name },
@@ -295,8 +301,9 @@ export function dataRetentionCases(label: string, open: () => ControlPlaneStore)
     expect(await store.db.get("SELECT 1 AS x FROM app_purges WHERE app_id = ?", app.id)).toBeNull();
 
     // Idempotent: purged apps are never selected or purged again.
+    at(NOW + DAY);
     expect(await purger.candidates(NOW + DAY)).not.toContain(app.id);
-    expect(await purger.purgeApp(app.id, NOW + DAY)).toBe("ineligible");
+    expect(await purger.purgeApp(app.id)).toBe("ineligible");
     expect(aws.of(app.id)).toHaveLength(6);
   });
 
@@ -304,7 +311,7 @@ export function dataRetentionCases(label: string, open: () => ControlPlaneStore)
     const { store, aws, purger, create, del, containerRows } = await setup();
     const app = await del(await create("container"), 40 * DAY);
     await containerRows(app);
-    expect(await purger.purgeApp(app.id, NOW)).toBe("purged");
+    expect(await purger.purgeApp(app.id)).toBe("purged");
     const name = `easier-test-app-${app.short_id}`;
     const steps = aws.of(app.id);
     expect(steps.map((s) => s.kind)).toEqual([
@@ -330,7 +337,8 @@ export function dataRetentionCases(label: string, open: () => ControlPlaneStore)
     });
     expect(steps[2]).toEqual({ kind: "access-point", accessPointId: "fsap-1" });
     expect(steps[4]).toMatchObject({ kind: "task-definitions" });
-    expect((steps[4] as Extract<PurgeStep, { kind: "task-definitions" }>).taskDefinitionArns).toHaveLength(2);
+    // The families are listed in ECS at that step (not the recorded revisions): the app's and its wipe task's.
+    expect(steps[4]).toEqual({ kind: "task-definitions", families: [name, `${name}-wipe`] });
     expect(steps[5]).toEqual({ kind: "role", roleName: `${name}-ecs`, policyNames: ["easier-app-efs"] });
     expect((await store.apps.getById(app.id))!.purged_at).toBe(NOW);
   });
@@ -342,7 +350,7 @@ export function dataRetentionCases(label: string, open: () => ControlPlaneStore)
     const denied = Object.assign(new Error("AccessDenied: not authorized to perform: iam:DeleteRole"), { code: "AccessDenied" });
     aws.fail = (step) => (step.kind === "role" ? denied : null);
 
-    expect(await purger.purgeApp(app.id, NOW)).toBe("failed");
+    expect(await purger.purgeApp(app.id)).toBe("failed");
     expect(aws.of(app.id).map((s) => s.kind)).toEqual(["lambda-function", "role"]);
     expect((await store.apps.getById(app.id))!).toMatchObject({ purged_at: 0, purge_started_at: NOW });
     const row = (await store.db.get<{ attempts: number; retry_at: number; last_error: string; done_json: string }>(
@@ -362,8 +370,9 @@ export function dataRetentionCases(label: string, open: () => ControlPlaneStore)
     expect((await store.apps.getById(app.id))!.state).toBe("deleted");
 
     // In backoff: not selected, not purged, nothing asked of AWS.
+    at(NOW + 5 * 60_000);
     expect(await purger.candidates(NOW + 5 * 60_000)).not.toContain(app.id);
-    expect(await purger.purgeApp(app.id, NOW + 5 * 60_000)).toBe("busy");
+    expect(await purger.purgeApp(app.id)).toBe("busy");
     expect(aws.of(app.id)).toHaveLength(2);
 
     // Past the backoff, with the permission in: resumes at the role, the function isn't deleted again.
@@ -371,20 +380,21 @@ export function dataRetentionCases(label: string, open: () => ControlPlaneStore)
     at(later);
     aws.fail = null;
     expect(await purger.candidates(later)).toContain(app.id);
-    expect(await purger.purgeApp(app.id, later)).toBe("purged");
+    expect(await purger.purgeApp(app.id)).toBe("purged");
     expect(aws.of(app.id).map((s) => s.kind)).toEqual(["lambda-function", "role", "role", "log-group", "objects", "objects"]);
     expect((await store.apps.getById(app.id))!.purged_at).toBe(later);
   });
 
   test("the backoff doubles with each failure up to its cap, and the same error is audited once", async () => {
-    const { store, aws, purger, create, del, lambdaRows } = await setup();
+    const { store, aws, purger, create, del, lambdaRows, at } = await setup();
     const app = await del(await create("serverless"), 31 * DAY);
     await lambdaRows(app);
     aws.fail = () => new Error("tasks are still stopping");
     let now = NOW;
     const delays: number[] = [];
     for (let i = 0; i < 6; i++) {
-      expect(await purger.purgeApp(app.id, now)).toBe("failed");
+      at(now);
+      expect(await purger.purgeApp(app.id)).toBe("failed");
       const row = (await store.db.get<{ retry_at: number }>("SELECT retry_at FROM app_purges WHERE app_id = ?", app.id))!;
       delays.push(Number(row.retry_at) - now);
       now = Number(row.retry_at);
@@ -395,15 +405,16 @@ export function dataRetentionCases(label: string, open: () => ControlPlaneStore)
   });
 
   test("one task purges an app at a time: a lease held by another task makes it busy until it runs out", async () => {
-    const { store, aws, purger, create, del, lambdaRows } = await setup();
+    const { store, aws, purger, create, del, lambdaRows, at } = await setup();
     const app = await del(await create("serverless"), 31 * DAY);
     await lambdaRows(app);
     await store.db.run("INSERT INTO app_purges (app_id, lease_owner, lease_until) VALUES (?, 'other-task', ?)", app.id, NOW + 60_000);
     expect(await purger.candidates(NOW)).not.toContain(app.id);
-    expect(await purger.purgeApp(app.id, NOW)).toBe("busy");
+    expect(await purger.purgeApp(app.id)).toBe("busy");
     expect(aws.of(app.id)).toEqual([]);
     // The other task died: its lease ran out, this one takes over.
-    expect(await purger.purgeApp(app.id, NOW + 60_001)).toBe("purged");
+    at(NOW + 60_001);
+    expect(await purger.purgeApp(app.id)).toBe("purged");
   });
 
   test("apps held for review are not purged until released; a purge that began carries on", async () => {
@@ -424,7 +435,7 @@ export function dataRetentionCases(label: string, open: () => ControlPlaneStore)
     const found = await purger.candidates(NOW);
     for (const app of [held, flagged, reported]) {
       expect(found).not.toContain(app.id);
-      expect(await purger.purgeApp(app.id, NOW)).toBe("ineligible");
+      expect(await purger.purgeApp(app.id)).toBe("ineligible");
       expect((await store.apps.getById(app.id))!.purge_started_at).toBe(0);
     }
     await store.db.run("UPDATE apps SET operator_quarantined = 0 WHERE id = ?", held.id);
@@ -436,7 +447,7 @@ export function dataRetentionCases(label: string, open: () => ControlPlaneStore)
     const purger = new AppPurger(store, { aws, env: { ...ENV, container: null }, now: () => NOW, log: (l) => logs.push(l) });
     const app = await del(await create("container"), 40 * DAY);
     await containerRows(app);
-    expect(await purger.purgeApp(app.id, NOW)).toBe("failed");
+    expect(await purger.purgeApp(app.id)).toBe("failed");
     expect(aws.of(app.id)).toEqual([]);
     expect(logs.join("\n")).toContain("container runtime isn't configured");
     expect((await store.apps.getById(app.id))!.purged_at).toBe(0);
@@ -449,7 +460,7 @@ export function dataRetentionCases(label: string, open: () => ControlPlaneStore)
     const dir = join(store.storageDir, "apps", app.id);
     mkdirSync(join(dir, "data"), { recursive: true });
     writeFileSync(join(dir, "data", "app.db"), "sqlite");
-    expect(await purger.purgeApp(app.id, NOW)).toBe("purged");
+    expect(await purger.purgeApp(app.id)).toBe("purged");
     expect(existsSync(dir)).toBe(false);
     expect((await store.apps.getById(app.id))!.purged_at).toBe(NOW);
   });
@@ -467,7 +478,7 @@ export function dataRetentionCases(label: string, open: () => ControlPlaneStore)
     // While it could still come back its name is held for it.
     expect(await store.apps.nameHold((await store.apps.getById(first.app.id))!)).toBe("preview");
 
-    expect(await purger.purgeApp(first.app.id, NOW)).toBe("purged");
+    expect(await purger.purgeApp(first.app.id)).toBe("purged");
     const purged = (await store.apps.getById(first.app.id))!;
     expect(await store.apps.nameHold(purged)).toBeNull();
 
@@ -484,7 +495,7 @@ export function dataRetentionCases(label: string, open: () => ControlPlaneStore)
   });
 
   test("a preview restored before its purge began keeps its data, then the same PR can't be purged while live", async () => {
-    const { store, aws, purger, owner, create } = await setup();
+    const { store, aws, purger, owner, create, at } = await setup();
     const parent = await create();
     const key = { parentAppId: parent.id, repo: `github:${800_000 + n}`, prNumber: 2 };
     const opened = await store.prPreviews.record(key, owner, { action: "opened", at: 1_000 });
@@ -498,7 +509,207 @@ export function dataRetentionCases(label: string, open: () => ControlPlaneStore)
     if (restored.kind !== "ready") return;
     expect(restored.app.id).toBe(first.app.id);
     expect(await purger.candidates(NOW + 5 * DAY)).not.toContain(first.app.id);
-    expect(await purger.purgeApp(first.app.id, NOW + 5 * DAY)).toBe("ineligible");
+    at(NOW + 5 * DAY);
+    expect(await purger.purgeApp(first.app.id)).toBe("ineligible");
     expect(aws.of(first.app.id)).toEqual([]);
+  });
+
+  // ---------------------------------------------------------------------------------------------------------------
+  // Lease fencing
+
+  const auditOf = async (store: ControlPlaneStore, appId: string, type: string) =>
+    (await store.audit.listAppLogs(appId)).filter((e) => e.event_type === type);
+
+  test("a task whose lease was taken over mid-step is refused its writes and stops; the purge completes, and is audited, once", async () => {
+    const { store, aws, logs, purger, create, del, lambdaRows, at, now } = await setup();
+    const other = new AppPurger(store, { aws, env: ENV, now, log: () => {}, leaseMs: 60_000 });
+    const app = await del(await create("serverless"), 31 * DAY);
+    await lambdaRows(app);
+    let takenOver = false;
+    let secondOutcome: string | undefined;
+    aws.during = async (step) => {
+      // The first task is slow in the role step: its lease runs out and a second task takes the app over and finishes it.
+      if (step.kind !== "role" || takenOver) return;
+      takenOver = true;
+      at(NOW + 2 * 60_000);
+      secondOutcome = await other.purgeApp(app.id);
+    };
+    expect(await purger.purgeApp(app.id)).toBe("busy");
+    expect(secondOutcome).toBe("purged");
+    // The first task did the function and the role (which it was in), then wrote nothing and ran no step after; the second
+    // resumed after what the first had recorded (the function), so the role was done twice and nothing else was.
+    expect(aws.of(app.id).map((s) => s.kind)).toEqual(["lambda-function", "role", "role", "log-group", "objects", "objects"]);
+    expect(await auditOf(store, app.id, "app.purged")).toHaveLength(1);
+    expect(await auditOf(store, app.id, "app.purge.failed")).toHaveLength(0);
+    expect((await store.apps.getById(app.id))!.purged_at).toBe(NOW + 2 * 60_000);
+    expect(await store.db.get("SELECT 1 AS x FROM app_purges WHERE app_id = ?", app.id)).toBeNull();
+    expect(logs.join("\n")).toContain("taken over by another task");
+  });
+
+  test("a task that lost the lease records neither its failure nor an audit event, and leaves the other's backoff alone", async () => {
+    const { store, aws, purger, create, del, lambdaRows } = await setup();
+    const app = await del(await create("serverless"), 31 * DAY);
+    await lambdaRows(app);
+    aws.during = async (step) => {
+      if (step.kind !== "role") return;
+      await store.db.run("UPDATE app_purges SET lease_owner = 'other-task', lease_until = ? WHERE app_id = ?", NOW + 10 * 60_000, app.id);
+    };
+    aws.fail = (step) => (step.kind === "role" ? new Error("boom") : null);
+    expect(await purger.purgeApp(app.id)).toBe("busy");
+    const row = (await store.db.get<{ attempts: number; last_error: string; lease_owner: string }>("SELECT * FROM app_purges WHERE app_id = ?", app.id))!;
+    expect(Number(row.attempts)).toBe(0);
+    expect(row.last_error).toBe("");
+    expect(row.lease_owner).toBe("other-task");
+    expect(await auditOf(store, app.id, "app.purge.failed")).toHaveLength(0);
+  });
+
+  test("a task that lost the lease after its last step doesn't mark the app purged or audit it", async () => {
+    const { store, aws, purger, create, del } = await setup();
+    const app = await del(await create("static"), 31 * DAY);
+    // The last of the steps (the database's): by then another task holds the app.
+    aws.during = async () => {};
+    const original = store.db.run.bind(store.db);
+    let stolen = false;
+    (store.db as { run: typeof store.db.run }).run = async (sql: string, ...params: unknown[]) => {
+      if (!stolen && sql.startsWith("UPDATE app_purges SET done_json") && String(params[0]).includes("database")) {
+        stolen = true;
+        await original("UPDATE app_purges SET lease_owner = 'other-task' WHERE app_id = ?", app.id);
+      }
+      return original(sql, ...params);
+    };
+    try {
+      expect(await purger.purgeApp(app.id)).toBe("busy");
+    } finally {
+      (store.db as { run: typeof store.db.run }).run = original;
+    }
+    expect((await store.apps.getById(app.id))!.purged_at).toBe(0);
+    expect(await auditOf(store, app.id, "app.purged")).toHaveLength(0);
+  });
+
+  test("the lease is renewed before every AWS step, so a purge longer than the lease keeps it", async () => {
+    const { store, aws, purger, create, del, lambdaRows, at, now } = await setup();
+    const app = await del(await create("serverless"), 31 * DAY);
+    await lambdaRows(app);
+    const leases: { step: string; until: number; at: number }[] = [];
+    aws.during = async (step) => {
+      const row = (await store.db.get<{ lease_until: number }>("SELECT lease_until FROM app_purges WHERE app_id = ?", app.id))!;
+      leases.push({ step: step.kind, until: Number(row.lease_until), at: now() });
+      // Each step takes 50 s of a 60 s lease: without a renewal the third would run on an expired lease.
+      at(now() + 50_000);
+    };
+    expect(await purger.purgeApp(app.id)).toBe("purged");
+    expect(leases.length).toBe(5);
+    for (const l of leases) expect(l.until).toBe(l.at + 60_000);
+  });
+
+  // ---------------------------------------------------------------------------------------------------------------
+  // A bucket without the AWS runtime
+
+  test("with a data bucket but no AWS runtime, the app's S3 prefixes are still purged (files and secrets), and nothing else is asked of AWS", async () => {
+    const { store, aws, create, del } = await setup();
+    const purger = new AppPurger(store, { aws, env: { ...ENV, runtime: false, ecrRepository: "", container: null }, now: () => NOW, log: () => {} });
+    const app = await del(await create("static"), 31 * DAY);
+    expect(await purger.purgeApp(app.id)).toBe("purged");
+    expect(aws.of(app.id)).toEqual([
+      { kind: "objects", bucketName: "easier-test-data", prefix: `apps/${app.id}/` },
+      { kind: "objects", bucketName: "easier-test-data", prefix: `control/apps/${app.id}/` },
+    ]);
+    expect((await store.apps.getById(app.id))!.purged_at).toBe(NOW);
+  });
+
+  test("an app with resources in AWS isn't marked purged where the AWS runtime isn't configured: it fails with a clear error", async () => {
+    const { store, aws, logs, create, del, lambdaRows, containerRows } = await setup();
+    const purger = new AppPurger(store, { aws, env: { ...ENV, runtime: false, ecrRepository: "", container: null }, now: () => NOW, log: (l) => logs.push(l) });
+    const fnApp = await del(await create("serverless"), 31 * DAY);
+    await lambdaRows(fnApp);
+    const svcApp = await del(await create("container"), 31 * DAY);
+    await containerRows(svcApp);
+    for (const app of [fnApp, svcApp]) {
+      expect(await purger.purgeApp(app.id)).toBe("failed");
+      expect(aws.of(app.id)).toEqual([]);
+      expect((await store.apps.getById(app.id))!).toMatchObject({ purged_at: 0 });
+      expect((await auditOf(store, app.id, "app.purge.failed"))[0]!.message).toContain("AWS runtime isn't configured here");
+      expect(await auditOf(store, app.id, "app.purged")).toHaveLength(0);
+    }
+    // Nor with no AWS access at all (a local deployment's apps have no such resources: see the test below).
+    const none = new AppPurger(store, { aws: null, env: null, now: () => NOW, log: () => {} });
+    const another = await del(await create("serverless"), 31 * DAY);
+    await lambdaRows(another);
+    expect(await none.purgeApp(another.id)).toBe("failed");
+    expect((await store.apps.getById(another.id))!.purged_at).toBe(0);
+  });
+
+  test("a bucket that is configured but can't be reached (no AWS access object) fails the purge instead of skipping the prefixes", async () => {
+    const { store, create, del } = await setup();
+    const purger = new AppPurger(store, { aws: null, env: { ...ENV, runtime: false, ecrRepository: "", container: null }, now: () => NOW, log: () => {} });
+    const app = await del(await create("static"), 31 * DAY);
+    expect(await purger.purgeApp(app.id)).toBe("failed");
+    expect((await store.apps.getById(app.id))!.purged_at).toBe(0);
+  });
+
+  // ---------------------------------------------------------------------------------------------------------------
+  // The database's copies of what the app printed or was configured with
+
+  test("a purge clears the app's logs, configuration values and error texts from the database, and keeps its rows", async () => {
+    const { store, purger, owner, create, del, containerRows, lambdaRows } = await setup();
+    const app = await del(await create("container"), 40 * DAY);
+    await containerRows(app);
+    await lambdaRows(app);
+    const release = await store.releases.create(app, owner, { "index.js": new Uint8Array(8).fill(65) }, { actorType: "human" });
+    await store.db.run("UPDATE apps SET env_config_json = ? WHERE id = ?", JSON.stringify({ API_KEY: "hunter2" }), app.id);
+    await store.db.run(
+      "UPDATE container_services SET log_tail = 'GET /secret/token-abc', diagnostics_json = '{\"env\":\"hunter2\"}', last_error = 'crash: hunter2' WHERE app_id = ?",
+      app.id,
+    );
+    await store.db.run("UPDATE lambda_functions SET last_error = 'init failed: hunter2' WHERE app_id = ?", app.id);
+    await store.db.run(
+      `INSERT INTO release_builds (release_id, app_id, status, error, log_tail, created_at, updated_at)
+       VALUES (?, ?, 'failed', 'npm ERR hunter2', 'step 4: hunter2', '2027-01-01T00:00:00Z', '2027-01-01T00:00:00Z')`,
+      release.id,
+      app.id,
+    );
+    await store.db.run(
+      `INSERT INTO cron_runs (id, app_id, cron_name, run_trigger, run_key, started_at, status, detail)
+       VALUES (?, ?, 'nightly', 'schedule', ?, ?, 'failed', 'The request failed: hunter2')`,
+      unique("cr"),
+      app.id,
+      unique("rk"),
+      NOW,
+    );
+
+    expect(await purger.purgeApp(app.id)).toBe("purged");
+    expect((await store.db.get<{ v: string }>("SELECT env_config_json AS v FROM apps WHERE id = ?", app.id))!.v).toBe("{}");
+    expect(await store.db.get("SELECT log_tail, diagnostics_json, last_error FROM container_services WHERE app_id = ?", app.id)).toEqual({
+      log_tail: "",
+      diagnostics_json: "",
+      last_error: "",
+    });
+    expect((await store.db.get<{ v: string }>("SELECT last_error AS v FROM lambda_functions WHERE app_id = ?", app.id))!.v).toBe("");
+    expect(await store.db.get("SELECT status, log_tail, error FROM release_builds WHERE release_id = ?", release.id)).toEqual({
+      status: "failed",
+      log_tail: "",
+      error: "",
+    });
+    expect((await store.db.get<{ v: string }>("SELECT detail AS v FROM cron_runs WHERE app_id = ?", app.id))!.v).toBe("");
+    expect((await store.db.all("SELECT token FROM container_task_defs WHERE app_id = ?", app.id)).every((r) => (r as { token: string }).token === "")).toBe(true);
+    // The rows are all still there: releases and their metadata stay.
+    expect(await store.releases.get(app.id, release.id)).not.toBeNull();
+    expect((await store.apps.getById(app.id))!.purged_at).toBe(NOW);
+  });
+
+  test("the database is scrubbed before the app is marked purged, and a purge that stopped before it hasn't marked it", async () => {
+    const { store, aws, purger, create, del, containerRows, at } = await setup();
+    const app = await del(await create("container"), 40 * DAY);
+    await containerRows(app);
+    await store.db.run("UPDATE container_services SET log_tail = 'output' WHERE app_id = ?", app.id);
+    aws.fail = (step) => (step.kind === "objects" ? new Error("S3 is down") : null);
+    expect(await purger.purgeApp(app.id)).toBe("failed");
+    // Not yet: the steps before the database's (the buckets') didn't finish, and the app isn't purged.
+    expect((await store.apps.getById(app.id))!.purged_at).toBe(0);
+    expect((await store.db.get<{ v: string }>("SELECT log_tail AS v FROM container_services WHERE app_id = ?", app.id))!.v).toBe("output");
+    aws.fail = null;
+    at(NOW + 10 * 60_000);
+    expect(await purger.purgeApp(app.id)).toBe("purged");
+    expect((await store.db.get<{ v: string }>("SELECT log_tail AS v FROM container_services WHERE app_id = ?", app.id))!.v).toBe("");
   });
 }

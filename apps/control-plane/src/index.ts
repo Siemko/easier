@@ -7,6 +7,7 @@ import { AuditRetention, auditRetentionDaysFromEnv } from "./audit-retention.ts"
 import { startSweep } from "./sweep.ts";
 import { ReleasePruner, s3ReleaseArtifacts, startReleaseSweep } from "./release-pruning.ts";
 import { S3Client } from "@aws-sdk/client-s3";
+import type { AwsApi } from "@easier/aws-reconciler";
 import { CostTagger } from "./cost-tagger.ts";
 import { createCronSchedulerAws } from "./cron-aws.ts";
 import { cronSecretFromEnv } from "./cron-runner.ts";
@@ -17,7 +18,7 @@ import { WeeklyFunnelEmail } from "./funnel-email.ts";
 import { Billing, BillingLoop } from "./billing.ts";
 import { parsePolarConfig } from "./billing-config.ts";
 import { createPolarApi } from "./polar.ts";
-import { createAppPurgeAws, createContainerAws, createCostTagAws, createRuntimeAws } from "./runtime-aws.ts";
+import { createAppPurgeAws, createBucketPurgeAws, createContainerAws, createCostTagAws, createRuntimeAws } from "./runtime-aws.ts";
 import { parseGithubAppConfig } from "./github-app.ts";
 import { E2E_EMAIL, E2E_VIEWER_EMAIL, syncE2eAccountsFromEnv } from "./e2e-account.ts";
 import { EVAL_EMAIL, syncEvalAccountFromEnv } from "./eval-account.ts";
@@ -135,7 +136,7 @@ if (import.meta.main) {
   lambdaRuntime?.start();
   const containerRuntime =
     containerConfig && lambdaRuntime
-      ? new ContainerRuntime(store, sse, createContainerAws(containerConfig), containerConfig, {
+      ? new ContainerRuntime(store, sse, createContainerAws(containerConfig, { tagDiscoveryServicesWithEnv: appPurge }), containerConfig, {
           stopBuilds: (ids) => lambdaRuntime.stopBuildsById(ids),
         })
       : undefined;
@@ -218,12 +219,22 @@ if (import.meta.main) {
       ? `audit events are kept ${auditRetentionDays} days`
       : "audit retention is off (EASIER_AUDIT_RETENTION_DAYS=0)",
   );
+  // The bucket is the environment's whether or not the AWS runtime is configured: its prefixes are always purged. Without
+  // the runtime, only those (with the control plane's own credentials), and apps that have resources in AWS are refused.
   const appPurger = appPurge
     ? new AppPurger(store, {
-        aws: lambdaConfig ? createAppPurgeAws(lambdaConfig) : null,
-        env: lambdaConfig
-          ? appPurgeEnv(lambdaConfig, containerConfig, process.env["EASIER_APP_PURGE_WIPE_IMAGE"] || undefined)
-          : null,
+        aws: lambdaConfig
+          ? createAppPurgeAws(lambdaConfig)
+          : s3Bucket
+            ? createBucketPurgeAws(new S3Client({ region: process.env["AWS_REGION"] ?? "eu-west-1" }) as unknown as AwsApi)
+            : null,
+        env: appPurgeEnv({
+          envId: store.defaultEnvId,
+          dataBucket: s3Bucket ?? "",
+          lambda: lambdaConfig ?? null,
+          container: containerConfig ?? null,
+          wipeImage: process.env["EASIER_APP_PURGE_WIPE_IMAGE"] || undefined,
+        }),
       })
     : undefined;
   const stopAppPurge = appPurger ? startSweep("app-purge", () => appPurger.purgeAll(), 60 * 60_000) : undefined;

@@ -53,10 +53,21 @@ describe("data retention settings", () => {
       ecrRepositoryUri: "123456789012.dkr.ecr.eu-west-1.amazonaws.com/easier-prod/apps",
       dataBucket: "easier-prod-123456789012-data",
     } as LambdaRuntimeConfig;
-    expect(appPurgeEnv(lambda, null)).toEqual({
+    expect(appPurgeEnv({ envId: "prod", dataBucket: "easier-prod-123456789012-data", lambda, container: null })).toEqual({
       envId: "prod",
+      runtime: true,
       dataBucket: "easier-prod-123456789012-data",
       ecrRepository: "easier-prod/apps",
+      container: null,
+    });
+  });
+
+  test("the bucket is the environment's with or without the AWS runtime; the runtime's resources only with it", () => {
+    expect(appPurgeEnv({ envId: "prod", dataBucket: "b", lambda: null, container: null })).toEqual({
+      envId: "prod",
+      runtime: false,
+      dataBucket: "b",
+      ecrRepository: "",
       container: null,
     });
   });

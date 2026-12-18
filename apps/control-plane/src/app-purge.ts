@@ -3,6 +3,7 @@ import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { DEFAULT_WIPE_IMAGE, type PurgeStep } from "@easier/aws-reconciler";
 import type { ContainerRuntimeConfig } from "./container-runtime.ts";
+import type { DbQueries } from "./db/adapter.ts";
 import type { LambdaRuntimeConfig } from "./lambda-runtime.ts";
 import type { AppRecord, ControlPlaneStore } from "./store/index.ts";
 
@@ -16,6 +17,9 @@ import type { AppRecord, ControlPlaneStore } from "./store/index.ts";
  * Every step is idempotent and the ones done are recorded (`app_purges.done_json`), so a purge that failed (a denied
  * permission, tasks still stopping, AWS down) is retried from where it stopped, with a backoff, and never crashes the
  * pass. Apps under review (an operator's hold, a content flag, an open abuse report) are not purged until released.
+ *
+ * One task purges an app at a time, and a task that lost its lease stops: every write of progress is conditioned on the
+ * lease being the task's own (`PurgeLeaseLost`), so two tasks never both carry on, and `app.purged` is written once.
  */
 export const PURGE_GRACE_MS = 30 * 24 * 60 * 60 * 1000;
 
@@ -27,7 +31,12 @@ export interface AppPurgeAws {
 /** What the purge needs to know about the environment (names, and what the control plane has configured). */
 export interface AppPurgeEnv {
   readonly envId: string;
-  /** The data bucket ('' when none: control documents and files are local). */
+  /**
+   * Whether the environment's AWS runtime (Lambda, ECS, EFS, ECR, IAM) is configured here. Without it an app that has
+   * resources there is not purged (marking it purged would leave them); `dataBucket` is purged all the same.
+   */
+  readonly runtime: boolean;
+  /** The data bucket ('' when none: control documents and files are local). From `EASIER_S3_BUCKET`, with or without Lambda. */
   readonly dataBucket: string;
   /** The apps' ECR repository name ('' when none). */
   readonly ecrRepository: string;
@@ -42,24 +51,31 @@ export interface AppPurgeEnv {
   };
 }
 
-export function appPurgeEnv(
-  lambda: LambdaRuntimeConfig,
-  container: ContainerRuntimeConfig | null,
-  wipeImage = DEFAULT_WIPE_IMAGE,
-): AppPurgeEnv {
+export function appPurgeEnv(input: {
+  readonly envId: string;
+  readonly dataBucket: string;
+  readonly lambda: LambdaRuntimeConfig | null;
+  readonly container: ContainerRuntimeConfig | null;
+  readonly wipeImage?: string;
+}): AppPurgeEnv {
+  const { lambda, container } = input;
   return {
-    envId: lambda.envId,
-    dataBucket: lambda.dataBucket,
-    ecrRepository: lambda.ecrRepositoryUri.slice(lambda.ecrRepositoryUri.indexOf("/") + 1),
-    container: container && {
-      cluster: container.cluster,
-      fileSystemId: container.fileSystemId,
-      subnets: container.subnets,
-      securityGroups: [container.securityGroupId],
-      executionRoleArn: container.executionRoleArn,
-      accountId: container.accountId,
-      wipeImage,
-    },
+    envId: input.envId,
+    runtime: lambda !== null,
+    dataBucket: input.dataBucket,
+    ecrRepository: lambda ? lambda.ecrRepositoryUri.slice(lambda.ecrRepositoryUri.indexOf("/") + 1) : "",
+    container:
+      lambda && container
+        ? {
+            cluster: container.cluster,
+            fileSystemId: container.fileSystemId,
+            subnets: container.subnets,
+            securityGroups: [container.securityGroupId],
+            executionRoleArn: container.executionRoleArn,
+            accountId: container.accountId,
+            wipeImage: input.wipeImage ?? DEFAULT_WIPE_IMAGE,
+          }
+        : null,
   };
 }
 
@@ -94,6 +110,14 @@ export function isAccessDenied(err: unknown): boolean {
   const e = err as { code?: string; name?: string; message?: string } | null;
   const code = e?.code ?? e?.name ?? "";
   return /AccessDenied|Unauthorized|not authorized/i.test(`${code} ${e?.message ?? ""}`);
+}
+
+/** This task's lease on the app was lost (another task took it over): it stops, and records nothing. */
+export class PurgeLeaseLost extends Error {
+  constructor(readonly appId: string) {
+    super(`the lease on the purge of ${appId} was taken over by another task`);
+    this.name = "PurgeLeaseLost";
+  }
 }
 
 /** The apps whose deletion is held for review: kept in the state they were (see `Apps.nameHold`). */
@@ -147,42 +171,55 @@ export class AppPurger {
   /** One pass: purges the apps due. Never throws for an app's failure (it is recorded and retried later). */
   async purgeAll(now = this.now()): Promise<Record<PurgeOutcome, number>> {
     const total: Record<PurgeOutcome, number> = { purged: 0, failed: 0, busy: 0, ineligible: 0 };
-    for (const id of await this.candidates(now)) total[await this.purgeApp(id, now)]++;
+    for (const id of await this.candidates(now)) total[await this.purgeApp(id)]++;
     return total;
   }
 
-  async purgeApp(appId: string, now = this.now()): Promise<PurgeOutcome> {
-    const claimed = await this.claim(appId, now);
+  /** Purges one app, with the time of each decision taken when it is made (a pass may run for a long time). */
+  async purgeApp(appId: string): Promise<PurgeOutcome> {
+    // The lease is told apart per claim, not per process: a claim of this task's own after its lease lapsed is another one.
+    const lease = `${this.owner}-${randomBytes(4).toString("hex")}`;
+    const claimed = await this.claim(appId, lease);
     if (claimed !== "claimed") return claimed;
     const app = (await this.store.apps.getById(appId))!;
-    const done = new Set<string>(await this.doneSteps(appId));
     try {
-      for (const step of await this.plan(app)) {
-        if (done.has(step.key)) continue;
-        await this.renewLease(appId);
-        await step.run();
-        done.add(step.key);
-        await this.store.db.run("UPDATE app_purges SET done_json = ?, updated_at = ? WHERE app_id = ?", JSON.stringify([...done]), this.now(), appId);
+      const done = new Set<string>(await this.doneSteps(appId));
+      try {
+        for (const step of await this.plan(app)) {
+          if (done.has(step.key)) continue;
+          await this.renewLease(appId, lease);
+          await step.run();
+          done.add(step.key);
+          await this.owned(this.store.db, appId, lease, "done_json = ?, updated_at = ?", JSON.stringify([...done]), this.now());
+        }
+      } catch (err) {
+        if (err instanceof PurgeLeaseLost) throw err;
+        await this.fail(app, err, lease);
+        return "failed";
       }
+      await this.store.db.transaction(async (tx) => {
+        // The lease is checked in the transaction that marks the app purged and audits it: whoever still holds it does
+        // both, once (a task that lost it finds nothing to update and writes neither).
+        await this.owned(tx, appId, lease, "updated_at = ?", this.now());
+        await tx.run("UPDATE apps SET purged_at = ? WHERE id = ? AND purged_at = 0", this.now(), appId);
+        await this.store.audit.record(
+          appId,
+          "system",
+          "system",
+          "app.purged",
+          `Removed the runtime data of the deleted app ${app.slug}`,
+          { steps: [...done], deleted_at: app.deleted_at ?? 0 },
+          tx,
+        );
+        await tx.run("DELETE FROM app_purges WHERE app_id = ?", appId);
+      });
+      this.log(`[app-purge] purged ${app.slug} (${appId}): ${[...done].join(", ")}`);
+      return "purged";
     } catch (err) {
-      await this.fail(app, err, now);
-      return "failed";
+      if (!(err instanceof PurgeLeaseLost)) throw err;
+      this.log(`[app-purge] stopped purging ${app.slug} (${appId}): ${err.message}`);
+      return "busy";
     }
-    await this.store.db.transaction(async (tx) => {
-      await tx.run("UPDATE apps SET purged_at = ? WHERE id = ? AND purged_at = 0", this.now(), appId);
-      await this.store.audit.record(
-        appId,
-        "system",
-        "system",
-        "app.purged",
-        `Removed the runtime data of the deleted app ${app.slug}`,
-        { steps: [...done], deleted_at: app.deleted_at ?? 0 },
-        tx,
-      );
-      await tx.run("DELETE FROM app_purges WHERE app_id = ?", appId);
-    });
-    this.log(`[app-purge] purged ${app.slug} (${appId}): ${[...done].join(", ")}`);
-    return "purged";
   }
 
   /**
@@ -190,18 +227,19 @@ export class AppPurger {
    * deleted with its grace period over (and not held, unless the purge already began): a restore that committed first
    * leaves nothing to update, and once this commits every restore path refuses the app.
    */
-  private async claim(appId: string, now: number): Promise<"claimed" | "busy" | "ineligible"> {
+  private async claim(appId: string, lease: string): Promise<"claimed" | "busy" | "ineligible"> {
     return this.store.db.transaction(async (tx) => {
+      const now = this.now();
       await tx.run("INSERT INTO app_purges (app_id) VALUES (?) ON CONFLICT (app_id) DO NOTHING", appId);
-      const lease = await tx.run(
+      const taken = await tx.run(
         "UPDATE app_purges SET lease_owner = ?, lease_until = ? WHERE app_id = ? AND lease_until < ? AND retry_at <= ?",
-        this.owner,
+        lease,
         now + this.leaseMs,
         appId,
         now,
         now,
       );
-      if (lease.changes !== 1) return "busy";
+      if (taken.changes !== 1) return "busy";
       const started = await tx.run(
         `UPDATE apps AS a SET purge_started_at = CASE WHEN a.purge_started_at = 0 THEN ? ELSE a.purge_started_at END
          WHERE a.id = ? AND a.state = 'deleted' AND a.purged_at = 0 AND a.deleted_at > 0 AND a.deleted_at <= ?
@@ -219,13 +257,17 @@ export class AppPurger {
     });
   }
 
-  private async renewLease(appId: string): Promise<void> {
-    await this.store.db.run(
-      "UPDATE app_purges SET lease_until = ? WHERE app_id = ? AND lease_owner = ?",
-      this.now() + this.leaseMs,
-      appId,
-      this.owner,
-    );
+  /**
+   * `UPDATE app_purges SET <set> WHERE app_id = ? AND lease_owner = ?`: a write of this purge's progress that applies only
+   * while `lease` is still the app's. No row changed: another task took it over.
+   */
+  private async owned(db: DbQueries, appId: string, lease: string, set: string, ...values: unknown[]): Promise<void> {
+    const res = await db.run(`UPDATE app_purges SET ${set} WHERE app_id = ? AND lease_owner = ?`, ...values, appId, lease);
+    if (res.changes !== 1) throw new PurgeLeaseLost(appId);
+  }
+
+  private async renewLease(appId: string, lease: string): Promise<void> {
+    await this.owned(this.store.db, appId, lease, "lease_until = ?", this.now() + this.leaseMs);
   }
 
   private async doneSteps(appId: string): Promise<string[]> {
@@ -237,8 +279,11 @@ export class AppPurger {
     }
   }
 
-  /** Records the failure, with a backoff, and says so once per distinct error (the log isn't flooded by retries). */
-  private async fail(app: AppRecord, err: unknown, now: number): Promise<void> {
+  /**
+   * Records the failure, with a backoff, and says so once per distinct error (the log isn't flooded by retries). Only for
+   * the task that still holds the lease: one that lost it records nothing (`PurgeLeaseLost`).
+   */
+  private async fail(app: AppRecord, err: unknown, lease: string): Promise<void> {
     const message = (err instanceof Error ? err.message : String(err)).slice(0, 500);
     const row = await this.store.db.get<{ attempts: number; last_error: string }>(
       "SELECT attempts, last_error FROM app_purges WHERE app_id = ?",
@@ -246,16 +291,19 @@ export class AppPurger {
     );
     const attempts = Number(row?.attempts ?? 0) + 1;
     const delay = Math.min(this.maxBackoffMs, this.backoffMs * 2 ** (attempts - 1));
-    await this.store.db.run(
-      "UPDATE app_purges SET attempts = ?, retry_at = ?, last_error = ?, lease_owner = '', lease_until = 0, updated_at = ? WHERE app_id = ?",
+    const now = this.now();
+    await this.owned(
+      this.store.db,
+      app.id,
+      lease,
+      "attempts = ?, retry_at = ?, last_error = ?, lease_owner = '', lease_until = 0, updated_at = ?",
       attempts,
       now + delay,
       message,
-      this.now(),
-      app.id,
+      now,
     );
     const hint = isAccessDenied(err)
-      ? " — the control plane's role may not do this yet: apply the data plane's AppDataPurge change set (docs/operations/data-retention.md)"
+      ? " — the control plane's role may not do this yet: apply the data plane's AppDataPurge change set of this release (docs/operations/data-retention.md)"
       : "";
     this.log(
       `[app-purge] purging ${app.slug} (${app.id}) failed (attempt ${attempts}, retried in ${Math.round(delay / MINUTE)} min): ${message}${hint}`,
@@ -271,16 +319,26 @@ export class AppPurger {
   /** The steps for this app, in the order they must run (the data before the access point, the log group last). */
   private async plan(app: AppRecord): Promise<{ key: string; run: () => Promise<void> }[]> {
     const { aws, env } = this.options;
+    const db = this.store.db;
     const steps: { key: string; run: () => Promise<void> }[] = [];
     const aws1 = (key: string, step: PurgeStep) => {
       if (!aws) throw new Error("no AWS access is configured to purge this app");
       steps.push({ key, run: () => aws.purge(app.id, step) });
     };
-    if (aws && env) {
-      const db = this.store.db;
+    const fn = await this.store.lambdaFunctions.get(app.id);
+    const svc = await this.store.containerServices.get(app.id);
+    const built = await db.get<{ n: number }>("SELECT COUNT(*) AS n FROM release_builds WHERE app_id = ? AND image_uri != ''", app.id);
+    const hasRuntimeResources = Boolean(fn || svc || app.lambda_arn || Number(built?.n ?? 0) > 0);
+    const runtime = aws !== null && env !== null && env.runtime;
+    // Resources in AWS that this task can't reach: refuse rather than mark the app purged with them (and their data) left.
+    if (hasRuntimeResources && !runtime) {
+      throw new Error(
+        `the app has AWS runtime resources (${[fn && "a function", svc && "a container service", app.lambda_arn && "a function ARN", Number(built?.n ?? 0) > 0 && "images"].filter(Boolean).join(", ")}) ` +
+          "but the AWS runtime isn't configured here: it is not marked purged",
+      );
+    }
+    if (runtime && aws && env) {
       const name = `easier-${env.envId}-app-${app.short_id}`;
-      const fn = await this.store.lambdaFunctions.get(app.id);
-      const svc = await this.store.containerServices.get(app.id);
       if (svc) {
         const c = env.container;
         // Without the container runtime's configuration the service can't be reached: refuse rather than leave data.
@@ -315,8 +373,9 @@ export class AppPurger {
           aws1("access-point", { kind: "access-point", accessPointId: svc.access_point_id });
         }
         if (svc.discovery_service_arn) aws1("discovery-service", { kind: "discovery-service", serviceArn: svc.discovery_service_arn });
-        const defs = await db.all<{ arn: string }>("SELECT arn FROM container_task_defs WHERE app_id = ? AND arn IS NOT NULL", app.id);
-        if (defs.length > 0) aws1("task-definitions", { kind: "task-definitions", taskDefinitionArns: defs.map((d) => d.arn) });
+        // The families are listed in ECS, not taken from the revisions recorded here: a revision registered just before a
+        // crash was never recorded and still holds the app's secrets; the wipe task's family is `<name>-wipe`.
+        aws1("task-definitions", { kind: "task-definitions", families: [name, `${name}-wipe`] });
         aws1("task-role", { kind: "role", roleName: `${name}-ecs`, policyNames: ["easier-app-efs"] });
       }
       if (fn) {
@@ -334,14 +393,34 @@ export class AppPurger {
           aws1("images", { kind: "images", repositoryName: env.ecrRepository, tags: releases.map((r) => `${app.id}-${r.id}`) });
         }
       }
-      if (env.dataBucket) {
-        // Files, backups and releases; and the app's secrets and configuration (control documents).
-        aws1("objects", { kind: "objects", bucketName: env.dataBucket, prefix: `apps/${app.id}/` });
-        aws1("control-documents", { kind: "objects", bucketName: env.dataBucket, prefix: `control/apps/${app.id}/` });
-      }
+    }
+    if (env?.dataBucket) {
+      // Files, backups and releases; and the app's secrets and configuration (control documents). Whenever a bucket is
+      // configured, with or without the AWS runtime (a static-only deployment keeps its files there too).
+      aws1("objects", { kind: "objects", bucketName: env.dataBucket, prefix: `apps/${app.id}/` });
+      aws1("control-documents", { kind: "objects", bucketName: env.dataBucket, prefix: `control/apps/${app.id}/` });
     }
     // The control plane's own storage (a local runtime's data and logs, releases, control documents without a bucket).
     steps.push({ key: "local-storage", run: async () => rmSync(join(this.store.storageDir, "apps", app.id), { recursive: true, force: true }) });
+    // The database's copies of what the app printed or was configured with, once the resources they describe are gone.
+    steps.push({ key: "database", run: () => this.scrubDatabase(app.id) });
     return steps;
+  }
+
+  /**
+   * Clears the app's runtime output, configuration values and error texts (which can carry either) from the database,
+   * keeping the rows: releases, builds and services stay as the record of what existed. Idempotent. Nothing writes these
+   * columns for a deleted app once its service is gone (the runtimes skip deleted apps).
+   */
+  private async scrubDatabase(appId: string): Promise<void> {
+    const db = this.store.db;
+    await db.run("UPDATE apps SET env_config_json = '{}' WHERE id = ?", appId);
+    await db.run("UPDATE container_services SET log_tail = '', diagnostics_json = '', last_error = '' WHERE app_id = ?", appId);
+    // The sidecar's credential that was baked into each revision (the revisions themselves are deleted).
+    await db.run("UPDATE container_task_defs SET token = '' WHERE app_id = ?", appId);
+    await db.run("UPDATE lambda_functions SET last_error = '' WHERE app_id = ?", appId);
+    await db.run("UPDATE release_builds SET log_tail = '', error = '' WHERE app_id = ?", appId);
+    await db.run("UPDATE cron_runs SET detail = '' WHERE app_id = ?", appId);
+    await db.run("UPDATE cron_schedules SET last_error = '' WHERE app_id = ?", appId);
   }
 }
