@@ -1,21 +1,28 @@
 #!/usr/bin/env bun
 /**
  * End-to-end journey test against a real control plane (production by default): the user-facing features a person
- * uses, driven through the same API as the CLI and dashboard, then cleaned up. Runbook:
- * docs/operations/e2e-journey.md (what it covers, the accounts it needs, and the manual checks it can't do).
+ * uses, driven through the same API as the CLI and dashboard, then cleaned up. It runs as the control plane's e2e
+ * service accounts (apps/control-plane/src/e2e-account.ts), never as a person. Runbook: docs/operations/e2e-journey.md
+ * (what it covers, the accounts, and the manual checks it can't do).
  *
  * Env:
- *   EASIER_E2E_TOKEN          required: a CLI token (human, not an agent token) of the test account
- *   EASIER_E2E_VIEWER_TOKEN   optional: a token of a second account, to test sharing with a person and revoking it
- *   EASIER_E2E_VIEWER_EMAIL   required with the viewer token: that account's email
+ *   EASIER_E2E_TOKEN          required: the e2e@e2e.invalid service token (`token` of the e2e credential)
+ *   EASIER_E2E_VIEWER_TOKEN   optional: the viewer's service token (`viewer_token`), to test sharing with a person
  *   EASIER_API_URL            default https://api.easier.sh
  *   E2E_ONLY                  comma-separated parts to run: static,server,sharing,container (default: all)
  *   E2E_KEEP=1                keep the apps afterwards (to look at them); they're deleted otherwise
  */
 import { createHmac } from "node:crypto";
-import { checkUrl, probeUrl, type ProbeResult } from "./easier-api.ts";
+import { checkUrl, EasierApi, probeUrl, type ProbeResult } from "./easier-api.ts";
 
 const REQUEST_TIMEOUT_MS = 20_000;
+
+/** The accounts the control plane provisions from EASIER_E2E_CREDENTIAL (apps/control-plane/src/e2e-account.ts). */
+export const E2E_EMAIL = "e2e@e2e.invalid";
+export const E2E_VIEWER_EMAIL = "viewer@e2e-viewer.invalid";
+
+/** Apps of the e2e account older than this are an earlier run's leftovers (a run takes about 10 minutes). */
+export const LEFTOVER_AGE_MS = 60 * 60_000;
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Fixtures (pure, unit-tested in journey.test.ts)
@@ -315,12 +322,12 @@ async function run(j: Journey, parts: ReadonlySet<string>, nonce: string): Promi
       if (res.status !== 200 || body.ok !== true) fail(`HTTP ${res.status} ${JSON.stringify(body)}`);
       return { value: undefined, detail: `version ${body.version}` };
     });
-    await j.step("token is a human's (not an agent token)", async () => {
+    await j.step("the e2e account acts as a person (not an agent)", async () => {
       const me = await j.api<{ user: { email: string }; actor_type: string; public_sharing?: { allowed?: boolean; reason?: string } }>(
         "GET",
         "/v1/me",
       );
-      if (me.actor_type === "agent") fail("EASIER_E2E_TOKEN is an agent token; secrets and deletes need a CLI token");
+      if (me.actor_type === "agent") fail("EASIER_E2E_TOKEN is an agent token; secrets and deletes need a person's");
       publicAllowed = me.public_sharing?.allowed === true;
       const sharing = publicAllowed ? "may share publicly" : `public sharing ${me.public_sharing?.reason ?? "not allowed"}`;
       return { value: undefined, detail: `${me.user.email}, ${sharing}` };
@@ -393,7 +400,7 @@ async function run(j: Journey, parts: ReadonlySet<string>, nonce: string): Promi
           return { value: undefined, detail: await j.expectNoAccess(app, viewer.token) };
         });
       } else {
-        console.log("- sharing with a person (skipped: set EASIER_E2E_VIEWER_TOKEN and EASIER_E2E_VIEWER_EMAIL)");
+        console.log("- sharing with a person (skipped: set EASIER_E2E_VIEWER_TOKEN)");
       }
       if (!publicAllowed) {
         await j.step("guardrail: an unreviewed account can't make an app public", async () => {
@@ -401,7 +408,7 @@ async function run(j: Journey, parts: ReadonlySet<string>, nonce: string): Promi
           if (res.error !== "public_sharing_requires_review") fail(`refused with ${JSON.stringify(res)}`);
           return {
             value: undefined,
-            detail: "approve the test account to test public apps: bun scripts/ops/abuse.ts approve-public <email> --operator <you> --reason e2e",
+            detail: `${E2E_EMAIL} should be on the internal plan, which may share publicly (restart the control plane to reconcile it)`,
           };
         });
         return;
@@ -539,25 +546,53 @@ async function run(j: Journey, parts: ReadonlySet<string>, nonce: string): Promi
   }
 }
 
+/**
+ * The journey deletes apps, so it only runs as the e2e account (and the viewer only as the viewer account): a person's
+ * token is refused before anything is touched. Returns the error, or null.
+ */
+export function wrongAccount(role: "EASIER_E2E_TOKEN" | "EASIER_E2E_VIEWER_TOKEN", email: string): string | null {
+  const expected = role === "EASIER_E2E_TOKEN" ? E2E_EMAIL : E2E_VIEWER_EMAIL;
+  return email === expected ? null : `${role} belongs to ${email}, not ${expected}. See docs/operations/e2e-journey.md.`;
+}
+
 if (import.meta.main) {
   const apiUrl = (process.env["EASIER_API_URL"] || "https://api.easier.sh").replace(/\/+$/, "");
   const token = process.env["EASIER_E2E_TOKEN"] ?? "";
   const viewerToken = process.env["EASIER_E2E_VIEWER_TOKEN"] ?? "";
-  const viewerEmail = process.env["EASIER_E2E_VIEWER_EMAIL"] ?? "";
+  const keep = process.env["E2E_KEEP"] === "1";
   const all = ["static", "server", "sharing", "container"];
   const parts = new Set((process.env["E2E_ONLY"] || all.join(",")).split(",").map((p) => p.trim()));
   if (!token) {
-    console.error("EASIER_E2E_TOKEN is required (a CLI token of the test account). See docs/operations/e2e-journey.md.");
+    console.error(`EASIER_E2E_TOKEN is required (the ${E2E_EMAIL} service token). See docs/operations/e2e-journey.md.`);
     process.exit(2);
   }
-  if (viewerToken && !viewerEmail) {
-    console.error("EASIER_E2E_VIEWER_EMAIL is required with EASIER_E2E_VIEWER_TOKEN.");
+  const api = new EasierApi(apiUrl, token);
+  const me = await api.me();
+  const viewerEmail = viewerToken ? (await new EasierApi(apiUrl, viewerToken).me()).email : null;
+  const refused = wrongAccount("EASIER_E2E_TOKEN", me.email) ?? (viewerEmail && wrongAccount("EASIER_E2E_VIEWER_TOKEN", viewerEmail));
+  if (refused) {
+    console.error(refused);
     process.exit(2);
   }
+
   const runId = Date.now().toString(36).slice(-6);
   const nonce = `${runId}-${crypto.randomUUID().slice(0, 8)}`;
-  const j = new Journey(apiUrl, token, viewerToken ? { token: viewerToken, email: viewerEmail } : null, runId);
+  const j = new Journey(apiUrl, token, viewerEmail ? { token: viewerToken, email: viewerEmail } : null, runId);
   console.log(`easier e2e journey against ${apiUrl} (run ${runId}; parts: ${[...parts].join(", ")})`);
+  if (!keep) {
+    // An earlier run that was killed before its cleanup (a cancelled workflow) left its apps behind.
+    const leftovers = (await api.ownedApps(me.id)).filter(
+      (a) => Date.now() - Date.parse(a.created_at ?? "") > LEFTOVER_AGE_MS,
+    );
+    for (const app of leftovers) {
+      try {
+        await api.deleteApp(app.id);
+        console.log(`deleted ${app.slug}, left over from an earlier run`);
+      } catch (err) {
+        console.log(`! could not delete the leftover ${app.slug}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+  }
   const started = performance.now();
   try {
     await run(j, parts, nonce);

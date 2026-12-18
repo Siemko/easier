@@ -1,0 +1,78 @@
+name: E2E journey
+
+# Daily and on demand: scripts/eval/journey.ts against production, as the control plane's e2e service accounts
+# (e2e@e2e.invalid and viewer@e2e-viewer.invalid): static and server apps, sharing, secrets, webhooks, crons, rollback
+# and a SQLite container, created and deleted again. Runbook: docs/operations/e2e-journey.md.
+#
+# The tokens are the `e2e-journey` environment's secrets, which only main may use. Without them it does nothing (and
+# succeeds). The repository is public, and so is the log: it never prints a token or a secret's value.
+
+on:
+  schedule:
+    - cron: "43 4 * * *"
+  workflow_dispatch:
+    inputs:
+      parts:
+        description: "Only these parts, comma-separated: static, sharing, server, container (empty: all)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+# One at a time: a run deletes the e2e account's apps left over from earlier runs.
+concurrency:
+  group: e2e-journey
+  cancel-in-progress: false
+
+jobs:
+  journey:
+    runs-on: ubuntu-latest
+    # About 10 minutes; a cloud build or the container's first start can take 15 each.
+    timeout-minutes: 45
+    environment: e2e-journey
+    permissions:
+      contents: read
+    steps:
+      - name: Secrets configured?
+        id: gate
+        env:
+          HAS_TOKEN: ${{ secrets.EASIER_E2E_TOKEN != '' }}
+        run: |
+          if [ "$HAS_TOKEN" = "true" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice title=E2E journey skipped::Set the EASIER_E2E_TOKEN and EASIER_E2E_VIEWER_TOKEN secrets of the e2e-journey environment to run it (docs/operations/e2e-journey.md)."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ steps.gate.outputs.run == 'true' }}
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        if: ${{ steps.gate.outputs.run == 'true' }}
+        with:
+          bun-version: "1.4.5"
+
+      - name: Journey
+        if: ${{ steps.gate.outputs.run == 'true' }}
+        run: |
+          set -o pipefail
+          bun scripts/eval/journey.ts 2>&1 | tee journey.log
+        env:
+          EASIER_E2E_TOKEN: ${{ secrets.EASIER_E2E_TOKEN }}
+          EASIER_E2E_VIEWER_TOKEN: ${{ secrets.EASIER_E2E_VIEWER_TOKEN }}
+          E2E_ONLY: ${{ inputs.parts }}
+
+      - name: Summary
+        if: ${{ !cancelled() && steps.gate.outputs.run == 'true' }}
+        run: |
+          {
+            echo "## E2E journey"
+            echo
+            echo '```'
+            grep -E '^(## |✓ |✗ |- |[0-9]+ passed)' journey.log || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

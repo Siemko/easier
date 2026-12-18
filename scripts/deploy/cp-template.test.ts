@@ -151,14 +151,14 @@ describe("control-plane template: Aurora to RDS (docs/operations/database.md)", 
     );
     expect(task.slice(0, task.indexOf("          Secrets:"))).not.toContain("Name: PGPASSWORD");
     expect(template).toContain(
-      "  HasContainerSecrets: !Or [!Condition HasSmokeToken, !Condition HasEvalToken, !Condition EnableLambdaRuntime, !Condition UseRds, !Condition HasGoogleOAuth, !Condition HasCronSecret, !Condition HasPolar, !Condition HasGitHubApp]\n",
+      "  HasContainerSecrets: !Or [!Condition HasSmokeToken, !Condition HasEvalToken, !Condition HasE2eToken, !Condition EnableLambdaRuntime, !Condition UseRds, !Condition HasGoogleOAuth, !Condition HasCronSecret, !Condition HasPolar, !Condition HasGitHubApp]\n",
     );
     expect(task).toContain("          Secrets: !If\n            - HasContainerSecrets\n");
   });
 
   test("the execution role may read exactly that secret, from the instance's creation on", () => {
     expect(template).toContain(
-      "  HasTaskSecrets: !Or [!Condition HasSmokeToken, !Condition HasEvalToken, !Condition EnableLambdaRuntime, !Condition HasRds, !Condition HasGoogleOAuth, !Condition HasCronSecret, !Condition HasPolar, !Condition HasGitHubApp]\n",
+      "  HasTaskSecrets: !Or [!Condition HasSmokeToken, !Condition HasEvalToken, !Condition HasE2eToken, !Condition EnableLambdaRuntime, !Condition HasRds, !Condition HasGoogleOAuth, !Condition HasCronSecret, !Condition HasPolar, !Condition HasGitHubApp]\n",
     );
     const role = resource(template, "CpExecutionRole");
     const statement = role.slice(role.indexOf("Action: secretsmanager:GetSecretValue"));
@@ -184,6 +184,18 @@ describe("control-plane template: Aurora to RDS (docs/operations/database.md)", 
     expect(task.slice(0, task.indexOf("          Secrets:"))).not.toContain("EASIER_GOOGLE_OAUTH");
   });
 
+  test("the e2e journey's credential comes only from its secret, read by the execution role when configured", () => {
+    expect(template).toContain('  HasE2eToken: !Not [!Equals [!Ref E2eTokenSecretArn, ""]]\n');
+    const role = resource(template, "CpExecutionRole");
+    expect(role).toContain("                    - !If [HasE2eToken, !Ref E2eTokenSecretArn, !Ref AWS::NoValue]\n");
+    const task = resource(template, "CpTaskDefinition");
+    const secrets = task.slice(task.indexOf("          Secrets:"));
+    expect(secrets).toContain(
+      "                - HasE2eToken\n                - Name: EASIER_E2E_CREDENTIAL\n                  ValueFrom: !Ref E2eTokenSecretArn\n",
+    );
+    expect(task.slice(0, task.indexOf("          Secrets:"))).not.toContain("EASIER_E2E_CREDENTIAL");
+  });
+
   test("the GitHub App comes only from its secret, read by the execution role when configured", () => {
     expect(template).toContain('  HasGitHubApp: !Not [!Equals [!Ref GitHubAppSecretArn, ""]]\n');
     expect(template).toContain("!Condition HasPolar, !Condition HasGitHubApp]\n");
@@ -202,7 +214,7 @@ describe("control-plane template: Aurora to RDS (docs/operations/database.md)", 
   test("billing's Polar settings come only from their secret, read by the execution role when configured", () => {
     expect(template).toContain('  HasPolar: !Not [!Equals [!Ref PolarSecretArn, ""]]\n');
     expect(template).toContain(
-      "  HasContainerSecrets: !Or [!Condition HasSmokeToken, !Condition HasEvalToken, !Condition EnableLambdaRuntime, !Condition UseRds, !Condition HasGoogleOAuth, !Condition HasCronSecret, !Condition HasPolar, !Condition HasGitHubApp]\n",
+      "  HasContainerSecrets: !Or [!Condition HasSmokeToken, !Condition HasEvalToken, !Condition HasE2eToken, !Condition EnableLambdaRuntime, !Condition UseRds, !Condition HasGoogleOAuth, !Condition HasCronSecret, !Condition HasPolar, !Condition HasGitHubApp]\n",
     );
     const role = resource(template, "CpExecutionRole");
     expect(role).toContain("                    - !If [HasPolar, !Ref PolarSecretArn, !Ref AWS::NoValue]\n");

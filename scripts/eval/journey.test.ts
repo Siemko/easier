@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync, type Subprocess } from "bun";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { serverApp, signWebhook, sqliteApp, staticSite, type Files } from "./journey.ts";
+import { E2E_EMAIL, E2E_VIEWER_EMAIL, serverApp, signWebhook, sqliteApp, staticSite, wrongAccount, type Files } from "./journey.ts";
 
 // The journey deploys these fixtures to production; here they run on the local Node to prove they behave as the
 // journey's checks expect, so a failure in production is the platform's, not the fixture's.
@@ -102,5 +102,22 @@ describe("journey fixtures", () => {
     } finally {
       rmSync(db, { force: true });
     }
+  });
+});
+
+describe("the accounts", () => {
+  test("only the e2e service accounts' tokens are accepted (the journey deletes apps)", () => {
+    expect(wrongAccount("EASIER_E2E_TOKEN", E2E_EMAIL)).toBeNull();
+    expect(wrongAccount("EASIER_E2E_VIEWER_TOKEN", E2E_VIEWER_EMAIL)).toBeNull();
+    expect(wrongAccount("EASIER_E2E_TOKEN", "alice@example.com")).toContain("belongs to alice@example.com, not e2e@e2e.invalid");
+    // Swapped tokens: the viewer's can't stand in for the owner's, nor the other way round.
+    expect(wrongAccount("EASIER_E2E_TOKEN", E2E_VIEWER_EMAIL)).not.toBeNull();
+    expect(wrongAccount("EASIER_E2E_VIEWER_TOKEN", E2E_EMAIL)).not.toBeNull();
+  });
+
+  test("are the ones the control plane provisions", () => {
+    const source = readFileSync(join(import.meta.dir, "../../apps/control-plane/src/e2e-account.ts"), "utf8");
+    expect(source).toContain(`export const E2E_EMAIL = "${E2E_EMAIL}";`);
+    expect(source).toContain(`export const E2E_VIEWER_EMAIL = "${E2E_VIEWER_EMAIL}";`);
   });
 });

@@ -3,36 +3,92 @@
 The [smoke test](smoke-test.md) proves that a static deploy reaches the IAP. The [agent evaluation](agent-eval.md)
 proves that agents can deploy through MCP. Neither covers what a person does next: share with someone, revoke it, set
 config and secrets, receive a webhook, run a cron, roll back, keep data across releases. `scripts/eval/journey.ts`
-drives those through the API, against production, as a real (test) account, then deletes what it created. The rest
-needs a person, an inbox or a card: that's the [manual checklist](#manual-checklist) below.
+drives those through the API, against production, as the control plane's **e2e service accounts**, then deletes what
+it created. The rest needs a person, an inbox or a card: that's the [manual checklist](#manual-checklist) below.
 
-Run both before an announcement, and after any release that touches the IAP, the runtimes or sharing.
+It runs daily and on demand ([E2E journey workflow](../../.github/workflows/e2e-journey.yml)). Run it by hand before an
+announcement, and after any release that touches the IAP, the runtimes or sharing: **Actions → E2E journey → Run
+workflow** (optionally only some parts).
+
+## The accounts
+
+The control plane provisions two accounts at every start from one secret, `EASIER_E2E_CREDENTIAL`
+(`apps/control-plane/src/e2e-account.ts`), like the [smoke](smoke-test.md) and [eval](agent-eval.md) accounts. No
+person signs in to them: `.invalid` domains can't receive a magic link.
+
+| Account | Token | Why |
+| --- | --- | --- |
+| `e2e@e2e.invalid` | `token`, a **human** service token | The journey does what a person does: secrets, deleting apps, sharing with someone, making an app public. On the `internal` plan, which has room for a run and may share publicly without a review. |
+| `viewer@e2e-viewer.invalid` | `viewer_token`, an **agent** service token | The person an app is shared with. Another domain, so another org: it's an outsider to the owner's apps. It only opens apps, so it gets an agent's permissions. |
+
+Each token is its account's **only** credential, and never expires. Tokens can't be minted from it (so a leaked
+token can't outlive its rotation), it can't use the operator endpoints, and every other token of the account is
+deleted at every start. Each account is an org of its own and sees no one else's private or org-visible apps. The
+funnel report leaves both out. The owner token is still the strongest credential of the three service accounts: it
+can write secrets and delete apps, so it lives only in Secrets Manager and in the `e2e-journey` environment.
+
+The script refuses any other account's token before touching anything, because it deletes the account's apps: its
+own at the end, and at the start every app of the e2e account older than an hour (an earlier run that was cancelled
+before its cleanup).
+
+## Setup (once)
+
+1. **The credential.** Create it in Secrets Manager:
+
+   ```bash
+   export AWS_PROFILE=private AWS_REGION=eu-west-1
+   TOKEN="eas_$(openssl rand -hex 24)"
+   VIEWER_TOKEN="eas_$(openssl rand -hex 24)"
+   aws secretsmanager create-secret --name easier/hosted-dev/e2e-token \
+     --secret-string "{\"token\":\"$TOKEN\",\"viewer_token\":\"$VIEWER_TOKEN\",\"generation\":1}"
+   ```
+
+   Then set the control-plane stack's `E2eTokenSecretArn` to the secret's full ARN (with its 6-character suffix). It
+   adds the secret to the execution role's policy, an IAM change `scripts/deploy/cfn-update.ts` refuses, so it's the
+   same hand-made admin change set as [Google sign-in's](google-sign-in.md) step 3, with `E2eTokenSecretArn` in place
+   of `GoogleOAuthSecretArn` (change set name e.g. `admin-e2e-token`). In the same change set, if
+   `DynamicRuntimeAllowlist` or `ContainerRuntimeAllowlist` isn't `*`, add `e2e@e2e.invalid` to it (the
+   [capacity](#capacity-for-launch-day-aws-eu-west-1) command below shows them); otherwise the server and container
+   parts fail with the allowlist's refusal.
+
+   The control plane logs `e2e journey service accounts ready (e2e@e2e.invalid, viewer@e2e-viewer.invalid)` at
+   startup. The journey is optional: a malformed credential doesn't stop the control plane, it logs `[e2e]
+   EASIER_E2E_CREDENTIAL ignored, the e2e accounts are disabled: …` and revokes both accounts' tokens until it's
+   fixed.
+
+2. **The `e2e-journey` environment** (Settings → Environments → New environment, `e2e-journey`):
+
+   - **Deployment branches and tags:** Selected branches and tags, add `main`. Only main's workflow can then read its
+     secrets.
+   - **Environment secrets:** `EASIER_E2E_TOKEN` = `$TOKEN` and `EASIER_E2E_VIEWER_TOKEN` = `$VIEWER_TOKEN` (the
+     `eas_…` values only, not the JSON). Don't add them as repository secrets as well: those any branch's workflow can
+     read.
+
+   Without `EASIER_E2E_TOKEN` the workflow does nothing and succeeds, with a notice.
+
+**Rotate:** new tokens, the existing secret's value with **generation + 1**, both environment secrets, then redeploy
+the control plane (the new task revokes the old tokens). **Disable:** clear `E2eTokenSecretArn` (the same admin change
+set) and redeploy; every token of both accounts is revoked, and re-enabling later needs a higher generation.
 
 ## Running the script
 
+The workflow is the usual way. From a machine, with the same tokens:
+
 ```bash
-EASIER_E2E_TOKEN=eas_… \
-EASIER_E2E_VIEWER_TOKEN=eas_… EASIER_E2E_VIEWER_EMAIL=viewer@… \
-bun run journey
+EASIER_E2E_TOKEN=eas_… EASIER_E2E_VIEWER_TOKEN=eas_… bun run journey
 ```
 
 | Variable | |
 | --- | --- |
-| `EASIER_E2E_TOKEN` | Required. A **CLI token** (Settings → CLI token, or `easier login`) of the test account. Agent tokens can't set secrets or delete apps, so they're refused. |
-| `EASIER_E2E_VIEWER_TOKEN`, `EASIER_E2E_VIEWER_EMAIL` | Optional. A token and the email of a **second** account. They test sharing with a person and revoking it; without them those steps are skipped. |
+| `EASIER_E2E_TOKEN` | Required. The `e2e@e2e.invalid` service token (the credential's `token`). |
+| `EASIER_E2E_VIEWER_TOKEN` | Optional. The viewer's service token (`viewer_token`). Without it, sharing with a person and revoking it are skipped. |
 | `EASIER_API_URL` | Default `https://api.easier.sh`. For a local stack, `http://localhost:4000`. |
 | `E2E_ONLY` | Comma-separated parts: `static`, `sharing`, `server`, `container` (default: all). |
-| `E2E_KEEP=1` | Keep the apps (named `e2e-<run>-…`) to look at them; otherwise they're deleted at the end, pass or fail. |
+| `E2E_KEEP=1` | Keep the apps (named `e2e-<run>-…`) to look at them, and skip the leftover sweep; otherwise they're deleted at the end, pass or fail. |
 
-**The test account.** Use a dedicated account on a domain you own (not a consumer domain such as gmail.com, whose
-accounts can't share org-wide), on the plan you want to test. For the public-sharing steps, approve it once:
-`bun scripts/ops/abuse.ts approve-public <email> --operator <you> --reason "e2e journey"` (as a one-off task of the
-control plane's task definition, like the other [ops scripts](README.md)). Unapproved, the script checks the
-guardrail's refusal instead and prints that command. The run needs room for three apps and about six deploys of the
-account's daily allowance.
-
-It takes about 10 minutes, mostly cloud builds and the container's start. It exits 1 if any step failed. Each part
-stops at its first failure and the others still run. Every line says what was checked.
+It takes about 10 minutes, mostly cloud builds and the container's start, and uses three apps and about six deploys.
+It exits 1 if any step failed (2 if a token isn't the e2e accounts'). Each part stops at its first failure and the
+others still run. Every line says what was checked.
 
 ### What it checks
 
@@ -47,9 +103,19 @@ stops at its first failure and the others still run. Every line says what was ch
 The fixtures (`staticSite`, `serverApp`, `sqliteApp`) run on the local Node in `journey.test.ts`, so a failure in
 production points at the platform, not the fixture.
 
-**Locally**, the script runs against `bun run dev` (with `IAP_PORT` if 8080 is taken) using dev-login tokens
-(`POST /v1/auth/login` with `{"email": "…", "client": "cli"}`). The local stack has no Lambda, ECS or cron scheduler,
-so it checks the script and the API, not the AWS runtimes: run it with `E2E_ONLY=static,sharing,server`.
+**Locally**, start the control plane with a credential of your own (any two `eas_` + 48 hex tokens) and run the script
+against it. The local stack has no Lambda, ECS or cron scheduler, so it checks the script and the API, not the AWS
+runtimes:
+
+```bash
+# Terminal 1: the control plane, with the e2e accounts
+EASIER_E2E_CREDENTIAL='{"token":"eas_…","viewer_token":"eas_…","generation":1}' bun run --cwd apps/control-plane dev
+# Terminal 2: the IAP (IAP_PORT=8090 in both terminals if 8080 is taken)
+bun run --cwd services/iap dev
+# Terminal 3
+EASIER_API_URL=http://localhost:4000 E2E_ONLY=static,sharing,server \
+  EASIER_E2E_TOKEN=eas_… EASIER_E2E_VIEWER_TOKEN=eas_… bun run journey
+```
 
 ## Manual checklist
 
