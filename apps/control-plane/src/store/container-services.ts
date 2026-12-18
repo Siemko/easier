@@ -437,7 +437,10 @@ export class ContainerServices {
   /** Apps whose service needs a reconcile pass now (and nobody else is on it). */
   async due(now: number): Promise<string[]> {
     const rows = await this.db.all<{ app_id: string }>(
-      "SELECT app_id FROM container_services WHERE retry_at <= ? AND lease_until < ? ORDER BY retry_at",
+      // Not a deleted app whose purge began: its service, access point and the rest are being removed (app-purge.ts),
+      // and a pass must not find them missing and make them again.
+      `SELECT c.app_id FROM container_services c JOIN apps a ON a.id = c.app_id
+       WHERE c.retry_at <= ? AND c.lease_until < ? AND a.purge_started_at = 0 ORDER BY c.retry_at`,
       now,
       now,
     );
@@ -463,6 +466,18 @@ export class ContainerServices {
   async prepareReservation(appId: string, envId: string): Promise<void> {
     await this.ensure(appId);
     await this.db.run("INSERT INTO runtime_capacity (env_id) VALUES (?) ON CONFLICT (env_id) DO NOTHING", envId);
+  }
+
+  /**
+   * Gives the app's capacity slot back (and clears the anonymous-wake mark that goes with it), whatever else holds it: for
+   * an app whose service is gone for good (app-purge.ts), where a maintenance hold would keep the slot forever.
+   */
+  async releaseCapacity(appId: string): Promise<void> {
+    await this.db.run(
+      "UPDATE container_services SET capacity_reserved = 0, woken_anonymously = 0, updated_at = ? WHERE app_id = ? AND capacity_reserved = 1",
+      Date.now(),
+      appId,
+    );
   }
 
   /** reserveCapacity inside the caller's transaction (after prepareReservation), so more can commit with it. */

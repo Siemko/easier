@@ -221,6 +221,13 @@ answering MISSING, so the member is never retired. Check that the IAP service no
 --reason "<why>"` the same way as `hold` above. It refuses a member that reported in the last 2 minutes, and records
 `iap.member.retired` in the audit log under `env:<env>`.
 
+**Deleting an app.** The app stops at once (its service goes to 0) and everything stays for 30 days, so a PR preview
+deleted by its PR's closing comes back with its data when the PR reopens. After 30 days the control plane purges it
+([Data retention](data-retention.md)): it deletes the service, empties the app's access point with a one-off task and
+deletes the access point, the Cloud Map service, all task definition revisions, the task role and the log group, and
+the app can no longer be restored. Until the data plane's `AppDataPurge` is enabled (an admin change set) the purge is
+refused by AWS and retried, and the resources stay. The data can still sit in AWS Backup (35 days, below) after the wipe.
+
 Restoring an app's data from AWS Backup (daily, kept 35 days):
 
 1. `hold <app> --on`, then `hold <app> --status` until it reports `(confirmed STOPPED)`.
@@ -243,8 +250,7 @@ Always on (4b.1), a container app costs about $11 per month at 0.25 vCPU / 512 M
 1 vCPU / 2 GB (eu-west-1, ARM, including the sidecar and the public IPv4 address), plus EFS storage.
 
 Follow-ups (known gaps): apps never sleep yet (4b.2); secrets are task
-definition environment variables (readable with `ecs:DescribeTaskDefinition` in the account, 4 KB in total); deleting
-an app leaves its ECS service (at 0), task definitions, access point and data, task role, Cloud Map service and log
-group behind; task definition revisions are never deregistered (one per deploy, config change, rollback and restore);
+definition environment variables (readable with `ecs:DescribeTaskDefinition` in the account, 4 KB in total); task
+definition revisions of a live app are never deregistered (one per deploy, config change, rollback and restore);
 a steady app's pass lists the service's STOPPED tasks too (it could skip that call while steady, halving its ECS
 reads); a live SQLite backup is crash-consistent at best.

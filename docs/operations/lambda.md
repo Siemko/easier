@@ -645,8 +645,10 @@ Follow-ups (known gaps):
   limited to 4 KB in total. Move them to Secrets Manager, read by the function's role (the permissions boundary
   already allows `easier/<env>/apps/<app-id>/*`).
 - No per-app reserved concurrency: one app can use the account's whole Lambda concurrency.
-- Deleting an app leaves its function, versions, execution role and log group behind; old Lambda versions are never
-  deleted (needs `lambda:DeleteFunction` on qualified ARNs and a keep-active-plus-last-N policy).
+- Old Lambda versions of a live app are never deleted (needs `lambda:DeleteFunction` on qualified ARNs and a
+  keep-active-plus-last-N policy). A **deleted** app's function (with all its versions), execution role, log group and
+  images are removed 30 days after its deletion ([Data retention](data-retention.md); with `AppDataPurge` enabled, an
+  admin change set).
 - ECR only expires untagged images; a control-plane GC should delete app images that back neither the live release
   nor the last N releases of each app.
 - Server builds share one CodeBuild project and role. Build containers can't reach the credentials endpoints, but a build

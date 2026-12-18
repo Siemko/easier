@@ -522,6 +522,8 @@ export class Apps {
    */
   async nameHold(app: AppRecord, q: DbQueries = this.db): Promise<"review" | "preview" | null> {
     if (await this.underReview(app, q)) return "review";
+    // Once its purge began a preview can't be restored (30 days after its PR closed): its name is free.
+    if ((app.purge_started_at ?? 0) > 0) return null;
     const restorable = await q.get("SELECT 1 AS x FROM pr_previews WHERE preview_app_id = ? AND deleted_by_close = 1", app.id);
     return restorable === null ? null : "preview";
   }
@@ -1051,11 +1053,16 @@ export class Apps {
       `UPDATE apps SET state = ?, acl_epoch = acl_epoch + 1,
          route_version = route_version + CASE WHEN state = 'deleted' AND CAST(? AS TEXT) != 'deleted' THEN 1 ELSE 0 END,
          host_claim = CASE WHEN state = 'deleted' AND CAST(? AS TEXT) != 'deleted' THEN ${NEXT_HOST_CLAIM} ELSE host_claim END
-       WHERE id = ?${from ? ` AND state IN (${from.map(() => "?").join(", ")})` : ""}`,
+       WHERE id = ?
+         -- A deleted app whose purge began (app-purge.ts) is gone for good: its runtime data is being or was removed.
+         AND (state != 'deleted' OR purge_started_at = 0 OR CAST(? AS TEXT) = 'deleted')${
+           from ? ` AND state IN (${from.map(() => "?").join(", ")})` : ""
+         }`,
       state,
       state,
       state,
       appId,
+      state,
       ...(from ?? []),
     );
     if (changes !== 1) {

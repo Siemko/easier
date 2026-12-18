@@ -23,6 +23,11 @@ function tagValue(value: string): string {
   return value.replace(/[^\p{L}\p{N}\p{Z}_.:/=+\-@]/gu, "_").slice(0, 256);
 }
 
+/** The `easier:env` tag's value for an environment (the purge's delete grants check it: see `AppDataPurgePolicy`). */
+export function envTagValue(envId: string): string {
+  return tagValue(envId);
+}
+
 export function costTagMap(tags: CostTags): Record<string, string> {
   return {
     "easier:app": tagValue(tags.appId),

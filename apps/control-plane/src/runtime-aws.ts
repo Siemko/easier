@@ -2,12 +2,16 @@ import {
   AwsReconciler,
   AwsReconcilerLive,
   CONCURRENT_CHANGE,
+  purgeStepWith,
+  type AwsApi,
   type EnvironmentCredentials,
   type PresignedUpload,
+  type PurgeClients,
   type ReconcileError,
   type StsAssumeRoleError,
 } from "@easier/aws-reconciler";
 import { Cause, Effect, Exit } from "effect";
+import type { AppPurgeAws } from "./app-purge.ts";
 import { AwsRequestError, type ContainerAws, type ContainerRuntimeConfig } from "./container-runtime.ts";
 import type { CostTagAws } from "./cost-tagger.ts";
 import { ConcurrentChange, type LambdaRuntimeConfig, type RuntimeAws } from "./lambda-runtime.ts";
@@ -103,6 +107,35 @@ export function createRuntimeAws(config: LambdaRuntimeConfig): RuntimeAws {
   };
 }
 
+/**
+ * The purge of deleted apps' AWS resources (app-purge.ts), as the environment's control-plane role. AccessDenied (the
+ * role predates the data plane's AppDataPurge permissions) comes back as an `AwsRequestError` with its code.
+ */
+export function createAppPurgeAws(config: Pick<LambdaRuntimeConfig, "accountId" | "region" | "envRoleArn" | "envExternalId">): AppPurgeAws {
+  const reconciler = Effect.runSync(AwsReconciler.pipe(Effect.provide(AwsReconcilerLive)));
+  const env: EnvironmentCredentials = {
+    accountId: config.accountId,
+    region: config.region,
+    roleArn: config.envRoleArn,
+    externalId: config.envExternalId,
+  };
+  return { purge: (appId, step) => run(reconciler.purgeAppResource({ env, appId, step })) };
+}
+
+/**
+ * The purge's S3 deletes as the control plane's own credentials, for a deployment with a data bucket and no AWS runtime
+ * (the runtime configuration that carries the environment role isn't set). Anything but object deletes is refused: the
+ * resources the other steps remove only exist with that runtime. The task's role needs `s3:DeleteObject` on the prefixes.
+ */
+export function createBucketPurgeAws(s3: AwsApi): AppPurgeAws {
+  return {
+    async purge(_appId, step) {
+      if (step.kind !== "objects") throw new Error(`cannot purge ${step.kind} without the AWS runtime configured`);
+      await purgeStepWith({ s3 } as unknown as PurgeClients, step);
+    },
+  };
+}
+
 /** The CostTagger's writes, as the environment's control-plane role (names → ARNs). */
 export function createCostTagAws(config: LambdaRuntimeConfig, cluster: string): CostTagAws {
   const reconciler = Effect.runSync(AwsReconciler.pipe(Effect.provide(AwsReconcilerLive)));
@@ -146,8 +179,12 @@ export function createEnvSecretWriter(
 /** IAM needs a few seconds before ECS can assume a role it just created. */
 const ROLE_PROPAGATION_MS = 10_000;
 
-/** The container runtime's AWS operations, performed by the aws-reconciler as the environment's control-plane role. */
-export function createContainerAws(config: ContainerRuntimeConfig): ContainerAws {
+/**
+ * The container runtime's AWS operations, performed by the aws-reconciler as the environment's control-plane role.
+ * `tagDiscoveryServicesWithEnv`: new Cloud Map services also carry `easier:env` (the purge's delete grant checks it; the
+ * data plane's AppDataPurge policy allows that tag, so it is sent only while the purge is on).
+ */
+export function createContainerAws(config: ContainerRuntimeConfig, options: { readonly tagDiscoveryServicesWithEnv?: boolean } = {}): ContainerAws {
   const reconciler = Effect.runSync(AwsReconciler.pipe(Effect.provide(AwsReconcilerLive)));
   const env: EnvironmentCredentials = {
     accountId: config.accountId,
@@ -191,6 +228,7 @@ export function createContainerAws(config: ContainerRuntimeConfig): ContainerAws
               appId: input.appId,
               name: input.discoveryName,
               namespaceId: config.namespaceId,
+              ...(options.tagDiscoveryServicesWithEnv ? { envId: config.envId } : {}),
               beforeMutation: fence,
             }),
           );

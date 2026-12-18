@@ -22,6 +22,7 @@ import {
   UpdateFunctionConfigurationCommand,
   type FunctionConfiguration,
 } from "@aws-sdk/client-lambda";
+import { ECRClient } from "@aws-sdk/client-ecr";
 import { ECSClient } from "@aws-sdk/client-ecs";
 import { EFSClient } from "@aws-sdk/client-efs";
 import { GetObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
@@ -55,9 +56,11 @@ import {
   type TaskObservation,
   type UpdateEcsServiceInput,
 } from "./containers.ts";
+import { purgeStepWith, type PurgeStep } from "./purge.ts";
 import { tagAppResourcesWith, type TagAppResourcesInput, type TagAppResourcesResult } from "./tags.ts";
 
 export * from "./containers.ts";
+export * from "./purge.ts";
 export * from "./tags.ts";
 
 export class StsAssumeRoleError extends Data.TaggedError("StsAssumeRoleError")<{
@@ -385,6 +388,14 @@ export interface AwsReconcilerService {
   readonly tagAppResources: (
     input: WithEnv<TagAppResourcesInput>,
   ) => Effect.Effect<TagAppResourcesResult, ReconcileError | StsAssumeRoleError>;
+
+  /**
+   * One step of purging a deleted app's AWS resources (see `PurgeStep`). Idempotent: what is already gone is done.
+   * AccessDenied (the role predates the purge permissions) and every other error is raised.
+   */
+  readonly purgeAppResource: (
+    input: WithEnv<{ readonly appId: string; readonly step: PurgeStep }>,
+  ) => Effect.Effect<void, ReconcileError | StsAssumeRoleError>;
 }
 
 export class AwsReconciler extends Context.Tag("@easier/AwsReconciler")<
@@ -452,6 +463,7 @@ function assumeRoleCredentials(env: EnvironmentCredentials, sessionName: string,
 
 interface EnvClients {
   readonly codebuild: CodeBuildClient;
+  readonly ecr: ECRClient;
   readonly ecs: ECSClient;
   readonly efs: EFSClient;
   readonly sd: ServiceDiscoveryClient;
@@ -487,6 +499,7 @@ function envClients(env: EnvironmentCredentials): EnvClients {
     };
     clients = {
       codebuild: new CodeBuildClient(config),
+      ecr: new ECRClient(config),
       ecs: new ECSClient(config),
       efs: new EFSClient(config),
       sd: new ServiceDiscoveryClient(config),
@@ -1163,6 +1176,12 @@ export const AwsReconcilerLive = Layer.succeed(AwsReconciler, {
     }),
 
   tagAppResources: (input) => awsCall(input.tags.appId, () => tagAppResourcesWith(envClients(input.env), input)),
+
+  purgeAppResource: (input) =>
+    awsCall(input.appId, () => {
+      const c = envClients(input.env);
+      return purgeStepWith({ lambda: c.lambda, iam: c.iam, logs: c.logs, ecs: c.ecs, efs: c.efs, sd: c.sd, ecr: c.ecr, s3: c.s3 }, input.step);
+    }),
 });
 
 export const AwsReconcilerStubLive = Layer.succeed(AwsReconciler, {
@@ -1229,4 +1248,5 @@ export const AwsReconcilerStubLive = Layer.succeed(AwsReconciler, {
   stopAppEcsTask: () => Effect.void,
   putEnvironmentSecretValue: () => Effect.succeed({ versionId: "stub-version" }),
   tagAppResources: () => Effect.succeed({ tagged: [], failed: [], skipped: [], missing: [] }),
+  purgeAppResource: () => Effect.void,
 });

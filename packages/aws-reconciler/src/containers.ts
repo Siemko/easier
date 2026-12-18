@@ -15,7 +15,7 @@ import {
   GetInstancesHealthStatusCommand,
   GetServiceCommand,
 } from "@aws-sdk/client-servicediscovery";
-import { costTagMap, type CostTags } from "./tags.ts";
+import { costTagMap, envTagValue, type CostTags } from "./tags.ts";
 
 /** The part of an SDK client these operations use (lets tests fake AWS). */
 export interface AwsApi {
@@ -218,6 +218,12 @@ export interface EnsureDiscoveryServiceInput {
   readonly appId: string;
   readonly name: string;
   readonly namespaceId: string;
+  /**
+   * The environment, tagged on a new service as `easier:env`: the purge's delete grant refuses a service tagged for another
+   * environment (Cloud Map has no resource name or namespace to scope a delete by). One adopted from an earlier
+   * attempt, or made before this, may not have it.
+   */
+  readonly envId?: string;
   readonly beforeMutation?: Fence;
 }
 
@@ -235,7 +241,10 @@ export async function ensureDiscoveryServiceWith(
         CreatorRequestId: `easier-${input.appId}`,
         DnsConfig: { RoutingPolicy: "MULTIVALUE", DnsRecords: [{ Type: "A", TTL: 10 }] },
         HealthCheckCustomConfig: { FailureThreshold: 1 },
-        Tags: appTags(input.appId).map(([Key, Value]) => ({ Key, Value })),
+        Tags: appTags(input.appId, input.envId ? { "easier:env": envTagValue(input.envId) } : {}).map(([Key, Value]) => ({
+          Key,
+          Value,
+        })),
       }),
     );
     if (res.Service?.Arn) return { serviceArn: res.Service.Arn };

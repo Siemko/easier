@@ -51,6 +51,12 @@ export interface AppRecord {
   readonly content_cleared_at?: number;
   readonly env_id: string;
   readonly created_at: string;
+  /** Epoch ms when the app was deleted (0: not deleted, or deleted before this was recorded). */
+  readonly deleted_at?: number;
+  /** Epoch ms when the purge of the deleted app's runtime data began (0: not begun); it can't be restored from then on. */
+  readonly purge_started_at?: number;
+  /** Epoch ms when that purge finished (0: not yet). */
+  readonly purged_at?: number;
 }
 
 export interface ReleaseRecord {
@@ -250,6 +256,9 @@ export function mapAppRow(row: Record<string, unknown>): AppRecord {
     content_cleared_at: Number(row["content_cleared_at"] ?? 0),
     env_id: String(row["env_id"] ?? "local"),
     created_at: String(row["created_at"]),
+    deleted_at: Number(row["deleted_at"] ?? 0),
+    purge_started_at: Number(row["purge_started_at"] ?? 0),
+    purged_at: Number(row["purged_at"] ?? 0),
   };
 }
 

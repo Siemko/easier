@@ -109,7 +109,20 @@ Parameters:
       ConcurrentBuildLimit); more wait in CodeBuild's queue or fail to start. Keep it at or below the account's
       concurrent-build quota for the instance type, or CodeBuild refuses the project.
 
+  AppDataPurge:
+    Type: String
+    Default: disabled
+    AllowedValues: ["enabled", "disabled"]
+    Description: >-
+      "enabled" lets the control plane's role purge a deleted app's AWS resources 30 days after its deletion: its Lambda
+      function and versions, its roles, log group, ECS service, task definitions, EFS access point and the data on it (a
+      one-off task wipes it), Cloud Map service and images (docs/operations/data-retention.md). It adds IAM (a managed
+      policy attached to ControlPlaneRole), so an admin deploys it. "disabled" (default) leaves everything as it was:
+      the control plane's purge (its AppDataPurge parameter) is refused by AWS, logs it and retries until this is
+      enabled, and deleted apps' resources stay.
+
 Conditions:
+  EnableAppDataPurge: !Equals [!Ref AppDataPurge, "enabled"]
   EnableStaticBuilds: !Equals [!Ref StaticBuilds, "enabled"]
   StaticBuildRoleHasS3: !Equals [!Ref StaticBuildS3Access, "role"]
   DeployIapService: !Not [!Equals [!Ref IapImageUri, ""]]
@@ -1493,11 +1506,151 @@ Resources:
               - "lambda:*"
             Resource: "*"
 
+  # What the control plane's role may delete to purge a deleted app 30 days after its deletion (app-purge.ts), kept apart
+  # from EasierControlPlaneScopedAccess (inline policies of a role share 10,240 characters) and only while AppDataPurge is
+  # enabled. Everything is scoped to this environment's app resources by name or tag, as the permissions that make them.
+  # S3 needs nothing new: ManageEnvDataBucket already deletes the app's files, backups and control documents.
+  AppDataPurgePolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Condition: EnableAppDataPurge
+    Properties:
+      ManagedPolicyName: !Sub "EasierControlPlaneAppDataPurge-${EnvId}"
+      Description: !Sub "Lets the Easier control plane purge deleted apps' resources in ${EnvId}"
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          # DeleteFunction without a qualifier removes the function with all its versions and aliases.
+          - Sid: PurgeAppFunctions
+            Effect: Allow
+            Action: lambda:DeleteFunction
+            Resource: !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:easier-${EnvId}-app-*"
+          # Only roles the control plane made (it tags them easier:managed); their inline policies go first.
+          - Sid: PurgeAppRoles
+            Effect: Allow
+            Action:
+              - iam:DeleteRolePolicy
+              - iam:DeleteRole
+            Resource: !Sub "arn:aws:iam::${AWS::AccountId}:role/easier-${EnvId}-app-*"
+            Condition:
+              StringEquals:
+                "aws:ResourceTag/easier:managed": "true"
+          - Sid: PurgeAppLogGroups
+            Effect: Allow
+            Action: logs:DeleteLogGroup
+            Resource:
+              - !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/easier/${EnvId}/apps/*"
+              - !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/easier/${EnvId}/apps/*:*"
+          - Sid: PurgeAppServices
+            Effect: Allow
+            Action: ecs:DeleteService
+            Resource: !Sub "arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:service/easier-${EnvId}/easier-${EnvId}-app-*"
+            Condition:
+              ArnEquals:
+                ecs:cluster: !GetAtt EnvEcsCluster.Arn
+          # A revision's environment holds the app's secrets: every revision of the app's families is deregistered and then
+          # deleted. DeleteTaskDefinitions supports the task-definition resource type, so it is scoped to this environment's.
+          - Sid: PurgeAppTaskDefinitions
+            Effect: Allow
+            Action: ecs:DeleteTaskDefinitions
+            Resource: !Sub "arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/easier-${EnvId}-app-*:*"
+          # ecs:DeregisterTaskDefinition and ecs:ListTaskDefinitions have no resource types and no condition keys (AWS
+          # Service Authorization Reference, Amazon Elastic Container Service): IAM never matches a resource ARN for them,
+          # so a task-definition ARN here would deny every call and the purge would stick at its task-definitions step.
+          # "*" is the only possible resource. What limits them is the purge itself (it lists and deregisters exact
+          # `easier-<env>-app-<id>[-wipe]` families), and that a deregistered revision can still be re-registered.
+          - Sid: PurgeAppTaskDefinitionsUnscoped
+            Effect: Allow
+            Action:
+              - ecs:DeregisterTaskDefinition
+              - ecs:ListTaskDefinitions
+            Resource: "*"
+          # EFS data can only be removed through a mount: a one-off task of the family `easier-<env>-app-<id>-wipe`
+          # (registered for the run, with RegisterAppTaskDefinitions) mounts the app's own access point, as its task role,
+          # and empties it. Nothing else can be run.
+          - Sid: RunAppWipeTasks
+            Effect: Allow
+            Action: ecs:RunTask
+            Resource: !Sub "arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/easier-${EnvId}-app-*-wipe:*"
+            Condition:
+              ArnEquals:
+                ecs:cluster: !GetAtt EnvEcsCluster.Arn
+          # The task takes the easier-app-id tag of its definition, which InspectAndStopAppTasks needs to see it.
+          - Sid: TagAppWipeTasksOnCreate
+            Effect: Allow
+            Action: ecs:TagResource
+            Resource: !Sub "arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task/easier-${EnvId}/*"
+            Condition:
+              StringEquals:
+                ecs:CreateAction: RunTask
+          - Sid: PurgeAppAccessPoints
+            Effect: Allow
+            Action: elasticfilesystem:DeleteAccessPoint
+            Resource: !Sub "arn:aws:elasticfilesystem:${AWS::Region}:${AWS::AccountId}:access-point/*"
+            Condition:
+              "Null":
+                aws:ResourceTag/easier-app-id: "false"
+          - Sid: PurgeAppDiscoveryServices
+            Effect: Allow
+            Action: servicediscovery:DeleteService
+            Resource: !Sub "arn:aws:servicediscovery:${AWS::Region}:${AWS::AccountId}:service/*"
+            Condition:
+              "Null":
+                aws:ResourceTag/easier-app-id: "false"
+          # The role's own policy lets a new Cloud Map service carry easier-app-id and easier:managed only. The control plane
+          # also tags it easier:env when its purge is on (the deny below needs it); that is this policy's, so the role's own
+          # policy stays as it was while AppDataPurge is disabled. TagResource has no resource type and no condition that
+          # tells a creation from a later call, so this also lets the role tag an existing service: the deny below is a guard
+          # against mistakes, and the purge itself checks a service's namespace (GetService, allowed by ReadAppDiscoveryServices)
+          # before deleting it.
+          - Sid: TagAppDiscoveryServicesWithEnv
+            Effect: Allow
+            Action: servicediscovery:TagResource
+            Resource: "*"
+            Condition:
+              "Null":
+                aws:RequestTag/easier-app-id: "false"
+              StringEquals:
+                aws:RequestTag/easier:env: !Ref EnvId
+              ForAllValues:StringEquals:
+                aws:TagKeys: [easier-app-id, "easier:managed", "easier:env"]
+          # Neither has a name or a parent to scope by (an access point's ARN has no file system, a Cloud Map service's no
+          # namespace, and neither action has a condition key for them), so the allows above only ask for an easier-app-id tag
+          # and another environment's (same account and region) would match. Both are tagged easier:env at creation; this
+          # refuses one tagged for a different environment. One with no easier:env tag (made before it was added to Cloud Map
+          # services, or an access point the CostTagger hasn't reached) is still tag-scoped only: it can't be told apart.
+          - Sid: DenyPurgeOfOtherEnvironments
+            Effect: Deny
+            Action:
+              - elasticfilesystem:DeleteAccessPoint
+              - servicediscovery:DeleteService
+            Resource:
+              - !Sub "arn:aws:elasticfilesystem:${AWS::Region}:${AWS::AccountId}:access-point/*"
+              - !Sub "arn:aws:servicediscovery:${AWS::Region}:${AWS::AccountId}:service/*"
+            Condition:
+              "Null":
+                aws:ResourceTag/easier:env: "false"
+              StringNotEquals:
+                aws:ResourceTag/easier:env: !Ref EnvId
+          # Images are tagged <app id>-<release id>; the repository's policy can't restrict the tag. ListImages finds the tags
+          # of the app that were never recorded (a build whose start response was lost): the purge deletes every tag that
+          # starts with `<app id>-`, by exact tag. Both are scoped to the apps repository alone (not the runtime shim's).
+          - Sid: PurgeAppImages
+            Effect: Allow
+            Action:
+              - ecr:BatchDeleteImage
+              - ecr:ListImages
+            Resource: !GetAtt AppsEcrRepository.Arn
+
   ControlPlaneRole:
     Type: AWS::IAM::Role
     Properties:
       RoleName: !Sub "EasierControlPlaneRole-${EnvId}"
       MaxSessionDuration: 3600
+      # Only while AppDataPurge=enabled; disabled, the property is absent as it always was (no IAM change).
+      ManagedPolicyArns: !If
+        - EnableAppDataPurge
+        - [!Ref AppDataPurgePolicy]
+        - !Ref AWS::NoValue
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
         Statement:

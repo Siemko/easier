@@ -172,7 +172,7 @@ export class CostTagger {
        LEFT JOIN lambda_functions lf ON lf.app_id = a.id
        LEFT JOIN container_services cs ON cs.app_id = a.id
        LEFT JOIN cost_tags ct ON ct.app_id = a.id
-       WHERE a.env_id = ?${appId ? " AND a.id = ?" : ""}
+       WHERE a.env_id = ? AND a.purge_started_at = 0${appId ? " AND a.id = ?" : ""}
        ORDER BY a.id`,
       this.config.envId,
       ...(appId ? [appId] : []),
