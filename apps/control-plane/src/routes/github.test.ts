@@ -468,7 +468,7 @@ describe("linking an app and deploying from GitHub", () => {
 
   test("linking needs write access on GitHub now, public repositories included; branch names are checked", async () => {
     await connectAs(aliceCookie, "alice-gh");
-    const other = (await store.apps.createOrGet(alice, "docs")).app;
+    const other = (await store.apps.createOrGet(alice, "docs-site")).app;
     const readOnly = await api(`/v1/apps/${other.id}/github`, aliceCookie, { method: "PUT", body: JSON.stringify({ repository_id: 1003 }) });
     expect(readOnly.status).toBe(403);
     expect(await readOnly.json()).toMatchObject({ error: "github_access_lost" });

@@ -81,6 +81,24 @@ When an owner removes a user from an app, or SCIM offboards an employee:
 - The Control Plane increments the app's `acl_epoch` (and/or adds the user ID to a pushed revocation bloom/set synced to all Data Plane IAPs within seconds).
 - The IAP checks the cached ACL epoch on every request; stale sessions are immediately rejected without waiting for cookie expiry.
 
+### Consent Before an App Learns Who You Are
+The Auth Broker's session cookie is `SameSite=Lax`, so it rides a top-level navigation from *any* site to `/auth/authorize`. Without a check, the owner of a **public** app (or of an app open to the visitor's **organization**) could send a visitor with a live Easier session there and be handed their email address and name (the `X-Easier-User-*` headers) without the visitor doing anything.
+
+So the broker only issues the code silently when the app was shared with the user **on purpose**: they own it, or a grant names them (by user or by invited email). When their only access is that the app is public or open to their org, `GET /auth/authorize` renders a consent page instead:
+
+> **Continue to `kpi.easierapps.online` as `ada@acme.com`?** The app will see your email address and name. [Continue] [Cancel]
+
+- **Continue** is a `POST /auth/consent`. It is refused unless `Origin` is the Control Plane's own origin **and** the form carries a token derived from the user's session and that app (a page on another site has neither). It then issues the code and redirects to the app's callback exactly as the GET would have.
+- **Cancel** is a plain link back to the app's `return_to` with no code, so the IAP serves the anonymous view of a public app. An org-wide app has no anonymous view, so its Cancel goes to the dashboard.
+- The consent is remembered per (user, app) in `app_sign_in_consents`, so a returning user is not asked again. "Sign out everywhere" deletes the user's consents.
+- The page is never framed (`X-Frame-Options: DENY`) and its form may only redirect to the app's callback origin (CSP `form-action`).
+- Signing in on the app's own sign-in page (email link or Google) is itself the user's act and is not interrupted by this page.
+
+`return_to` is always cleaned (`cleanReturnTo`): it must be a path in the app, with no backslash or control character (raw or percent-encoded), no `//` start and no `.`/`..` segment, else it becomes `/`.
+
+### Reserved App Names
+Apps share one parent domain (`easierapps.online`), so an app called `login` or `auth` could pose as part of the sign-in flow. These names can't be given to a new app or to a renamed one (`name_reserved`, HTTP 400): `www`, `api`, `app`, `apps`, `auth`, `login`, `signin`, `sign-in`, `signup`, `account`, `accounts`, `admin`, `dashboard`, `console`, `support`, `help`, `status`, `docs`, `mail`, `email`, `billing`, `security`, `abuse`, `oauth`, `sso`, `id`, `identity`, `easier`, `static`, `assets`, `cdn`. Apps that already have one keep it.
+
 ### "Request Access" Flow
 Just like Google Docs: when an authenticated colleague opens a private app link they don't have access to, they see a clean screen: *"You need access to `q3-sprint-board`. [Request access]"*. Clicking it notifies the app Owner (email / Slack / Dashboard) with 1-click **Approve as User** or **Approve as Editor**.
 

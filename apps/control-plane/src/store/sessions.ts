@@ -389,6 +389,8 @@ export class Sessions {
       if (!row) throw new Error(`unknown user ${userId}`);
       const kinds = options.agentTokens ? "('session', 'cli', 'agent')" : "('session', 'cli')";
       const res = await tx.run(`DELETE FROM tokens WHERE user_id = ? AND kind IN ${kinds}`, userId);
+      // What they agreed to share with public and organization-wide apps goes too: they are asked again.
+      await tx.run("DELETE FROM app_sign_in_consents WHERE user_id = ?", userId);
       const sessionVer = Number(row.session_ver);
       const event = { type: "user.revoked", user_id: userId, min_session_ver: sessionVer } as const;
       for (const envId of await listEnvIds(tx)) await appendOutboxEvent(tx, event, envId);
@@ -415,6 +417,27 @@ export class Sessions {
     const magicLinks = await this.db.run("DELETE FROM magic_links WHERE expires_at < ?", now - DAY_MS);
     const authCodes = await this.db.run("DELETE FROM auth_codes WHERE expires_at < ?", now);
     return { tokens: tokens.changes, magicLinks: magicLinks.changes, authCodes: authCodes.changes };
+  }
+
+  /** Whether `userId` agreed to be identified to `appId` (`recordSignInConsent`) and hasn't signed out everywhere since. */
+  async hasSignInConsent(userId: string, appId: string): Promise<boolean> {
+    const row = await this.db.get(
+      "SELECT 1 AS found FROM app_sign_in_consents WHERE user_id = ? AND app_id = ?",
+      userId,
+      appId,
+    );
+    return row !== null && row !== undefined;
+  }
+
+  /** Remembers that `userId` agreed to be identified to `appId` (idempotent). */
+  async recordSignInConsent(userId: string, appId: string): Promise<void> {
+    await this.db.run(
+      `INSERT INTO app_sign_in_consents (user_id, app_id, consented_at) VALUES (?, ?, ?)
+       ON CONFLICT (user_id, app_id) DO UPDATE SET consented_at = excluded.consented_at`,
+      userId,
+      appId,
+      Date.now(),
+    );
   }
 
   /**

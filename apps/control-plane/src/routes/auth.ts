@@ -1,6 +1,7 @@
 import {
   renderAuthNoticePage,
   renderCheckInboxPage,
+  renderConsentPage,
   renderLoginPage,
   renderLogoutPage,
   renderMagicConfirmPage,
@@ -8,7 +9,7 @@ import {
 } from "../auth-pages.ts";
 import { optionalString, readForm, readJson } from "../http/body.ts";
 import { GOOGLE_ISSUER } from "../google-oidc.ts";
-import type { AppContext, AppRouter, SignInTarget } from "../http/context.ts";
+import type { AppContext, AppRouter, Session, SignInTarget } from "../http/context.ts";
 import { htmlCsp, htmlResponse, jsonResponse } from "../http/respond.ts";
 import { sendMagicLinkEmail } from "../mailer.ts";
 import { canReadOps } from "../operators.ts";
@@ -34,9 +35,34 @@ const IAP_STATE_RE = /^[A-Za-z0-9_-]{16,128}$/;
 export const cleanIapState = (raw: unknown): string =>
   typeof raw === "string" && IAP_STATE_RE.test(raw) ? raw : "";
 
-/** A path in the app (the IAP accepts nothing else either). */
-const cleanReturnTo = (raw: unknown): string =>
-  typeof raw === "string" && raw.startsWith("/") && !raw.startsWith("//") && !raw.startsWith("/\\") ? raw : "/";
+/** The longest `return_to` we pass on (the IAP's callback URL carries it). */
+const MAX_RETURN_TO_LENGTH = 2048;
+
+/**
+ * A path in the app (the IAP accepts nothing else either), else `/`. Unsafe: not starting with a single `/`; a backslash
+ * (browsers read it as a slash) or a control character, raw or percent-encoded (also encoded twice); a `//` start once
+ * decoded; a `.` or `..` segment, which could lead out of the path the IAP checked.
+ */
+export const cleanReturnTo = (raw: unknown): string => {
+  if (typeof raw !== "string" || raw.length > MAX_RETURN_TO_LENGTH) return "/";
+  if (!raw.startsWith("/") || raw.startsWith("//")) return "/";
+  let text = raw;
+  // Three rounds of decoding cover `%255C`; a malformed escape is no path of ours.
+  for (let round = 0; round < 3; round++) {
+    if (/[\\\u0000-\u001f\u007f]/.test(text)) return "/";
+    const path = text.split(/[?#]/, 1)[0]!;
+    if (path.startsWith("//") || path.split("/").some((segment) => segment === "." || segment === "..")) return "/";
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(text);
+    } catch {
+      return "/";
+    }
+    if (decoded === text) return raw;
+    text = decoded;
+  }
+  return "/";
+};
 
 /** `res` with more `Set-Cookie` headers. */
 function withCookies(res: Response, cookies: readonly string[]): Response {
@@ -139,20 +165,74 @@ export function registerAuthRoutes(router: AppRouter, ctx: AppContext): void {
         (target.iapState ? `&state=${encodeURIComponent(target.iapState)}` : "")
       : `${config.webOrigin}/`;
 
+  /**
+   * The consent page: an app that is the user's to open only because it is public or open to their organization may
+   * not learn who they are (their email address and name, sent with every request) because a link sent them here.
+   * The form is tied to this session and this app (`consentToken`); Cancel leaves without a code.
+   */
+  const consentToken = (session: Session, app: AppRecord) => hashSecret(`sign-in-consent\0${session.tokenHash}\0${app.id}`);
+  const consentPage = (session: Session, app: AppRecord, returnTo: string, iapState: string) => {
+    const appOrigin = ctx.appUrl(app.hostname);
+    return htmlResponse(
+      renderConsentPage({
+        appSlug: app.slug,
+        appHost: app.hostname,
+        appId: app.id,
+        userEmail: session.user.email,
+        returnTo,
+        iapState,
+        token: consentToken(session, app),
+        // A public app has an anonymous view (the IAP serves it without a sign-in); an org app has none, so Cancel
+        // goes to the dashboard rather than back into the sign-in.
+        cancelUrl: app.visibility === "public" ? `${appOrigin}${returnTo}` : `${config.webOrigin}/`,
+      }),
+      200,
+      { "Content-Security-Policy": htmlCsp([appOrigin]) },
+    );
+  };
+
+  /** The one-time code for `user`'s session, and the redirect to the app's callback with it. */
+  const redirectWithCode = async (app: AppRecord, user: UserRecord, returnTo: string, iapState: string) => {
+    // Bound to the version this session was validated at: void once the user signs out everywhere.
+    const code = await store.sessions.createAuthCode(app.id, user.id, user.session_ver);
+    return ctx.issueCallbackRedirect(app.hostname, code, returnTo, { iapState });
+  };
+
   // Browser flows (auth broker for the IAPs)
   router.get("/auth/authorize", "public", async ({ req, url }) => {
     const appId = url.searchParams.get("app") ?? "";
-    const returnTo = url.searchParams.get("return_to") ?? "/";
+    const returnTo = cleanReturnTo(url.searchParams.get("return_to"));
     const iapState = cleanIapState(url.searchParams.get("state"));
     const app = await store.apps.getById(appId);
     if (!app) return htmlResponse("<h1>App not found</h1>", 404);
     const session = await ctx.resolveSession(req);
     if (!session) return loginPage(app, returnTo, iapState);
-    const role = await store.apps.roleOf(app, session.user);
-    if (!role) return requestAccessPage(app, session.user);
-    // Bound to the version this session was validated at: void once the user signs out everywhere.
-    const code = await store.sessions.createAuthCode(app.id, session.user.id, session.user.session_ver);
-    return ctx.issueCallbackRedirect(app.hostname, code, returnTo, { iapState });
+    const access = await store.apps.accessOf(app, session.user);
+    if (!access) return requestAccessPage(app, session.user);
+    // The session cookie rides any top-level navigation to this URL (SameSite=Lax), from any site, so a link alone
+    // must not identify the user to an app they can open only because it is public or open to their organization.
+    // Owners and people the app was shared with have it on purpose: no prompt.
+    if (!access.explicit && !(await store.sessions.hasSignInConsent(session.user.id, app.id))) {
+      return consentPage(session, app, returnTo, iapState);
+    }
+    return redirectWithCode(app, session.user, returnTo, iapState);
+  });
+
+  // "Continue" of the consent page. A POST from our own origin carrying the token of this session and app: a page of
+  // another site can neither send the right Origin nor know the token, so only the person who saw the page agrees.
+  router.post("/auth/consent", "public", async ({ req }) => {
+    if (req.headers.get("origin") !== ctx.publicCpOrigin()) return htmlResponse(FOREIGN_FORM_HTML, 403);
+    const session = await ctx.resolveSession(req);
+    const form = await readForm(req);
+    const app = form ? await store.apps.getById(String(form.get("app") ?? "")) : null;
+    if (!session || !form || !app) return htmlResponse("<h1>Invalid consent request</h1>", 400);
+    if (!secretsEqual(String(form.get("consent_token") ?? ""), consentToken(session, app))) {
+      return htmlResponse(FOREIGN_FORM_HTML, 403);
+    }
+    const access = await store.apps.accessOf(app, session.user);
+    if (!access) return requestAccessPage(app, session.user);
+    if (!access.explicit) await store.sessions.recordSignInConsent(session.user.id, app.id);
+    return redirectWithCode(app, session.user, cleanReturnTo(form.get("return_to")), cleanIapState(form.get("iap_state")));
   });
 
   router.post("/auth/authorize", "public", async ({ req }) => {
@@ -164,7 +244,7 @@ export function registerAuthRoutes(router: AppRouter, ctx: AppContext): void {
       .trim()
       .toLowerCase();
     const appId = String(form.get("app") ?? "");
-    const returnTo = String(form.get("return_to") ?? "/");
+    const returnTo = cleanReturnTo(form.get("return_to"));
     const iapState = cleanIapState(form.get("iap_state"));
     const app = await store.apps.getById(appId);
     if (!app) return htmlResponse("<h1>App not found</h1>", 404);
