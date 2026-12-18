@@ -27,6 +27,12 @@ describe("legal pages", () => {
     }
   });
 
+  test("the site loads its fonts from our own origin, as the privacy policy says (not Google Fonts)", () => {
+    expect(read("../index.html")).not.toMatch(/fonts\.(googleapis|gstatic)\.com/);
+    expect(read("index.tsx")).toContain('import "@fontsource/inter/400.css"');
+    expect(pages.privacy).toContain("load no third-party scripts, fonts or trackers");
+  });
+
   test("link to each other", () => {
     expect(pages.terms).toContain('href="/privacy"');
     expect(pages.privacy).toContain('href="/terms"');

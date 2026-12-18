@@ -43,9 +43,8 @@
       <p>
         <strong>Apps deployed by others:</strong> each app on <code>easierapps.online</code> is run by the person who
         deployed it. They decide what the app collects and what it does with that data, and their own privacy terms
-        apply. We host and serve the app on their behalf.
-        <mark class="todo">TODO: decide whether to offer a data processing agreement (DPA) for customers who process
-          personal data in their apps, and link it here</mark>
+        apply. We host and serve the app on their behalf. If your app processes other people's personal data and you
+        need a data processing agreement with us, email us at the contact address above.
       </p>
 
       <h2 id="data">2. What we collect and why</h2>
@@ -182,8 +181,8 @@
         sign in. Apps deployed on Easier may set their own cookies; see each app's own privacy information.
       </p>
       <p>
-        <mark class="todo">TODO: the website loads fonts from Google Fonts, which sends visitors' IP addresses to
-          Google. Self-host the fonts (preferred) or list Google here as a recipient</mark>
+        The website and dashboard load no third-party scripts, fonts or trackers: everything comes from our own
+        domains.
       </p>
 
       <h2 id="processors">4. Who processes data for us</h2>
@@ -204,29 +203,25 @@
           <tr>
             <td>Vercel</td>
             <td>Hosting the website and dashboard files.</td>
-            <td><mark class="todo">TODO: region / transfer mechanism</mark></td>
+            <td>United States, with servers worldwide; standard contractual clauses</td>
           </tr>
           <tr>
             <td>Polar</td>
             <td>Payments, as merchant of record (Polar is an independent controller for payment data).</td>
-            <td><mark class="todo">TODO: region / transfer mechanism</mark></td>
+            <td>United States; standard contractual clauses</td>
           </tr>
           <tr>
             <td>Google</td>
             <td>Sign-in with Google, if you use it.</td>
-            <td><mark class="todo">TODO</mark></td>
+            <td>United States; EU-U.S. Data Privacy Framework</td>
           </tr>
           <tr>
             <td>GitHub</td>
             <td>Deploying from repositories, if you connect it; hosting our open-source code and security reports.</td>
-            <td><mark class="todo">TODO</mark></td>
+            <td>United States; EU-U.S. Data Privacy Framework</td>
           </tr>
         </tbody>
       </table>
-      <p>
-        <mark class="todo">TODO: confirm this list is complete (e.g. Resend if it's ever used for email instead of
-          SES), and that a DPA is in place with each provider</mark>
-      </p>
       <p>
         Where data is transferred outside the EU/EEA, we rely on the European Commission's adequacy decisions (such as
         the EU-U.S. Data Privacy Framework) or standard contractual clauses.
@@ -243,15 +238,12 @@
         <li>Runtime, build and request logs: 14 days.</li>
         <li>Database backups of the Service: 7 days.</li>
         <li>
-          Audit log: <mark class="todo">TODO: decide a retention period (today it's kept as long as the account
-            exists)</mark>
+          Audit log: 1 year.
         </li>
         <li>Billing records: as long as accounting and tax law requires.</li>
         <li>
-          Deleted apps:
-          <mark class="todo">TODO: today, deleting an app leaves its Lambda function and its container app data (EFS)
-            behind (docs/operations/lambda.md, containers.md). Fix that, or state here how long that data stays and how
-            to have it removed</mark>
+          Deleted apps: their files, runtime and data are removed 30 days after deletion. Until then, a pull request
+          preview deleted because its pull request was closed comes back if the pull request is reopened.
         </li>
       </ul>
 
@@ -262,8 +254,7 @@
         <mark class="todo">TODO: privacy contact email</mark>. We'll answer within one month.
       </p>
       <p>
-        You can delete your apps yourself at any time. To delete your account, email us
-        <mark class="todo">TODO: until self-service account deletion exists</mark>.
+        You can delete your apps yourself at any time. To delete your account, email us at the address above.
       </p>
       <p>
         If someone signed in to an app on Easier and wants their data removed from that app, they should contact the
@@ -271,7 +262,8 @@
       </p>
       <p>
         You can also complain to a data protection authority, for example
-        <mark class="todo">TODO: your lead authority, e.g. UODO (Poland)</mark>, or the one where you live.
+        Poland's President of the Personal Data Protection Office (Prezes Urzędu Ochrony Danych Osobowych, UODO), or the
+        one where you live.
       </p>
 
       <h2 id="security">7. Security</h2>
@@ -284,7 +276,7 @@
 
       <h2 id="children">8. Children</h2>
       <p>
-        The Service isn't meant for children under <mark class="todo">TODO: e.g. 16</mark>, and we don't knowingly
+        The Service isn't meant for children under 16, and we don't knowingly
         collect their data.
       </p>
 

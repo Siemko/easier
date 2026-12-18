@@ -13,6 +13,8 @@
   },
   "dependencies": {
     "@easier/schema": "workspace:*",
+    "@fontsource/inter": "5.3.0",
+    "@fontsource/jetbrains-mono": "5.3.0",
     "@kobalte/core": "0.13.14",
     "@solidjs/router": "1.0.3",
     "lucide-solid": "1.80.0",
