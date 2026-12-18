@@ -10,6 +10,16 @@ It runs daily and on demand ([E2E journey workflow](../../.github/workflows/e2e-
 announcement, and after any release that touches the IAP, the runtimes or sharing: **Actions → E2E journey → Run
 workflow** (optionally only some parts).
 
+**A failed run alerts.** Its `alert` job publishes to the alerts topic (an email starting `[easier] E2E journey
+FAILED`, with the failed steps and a link to the run), on every failure: it runs once a day, so there is no
+first-failure and recovery logic as in the [smoke test's](smoke-test.md). A run that was skipped (no secrets) or
+cancelled doesn't alert. The job runs in the `e2e-journey` environment, so its OIDC subject is
+`…:environment:e2e-journey:job_workflow_ref:Siemko/easier/.github/workflows/e2e-journey.yml@refs/heads/main`, which the
+alerts role (`GitHubAlertsRole` in `infra/ops/easier-ops.yaml`) trusts besides the smoke and deploy workflows'. Until
+the ops stack carries that trust (`scripts/deploy/ops-stack.sh`, an admin), the alert job fails to assume the role
+and the run is red with no email. A journey that fails after that still alerts nobody if the topic has no confirmed
+subscriber: check with the test publish in [Deploys and alerts](deploys-and-alerts.md).
+
 ## The accounts
 
 The control plane provisions two accounts at every start from one secret, `EASIER_E2E_CREDENTIAL`

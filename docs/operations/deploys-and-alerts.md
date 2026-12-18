@@ -21,6 +21,12 @@ both:
 5. checks that each service runs the new image (`scripts/deploy/ecs-verify.ts`; a service that settles on another
    image, i.e. ECS rolled back, fails within a minute), then runs the smoke test, which alerts on failure.
 
+The control-plane image bakes in its version: the build passes `cp_version` as the build argument `EASIER_VERSION`, and
+`GET https://api.easier.sh/healthz` (and `/v1/meta`) report it as `version`. A `reuse_images` rollback redeploys the
+older image, so `version` is that image's. A local run, or an image built without the argument, reports
+`apps/control-plane/package.json`'s version (`0.1.0`, which isn't bumped per release). The IAP's `/healthz` has no
+version: check its image tag (`ecs-verify.ts`'s output, or the task definition).
+
 `reuse_images` is the rollback: it builds nothing, doesn't need CI on the current main, and keeps each stack's
 current template (fetched with `GetTemplate` and re-uploaded to `templates/rollback/<run>/`, so every change set
 still uses a template from the bucket), changing only the image parameters. A failed run's summary prints the command,
@@ -62,7 +68,8 @@ its role, it prints the OIDC token's decoded `sub` and `aud` (never the token) t
   bucket's lifecycle or policy. The database's own `DeletionProtection` is a separate prerequisite: it is to be set
   to `true` on the Aurora cluster in the control-plane template (not done here);
 - `easier-hosted-dev-github-alerts`, assumed by `smoke.yml` and `deploy.yml` jobs on main without an environment (the
-  smoke tests), which may only publish to the alerts topic.
+  smoke tests) and by the `alert` job of `e2e-journey.yml` on main in the `e2e-journey` environment (a failed
+  [daily journey](e2e-journey.md)), which may only publish to the alerts topic.
 
 So pushing to main is production access: whoever can change `deploy.yml` or the templates there can change the
 stacks. Required reviewers on the environment would add an approval, but a private repository needs GitHub

@@ -1073,7 +1073,7 @@ Resources:
     Type: AWS::IAM::Role
     Properties:
       RoleName: !Sub "easier-${EnvId}-github-alerts"
-      Description: GitHub Actions smoke tests, publish to the alerts topic (OIDC)
+      Description: GitHub Actions smoke tests and the daily e2e journey, publish to the alerts topic (OIDC)
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
         Statement:
@@ -1090,6 +1090,9 @@ Resources:
                 token.actions.githubusercontent.com:sub:
                   - !Sub "${GitHubSubjectPrefix}:ref:refs/heads/${DeployBranch}:job_workflow_ref:${GitHubRepository}/.github/workflows/smoke.yml@refs/heads/${DeployBranch}"
                   - !Sub "${GitHubSubjectPrefix}:ref:refs/heads/${DeployBranch}:job_workflow_ref:${GitHubRepository}/.github/workflows/deploy.yml@refs/heads/${DeployBranch}"
+                  # The journey's alert job runs in the e2e-journey environment, so its subject has the environment
+                  # as its context instead of the ref.
+                  - !Sub "${GitHubSubjectPrefix}:environment:e2e-journey:job_workflow_ref:${GitHubRepository}/.github/workflows/e2e-journey.yml@refs/heads/${DeployBranch}"
       Policies:
         - PolicyName: PublishAlerts
           PolicyDocument:

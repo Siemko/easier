@@ -6,6 +6,9 @@ name: E2E journey
 #
 # The tokens are the `e2e-journey` environment's secrets, which only main may use. Without them it does nothing (and
 # succeeds). The repository is public, and so is the log: it never prints a token or a secret's value.
+#
+# A failed run alerts the alerts topic (every failure: it runs once a day), from the separate `alert` job below, so the
+# journey step itself never holds an OIDC token. Not a skipped run (no secrets) and not a run that was cancelled.
 
 on:
   schedule:
@@ -33,6 +36,9 @@ jobs:
     environment: e2e-journey
     permissions:
       contents: read
+    outputs:
+      # The summary lines of journey.log (what passed and failed), for the alert.
+      lines: ${{ steps.summary.outputs.lines }}
     steps:
       - name: Secrets configured?
         id: gate
@@ -67,12 +73,53 @@ jobs:
           E2E_ONLY: ${{ inputs.parts }}
 
       - name: Summary
+        id: summary
         if: ${{ !cancelled() && steps.gate.outputs.run == 'true' }}
         run: |
+          grep -E '^(## |✓ |✗ |- |[0-9]+ passed)' journey.log > summary.txt || true
           {
             echo "## E2E journey"
             echo
             echo '```'
-            grep -E '^(## |✓ |✗ |- |[0-9]+ passed)' journey.log || true
+            cat summary.txt
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+          # The failed lines and the totals, capped: an SNS message is at most 256 KB, and an email should be short.
+          {
+            echo "lines<<EOF_SUMMARY_LINES"
+            grep -E '^(✗ |[0-9]+ passed)' summary.txt | head -n 30 | cut -c1-300
+            echo "EOF_SUMMARY_LINES"
+          } >> "$GITHUB_OUTPUT"
+
+  # Only a failed journey alerts (not a skipped one, and not a cancelled one). The alerts role trusts this job: the
+  # e2e-journey environment, this file, main (infra/ops/easier-ops.yaml, GitHubAlertsRole).
+  alert:
+    needs: journey
+    if: ${{ needs.journey.result == 'failure' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: e2e-journey
+    permissions:
+      contents: read
+      id-token: write # the alerts role (OIDC)
+    steps:
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: arn:aws:iam::378529104742:role/easier-hosted-dev-github-alerts
+          role-session-name: e2e-journey-${{ github.run_id }}
+          aws-region: eu-west-1
+
+      - name: Publish alert
+        env:
+          LINES: ${{ needs.journey.outputs.lines }}
+          TOPIC_ARN: arn:aws:sns:eu-west-1:378529104742:easier-hosted-dev-alerts
+        run: |
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          {
+            echo "The daily end-to-end journey against production failed."
+            echo
+            if [ -n "$LINES" ]; then printf '%s\n' "$LINES"; else echo "(no summary lines: it failed before or outside the journey, see the log)"; fi
+            echo
+            echo "$url"
+          } > message.txt
+          aws sns publish --topic-arn "$TOPIC_ARN" --subject "[easier] E2E journey FAILED" --message file://message.txt --output text >/dev/null

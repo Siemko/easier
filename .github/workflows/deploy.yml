@@ -177,6 +177,7 @@ jobs:
       - name: Build and push images
         env:
           CP_IMAGE: ${{ steps.plan.outputs.cp_image }}
+          CP_VERSION: ${{ inputs.cp_version }}
           IAP_IMAGE: ${{ steps.plan.outputs.iap_image }}
           SHIM_IMAGE: ${{ steps.plan.outputs.shim_image }}
           REUSE: ${{ inputs.reuse_images }}
@@ -192,14 +193,16 @@ jobs:
             echo "::error::describe-images $repo:$tag failed: $out"
             exit 1
           }
-          build() { # <image uri> <context> [dockerfile]
+          build() { # <image uri> <context> [dockerfile] [build arg NAME=value]
+            local args=()
+            [ -z "${4:-}" ] || args=(--build-arg "$4")
             docker buildx build --platform linux/arm64 \
               --label "org.opencontainers.image.revision=$GITHUB_SHA" \
               --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
-              -f "${3:-$2/Dockerfile}" -t "$1" --push "$2"
+              "${args[@]}" -f "${3:-$2/Dockerfile}" -t "$1" --push "$2"
           }
           # Tags are immutable: a new build needs a new version; reuse_images deploys an existing one as is.
-          publish() { # <image uri> <context> [dockerfile]
+          publish() { # <image uri> <context> [dockerfile] [build arg NAME=value]
             [ -n "$1" ] || return 0
             if [ "$REUSE" = true ]; then
               tag_exists "$1" || { echo "::error::$1 doesn't exist (reuse_images deploys existing images only)"; exit 1; }
@@ -223,7 +226,8 @@ jobs:
             fi
           fi
           publish "$IAP_IMAGE" services/iap
-          publish "$CP_IMAGE" . apps/control-plane/Dockerfile
+          # The control plane reports its version on /healthz: baked into the image, so a rollback reports its own.
+          publish "$CP_IMAGE" . apps/control-plane/Dockerfile "EASIER_VERSION=$CP_VERSION"
 
       # Every change set takes its template from the artifact bucket: the commit's templates for a deploy, the stacks'
       # current ones for a rollback (so a rollback changes only the image parameters).
