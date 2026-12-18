@@ -1,7 +1,10 @@
 package proxy
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"strings"
 	"sync"
 	"time"
 )
@@ -77,7 +80,7 @@ func (s *Server) logRefusal(status int, cause, appID, owner string, detail func(
 		return
 	}
 	line := "[iap] refused %d: %s, app=%s owner=%s"
-	args := []any{status, cause, appID, owner}
+	args := []any{status, cause, appID, logOwner(owner)}
 	if detail != nil {
 		line += " (%s)"
 		args = append(args, detail())
@@ -98,4 +101,15 @@ func poolCause(b *byteBudget, err error) string {
 		return b.name + " " + causePoolOwner
 	}
 	return b.name + " " + causePoolGlobal
+}
+
+// logOwner is how an owner key appears in a log line: an app-keyed owner as is, an email-keyed one as a short hash.
+// Owners' email addresses never reach the IAP's logs (the privacy policy lists what the logs hold); the hash still lets
+// an operator see that refusals come from one account, and match it against the control plane's records.
+func logOwner(key string) string {
+	if email, ok := strings.CutPrefix(key, "owner:"); ok {
+		sum := sha256.Sum256([]byte(email))
+		return "owner#" + hex.EncodeToString(sum[:6])
+	}
+	return key
 }

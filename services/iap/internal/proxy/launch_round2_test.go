@@ -709,6 +709,12 @@ func TestSameSiteWritesWithAnyCookieAreRefused(t *testing.T) {
 		{"no Sec-Fetch-Site, sibling Origin, no cookie at all (curl)", "POST", map[string]string{"Origin": "https://evil.localhost"}, "", 200},
 		{"no Sec-Fetch-Site, sibling Origin, app cookie only, GET is safe", "GET", map[string]string{"Origin": "https://evil.localhost"}, "theme=dark", 200},
 		{"curl with a cookie", "POST", nil, "theme=dark", 200},
+		// A genuinely foreign origin with only the app's own cookies is left to SameSite, as with cross-site: Sign in with
+		// Apple's form_post on iOS 15, SAML POST bindings, payment returns.
+		{"no Sec-Fetch-Site, Apple form_post, app cookie only", "POST", map[string]string{"Origin": "https://appleid.apple.com"}, "connect.sid=s%3Aabc", 200},
+		{"no Sec-Fetch-Site, SAML IdP POST, app cookie only", "POST", map[string]string{"Origin": "https://idp.example.com"}, "state=xyz", 200},
+		{"no Sec-Fetch-Site, the parent domain itself, app cookie only", "POST", map[string]string{"Origin": "https://localhost"}, "theme=dark", 403},
+		{"no Sec-Fetch-Site, unparseable Origin, app cookie only", "POST", map[string]string{"Origin": "://"}, "theme=dark", 403},
 	}
 	for tier, build := range tierFixtures(t) {
 		t.Run(tier, func(t *testing.T) {

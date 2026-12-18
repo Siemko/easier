@@ -301,7 +301,7 @@ func TestOneOwnersAppsCantFillTheRequestPool(t *testing.T) {
 	if len(lines) != 2 { // x1's and x2's: one line per cause and app
 		t.Fatalf("%d log lines for the refusals, want 2 (one per app): %q", len(lines), lines)
 	}
-	for _, want := range []string{"refused 429", "owner=owner:mallory@evil.test", "top owner owner:mallory@evil.test 4 MiB", "top app x1 1 MiB"} {
+	for _, want := range []string{"refused 429", "owner=" + logOwner("owner:mallory@evil.test"), "top owner " + logOwner("owner:mallory@evil.test") + " 4 MiB", "top app x1 1 MiB"} {
 		if !strings.Contains(lines[0], want) {
 			t.Errorf("log line lacks %q: %s", want, lines[0])
 		}
@@ -362,13 +362,15 @@ func TestOneOwnersAppsCantFillTheResponsePool(t *testing.T) {
 	if peak.Load() > pool/2 {
 		t.Errorf("one owner held %d bytes of the response pool, over its share of %d", peak.Load(), int64(pool/2))
 	}
-	// Eight responses can't all be read in full into a 12 MiB share (each takes up to 2 MiB while it is read).
-	if refused == 0 {
-		t.Errorf("%d served, %d refused: want some refused (8 × 3 MiB into a 12 MiB share)", served, refused)
+	// Whether any response is refused depends on how the eight reads overlap (on few cores they can run one after
+	// another and all fit), so the test pins the bound above and the leak check below, not a refusal count. A refusal
+	// that did happen must be logged.
+	if refused > 0 {
+		if lines := logs.with("response owner share of pool"); len(lines) == 0 {
+			t.Errorf("%d refused but no log line for the owner-share refusals: %q", refused, logs.lines)
+		}
 	}
-	if lines := logs.with("response owner share of pool"); len(lines) == 0 {
-		t.Errorf("no log line for the owner-share refusals: %q", logs.lines)
-	}
+	_ = served
 	if n := l.srv.responses.inUse(); n != 0 {
 		t.Errorf("%d response bytes leaked", n)
 	}
@@ -447,7 +449,7 @@ func TestCapRefusalsAreLoggedWithTheirCause(t *testing.T) {
 				t.Fatalf("%d lines for 4 refusals, want 1: %q", len(lines), logs.lines)
 			}
 			app := "app_" + string(c.second[0])
-			for _, want := range []string{fmt.Sprintf("refused %d", c.status), "app=" + app, "owner=owner:owner@acme.com", "in flight:"} {
+			for _, want := range []string{fmt.Sprintf("refused %d", c.status), "app=" + app, "owner=" + logOwner("owner:owner@acme.com"), "in flight:"} {
 				if !strings.Contains(lines[0], want) {
 					t.Errorf("log line lacks %q: %s", want, lines[0])
 				}

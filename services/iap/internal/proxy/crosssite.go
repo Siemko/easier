@@ -1,7 +1,9 @@
 package proxy
 
 import (
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 )
 
@@ -77,10 +79,36 @@ func (s *Server) crossSiteRefused(r *http.Request) bool {
 	if !hasSession && !hasAnyCookie {
 		return false
 	}
-	// No (or an unknown) Sec-Fetch-Site (Safari before 16.4 sends none): judge by Origin, for any cookie.
-	origin := r.Header.Get("Origin")
-	if origin == "" {
+	// No (or an unknown) Sec-Fetch-Site (Safari before 16.4 sends none): judge by Origin.
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" || strings.EqualFold(origin, s.forwardedProto()+"://"+r.Host) {
 		return false
 	}
-	return !strings.EqualFold(origin, s.forwardedProto()+"://"+r.Host)
+	if hasSession {
+		return true // any foreign origin, as with Sec-Fetch-Site: cross-site
+	}
+	// Only the app's own cookies: refuse what Sec-Fetch-Site would have called same-site (a sibling app on the shared
+	// parent domain, or an opaque "null" origin), and leave a genuinely foreign origin to the cookies' SameSite, as with
+	// Sec-Fetch-Site: cross-site. Sign in with Apple's form_post, SAML POST bindings and payment returns keep working.
+	return strings.EqualFold(origin, "null") || siblingOrigin(origin, r.Host)
+}
+
+// siblingOrigin reports whether origin is another host under the same parent domain as host (another app on the shared
+// apps domain): app-a.easierapps.online for app-b.easierapps.online. Ports are ignored.
+func siblingOrigin(origin, host string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return true // unparseable: treat as hostile
+	}
+	o := strings.ToLower(u.Hostname())
+	h := strings.ToLower(host)
+	if hh, _, err := net.SplitHostPort(h); err == nil {
+		h = hh
+	}
+	dot := strings.IndexByte(h, '.')
+	if dot < 0 || dot == len(h)-1 {
+		return false
+	}
+	parent := h[dot+1:]
+	return o == parent || strings.HasSuffix(o, "."+parent)
 }

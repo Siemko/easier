@@ -233,7 +233,7 @@ func (b *byteBudget) holders() string {
 	topApp, topAppBytes := topHolder(b.perApp)
 	topOwner, topOwnerBytes := topHolder(b.perOwner)
 	return fmt.Sprintf("%s pool %d of %d MiB used by %d apps of %d owners; top app %s %d MiB, top owner %s %d MiB",
-		b.name, b.used>>20, b.max>>20, len(b.perApp), len(b.perOwner), topApp, topAppBytes>>20, topOwner, topOwnerBytes>>20)
+		b.name, b.used>>20, b.max>>20, len(b.perApp), len(b.perOwner), topApp, topAppBytes>>20, logOwner(topOwner), topOwnerBytes>>20)
 }
 
 func topHolder(m map[string]int64) (key string, n int64) {
