@@ -332,6 +332,14 @@ Parameters:
       ControlPlaneRole, which needs the data-plane stack's AppDataPurge=enabled (an admin change set) first: without it
       AWS refuses them, the control plane logs that and retries with a growing delay, and nothing is lost. "disabled"
       purges nothing. Audit events older than a year are deleted either way.
+  AuditRetentionDays:
+    Type: Number
+    Default: 365
+    MinValue: 0
+    Description: >-
+      Audit events older than this many days are deleted, oldest first (EASIER_AUDIT_RETENTION_DAYS;
+      docs/operations/data-retention.md). The default, a year, is what the privacy policy states: change it only together
+      with the policy. 0 turns it off (nothing is deleted; the emergency brake). Not an IAM change: CI applies it.
   CircuitBreakerRollback:
     Type: String
     Default: "true"
@@ -1104,6 +1112,8 @@ Resources:
               Value: !Sub "easier-${EnvId}-${AWS::AccountId}-data"
             - Name: EASIER_APP_DOMAIN
               Value: !Ref AppDomain
+            - Name: EASIER_AUDIT_RETENTION_DAYS
+              Value: !Ref AuditRetentionDays
             - Name: EASIER_DEFAULT_ENV_ID
               Value: !Ref EnvId
             - Name: WEB_ORIGIN

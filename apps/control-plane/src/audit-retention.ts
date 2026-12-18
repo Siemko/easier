@@ -7,12 +7,15 @@ import type { DbAdapter } from "./db/adapter.ts";
  *
  * What reads the table, and what it loses once events are gone:
  * - `GET /v1/apps/:id/logs` and the dashboard's activity: the last 200 events of an app. Nothing older than a year.
- * - The activation funnel (funnel.ts) reads sharing, state, delete and rollback events to replay each app's history,
- *   for sign-up cohorts of at most 52 weeks: a cohort's events are all younger than the retention period.
+ * - The activation funnel (funnel.ts) replays sharing, state, delete and rollback events for sign-up cohorts of up to 52
+ *   weeks, and a 52-week report reads events up to about 378 days back (the oldest cohort's sign-up, plus its week).
+ *   That is older than the retention period: the oldest week or two of such a report can undercount, because events
+ *   of the oldest cohorts' apps are already deleted. Reports of fewer weeks are unaffected.
  * - `Activation.firstRun` (a user's first share) and the container usage estimate (usage-estimate.ts: lifecycle events
  *   up to the month's end) look at one user's or one app's whole history. For an account or a container app older than
- *   a year they lose the oldest events: a first share is then missing, and a container app with no lifecycle event
- *   for a year is estimated as not running before its next one.
+ *   a year they lose the oldest events: a first share is then missing, so a repeat share can read as a "first share"
+ *   once the original event is deleted, and a container app with no lifecycle event for a year is estimated as not
+ *   running before its next one.
  * - `apps.deleted_at` is its own column (backfilled once from `app.deleted` events, in the migration): no reader of it
  *   needs the event.
  * Events of an app under review (an operator's hold, a content flag or an open abuse report) stay until it is released:
