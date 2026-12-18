@@ -50,22 +50,29 @@ Run now. Plans limit how many crons are scheduled and how often (`get_usage`).
 only, with no time in it, so a captured request can be sent again and still pass: handle each delivery once (keep the
 sender's delivery id, e.g. GitHub's `X-GitHub-Delivery`). `slack-signing` also refuses requests over 5 minutes old.
 
-**Paths are matched exactly.** A webhook's or cron's `path` is compared after decoding and case-folding, and a request
-must then use the path exactly as written: `/Hooks/Github`, `/hooks/github/`, `//hooks/github` and encoded spellings
-(`/hooks/%67ithub`) get 400, never reach the app, and aren't checked as if they were the real route. Configure the path
-the sender really calls. For every path of every app, requests containing `..` segments or an encoded slash or
-backslash (`%2F`, `%5C`, also doubly encoded) or NUL get 400.
+**Paths are matched exactly.** A webhook's or cron's `path` starts with `/` and uses only ASCII letters, digits and
+`- . _ ~ /`: no spaces, accents or `%` escapes, no `//`, no `.` or `..` segment, no trailing `/` (except `/` itself). A
+deploy with any other path is refused, because no request could ever match it. A request's path is compared after
+decoding and case-folding, and must then use the path exactly as written: `/Hooks/Github`, `/hooks/github/`,
+`//hooks/github` and encoded spellings (`/hooks/%67ithub`) get 400, never reach the app, and aren't checked as if they
+were the real route. Configure the path the sender really calls. A path that *continues* a gated one, so that a
+framework may read it as the same route (`/hooks/github;v=1`, `/hooks/github.json`, `/hooks/github/anything`), gets 400
+too: keep other routes of the app out from under a webhook's or cron's path. A webhook path called with a method it
+doesn't list gets 405 (with `Allow`), signed or not. Requests with `..` segments, an encoded backslash (`%5C`) or NUL get
+400 for every path of every app; an app that declares webhooks or crons also refuses an encoded slash (`%2F`, also
+doubly encoded), which an app without them can use freely (`/files/a%2Fb`, `/wiki/AC%2FDC`).
 
 **Who is calling.** Every request the app receives carries `X-Easier-Actor-Type`: `user` (a signed-in person),
 `anonymous` (a visitor of a public app), `webhook` or `cron` (a request that passed its gate). Easier sets it; a value
 sent by the client is dropped, so handlers can rely on it: a route that must only run for a signed webhook or cron
 checks for `webhook` or `cron`.
 
-**Cross-site requests.** Apps share one domain, so to a browser another app's page is "same site". A POST, PUT, PATCH or
-DELETE, or a WebSocket upgrade, that carries the viewer's Easier session and is sent from another site gets 403:
-`Sec-Fetch-Site` is `same-site` or `cross-site`, or it is missing and `Origin` isn't the app's own. Webhooks and crons
-don't use the session and are exempt. Set `allow_cross_site_requests = true` only for an app that other apps' pages are
-meant to call with the viewer's session.
+**Cross-site requests.** Apps share one domain, so to a browser another app's page is "same site". A request with any
+method but GET, HEAD or OPTIONS (compared case-insensitively), or a WebSocket upgrade, that carries the viewer's Easier
+session and is sent from another site gets 403, with a message that names this setting: `Sec-Fetch-Site` is `same-site`
+or `cross-site`, or it is missing and `Origin` isn't the app's own. Webhooks and crons don't use the session and are
+exempt. Set `allow_cross_site_requests = true` only for an app that other apps' pages are meant to call with the
+viewer's session.
 
 **Not here.** Runtime and database are detected from the files (a server file, a `requirements.txt`, SQLite use).
 Config the app reads goes in `.env.schema`, not in this file: declare a key `# @sensitive=false` on the line above

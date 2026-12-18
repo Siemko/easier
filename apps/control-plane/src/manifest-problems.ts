@@ -5,6 +5,13 @@
  */
 import { ParseResult } from "effect";
 
+/** The schema's message for a webhook or cron path that can't be used: "Expected a path that <problem>, actual …". */
+const GATE_PATH_ISSUE = /^Expected a path that (.*), actual /s;
+
+/** What a webhook's or cron's path takes: the proxy matches it exactly (the form is checked in packages/schema). */
+const PATH_RULE =
+  'A webhook or cron path starts with /, uses only ASCII letters, digits and - . _ ~ / (e.g. "/hooks/github"), has no // and no . or .. segment, and doesn\'t end with / (except / itself).';
+
 /** What each field takes, by its path with list indexes as `[]` (`crons[].path`). */
 const FIELD_HELP: Readonly<Record<string, string>> = {
   name: 'the app\'s name, a string (e.g. name = "team-board")',
@@ -75,13 +82,18 @@ function actualOf(message: string): string | null {
  */
 export function manifestProblems(error: ParseResult.ParseError): string[] {
   const issues = ParseResult.ArrayFormatter.formatErrorSync(error);
-  const byPath = new Map<string, { path: readonly PropertyKey[]; missing: boolean; actual: string | null; onlyUndefined: boolean }>();
+  const byPath = new Map<
+    string,
+    { path: readonly PropertyKey[]; missing: boolean; actual: string | null; onlyUndefined: boolean; pathProblem: string | null }
+  >();
   for (const issue of issues) {
     const label = pathLabel(issue.path);
     const seen = byPath.get(label);
     const isUndefinedBranch = issue.message.startsWith("Expected undefined");
-    const entry = seen ?? { path: issue.path, missing: false, actual: null, onlyUndefined: true };
+    const entry = seen ?? { path: issue.path, missing: false, actual: null, onlyUndefined: true, pathProblem: null };
     if (issue._tag === "Missing") entry.missing = true;
+    // A webhook's or cron's path the IAP couldn't match (packages/schema `gatePathProblem`): say why.
+    entry.pathProblem ??= GATE_PATH_ISSUE.exec(issue.message)?.[1] ?? null;
     entry.actual ??= actualOf(issue.message);
     if (!isUndefinedBranch) entry.onlyUndefined = false;
     byPath.set(label, entry);
@@ -96,6 +108,10 @@ export function manifestProblems(error: ParseResult.ParseError): string[] {
     const help = FIELD_HELP[helpKey(entry.path)];
     const where = label || "easier.toml";
     const what = entry.missing ? "is missing" : entry.actual !== null ? `is ${entry.actual}` : "isn't valid";
+    if (entry.pathProblem !== null) {
+      lines.push(`${where} ${what}; it ${entry.pathProblem}. ${PATH_RULE}`);
+      continue;
+    }
     lines.push(help ? `${where} ${what}; it takes ${help}.` : `${where} ${what}.`);
   }
   return lines;

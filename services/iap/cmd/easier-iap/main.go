@@ -213,9 +213,11 @@ func main() {
 		NoSharePromo:      sharePromoOff(os.Getenv("EASIER_SHARE_PROMO")),
 		// Load limits and the sync staleness deadline (docs/05-security-and-isolation.md §5, docs/operations/iap-sync.md).
 		// 0 (unset) is the default; a negative value turns the limit off.
-		MaxInFlightPerApp: int(envInt("EASIER_APP_MAX_INFLIGHT", 0)),
-		BodyBudgetBytes:   envInt("EASIER_BODY_BUFFER_MB", 0) * (1 << 20),
-		SyncStaleAfter:    envDuration("EASIER_SYNC_STALE_AFTER", 0),
+		MaxInFlightPerApp:    int(envInt("EASIER_APP_MAX_INFLIGHT", 0)),
+		MaxLambdaInFlight:    int(envInt("EASIER_LAMBDA_MAX_INFLIGHT", 0)),
+		BodyBudgetBytes:      envInt("EASIER_BODY_BUFFER_MB", 0) * (1 << 20),
+		BodyBudgetAppPercent: int(envInt("EASIER_BODY_BUFFER_APP_PERCENT", 0)),
+		SyncStaleAfter:       envDuration("EASIER_SYNC_STALE_AFTER", 0),
 	}, st, kr)
 	go srv.WatchSync(syncCtx)
 

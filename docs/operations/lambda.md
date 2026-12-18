@@ -645,7 +645,8 @@ Follow-ups (known gaps):
   limited to 4 KB in total. Move them to Secrets Manager, read by the function's role (the permissions boundary
   already allows `easier/<env>/apps/<app-id>/*`).
 - No per-app reserved concurrency (the account limit couldn't cover hundreds of apps). The IAP caps each app at 20
-  requests in flight per IAP task (429 above it, `EASIER_APP_MAX_INFLIGHT`), which bounds how much of the account's
+  invocations in flight per IAP task (429 above it, `EASIER_APP_MAX_INFLIGHT`) and all apps at 150 per task (503,
+  `EASIER_LAMBDA_MAX_INFLIGHT`), which bounds how much of the account's
   Lambda concurrency one app takes through the IAP; scheduled crons and Run now go through the IAP too.
   See [Cost, Resource & DoS Guardrails](../05-security-and-isolation.md#5-cost-resource--dos-guardrails).
 - Old Lambda versions of a live app are never deleted (needs `lambda:DeleteFunction` on qualified ARNs and a

@@ -129,3 +129,81 @@ func TestRunLoopReconnectsAfterSilence(t *testing.T) {
 		t.Fatalf("%d connection(s)", conns.Load())
 	}
 }
+
+// Contact counts only once this stream's snapshot was applied. A snapshot over the line limit fails (the scanner stops
+// at it), and a stream that connects and goes quiet, or sends keepalives, mustn't look fresh with old state.
+func TestAnOversizedSnapshotDoesNotRefreshContact(t *testing.T) {
+	old := maxLineBytes
+	maxLineBytes = 4096
+	defer func() { maxLineBytes = old }()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, ": keepalive\n\n")
+		fmt.Fprint(w, "event: snapshot\ndata: {\"env_id\":\"e\",\"routes\":[],\"acls\":[],\"revoked_users\":{},\"pad\":\""+strings.Repeat("x", 8000)+"\"}\n\n")
+		fmt.Fprint(w, ": keepalive\n\n")
+	}))
+	defer srv.Close()
+
+	store := state.NewStore()
+	twentyMinutesAgo := time.Now().Add(-20 * time.Minute)
+	store.ApplySnapshot(state.Snapshot{EnvID: "e", Routes: []state.RouteRecord{{AppID: "app_1", Hostname: "one.example.com"}}})
+	store.TouchAt(twentyMinutesAgo)
+
+	for i := 0; i < 3; i++ { // repeated reconnects
+		connected, err := streamOnce(context.Background(), srv.URL, "e", "", store, Options{IdleTimeout: time.Second})
+		if !connected || err == nil {
+			t.Fatalf("attempt %d: connected=%v err=%v, want a stream that fails on the oversized line", i, connected, err)
+		}
+	}
+	if got := store.LastContact(); !got.Equal(twentyMinutesAgo) {
+		t.Fatalf("contact moved to %v (was %v): a stream whose snapshot never applied counted as fresh", got, twentyMinutesAgo)
+	}
+	if _, ok := store.RouteForHost("one.example.com"); !ok {
+		t.Error("the old state was dropped")
+	}
+}
+
+func TestKeepalivesBeforeASnapshotAreNotContact(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		for i := 0; i < 3; i++ {
+			fmt.Fprint(w, ": keepalive\n\n")
+			w.(http.Flusher).Flush()
+			time.Sleep(20 * time.Millisecond)
+		}
+		fmt.Fprint(w, "event: snapshot\ndata: not json\n\n") // doesn't apply
+		fmt.Fprint(w, "event: route.upsert\ndata: {}\n\n")
+		fmt.Fprint(w, ": keepalive\n\n")
+	}))
+	defer srv.Close()
+	store := state.NewStore()
+	connected, err := streamOnce(context.Background(), srv.URL, "e", "", store, Options{IdleTimeout: time.Second})
+	if !connected || err != nil {
+		t.Fatalf("connected=%v err=%v", connected, err)
+	}
+	if !store.LastContact().IsZero() {
+		t.Fatalf("contact recorded at %v by a stream that never applied a snapshot", store.LastContact())
+	}
+}
+
+// After the snapshot, events and keepalives of that stream are contact.
+func TestContactCountsAfterTheStreamsSnapshotApplied(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, snapshotEvent)
+		w.(http.Flusher).Flush()
+		time.Sleep(150 * time.Millisecond)
+		fmt.Fprint(w, ": keepalive\n\n")
+	}))
+	defer srv.Close()
+	store := state.NewStore()
+	snapshotApplyTime := time.Now()
+	connected, err := streamOnce(context.Background(), srv.URL, "e", "", store, Options{IdleTimeout: time.Second})
+	if !connected || err != nil {
+		t.Fatalf("connected=%v err=%v", connected, err)
+	}
+	if store.LastContact().Sub(snapshotApplyTime) < 100*time.Millisecond {
+		t.Fatalf("the keepalive after the snapshot didn't refresh contact (last %v after start)", store.LastContact().Sub(snapshotApplyTime))
+	}
+}

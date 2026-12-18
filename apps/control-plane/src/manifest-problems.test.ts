@@ -39,6 +39,18 @@ describe("invalid easier.toml: one plain line per field (#75)", () => {
     ]);
   });
 
+  test("a webhook or cron path the proxy could never match says why and what a path looks like", () => {
+    const hook = problemsOf('[[webhooks]]\npath = "/hooks/café"\nmethods = ["POST"]\n');
+    expect(hook).toHaveLength(1);
+    expect(hook[0]).toStartWith('webhooks[0].path is "/hooks/café"; it may only contain ASCII letters, digits and - . _ ~ /');
+    expect(hook[0]).toContain('(e.g. "/hooks/github")');
+    expect(problemsOf('[[crons]]\nname = "d"\nschedule = "@daily"\npath = "cron/d"\n')[0]).toStartWith(
+      'crons[0].path is "cron/d"; it must start with /.',
+    );
+    expect(problemsOf('[[webhooks]]\npath = "/hooks/x/"\nmethods = ["POST"]\n')[0]).toContain("must not end with /");
+    expect(() => parseManifest(manifest('[[webhooks]]\npath = "/hooks/x"\nmethods = ["POST"]\n'))).not.toThrow();
+  });
+
   test("[crons] as one table instead of a list of [[crons]] says to use double brackets", () => {
     const problems = problemsOf('[crons]\nname = "x"\nschedule = "@daily"\npath = "/x"\n');
     expect(problems).toHaveLength(1);

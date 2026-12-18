@@ -49,6 +49,8 @@ type lambdaRecorder struct {
 	events []seenReq
 	enter  chan string
 	gates  map[string]chan struct{}
+	// replyBytes: the length of the response body (0: "ok").
+	replyBytes int
 }
 
 func newLambdaRecorder() *lambdaRecorder {
@@ -77,7 +79,11 @@ func (l *lambdaRecorder) Invoke(ctx context.Context, in *lambda.InvokeInput, _ .
 			return nil, ctx.Err()
 		}
 	}
-	resp, _ := json.Marshal(map[string]any{"statusCode": 200, "headers": map[string]string{"Content-Type": "text/plain"}, "body": "ok"})
+	reply := "ok"
+	if l.replyBytes > 0 {
+		reply = strings.Repeat("r", l.replyBytes)
+	}
+	resp, _ := json.Marshal(map[string]any{"statusCode": 200, "headers": map[string]string{"Content-Type": "text/plain"}, "body": reply})
 	return &lambda.InvokeOutput{Payload: resp}, nil
 }
 
@@ -102,6 +108,8 @@ type containerRecorder struct {
 	events []seenReq
 	enter  chan struct{}
 	gate   chan struct{} // when set, requests wait for it
+	// gatePath: when set, only requests to this path wait for the gate (the others are answered at once).
+	gatePath string
 }
 
 func newContainerRecorder(t *testing.T) *containerRecorder {
@@ -116,6 +124,9 @@ func newContainerRecorder(t *testing.T) *containerRecorder {
 		c.mu.Lock()
 		c.events = append(c.events, seenReq{path: r.URL.EscapedPath(), header: h, body: string(body)})
 		gate := c.gate
+		if c.gatePath != "" && r.URL.Path != c.gatePath {
+			gate = nil
+		}
 		c.mu.Unlock()
 		c.enter <- struct{}{}
 		if gate != nil {
@@ -141,6 +152,15 @@ func (c *containerRecorder) hold() chan struct{} {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.gate = make(chan struct{})
+	return c.gate
+}
+
+// holdPath makes requests to path wait for the returned gate; the others are answered at once.
+func (c *containerRecorder) holdPath(path string) chan struct{} {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.gate = make(chan struct{})
+	c.gatePath = path
 	return c.gate
 }
 

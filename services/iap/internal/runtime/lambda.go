@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 )
@@ -50,11 +51,34 @@ type apigwV2Response struct {
 	IsBase64Encoded bool              `json:"isBase64Encoded"`
 }
 
-// MaxLambdaBody is the largest request body forwarded to a Lambda (its synchronous payload cap is 6 MB).
-const MaxLambdaBody = 6 << 20
+// MaxInvokePayload is Lambda's limit on the payload of a synchronous invocation (6 MB), the JSON event as serialized.
+const MaxInvokePayload = 6 << 20
+
+// MaxLambdaBody is the largest request body forwarded to a Lambda. It travels base64-encoded inside the event, which
+// inflates it by 4/3 (4 MiB becomes about 5.6 MB), so that with the request's headers and the rest of the event it
+// fits MaxInvokePayload; a body this size whose event doesn't fit anyway is refused by the exact check before invoking.
+const MaxLambdaBody = 4 << 20
 
 // ErrBodyTooLarge: the request body is over MaxLambdaBody.
 var ErrBodyTooLarge = errors.New("request body too large")
+
+// ErrPayloadTooLarge: the invocation event (the body base64-encoded, plus headers) is over MaxInvokePayload.
+var ErrPayloadTooLarge = errors.New("request too large for a Lambda invocation")
+
+// ErrResponseBudget: the response Lambda returned doesn't fit the IAP's memory budget right now. The app has already
+// run: the request was delivered.
+var ErrResponseBudget = errors.New("lambda response doesn't fit the response budget")
+
+// InvokeOptions are how the caller bounds what an invocation holds. The zero value bounds nothing.
+type InvokeOptions struct {
+	// AdmitResponse is called when Lambda has answered, with the size of the payload it returned, before that payload
+	// is parsed. ok = false refuses the response (ErrResponseBudget); otherwise release is called when the response
+	// has been written or abandoned. nil: always admitted.
+	AdmitResponse func(payloadBytes int) (release func(), ok bool)
+	// WriteTimeout is how long writing the (buffered) response to the client may take; a client that reads slower
+	// has the connection cut instead of holding the response in memory. 0: no deadline.
+	WriteTimeout time.Duration
+}
 
 // InvokeLambdaHTTP reads the request body (refusing one over MaxLambdaBody with ErrBodyTooLarge instead of silently
 // truncating it) and invokes the app; see InvokeLambdaHTTPBody.
@@ -69,13 +93,24 @@ func InvokeLambdaHTTP(ctx context.Context, client LambdaInvoker, lambdaArn strin
 	return InvokeLambdaHTTPBody(ctx, client, lambdaArn, w, r, rawBody)
 }
 
-// InvokeLambdaHTTPBody translates an authenticated HTTP request (whose body the caller already read, as rawBody) into
-// an API Gateway HTTP API v2.0 event (native wire format for AWS Lambda Web Adapter), invokes the dedicated per-app
-// Firecracker microVM directly, and writes the HTTP response back to w.
+// InvokeLambdaHTTPBody is InvokeLambdaHTTPBodyWith without bounds.
+func InvokeLambdaHTTPBody(ctx context.Context, client LambdaInvoker, lambdaArn string, w http.ResponseWriter, r *http.Request, rawBody []byte) error {
+	return InvokeLambdaHTTPBodyWith(ctx, client, lambdaArn, w, r, rawBody, InvokeOptions{})
+}
+
+// InvokeLambdaHTTPBodyWith translates an authenticated HTTP request (whose body the caller already read, as rawBody)
+// into an API Gateway HTTP API v2.0 event (native wire format for AWS Lambda Web Adapter), invokes the dedicated
+// per-app Firecracker microVM directly, and writes the HTTP response back to w.
 //
 // The event's path is the request's escaped path, exactly as the client sent it: the app sees the same spelling the
 // IAP's webhook and cron gates matched (a decoded path would let `%65` or `%2F` read differently on the two sides).
-func InvokeLambdaHTTPBody(ctx context.Context, client LambdaInvoker, lambdaArn string, w http.ResponseWriter, r *http.Request, rawBody []byte) error {
+//
+// An event over MaxInvokePayload is refused with ErrPayloadTooLarge before invoking (Lambda would refuse it anyway,
+// after the IAP built and sent it).
+func InvokeLambdaHTTPBodyWith(ctx context.Context, client LambdaInvoker, lambdaArn string, w http.ResponseWriter, r *http.Request, rawBody []byte, opts InvokeOptions) error {
+	if base64.StdEncoding.EncodedLen(len(rawBody)) > MaxInvokePayload {
+		return ErrPayloadTooLarge
+	}
 	headers := make(map[string]string, len(r.Header))
 	for k, vals := range r.Header {
 		if len(vals) > 0 {
@@ -107,6 +142,9 @@ func InvokeLambdaHTTPBody(ctx context.Context, client LambdaInvoker, lambdaArn s
 	if err != nil {
 		return err
 	}
+	if len(payloadBytes) > MaxInvokePayload {
+		return ErrPayloadTooLarge
+	}
 
 	out, err := client.Invoke(ctx, &lambda.InvokeInput{
 		FunctionName: &lambdaArn,
@@ -119,12 +157,32 @@ func InvokeLambdaHTTPBody(ctx context.Context, client LambdaInvoker, lambdaArn s
 		return fmt.Errorf("lambda execution error (%s)", *out.FunctionError)
 	}
 
+	// From here the response is held in memory (the payload, its parsed body, the decoded body): admitted by the
+	// caller's budget, and given back when it is written or abandoned.
+	if opts.AdmitResponse != nil {
+		release, ok := opts.AdmitResponse(len(out.Payload))
+		if !ok {
+			return ErrResponseBudget
+		}
+		defer release()
+	}
+
 	var resp apigwV2Response
 	if err := json.Unmarshal(out.Payload, &resp); err != nil {
 		return fmt.Errorf("invalid lambda web adapter response: %w", err)
 	}
+	out.Payload = nil
 	if resp.StatusCode == 0 {
 		resp.StatusCode = http.StatusOK
+	}
+
+	var outBody []byte
+	if resp.IsBase64Encoded {
+		outBody, err = base64.StdEncoding.DecodeString(resp.Body)
+		if err != nil {
+			return err
+		}
+		resp.Body = ""
 	}
 
 	for k, v := range resp.Headers {
@@ -139,17 +197,19 @@ func InvokeLambdaHTTPBody(ctx context.Context, client LambdaInvoker, lambdaArn s
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
 
-	var outBody []byte
-	if resp.IsBase64Encoded {
-		outBody, err = base64.StdEncoding.DecodeString(resp.Body)
-		if err != nil {
-			return err
+	if opts.WriteTimeout > 0 {
+		// A reader that stalls has the write fail at the deadline instead of holding the response forever. The
+		// deadline is the connection's, so it is cleared once written: the next request on it may be a stream.
+		rc := http.NewResponseController(w)
+		if rc.SetWriteDeadline(time.Now().Add(opts.WriteTimeout)) == nil {
+			defer func() { _ = rc.SetWriteDeadline(time.Time{}) }()
 		}
-	} else {
-		outBody = []byte(resp.Body)
 	}
-
 	w.WriteHeader(resp.StatusCode)
-	_, _ = w.Write(outBody)
+	if resp.IsBase64Encoded {
+		_, _ = w.Write(outBody)
+	} else {
+		_, _ = io.WriteString(w, resp.Body)
+	}
 	return nil
 }

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -23,6 +24,10 @@ const (
 	// deadline such a stream would block forever and the IAP would serve its last state indefinitely.
 	DefaultIdleTimeout = 45 * time.Second
 )
+
+// maxLineBytes is the longest line the stream may carry: a snapshot is one `data:` line holding every route, ACL and
+// revoked user of the environment (a few KB per app). A var so that tests can shrink it.
+var maxLineBytes = 32 << 20
 
 // Options describe this IAP to the control plane.
 type Options struct {
@@ -154,30 +159,41 @@ func streamOnce(parent context.Context, controlPlaneURL, envID, bearerToken stri
 	}
 
 	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	scanner.Buffer(make([]byte, 0, min(64*1024, maxLineBytes)), maxLineBytes)
 
 	var eventName string
 	var dataLines []string
+	// Whether this stream has delivered a snapshot that was applied. Contact (what the proxy's staleness deadline
+	// counts, store.Touch) is recorded only from then on: a stream that connects and keepalives but never gets a
+	// snapshot applied (a snapshot over the line limit, one that doesn't parse) must not keep the IAP looking fresh
+	// while it serves old state.
+	snapshotApplied := false
 
 	flush := func() {
-		if eventName == "" || len(dataLines) == 0 {
-			eventName = ""
-			dataLines = nil
+		name, lines := eventName, dataLines
+		eventName, dataLines = "", nil
+		if name == "" || len(lines) == 0 {
 			return
 		}
-		raw := json.RawMessage(strings.Join(dataLines, "\n"))
-		if err := store.ApplyEvent(eventName, raw); err != nil {
-			log.Printf("[iap-sse] failed to apply event %q: %v", eventName, err)
+		raw := json.RawMessage(strings.Join(lines, "\n"))
+		if err := store.ApplyEvent(name, raw); err != nil {
+			log.Printf("[iap-sse] failed to apply event %q: %v", name, err)
+			return
 		}
-		eventName = ""
-		dataLines = nil
+		if name == "snapshot" {
+			snapshotApplied = true // ApplySnapshot recorded the contact
+		} else if snapshotApplied {
+			store.Touch()
+		}
 	}
 
 	for scanner.Scan() {
-		// Anything the stream delivers, a keepalive comment included, is contact: re-arm the watchdog and record it
-		// for the proxy's staleness deadline.
+		// Anything the stream delivers re-arms the watchdog (it only says the connection is alive). It counts as
+		// contact with the control plane, for the staleness deadline, once this stream's snapshot was applied.
 		watchdog.Reset(idle)
-		store.Touch()
+		if snapshotApplied {
+			store.Touch()
+		}
 		line := scanner.Text()
 		if line == "" {
 			flush()
@@ -194,6 +210,11 @@ func streamOnce(parent context.Context, controlPlaneURL, envID, bearerToken stri
 	}
 	flush()
 	if err := scanner.Err(); err != nil {
+		if errors.Is(err, bufio.ErrTooLong) {
+			log.Printf("[iap-sse] a line from the control plane is longer than %d MiB: the snapshot of this environment is too big for the IAP, "+
+				"so it was not applied and this stream is not counted as contact (the IAP goes stale after its deadline); "+
+				"raise maxLineBytes or shrink the snapshot", maxLineBytes>>20)
+		}
 		return true, idleErr(err)
 	}
 	return true, idleErr(nil)

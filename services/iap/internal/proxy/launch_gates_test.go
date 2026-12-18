@@ -52,6 +52,17 @@ func TestGatedPathsCantBeReachedInAnotherSpelling(t *testing.T) {
 		{"encoded NUL", "/hooks/stripe%00", 400},
 		{"kelvin sign folds to k", "/hoo\u212As/stripe", 400},
 		{"three rounds of encoding", "/hooks/strip%252565", 400},
+		// Frameworks that read the path another way (item 6): path parameters, format extensions, subpaths.
+		{"path parameter", "/hooks/stripe;v=1", 400},
+		{"empty path parameter", "/hooks/stripe;", 400},
+		{"path parameter on an earlier segment", "/hooks;x=1/stripe", 400},
+		{"encoded semicolon", "/hooks/stripe%3Bv=1", 400},
+		{"format extension", "/hooks/stripe.json", 400},
+		{"bare dot", "/hooks/stripe.", 400},
+		{"subpath", "/hooks/stripe/sub", 400},
+		{"deep subpath", "/hooks/stripe/a/b", 400},
+		{"subpath with parameter", "/hooks/stripe/x;y=1", 400},
+		{"upper-case parameter", "/HOOKS/STRIPE;V=1", 400},
 	}
 	crons := []struct{ name, path string }{
 		{"case", "/Cron/Daily"},
@@ -59,6 +70,9 @@ func TestGatedPathsCantBeReachedInAnotherSpelling(t *testing.T) {
 		{"double-encoded", "/cron/dail%2579"},
 		{"trailing slash", "/cron/daily/"},
 		{"traversal", "/x/..%2Fcron/daily"},
+		{"path parameter", "/cron/daily;v=1"},
+		{"format extension", "/cron/daily.json"},
+		{"subpath", "/cron/daily/sub"},
 	}
 	for tier, build := range tierFixtures(t) {
 		t.Run(tier, func(t *testing.T) {
@@ -133,25 +147,100 @@ func TestExactGatedPathsStillWork(t *testing.T) {
 	}
 }
 
-// Other methods of a webhook's path aren't the gate's business (the rule lists POST): they reach the app as a visitor.
-func TestWebhookGateOnlyCoversItsMethods(t *testing.T) {
-	l, be, host := tierFixtures(t)["lambda"]()
-	if rec := l.do(newReq(http.MethodGet, host, hookPath, "")); rec.Code != http.StatusOK {
-		t.Fatalf("GET of a POST-only webhook path: got %d", rec.Code)
-	}
-	if len(be.seen()) != 1 {
-		t.Fatalf("app saw %d requests", len(be.seen()))
+// A method the webhook doesn't list on its path is answered 405 by the gate, signed or not: the path is the webhook's,
+// and never reaches the app as an anonymous visitor (PUT /hooks/stripe used to).
+func TestWebhookPathWithAnotherMethodIs405NotForwarded(t *testing.T) {
+	for tier, build := range tierFixtures(t) {
+		t.Run(tier, func(t *testing.T) {
+			for _, method := range []string{"GET", "HEAD", "PUT", "PATCH", "DELETE", "OPTIONS", "put", "PURGE"} {
+				l, be, host := build()
+				rec := l.do(newReq(method, host, hookPath, `{"x":1}`))
+				if rec.Code != http.StatusMethodNotAllowed {
+					t.Errorf("%s unsigned: got %d, want 405", method, rec.Code)
+				}
+				if allow := rec.Header().Get("Allow"); allow != "POST" {
+					t.Errorf("%s: Allow = %q, want POST", method, allow)
+				}
+				signed := newReq(method, host, hookPath, `{"x":1}`)
+				signed.Header.Set("X-Hub-Signature-256", hmacSig(`{"x":1}`))
+				if rec := l.do(signed); rec.Code != http.StatusMethodNotAllowed {
+					t.Errorf("%s signed: got %d, want 405", method, rec.Code)
+				}
+				if n := len(be.seen()); n != 0 {
+					t.Errorf("%s reached the app %d time(s)", method, n)
+				}
+			}
+		})
 	}
 }
 
-// Dot segments and encoded slashes are refused for every path of every app, gated or not.
-func TestHiddenSlashesAndDotSegmentsAreRefusedEverywhere(t *testing.T) {
+// A cron path takes any method but only signed: unsigned, whatever the method, never reaches the app.
+func TestCronPathIsNeverForwardedUnsigned(t *testing.T) {
+	for tier, build := range tierFixtures(t) {
+		t.Run(tier, func(t *testing.T) {
+			l, be, host := build()
+			for _, method := range []string{"GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS"} {
+				if rec := l.do(newReq(method, host, cronPath, "")); rec.Code != http.StatusUnauthorized {
+					t.Errorf("%s unsigned cron: got %d, want 401", method, rec.Code)
+				}
+			}
+			if n := len(be.seen()); n != 0 {
+				t.Errorf("the app was reached %d time(s)", n)
+			}
+		})
+	}
+}
+
+// A rule for GET and POST: HEAD is a GET's. Every method listed reaches the signature check (and is refused 401 unsigned).
+func TestWebhookWithSeveralMethodsAndHead(t *testing.T) {
+	lam := newLambdaRecorder()
+	route := lambdaRoute("app_l", "l-app.localhost")
+	route.Webhooks = []state.WebhookRule{
+		{Path: hookPath, Methods: []string{"GET", "POST"}, Verify: route.Webhooks[0].Verify},
+		{Path: hookPath, Methods: []string{"PUT"}, Verify: route.Webhooks[0].Verify},
+	}
+	l := newLaunch(t, Config{}, lam, []state.RouteRecord{route}, []state.ACLRecord{acl("app_l", "public")})
+	for _, m := range []string{"GET", "HEAD", "POST", "PUT"} {
+		if rec := l.do(newReq(m, "l-app.localhost", hookPath, "")); rec.Code != http.StatusUnauthorized {
+			t.Errorf("%s: got %d, want 401 (unsigned, but a listed method)", m, rec.Code)
+		}
+	}
+	rec := l.do(newReq("DELETE", "l-app.localhost", hookPath, ""))
+	if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != "GET, POST, PUT" {
+		t.Errorf("DELETE: got %d, Allow %q", rec.Code, rec.Header().Get("Allow"))
+	}
+	if len(lam.seen()) != 0 {
+		t.Error("an unsigned request reached the app")
+	}
+}
+
+// Paths that merely start like a gated one still reach the app.
+func TestPathsThatOnlyResembleAGatedOneAreNotNearMisses(t *testing.T) {
+	for tier, build := range tierFixtures(t) {
+		t.Run(tier, func(t *testing.T) {
+			for _, p := range []string{"/hooks", "/hooks/", "/hooks/strip", "/hooks/stripe-events", "/hooks/stripes", "/hook/stripe", "/cron/daily2", "/cron", "/x/hooks/stripe"} {
+				l, be, host := build()
+				if rec := l.do(newReq(http.MethodGet, host, p, "")); rec.Code != http.StatusOK {
+					t.Errorf("%q: got %d, want 200", p, rec.Code)
+				}
+				if len(be.seen()) != 1 {
+					t.Errorf("%q didn't reach the app", p)
+				}
+			}
+		})
+	}
+}
+
+// Dot segments, encoded backslashes and NULs are refused for every path of every app, gated or not; an encoded slash
+// only for apps that declare webhooks or crons (the fixtures' apps do).
+func TestHiddenSeparatorsAndDotSegmentsAreRefused(t *testing.T) {
 	bad := []string{
 		"/api/%2e%2e/admin", "/api/..%2Fadmin", "/files/a%2Fb", "/a/%252e%252e/b", "/a%5Cb", "/a/%00", "/a/./b",
 		"/a/%2e/b", "/%252F", "/a/%25252e%25252e/b",
 	}
+	always := []string{"/api/%2e%2e/admin", "/a/%252e%252e/b", "/a%5Cb", "/a/%00", "/a/./b", "/a/%2e/b", "/a\\b", "/%255Cb"}
 	for tier, build := range tierFixtures(t) {
-		t.Run(tier, func(t *testing.T) {
+		t.Run(tier+" with gates", func(t *testing.T) {
 			for _, p := range bad {
 				l, be, host := build()
 				if rec := l.do(newReq(http.MethodGet, host, p, "")); rec.Code != http.StatusBadRequest {
@@ -162,7 +251,53 @@ func TestHiddenSlashesAndDotSegmentsAreRefusedEverywhere(t *testing.T) {
 				}
 			}
 		})
+		t.Run(tier+" without gates", func(t *testing.T) {
+			for _, p := range always {
+				l, be, host := ungatedFixture(t, tier)
+				if rec := l.do(newReq(http.MethodGet, host, p, "")); rec.Code != http.StatusBadRequest {
+					t.Errorf("%q: got %d, want 400", p, rec.Code)
+				}
+				if len(be.seen()) != 0 {
+					t.Errorf("%q reached the app", p)
+				}
+			}
+		})
 	}
+}
+
+// An app without webhooks or crons has nothing to hide behind an encoded slash, and real apps use them in path
+// parameters: /files/a%2Fb, /wiki/AC%2FDC, /pkg/@scope%2Fname. They reach the app as sent.
+func TestEncodedSlashesAreAllowedForAppsWithoutGates(t *testing.T) {
+	paths := []string{"/files/a%2Fb", "/wiki/AC%2FDC", "/pkg/@scope%2Fname", "/files/a%2fb", "/x/%252F"}
+	for _, tier := range []string{"lambda", "container"} {
+		t.Run(tier, func(t *testing.T) {
+			for _, p := range paths {
+				l, be, host := ungatedFixture(t, tier)
+				if rec := l.do(newReq(http.MethodGet, host, p, "")); rec.Code != http.StatusOK {
+					t.Errorf("%q: got %d, want 200", p, rec.Code)
+					continue
+				}
+				if got := be.seen(); len(got) != 1 || got[0].path != p {
+					t.Errorf("%q: the app saw %+v", p, got)
+				}
+			}
+		})
+	}
+}
+
+// ungatedFixture is a public app of the tier with no webhooks and no crons.
+func ungatedFixture(t *testing.T, tier string) (*launch, backend, string) {
+	t.Helper()
+	if tier == "lambda" {
+		lam := newLambdaRecorder()
+		route := lambdaRoute("app_l", "l-app.localhost")
+		route.Webhooks, route.Crons = nil, nil
+		return newLaunch(t, Config{}, lam, []state.RouteRecord{route}, []state.ACLRecord{acl("app_l", "public")}), lam, "l-app.localhost"
+	}
+	c := newContainerRecorder(t)
+	route := containerRoute("app_c", "c-app.localhost", c.srv.Listener.Addr().String())
+	route.Webhooks, route.Crons = nil, nil
+	return newLaunch(t, Config{}, nil, []state.RouteRecord{route}, []state.ACLRecord{acl("app_c", "public")}), c, "c-app.localhost"
 }
 
 // Ordinary paths pass through, and the app sees the path as it was sent (escaped), not a decoded one.

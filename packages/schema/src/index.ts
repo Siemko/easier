@@ -45,6 +45,35 @@ export const WebhookVerify = Schema.Union(
   }),
 );
 
+/**
+ * Why a webhook's or cron's path can't be used, or null. The IAP gates these paths before the app sees the request,
+ * comparing the request's path decoded, cleaned and case-folded (services/iap/internal/proxy/pathgate.go), and the
+ * request must arrive spelled exactly as configured (else 400): a path with a character that browsers and HTTP clients
+ * percent-encode (a space, `café`, `%41`) can therefore never be satisfied, and every request to it is refused.
+ *
+ * A path is one the IAP can match exactly: it starts with `/`; it has only ASCII letters, digits and `-._~/`; no `//`;
+ * no `.` or `..` segment; no trailing `/` unless it is exactly `/`.
+ */
+export function gatePathProblem(path: string): string | null {
+  if (!path.startsWith("/")) return "must start with /";
+  if (!/^[A-Za-z0-9\-._~/]*$/.test(path)) {
+    return "may only contain ASCII letters, digits and - . _ ~ / (no spaces, no non-ASCII letters, no % escapes, no query, no `;`)";
+  }
+  if (path.includes("//")) return "must not contain //";
+  if (path.split("/").some((segment) => segment === "." || segment === "..")) return "must not contain . or .. segments";
+  if (path.length > 1 && path.endsWith("/")) return "must not end with / (except the path / itself)";
+  return null;
+}
+
+/** A webhook or cron path of easier.toml, checked at deploy (`gatePathProblem`). Routes already stored aren't re-checked. */
+export const GatePath = Schema.String.pipe(
+  Schema.filter((path) => {
+    const problem = gatePathProblem(path);
+    if (problem === null) return true;
+    return `Expected a path that ${problem}, actual ${JSON.stringify(path)}`;
+  }),
+);
+
 export const WebhookRule = Schema.Struct({
   path: Schema.String,
   methods: Schema.Array(Schema.Literal("GET", "POST", "PUT", "PATCH", "DELETE")),
@@ -57,6 +86,10 @@ export const CronRule = Schema.Struct({
   timezone: Schema.optional(Schema.String),
   path: Schema.String,
 });
+
+/** The rules as easier.toml declares them: with their paths checked. (`WebhookRule` and `CronRule` read stored routes.) */
+const ManifestWebhookRule = Schema.Struct({ ...WebhookRule.fields, path: GatePath });
+const ManifestCronRule = Schema.Struct({ ...CronRule.fields, path: GatePath });
 
 export const ConnectorBindingConfig = Schema.Struct({
   use: Schema.String,
@@ -97,8 +130,8 @@ export const EasierManifest = Schema.Struct({
     }),
   ),
   connectors: Schema.optional(Schema.Record({ key: Schema.String, value: ConnectorBindingConfig })),
-  webhooks: Schema.optional(Schema.Array(WebhookRule)),
-  crons: Schema.optional(Schema.Array(CronRule)),
+  webhooks: Schema.optional(Schema.Array(ManifestWebhookRule)),
+  crons: Schema.optional(Schema.Array(ManifestCronRule)),
   security: Schema.optional(
     Schema.Struct({
       /**

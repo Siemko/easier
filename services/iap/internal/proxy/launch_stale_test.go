@@ -158,3 +158,58 @@ func TestHealthzKeepsItsContractWithoutAControlPlane(t *testing.T) {
 		t.Errorf("sync reported without a control plane: %v", body)
 	}
 }
+
+// While stale, a public app is served as anonymous: the IAP's view of who was revoked, and of who holds which role, is
+// out of date, so a session cookie is not read at all. A user revoked during the outage must not keep their identity.
+func TestStalePublicAppsAreServedAnonymously(t *testing.T) {
+	lam := newLambdaRecorder()
+	l := newLaunch(t, Config{ControlPlaneURL: "https://cp.example"}, lam,
+		[]state.RouteRecord{lambdaRoute("app_pub", "pub.localhost")},
+		[]state.ACLRecord{acl("app_pub", "public", state.ACLGrant{PrincipalType: "user", PrincipalID: "usr_ann", Role: "owner"})})
+	base := time.Now()
+	clock := base
+	l.srv.now = func() time.Time { return clock }
+	l.st.TouchAt(base)
+
+	visit := func() seenReq {
+		t.Helper()
+		before := len(lam.seen())
+		req := newReq(http.MethodGet, "pub.localhost", "/", "")
+		req.AddCookie(l.sessionCookie(t, "app_pub", "usr_ann"))
+		req.Header.Set("X-Easier-User-Id", "usr_forged")
+		if rec := l.do(req); rec.Code != http.StatusOK {
+			t.Fatalf("got %d", rec.Code)
+		}
+		got := lam.seen()
+		if len(got) != before+1 {
+			t.Fatalf("the app saw %d new requests", len(got)-before)
+		}
+		return got[len(got)-1]
+	}
+
+	fresh := visit()
+	if fresh.header["x-easier-user-id"] != "usr_ann" || fresh.header["x-easier-actor-type"] != "user" || fresh.header["x-easier-user-role"] != "owner" {
+		t.Fatalf("fresh: a signed-in user of a public app should keep their identity: %v", fresh.header)
+	}
+
+	clock = base.Add(11 * time.Minute)
+	stale := visit()
+	for _, h := range []string{"x-easier-user-id", "x-easier-user-email", "x-easier-user-name", "x-easier-assertion"} {
+		if v, ok := stale.header[h]; ok {
+			t.Errorf("stale: %s reached the app: %q", h, v)
+		}
+	}
+	if stale.header["x-easier-actor-type"] != "anonymous" || stale.header["x-easier-user-role"] != "public" {
+		t.Errorf("stale: want anonymous / public, got %v", stale.header)
+	}
+	// The cookie isn't cleared (nothing is known about it), and recovery restores the identity.
+	req := newReq(http.MethodGet, "pub.localhost", "/", "")
+	req.AddCookie(l.sessionCookie(t, "app_pub", "usr_ann"))
+	if rec := l.do(req); strings.Contains(strings.Join(rec.Header().Values("Set-Cookie"), ";"), "Max-Age=0") {
+		t.Errorf("a session cookie was cleared while stale: %v", rec.Header().Values("Set-Cookie"))
+	}
+	l.st.TouchAt(clock)
+	if again := visit(); again.header["x-easier-user-id"] != "usr_ann" {
+		t.Errorf("recovered: %v", again.header)
+	}
+}

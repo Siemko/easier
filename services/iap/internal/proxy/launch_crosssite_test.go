@@ -23,6 +23,11 @@ func TestCrossSiteRequestsWithTheSessionAreRefused(t *testing.T) {
 		{"cross-site PUT", "PUT", map[string]string{"Sec-Fetch-Site": "cross-site"}, true, false, 403},
 		{"same-site PATCH", "PATCH", map[string]string{"Sec-Fetch-Site": "same-site"}, true, false, 403},
 		{"same-site DELETE", "DELETE", map[string]string{"Sec-Fetch-Site": "same-site"}, true, false, 403},
+		{"lower-case patch", "patch", map[string]string{"Sec-Fetch-Site": "same-site"}, true, false, 403},
+		{"lower-case post", "post", map[string]string{"Sec-Fetch-Site": "cross-site"}, true, false, 403},
+		{"custom verb", "PURGE", map[string]string{"Sec-Fetch-Site": "cross-site"}, true, false, 403},
+		{"custom verb, Origin only", "MKCOL", map[string]string{"Origin": "https://evil.localhost"}, true, false, 403},
+		{"TRACE", "TRACE", map[string]string{"Sec-Fetch-Site": "same-site"}, true, false, 403},
 		{"Sec-Fetch-Site wins over a matching Origin", "POST", map[string]string{"Sec-Fetch-Site": "same-site", "Origin": own}, true, false, 403},
 		{"no Sec-Fetch-Site, sibling Origin", "POST", map[string]string{"Origin": "https://evil.localhost"}, true, false, 403},
 		{"no Sec-Fetch-Site, Origin null", "POST", map[string]string{"Origin": "null"}, true, false, 403},
@@ -37,6 +42,8 @@ func TestCrossSiteRequestsWithTheSessionAreRefused(t *testing.T) {
 		{"neither header (curl)", "POST", nil, true, false, 200},
 		{"cross-site GET is safe", "GET", map[string]string{"Sec-Fetch-Site": "cross-site"}, true, false, 200},
 		{"cross-site HEAD is safe", "HEAD", map[string]string{"Sec-Fetch-Site": "same-site"}, true, false, 200},
+		{"cross-site OPTIONS is safe", "OPTIONS", map[string]string{"Sec-Fetch-Site": "cross-site"}, true, false, 200},
+		{"lower-case get is safe", "get", map[string]string{"Sec-Fetch-Site": "cross-site"}, true, false, 200},
 		{"cross-site POST without the session cookie", "POST", map[string]string{"Sec-Fetch-Site": "cross-site"}, false, false, 200},
 	}
 	for tier, build := range tierFixtures(t) {
@@ -62,6 +69,9 @@ func TestCrossSiteRequestsWithTheSessionAreRefused(t *testing.T) {
 				}
 				if c.want == 403 && len(be.seen()) != before {
 					t.Errorf("%s: the refused request reached the app", c.name)
+				}
+				if c.want == 403 && !strings.Contains(rec.Body.String(), "[security] allow_cross_site_requests = true") {
+					t.Errorf("%s: the 403 doesn't name the opt-out: %q", c.name, rec.Body.String())
 				}
 			}
 		})

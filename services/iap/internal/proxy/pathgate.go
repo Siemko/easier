@@ -6,26 +6,40 @@ import (
 	"path"
 	"strings"
 	"unicode"
+
+	"github.com/Siemko/easier/services/iap/internal/state"
 )
 
 // Request-path canonicalisation for the webhook and cron gates.
 //
 // The IAP decides "is this a gated route?" from the request path, and then hands the request to an app whose
 // framework routes it by its own reading of that path: case-insensitively (Express), after decoding it once more
-// (a Lambda adapter forwards %65, the framework decodes it), with `..` resolved, with a trailing slash ignored. Any
+// (a Lambda adapter forwards %65, the framework decodes it), with `..` resolved, with a trailing slash ignored, with
+// `;params` stripped (Tomcat, Spring, Python's urlparse), with a `.json` extension read as a format (Rails). Any
 // difference between the two readings is a way to reach a gated handler without its signature, or to replay a signed
 // request on another route. So:
 //
 //  1. every request path is fully percent-decoded (to a fixed point; one that is still changing after two rounds is
-//     refused), and refused when any form of it carries an encoded slash or backslash, a NUL or a dot segment;
+//     refused), and refused when any form of it carries an encoded backslash, a NUL or a dot segment, for every app;
+//     and, for an app that declares webhooks or crons, an encoded slash too;
 //  2. a request whose canonical (decoded, cleaned, case-folded) path equals a webhook's or cron's configured path
 //     must satisfy that gate, and must arrive at the app in exactly the configured path's form: any other spelling of
 //     it (/Hooks/Stripe, /hooks/stripe/, //hooks/stripe, /hooks/%73tripe) is refused with 400. The IAP doesn't
-//     rewrite the path for the app: a sender that spells the path differently gets an error it can see.
+//     rewrite the path for the app: a sender that spells the path differently gets an error it can see;
+//  3. a canonical path that is a gated path followed by `;`, `.` or `/` and anything (/hooks/stripe;v=1,
+//     /hooks/stripe.json, /hooks/stripe/sub), or that is one once the `;params` of its segments are removed, is a
+//     near miss of that gate too, and refused with 400: a framework may route it to the gated handler.
 //
-// Requests with dot segments or encoded slashes are refused for every app, gated route or not. Browsers never send
-// them (they resolve dot segments themselves, and encode a literal slash in a segment only on purpose); a legitimate
-// `%2F` in a path parameter has to be sent another way (query string, body).
+// Requests with dot segments, encoded backslashes or NULs are refused for every app, gated route or not. Browsers
+// never send them (they resolve dot segments themselves). An encoded slash (`%2F`) is refused only for apps with
+// webhooks or crons: it is how a path parameter carries a slash (/files/a%2Fb, /wiki/AC%2FDC, /pkg/@scope%2Fname) and
+// is legitimate on an app without gates, where nothing can be reached through it that isn't reachable anyway.
+//
+// A gated path is validated when the manifest is deployed (packages/schema: leading /, letters, digits and -._~/ only,
+// no //, no dot segments, no trailing / except "/" itself), so for a validated path the canonical form is the path
+// folded to lower case. A path from a manifest deployed before that validation can be unreachable (a space, a %XX,
+// a non-ASCII letter: the request's escaped form never equals it); it still gates its canonical form, so such a
+// request is answered 400, never forwarded unsigned.
 
 var errBadPath = errors.New("invalid request path")
 
@@ -85,13 +99,17 @@ func decodedForms(p string) (forms []string, ok bool) {
 	}
 }
 
-// hasEncodedSeparator reports whether s carries an (encoded) slash, backslash or NUL, in any case of the hex digits.
-func hasEncodedSeparator(s string) bool {
+// hasHiddenSeparator reports whether s carries a backslash or NUL, or the encoded form of one, in any case of the hex
+// digits; with slashes, an encoded slash too.
+func hasHiddenSeparator(s string, slashes bool) bool {
 	if strings.ContainsAny(s, "\\\x00") {
 		return true
 	}
 	lower := strings.ToLower(s)
-	return strings.Contains(lower, "%2f") || strings.Contains(lower, "%5c") || strings.Contains(lower, "%00")
+	if strings.Contains(lower, "%5c") || strings.Contains(lower, "%00") {
+		return true
+	}
+	return slashes && strings.Contains(lower, "%2f")
 }
 
 func hasDotSegment(s string) bool {
@@ -103,14 +121,15 @@ func hasDotSegment(s string) bool {
 	return false
 }
 
-// canonicalPath returns the case-folded, decoded, cleaned form of an escaped request path, or errBadPath.
-func canonicalPath(escaped string) (string, error) {
+// canonicalPath returns the case-folded, decoded, cleaned form of an escaped request path, or errBadPath. With
+// refuseEncodedSlash (the app declares webhooks or crons) a path with an encoded slash is refused too.
+func canonicalPath(escaped string, refuseEncodedSlash bool) (string, error) {
 	forms, ok := decodedForms(escaped)
 	if !ok {
 		return "", errBadPath
 	}
 	for _, f := range forms {
-		if hasEncodedSeparator(f) || hasDotSegment(f) {
+		if hasHiddenSeparator(f, refuseEncodedSlash) || hasDotSegment(f) {
 			return "", errBadPath
 		}
 	}
@@ -136,7 +155,7 @@ func foldPath(s string) string {
 
 // gateKey is the comparison form of a configured webhook or cron path.
 func gateKey(configured string) string {
-	if c, err := canonicalPath(configured); err == nil {
+	if c, err := canonicalPath(configured, true); err == nil {
 		return c
 	}
 	// A configured path that can't be canonicalised never matches a request: no request path folds to it.
@@ -146,4 +165,62 @@ func gateKey(configured string) string {
 // exactForm reports whether the request carries the configured path in exactly that spelling, decoded and encoded.
 func exactForm(r *http.Request, configured string) bool {
 	return r.URL.Path == configured && r.URL.EscapedPath() == configured
+}
+
+// stripPathParams removes the `;params` of every segment (Tomcat's and Spring's reading of /a;x=1/b is /a/b).
+func stripPathParams(canon string) string {
+	if !strings.Contains(canon, ";") {
+		return canon
+	}
+	segs := strings.Split(canon, "/")
+	for i, seg := range segs {
+		if j := strings.IndexByte(seg, ';'); j >= 0 {
+			segs[i] = seg[:j]
+		}
+	}
+	return strings.Join(segs, "/")
+}
+
+// nearMiss reports whether a canonical request path that isn't a gate's own path reads as one to a framework: the
+// gated path followed by `;`, `.` or `/` and anything (/hooks/stripe;v=1, /hooks/stripe.json, /hooks/stripe/sub), or
+// the gated path once the `;params` of its segments are removed. A gate on "/" is a near miss only for ";" (every
+// path starts with "/", and /.well-known/… is nothing to do with it).
+func nearMiss(canon string, keys []string) bool {
+	bare := stripPathParams(canon)
+	for _, key := range keys {
+		if canon == key {
+			continue
+		}
+		if bare == key {
+			return true
+		}
+		if key == "/" {
+			if strings.HasPrefix(canon, "/;") {
+				return true
+			}
+			continue
+		}
+		if len(canon) > len(key) && strings.HasPrefix(canon, key) {
+			switch canon[len(key)] {
+			case ';', '.', '/':
+				return true
+			}
+		}
+		if len(bare) > len(key) && strings.HasPrefix(bare, key+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// gateKeys are the comparison forms of a route's webhook and cron paths.
+func gateKeys(route state.RouteRecord) []string {
+	keys := make([]string, 0, len(route.Webhooks)+len(route.Crons))
+	for _, w := range route.Webhooks {
+		keys = append(keys, gateKey(w.Path))
+	}
+	for _, c := range route.Crons {
+		keys = append(keys, gateKey(c.Path))
+	}
+	return keys
 }
