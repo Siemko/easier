@@ -1,5 +1,11 @@
 # Changelog: easier-sh (CLI)
 
+## 0.2.1
+
+- A name Easier keeps for its own pages (`name_reserved`: `app`, `api`, `admin`, `dashboard`, `docs` and a few more,
+  which `deploy` can pick up from the folder's name) and an invalid `easier.toml` (`invalid_manifest`, one line per
+  problem) print the server's explanation instead of raw JSON.
+
 ## 0.2.0
 
 - A deploy of a Streamlit or Gradio app that can't run here (no containers for the account) shows the server's explanation (`websocket_runtime_unavailable`), and so do the other container refusals (`persistent_storage_unavailable`, `container_runtime_unavailable`) and a refused `set_app_config` (`sensitive_keys_require_human_channel`).
