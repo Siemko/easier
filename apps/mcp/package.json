@@ -1,6 +1,6 @@
 {
   "name": "easier-sh-mcp",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "mcpName": "io.github.Siemko/easier",
   "description": "MCP server that lets coding agents deploy, host and share web apps on AWS via easier.sh",
   "license": "Apache-2.0",

@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import pkg from "../package.json" with { type: "json" };
-import { CLI_VERSION, DEFAULT_API_URL, collectStaticFiles, encodeFileContent, runCli, toPlainText } from "./index.ts";
+import { CLI_VERSION, DEFAULT_API_URL, collectStaticFiles, encodeFileContent, failureDetail, runCli, toPlainText } from "./index.ts";
 
 describe("@easier/cli", () => {
   test("prints help output cleanly", async () => {
@@ -636,6 +636,20 @@ describe("@easier/cli", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("a reserved name and an invalid easier.toml print the server's words, not raw JSON", () => {
+    const reserved = {
+      error: "name_reserved",
+      message: "The name 'app' is reserved. Pick another name: `easier deploy --name <name>`, `name = \"<name>\"` in easier.toml, or the name field of the request.",
+    };
+    expect(failureDetail(JSON.stringify(reserved))).toBe(reserved.message);
+    const manifest = {
+      error: "invalid_manifest",
+      message: "easier.toml has a problem:\n- webhooks[0].path must start with /\nSee get_manifest_reference.",
+      problems: ["webhooks[0].path must start with /"],
+    };
+    expect(failureDetail(JSON.stringify(manifest))).toBe(manifest.message);
   });
 
   test("refusals that explain a container app can't run here print the server's words, not raw JSON", async () => {

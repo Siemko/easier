@@ -489,6 +489,8 @@ const EXPLAINED_REFUSALS = new Set([
   "container_runtime_unavailable",
   "sensitive_keys_require_human_channel",
   "unsupported_python_dependency",
+  "name_reserved",
+  "invalid_manifest",
 ]);
 
 /** Refusals the server answers with a code alone (it says no more, so it can't be told who else has the name): our words. */
@@ -497,7 +499,7 @@ const REFUSAL_MESSAGES: Readonly<Record<string, string>> = {
 };
 
 /**
- * A refusal for people: the server's message for a quota refusal (it says which limit and how to raise it), an upload
+ * A refusal for people (a reserved name, an invalid easier.toml, ...): the server's message for a quota refusal (it says which limit and how to raise it), an upload
  * that timed out (what can cause it, what to do) or a name a deleted app still holds (which app, and why); a taken name
  * (the server sends no message) in the CLI's words.
  */

@@ -3,7 +3,7 @@
   "name": "io.github.Siemko/easier",
   "title": "Easier",
   "description": "Deploy, host and share web apps from your agent. Private by default, shared like a Google Doc.",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "websiteUrl": "https://www.easier.sh",
   "repository": {
     "url": "https://github.com/Siemko/easier",
@@ -22,7 +22,7 @@
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "easier-sh-mcp",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"
