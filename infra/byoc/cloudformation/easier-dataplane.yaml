@@ -49,6 +49,14 @@ Parameters:
     Description: >-
       Optional ECR image URI for easier-iap (when set, deploys ALB + ARM64 ECS Fargate IAP service). Push it to the
       platform repository (output PlatformRepositoryUri), not the apps repository app builds write to.
+  IapTaskCount:
+    Type: Number
+    Default: 2
+    MinValue: 1
+    MaxValue: 10
+    Description: >-
+      How many IAP tasks run (1024 MB each). At least 2, so one crash or replacement doesn't take every app down. The
+      per-app, per-owner and task-wide Lambda caps are per task: keep tasks x 150 near the account's Lambda concurrency.
   ControlPlaneUrl:
     Type: String
     Default: "none"
@@ -1426,9 +1434,9 @@ Resources:
       ServiceName: !Sub "easier-${EnvId}-iap"
       Cluster: !Ref EnvEcsCluster
       TaskDefinition: !Ref IapTaskDefinition
-      # Two tasks: one OOM-kill, crash or replacement doesn't take every app down, and the per-app in-flight cap
-      # (per task) doubles. Each task keeps its own sync stream (docs/operations/iap-sync.md).
-      DesiredCount: 2
+      # IapTaskCount (default 2): one OOM-kill, crash or replacement doesn't take every app down, and the per-app
+      # in-flight cap (per task) scales with it. Each task keeps its own sync stream (docs/operations/iap-sync.md).
+      DesiredCount: !Ref IapTaskCount
       LaunchType: FARGATE
       # /healthz is 503 until the IAP's first snapshot (a refused data-plane token fails the deployment): time to sync.
       HealthCheckGracePeriodSeconds: 60

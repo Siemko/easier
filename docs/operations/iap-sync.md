@@ -130,7 +130,7 @@ Before its first snapshot an IAP isn't stale, it is unready (`/healthz` is 503, 
   serves; a renamed app answers only on its old hostname.
 - With several IAP tasks it happens only some of the time: the ALB spreads requests over them, each with its own
   stream, possibly to different control-plane tasks, so one stale IAP looks like an intermittent problem. `hosted-dev`
-  runs two IAP tasks (`DesiredCount: 2`), so a stale one shows up on about half the requests.
+  runs four IAP tasks (`IapTaskCount`), so a stale one shows up on about a quarter of the requests.
 
 ## What to check
 
